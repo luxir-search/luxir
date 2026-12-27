@@ -2733,7 +2733,7 @@ public:
     }
     // Reserve room for the first step's threshold. Materialization can use
     // a page heap if the ranking stream can certify the threshold directly.
-    // Without a page, a count certifies it.
+    // Without a page, a count certifies it. Gates that always open read none.
     int64_t topCount = pageEnd;
     if (list && list->enough > 0) {
       if (limit > 0) {
@@ -2942,10 +2942,15 @@ public:
     req.addMaterializationStep(*qr);
     if (list && list->any()) {
       qr->stepRun = list->record->addQueryProfile(name);
-      if (list->enough > 0 && req.resolvedFields) {
-        req.resolvedFields->push_back(std::format(
-            "op {}: step {} of the query; the next one runs for fewer than {} {}{}",
-            name, list->step, list->enough, collapse ? "groups" : "documents",
+      if (list->mayAdvance() && req.resolvedFields) {
+        std::string when;
+        for (const auto& gate : list->gates) {
+          if (!gate.mayOpen()) continue;
+          when += when.empty() ? " " : ", ";
+          when += gate.below ? std::format("for fewer than {} {}", *gate.below, collapse ? "groups" : "documents") : "always";
+          if (!gate.setting.empty()) when += std::format(" ({})", gate.setting);
+        }
+        req.resolvedFields->push_back(std::format("op {}: step {} of the query; the next one runs{}{}", name, list->step, when,
             withoutSelections ? " without selections, or none with them" : ""));
       }
     }

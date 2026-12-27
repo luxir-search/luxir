@@ -42,13 +42,10 @@ namespace {
 
 constexpr int32_t END = PostingsReader::END;
 constexpr float NO_MATCH = -std::numeric_limits<float>::infinity();
-constexpr float WHOLE_COMPLETION = 1.1f;
-
-float wholeText(float score, bool whole) {
-  return whole ? roundedClauseScore(score * WHOLE_COMPLETION) : score;
+float wholeText(float score, float wholeFactor) {
+  return wholeFactor > 0.0f ? roundedClauseScore(score * wholeFactor) : score;
 }
-constexpr float OMISSION_FACTORS[] = {1.0f, 0.1f, 0.01f};
-static_assert(std::size(OMISSION_FACTORS) == TypoQuery::MAX_OMISSIONS + 1);
+static_assert(TypedWords::Factors{}.omissions.size() == TypoQuery::MAX_OMISSIONS + 1);
 
 float completionPrice(float weight, const Similarity::BM25Scorer& bm25, int32_t norm) {
   return roundedClauseScore(weight * bm25.score(1.0f, norm));
@@ -78,14 +75,17 @@ public:
     int32_t field;
     Reading from;
     float weight;    // the field's, times the spelling's discount
-    bool atCaret;
+    float wholeBoost;  // 0 where whole-word credit does not apply
     std::array<CachedTermInfo*, 2> halves = {};  // the terms of a pair, for its scores
     FieldBm25 bm25 = {};  // one for all corrections in a field
     Completion* completion = nullptr;
 
     auto priceOrder() const { return std::pair(field, from); }
 
-    bool wholeAtCaret(bool exact = false) const { return atCaret && (!completion || exact); }
+    float wholeFactor(bool exact = false) const { return !completion || exact ? wholeBoost : 0.0f; }
+    float textPrice(float score, bool exact = false) const {
+      return wholeBoost > 0.0f && (!completion || exact) ? wholeText(score, wholeBoost) : score;
+    }
 
     int32_t wholeCount(int32_t segmentOrd) const {
       return info ? info->docFreq(segmentOrd) : 0;
@@ -183,7 +183,7 @@ public:
               .info = info,
               .phrase = split ? &s.phrase(context, typedFields[f].name) : nullptr,
               .field = (int32_t)f, .from = s.from, .weight = typedFields[f].weight * s.discount,
-              .atCaret = s.atCaret});
+              .wholeBoost = s.atCaret ? getFactors().wholeWord : 0.0f});
           if (completes) {
             auto& prefixQuery = *s.prefixes[f];
 #ifndef NDEBUG
@@ -251,15 +251,21 @@ public:
       }
     }
     edges = pool.copy_span(std::span(found));
-    if (proximity) {
-      proximity->edges = pool.copy_span(std::span(proximityEdges));
-      ProximityPlan::validateScoreRange(*proximity, found, multiplier);
+    if (proximity) proximity->edges = pool.copy_span(std::span(proximityEdges));
+    bool raisedWhole = scored && getFactors().wholeWord > TypedWords::Factors::DEFAULT_WHOLE_WORD
+        && std::ranges::any_of(found, [](const Edge& edge) {
+          return std::ranges::any_of(edge.alternatives, [](const Alternative& a) {
+            return a.wholeFactor(a.info != nullptr) > TypedWords::Factors::DEFAULT_WHOLE_WORD;
+          });
+        });
+    if (proximity || raisedWhole) {
+      ProximityPlan::validateScoreRange(proximity, found, multiplier, raisedWhole);
     }
-
   }
 
 
   const TypoQuery& getQuery() const { return query; }
+  const TypedWords::Factors& getFactors() const { return query.getTyped().rules.factors; }
   std::span<const Edge> getEdges() const { return edges; }
   const ProximityPlan* getProximity() const { return proximity; }
 
@@ -1122,6 +1128,12 @@ uint64_t TypoQuery::hashImpl() const {
   uint64_t value = mixHash(Query::hashImpl(), std::bit_cast<uint32_t>(getTie()));
   value = mixHash(value, requiredPlaces());
   value = mixHash(value, getOmissions());
+  const auto& factors = typed.rules.factors;
+  if (factors != TypedWords::Factors{}) {
+    for (float factor : factors.readings) value = mixHash(value, std::bit_cast<uint32_t>(factor));
+    for (float factor : factors.omissions) value = mixHash(value, std::bit_cast<uint32_t>(factor));
+    value = mixHash(value, std::bit_cast<uint32_t>(factors.wholeWord));
+  }
   for (const auto& field : typed.fields) value = mixHash(value, field.name);
   for (const auto& word : typed.words) value = mixHash(value, word.form);
   if (proximity) {
@@ -1218,27 +1230,26 @@ FilterKeyScope TypoQuery::appendFilterKey(FilterKeyBuilder& out, const FilterKey
     out.appendByte((uint8_t)word.kind | (word.unfinished ? 0x80 : 0) | (word.noEdit ? 0x40 : 0));
     out.appendInt32(word.mark);
   }
-  out.appendSize(typed.groupCorrections.size());
-  for (const auto& policy : typed.groupCorrections) {
+  auto append = [&](const TypedWords::Corrections& policy) {
     out.appendBool(policy.off);
+    out.appendBool(policy.spacingOff);
     out.appendByte((uint8_t)policy.noEdits);
     out.appendBool(policy.lengths.has_value());
     if (policy.lengths) {
       out.appendInt32(policy.lengths->first);
       out.appendInt32(policy.lengths->second);
     }
-  }
-  out.appendBool(typed.rules.lengths.has_value());
-  if (typed.rules.lengths) {
-    out.appendInt32(typed.rules.lengths->first);
-    out.appendInt32(typed.rules.lengths->second);
-  }
+  };
+  out.appendSize(typed.groupCorrections.size());
+  std::ranges::for_each(typed.groupCorrections, append);
+  append(typed.rules.corrections);
   out.appendInt64(typed.rules.common);
   out.appendInt64(typed.rules.splitCount);
   out.appendInt64(typed.rules.splitShare);
   out.appendInt64(typed.rules.splitSample);
-  out.appendByte((uint8_t)typed.rules.loosest | ((uint8_t)typed.rules.noEdits << 2));
+  out.appendByte((uint8_t)typed.rules.loosest);
   out.appendBool(typed.rules.replaceMissing);
+  out.appendBool(typed.rules.correctBeginnings);
   if (std::ranges::any_of(typed.words, &TypedWords::Word::unfinished)) {
     return FilterKeyScope::UNCACHEABLE;
   }

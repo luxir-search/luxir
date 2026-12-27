@@ -59,8 +59,8 @@ protected:
       if (!completeAtCaret && !query->prefix) query->prefix.emplace().off = true;
       if (!query->relax) {
         auto& relax = query->relax.emplace();
-        relax.below = 1000;
-        relax.missing = 0;
+        relax.typos_below.emplace().kind = int64_t{1000};
+        relax.max_missing = 0;
       }
     }
     req->execute();
@@ -93,6 +93,71 @@ protected:
   }
 };
 
+
+TEST_F(InstantQueryTest, spacingIsIndependentOfLetters) {
+  helper.indexAll({flatdoc("id", "4", "body_un", "blade runner"),
+                   flatdoc("id", "5", "title_un", "amazon com"),
+                   flatdoc("id", "6", "body_un", "amazon com")}, UpdateMessage::COMMIT);
+  auto found = [&](std::string_view box, std::string_view q, std::string_view fields, std::string_view settings) {
+    std::string hits;
+    for (const auto& [id, score] : scores(run(
+             std::format(R"({{"{}":{{"q":"{}","fields":{}{} }}}})", box, q, fields, settings)))) hits += id;
+    return hits;
+  };
+  constexpr auto both = R"(["title_un","body_un"])";
+  constexpr auto noLetters = R"(,"typos":false)";
+  constexpr auto noSpacing = R"(,"typos":false,"spacing":false)";
+  EXPECT_EQ("14", found("instant_query", "bladerunner", both, noLetters));
+  EXPECT_EQ("", found("instant_query", "bladerunner", both, noSpacing));
+  EXPECT_EQ("", found("simple_query", "bladerunner", both, noLetters));
+  EXPECT_EQ("14", found("simple_query", "bladerunner", both, R"(,"typos":false,"spacing":true)"));
+  EXPECT_TRUE(scores(type("bladerunner", noLetters, true)).contains("1"));
+  EXPECT_TRUE(scores(type("bladerunner", noSpacing, true)).empty());
+  EXPECT_EQ("14", found("instant_query", "runer", both, R"(,"spacing":false)"));
+  EXPECT_EQ("", found("instant_query", "runer", both, noLetters));
+  EXPECT_EQ("1", found("instant_query", "wi-fi", both, noLetters));
+  EXPECT_EQ("", found("instant_query", "wi-fi", both, noSpacing));
+
+  constexpr auto onlyBody = R"([{"field":"title_un","spacing":false},{"field":"body_un","spacing":true}])";
+  EXPECT_EQ("4", found("instant_query", "bladerunner", onlyBody, noSpacing));
+  EXPECT_EQ("6", found("instant_query", "amazon.com", onlyBody, noLetters));
+  EXPECT_EQ("4", found("simple_query", "bladerunner",
+                       R"([{"field":"title_un","typos":false},"body_un"])", R"(,"typos":true)"));
+}
+
+TEST_F(InstantQueryTest, correctionsAtTheCaret) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_un", "blade"),
+                             flatdoc("id", "2", "title_un", "bladerunner"),
+                             flatdoc("id", "3", "title_un", "blade runner")}, UpdateMessage::COMMIT).success);
+  auto found = [&](std::string_view text, std::string_view mode) {
+    return scores(type(text, std::format(R"(,"prefix":{{"typos":{}}},"relax":false)", mode), true));
+  };
+  auto all = found("bladr", "true");
+  EXPECT_TRUE(all.contains("1"));
+  EXPECT_TRUE(all.contains("2"));
+  auto whole = found("bladr", R"("whole")");
+  EXPECT_TRUE(whole.contains("1"));
+  EXPECT_FALSE(whole.contains("2"));
+  EXPECT_TRUE(found("bladr", "false").empty());
+  EXPECT_TRUE(found("bladr ", "false").contains("1"));
+  EXPECT_TRUE(found("blad", "false").contains("2"));
+  EXPECT_TRUE(found("bladeru", "false").contains("2"));
+  EXPECT_TRUE(found("bladerunner ", "false").contains("3"));
+
+  // It is the word being typed in a field that does not complete it, too.
+  auto finished = [&](std::string_view text, bool corrects) {
+    return scores(run(std::format(R"({{"instant_query":{{"fields":[{{"field":"title_un","prefix":false}},"body_un"],
+        "prefix":{{"typos":{}}},"typos":{{"no_edit_words":["runer"]}},"relax":false}}}})", corrects), text, true));
+  };
+  EXPECT_TRUE(finished("blaed", true).contains("1"));
+  EXPECT_TRUE(finished("blaed", false).empty());
+  EXPECT_TRUE(finished("blaed ", false).contains("1"));
+
+  auto badField = run(R"({"instant_query":{"fields":[{"field":"title_un","prefix":{"typos":"whole"}}]}})");
+  EXPECT_FALSE(badField->ok());
+  EXPECT_TRUE(badField->errorMsg().contains("Set 'prefix.typos' on instant_query"));
+}
 
 TEST_F(InstantQueryTest, completionFollowsTheCaret) {
   auto found = [&](std::string_view q, std::string_view settings = "") {
@@ -238,10 +303,10 @@ TEST_F(InstantQueryTest, eitherWordMayBeMissing) {
   EXPECT_EQ("", found("+rhe help"));
   EXPECT_EQ("9", found(R"("dune messiah" hardcover pap)"));
 
-  EXPECT_EQ("", found("rhe atlas help", R"(,"relax":{"missing":1})"));
-  EXPECT_EQ("58", found("rhe atlas help", R"(,"relax":{"missing":2})"));
-  EXPECT_EQ("1", found("king brek ralph", R"(,"caret":9,"relax":{"missing":1})"));
-  EXPECT_EQ("1234", found("king brek ralph", R"(,"caret":9,"relax":{"missing":2})"));
+  EXPECT_EQ("", found("rhe atlas help", R"(,"relax":{"max_missing":1})"));
+  EXPECT_EQ("58", found("rhe atlas help", R"(,"relax":{"max_missing":2})"));
+  EXPECT_EQ("1", found("king brek ralph", R"(,"caret":9,"relax":{"max_missing":1})"));
+  EXPECT_EQ("1234", found("king brek ralph", R"(,"caret":9,"relax":{"max_missing":2})"));
 }
 
 TEST_F(InstantQueryTest, firstStepStaysAheadOfOmissions) {
@@ -314,7 +379,186 @@ TEST_F(InstantQueryTest, aTypedBeginningCanAlsoCorrectAsAWholeWord) {
     if (c.finishedRatio > 0.0f) {
       EXPECT_FLOAT_EQ(c.finishedRatio * finished.at("0"), finished.at("1"));
     }
-    EXPECT_EQ(caret, scores(type(c.typed, R"(,"relax":{"below":10,"missing":0},"proximity":false)", true)));
+    EXPECT_EQ(caret, scores(type(c.typed, R"(,"relax":{"typos_below":10,"missing_below":10,"max_missing":0},"proximity":false)", true)));
+  }
+}
+
+TEST_F(InstantQueryTest, relaxationGatesAreIndependent) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_un", "blade runner"),
+                             flatdoc("id", "2", "title_un", "blaze runner"),
+                             flatdoc("id", "3", "title_un", "blade"),
+                             flatdoc("id", "4", "title_un", "runner"),
+                             flatdoc("id", "5", "title_un", "bladerunner")}, UpdateMessage::COMMIT).success);
+  auto finished = [&](std::string_view q, std::string_view relax) {
+    return ids(q, std::format(R"(,"relax":{},"spacing":false)", relax));
+  };
+  EXPECT_EQ("12", finished("blade runner ", R"({"typos_below":2,"missing_below":1})"));
+  auto missingOnly = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":{"instant_query":{"q":"blade runner ","fields":["title_un"],"spacing":false,
+      "relax":{"typos_below":1,"missing_below":2}}},"count_limit":-1,"fields":["id"]})",
+      missingOnly->rawRequest(), missingOnly->mr);
+  missingOnly->execute();
+  ASSERT_OK(missingOnly);
+  EXPECT_EQ(4, missingOnly->getMatchCount());
+  EXPECT_EQ(1, missingOnly->docList()->found_complete);
+  EXPECT_EQ("13", finished("blade runner ", R"({"typos_below":0,"missing_below":"always","drop":"last"})"));
+  EXPECT_EQ("124", finished("blade runner ", R"({"typos_below":0,"missing_below":"always","drop":"first"})"));
+  EXPECT_EQ("1234", finished("blade runner ", R"({"typos_below":"always","missing_below":"always"})"));
+  EXPECT_EQ("1", finished("blaed runner ", R"({"typos_below":0,"missing_below":0})"));
+  EXPECT_EQ("1", finished("blade runner blue ", R"({"typos_below":0,"missing_below":1})"));
+  EXPECT_EQ("1234", finished("blade runner blue ", R"({"typos_below":0,"missing_below":2})"));
+  EXPECT_EQ("13", finished("blade runner blue ", R"({"typos_below":0,"missing_below":"always","drop":"last"})"));
+
+  auto begun = [&](std::string_view relax) {
+    return scores(type("bladeru", std::format(R"(,"typos":false,"relax":{})", relax), true));
+  };
+  EXPECT_FALSE(begun(R"({"typos_below":0,"max_missing":0})").contains("1"));
+  EXPECT_TRUE(begun(R"({"typos_below":"always","max_missing":0})").contains("1"));
+  EXPECT_TRUE(begun(R"({"typos_below":20,"max_missing":0})").contains("1"));
+
+  // The step for the split changes no letters, also where the fields differ.
+  helper.indexAll({flatdoc("id", "6", "body_un", "blade runner")}, UpdateMessage::COMMIT);
+  auto differing = [&](std::string_view q, std::string_view below) {
+    std::string hits;
+    for (const auto& [id, score] : scores(run(std::format(R"({{"instant_query":{{"typos":false,
+        "fields":[{{"field":"title_un","spacing":false}},"body_un"],"relax":{{"typos_below":{},"max_missing":0}}}}}})", below), q, true))) {
+      hits += id;
+    }
+    return hits;
+  };
+  EXPECT_EQ("5", differing("bladeru", "0"));
+  for (auto below : {"20", R"("always")"}) {
+    EXPECT_EQ("56", differing("bladeru", below)) << below;
+    EXPECT_EQ("", differing("bladr", below)) << below;
+  }
+}
+
+// "always" is there without a run that counts, and finds what waiting for any count finds.
+TEST_F(InstantQueryTest, alwaysWaitsForNoCount) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_un", "blade runner"),
+                             flatdoc("id", "2", "title_un", "blaze runner"),
+                             flatdoc("id", "3", "title_un", "blade"),
+                             flatdoc("id", "4", "title_un", "runner"),
+                             flatdoc("id", "5", "title_un", "bladerunner")}, UpdateMessage::COMMIT).success);
+  auto stepsOf = [](const LocalReq& req) {
+    std::vector<const TopDocsReq*> out;
+    for (auto* root = static_cast<RootOp::Calc*>(req.rootCalc.get()); root; root = static_cast<RootOp::Calc*>(root->earlier.get())) {
+      out.push_back(static_cast<TopDocsReq*>(root->getOp().subOps.at("q")));
+    }
+    return out;
+  };
+  auto search = [&](std::string_view q, std::string_view relax, std::string_view settings = "", int limit = -1) {
+    auto req = run(std::format(R"({{"instant_query":{{"fields":["title_un","body_un"],"relax":{}{}}}}})", relax, settings), q, true, limit);
+    EXPECT_OK(req);
+    return req;
+  };
+  struct Case { std::string_view q, always; size_t runs; std::string_view counted; size_t countedRuns; std::string_view settings = ""; };
+  for (const auto& c : {
+           Case{"blade runner ", R"({"typos_below":"always","max_missing":0})", 1, R"({"typos_below":9,"max_missing":0})", 2},
+           Case{"bladeru", R"({"typos_below":"always"})", 1, R"({"typos_below":9})", 2, R"(,"typos":false)"},
+           Case{"blade runner blue ", R"({"typos_below":0,"missing_below":"always"})", 2, R"({"typos_below":0,"missing_below":9})", 3},
+           Case{"blade runner blue ", R"({"typos_below":9,"missing_below":"always"})", 2, R"({"typos_below":9,"missing_below":9})", 3},
+           Case{"blade runner blue ", R"({"missing_below":"always","max_missing":1})", 2, R"({"max_missing":1})", 2},
+           Case{"blade runner blue ", R"({"typos_below":"always","missing_below":"always"})", 2,
+                R"({"typos_below":"always","missing_below":9})", 3}}) {
+    SCOPED_TRACE(std::format("{} {}", c.q, c.always));
+    auto always = search(c.q, c.always, c.settings), counted = search(c.q, c.counted, c.settings);
+    EXPECT_EQ(c.runs, stepsOf(*always).size());
+    EXPECT_EQ(c.countedRuns, stepsOf(*counted).size());
+    auto hits = scores(std::move(always));
+    EXPECT_FALSE(hits.empty());
+    EXPECT_EQ(scores(std::move(counted)), hits);
+  }
+
+  // The corrected hits count as first results, and stand ahead of those that lack a word.
+  auto ordered = [&](std::string_view relax) {
+    std::string hits;
+    for (const auto& doc : search("blade runner ", relax, R"(,"spacing":false,"factors":{"typos":0.01,"missing":1})")->getDocs()) {
+      hits += std::get<std::string>(*find(doc, "id"));
+    }
+    return hits;
+  };
+  EXPECT_EQ("12", ordered(R"({"typos_below":"always","missing_below":2})"));
+  EXPECT_EQ(4u, ordered(R"({"typos_below":9,"missing_below":2})").size());
+  EXPECT_TRUE(ordered(R"({"typos_below":"always","missing_below":3})").starts_with("12"));
+  EXPECT_TRUE(ordered(R"({"typos_below":9,"missing_below":3})").ends_with("2"));
+
+  // Without a page only a threshold needs a count.
+  for (auto [below, limit] : {std::pair(R"("always")", 0), std::pair("9", -1)}) {
+    auto req = search("blade runner ", std::format(R"({{"typos_below":0,"missing_below":{}}})", below), "", 0);
+    auto steps = stepsOf(*req);
+    ASSERT_EQ(2u, steps.size()) << below;
+    EXPECT_EQ(limit, steps.back()->requirements.countLimit) << below;
+  }
+
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":{"instant_query":{"q":"blade runner ","fields":["title_un"],
+      "relax":{"typos_below":5,"missing_below":"always"}}}})", req->rawRequest(), req->mr);
+  auto notes = helper.getSearchEngine().explain(req->collection("main").rawRequest(), {});
+  EXPECT_TRUE(std::ranges::any_of(notes, [](const auto& note) {
+    return note.ends_with(": step 0 of the query; the next one runs for fewer than 5 documents (typos_below), always (missing_below)");
+  }));
+}
+
+TEST_F(InstantQueryTest, requestFactorsPriceTheSameHits) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_un", "blade runner"),
+                             flatdoc("id", "2", "title_un", "blaze runner"),
+                             flatdoc("id", "3", "title_un", "blade"),
+                             flatdoc("id", "4", "title_un", "bladerunner")}, UpdateMessage::COMMIT).success);
+  auto priced = [&](std::string_view factors) {
+    return scores(type("blade runner ", std::format(
+        R"(,"proximity":false,"relax":{{"typos_below":"always","missing_below":"always","max_missing":1}}{})", factors)));
+  };
+  auto defaults = priced("");
+  ASSERT_EQ(4u, defaults.size());
+  EXPECT_EQ(defaults, priced(R"(,"factors":{"typos":0.2,"spacing":0.5,"missing":0.1,"whole_word":1.1})"));
+  auto doubled = priced(R"(,"factors":{"typos":0.4,"spacing":1,"missing":0.2})");
+  ASSERT_EQ(4u, doubled.size());
+  EXPECT_EQ(defaults.at("1"), doubled.at("1"));
+  for (auto id : {"2", "3", "4"}) EXPECT_EQ(2 * defaults.at(id), doubled.at(id)) << id;
+
+  auto partial = [&](double factor) {
+    return scores(type("blade runner violet ", std::format(
+        R"(,"typos":false,"spacing":false,"proximity":false,"relax":{{"missing_below":"always"}},
+           "factors":{{"missing":{}}})", factor)));
+  };
+  EXPECT_EQ(4 * partial(0.1).at("3"), partial(0.2).at("3"));
+  EXPECT_EQ(scores(type("blaed ")), scores(type("blaed ", R"(,"factors":{"typos":0.4})")));
+
+  auto whole = [&](int factor) {
+    return scores(type("blade", std::format(R"(,"proximity":false,"relax":false,"factors":{{"whole_word":{}}})", factor),
+                       true));
+  };
+  auto ordinary = whole(1);
+  auto raised = whole(512);
+  ASSERT_EQ(ordinary.size(), raised.size());
+  EXPECT_EQ(512 * ordinary.at("3"), raised.at("3"));
+  EXPECT_EQ(ordinary.at("4"), raised.at("4"));
+
+  for (auto [factors, hint] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+           {R"({"typos":0})", R"("typos": false)"}, {R"({"spacing":0})", R"("spacing": false)"},
+           {R"({"missing":0})", R"("max_missing": 0)"}, {R"({"missing":2})", "at most 1"},
+           {R"({"whole_word":0.5})", "Use 1"}, {R"({"typos":0.8,"spacing":0.4})", "typos (0.8) exceeds factors.spacing (0.4)"},
+           {R"({"spacing":0.1})", "typos (0.2, the default) exceeds factors.spacing (0.1)"},
+           {R"({"typos":0.6})", "typos (0.6) exceeds factors.spacing (0.5, the default)"}}) {
+    auto bad = type("", std::format(R"(,"factors":{})", factors));
+    EXPECT_FALSE(bad->ok()) << factors;
+    EXPECT_TRUE(bad->errorMsg().contains(hint)) << bad->errorMsg();
+  }
+  // The order matters where both are on, in the query or in one of its fields.
+  auto ordered = [&](std::string_view field, std::string_view settings) {
+    return run(std::format(R"({{"instant_query":{{"fields":[{{"field":"title_un"{}}}],"qualifiers":["title_*"]{},
+                               "factors":{{"typos":0.8,"spacing":0.4}}}}}})", field, settings), "blade");
+  };
+  for (auto [field, settings] : {std::pair("", R"(,"typos":false)"), {"", R"(,"spacing":false)"}}) EXPECT_OK(ordered(field, settings)) << settings;
+  for (auto [field, settings] : {std::pair("", ""), {R"(,"spacing":true)", R"(,"spacing":false)"},
+                                 {R"(,"typos":true)", R"(,"typos":false)"}, {R"(,"spacing":false)", ""}}) {
+    auto bad = ordered(field, settings);
+    EXPECT_FALSE(bad->ok()) << field << settings;
+    EXPECT_TRUE(bad->errorMsg().contains("typos (0.8) exceeds factors.spacing (0.4)")) << bad->errorMsg();
   }
 }
 
@@ -417,7 +661,7 @@ TEST_F(InstantQueryTest, commonWordsSkipSplittingInEveryStep) {
     return scores(std::move(req));
   };
   auto first = wifi("false");
-  auto later = wifi(R"({"below":2003,"missing":0})");
+  auto later = wifi(R"({"typos_below":2003,"missing_below":2003,"max_missing":0})");
   EXPECT_TRUE(first.contains("10"));
   EXPECT_FALSE(first.contains("1011"));
   EXPECT_TRUE(later.contains("10"));
@@ -755,7 +999,7 @@ TEST_F(InstantQueryTest, overlapYieldingToBeginningsUsesTheRequestBudget) {
     ASSERT_TRUE(api::read_json(earlier.rawQuery(), R"({"instant_query":{"q":"earl","fields":["tag_s"],"typos":false}})",
                               earlier.mr()));
     auto& top = req->topDocs("q").fields({"id"}).getScores().countLimit();
-    std::string_view relax = steps ? R"({"below":20,"missing":0})" : "false";
+    std::string_view relax = steps ? R"({"typos_below":20,"missing_below":20,"max_missing":0})" : "false";
     ASSERT_TRUE(api::read_json(top.rawQuery(), std::format(R"({{"instant_query":{{"q":"elephnat","fields":["body_un"],
                 "typos":[4,7],"relax":{},"proximity":false}}}})", relax), top.mr()));
     req->execute();
@@ -821,7 +1065,7 @@ TEST_F(InstantQueryTest, everyWordIsNeeded) {
   EXPECT_EQ("1", ids("title_un:runner", R"(,"qualifiers":["title_*"])"));
   EXPECT_EQ("", ids("title_un:runner"));
 
-  // Without typos no word is replaced, also not one that no document has.
+  // Turning off letter corrections keeps spacing.
   EXPECT_EQ("", ids("blaed", R"(,"typos":false)"));
   EXPECT_EQ("", ids("replicnat", R"(,"typos":false)"));
   EXPECT_EQ("1", ids("replicnat"));
@@ -876,11 +1120,11 @@ TEST_F(InstantQueryTest, fewResultsGoOn) {
       EXPECT_EQ(sorted(std::string(ids)), sorted(list(q, relax))) << q << " " << relax;
     };
     expect(first, "false");
-    expect(first, R"({"below":0,"missing":1})");
-    expect(corrected, R"({"missing":0})");
-    expect(oneLess, R"({"missing":1})");
-    for (auto relax : {"true", "{}", R"({"below":20,"missing":2})"}) expect(twoLess, relax);
-    expect(first.empty() ? oneLess : first, R"({"below":1})");
+    expect(first, R"({"typos_below":0,"missing_below":0,"max_missing":1})");
+    expect(corrected, R"({"max_missing":0})");
+    expect(oneLess, R"({"max_missing":1})");
+    for (auto relax : {"true", "{}", R"({"typos_below":20,"missing_below":20,"max_missing":2})"}) expect(twoLess, relax);
+    expect(first.empty() ? oneLess : first, R"({"typos_below":1,"missing_below":1})");
     EXPECT_TRUE(list(q, "true").starts_with(first)) << q;
   }
 }
@@ -905,6 +1149,7 @@ TEST_F(InstantQueryTest, whereItCanRelax) {
   auto refused = [&](const std::string& body, std::string_view why) {
     auto error = list(body);
     EXPECT_TRUE(error.contains(std::format("instant_query 'relax' cannot be on here: {}", why))) << body << ": " << error;
+    EXPECT_TRUE(error.contains("Leave 'relax' out")) << error;
   };
   for (std::string_view around : {R"("query":{})", R"("query":{{"boolean":{{"required":[{}],"filter":["*:*"]}}}})"}) {
     auto typed = box("blade wifi", "");
@@ -918,7 +1163,7 @@ TEST_F(InstantQueryTest, whereItCanRelax) {
     EXPECT_EQ(excludes ? "2" : "13", list(with(box("bladed", "")))) << around;      // any correction
     EXPECT_EQ(excludes ? "12" : "3", list(with(box("bladed", "false")))) << around;
     for (auto q : {"blade wifi", "", "blade"}) {
-      for (auto relax : {"true", R"({"below":5})", R"({"missing":0})"}) refused(with(box(q, relax)), "steps need a path");
+      for (auto relax : {"true", R"({"typos_below":5,"missing_below":5})", R"({"max_missing":0})"}) refused(with(box(q, relax)), "steps need a path");
     }
   }
   auto two = [&](std::string first, std::string second) {
@@ -977,7 +1222,8 @@ TEST_F(InstantQueryTest, pointInsideAWord) {
     for (auto q : {"c.e. brock", "c.e brock", "c-e brock"}) EXPECT_EQ("456", ids(q, typos)) << q;
   }
   EXPECT_EQ("89", ids("f.b.i agent"));
-  EXPECT_EQ("8", ids("f.b.i agent", R"(,"typos":false)"));
+  EXPECT_EQ("89", ids("f.b.i agent", R"(,"typos":false)"));
+  EXPECT_EQ("8", ids("f.b.i agent", R"(,"typos":false,"spacing":false)"));
   // A document counts as much as if only the other one were typed.
   auto text = [&](std::string_view q) { return scores(type(q, R"(,"proximity":false)")); };
   EXPECT_EQ(text("ce")["6"], text("c.e")["6"]);
@@ -1421,9 +1667,9 @@ TEST_F(InstantQueryTest, wrongSettingsAreRefused) {
       {R"("fields":["title_un^0"])", "instant_query: weight of field 'title_un' must be finite and > 0"},
       {R"("fields":["title_un"],"tie":1.5)", "instant_query 'tie' must be finite and in [0, 1] (got 1.5)"},
       {R"("fields":["title_un"],"typos":[4,8,15])", "instant_query 'typos' takes one or two lengths"},
-      {R"("fields":["title_un"],"relax":{"below":-1})", "instant_query: relax.below must not be negative (got -1)"},
-      {R"("fields":["title_un"],"relax":{"missing":3})", "instant_query: relax.missing must be between 0 and 2 (got 3)"},
-      {R"("fields":["title_un"],"relax":{"off":true,"missing":1})", "instant_query 'relax' takes 'off' or what it does, not both"},
+      {R"("fields":["title_un"],"relax":{"typos_below":-1,"missing_below":-1})", "Use a count of 0 or more, or"},
+      {R"("fields":["title_un"],"relax":{"max_missing":3})", "relax.max_missing"},
+      {R"("fields":["title_un"],"relax":{"off":true,"max_missing":1})", "Write 'relax': false by itself"},
       {R"("fields":["title_un"],"analyzer":"nosuch")", "nosuch"},
       {R"("fields":["title_un"],"caret":-1)", "instant_query 'caret' must not be negative"},
       {R"("fields":["title_un"],"qualifiers":{"a b":{"fields":["tag_s"],"filter":true}})", "instant_query qualifier 'a b'"},
@@ -1658,7 +1904,7 @@ TEST_F(InstantQueryTest, borrowedBonusAndRelaxThreshold) {
       }
     }
     if (std::string_view(q) != "t") {
-      auto options = std::format(R"(,"relax":{{"below":{},"missing":1}})", size + 1);
+      auto options = std::format(R"(,"relax":{{"typos_below":{},"missing_below":{},"max_missing":1}})", size + 1, size + 1);
       auto compact = run(options, 10, 0);
       auto full = run(options, 10, -1);
       ASSERT_OK(compact);
@@ -1693,7 +1939,7 @@ TEST_F(InstantQueryTest, shortRelaxStepKeepsAllHits) {
         SCOPED_TRACE(std::format("{} hits, merged={}, max_parallel={}", hits, merged, parallel));
         auto run = [&](int limit) {
           return runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{"q":"computer {} ",
-            "fields":["title_name"],"typos":false,"relax":{{"below":20,"missing":1}}}}}},
+            "fields":["title_name"],"typos":false,"relax":{{"typos_below":20,"missing_below":20,"max_missing":1}}}}}},
             "limit":{},"count_limit":0,"get_scores":true,"fields":["id"]}})", word, limit), parallel);
         };
         auto compact = run(10);
@@ -1753,13 +1999,13 @@ TEST_F(InstantQueryTest, caretAndRemainingMatchContract) {
     std::vector<Example> examples;
     std::string_view fields = R"("title_name")";
   } cases[] = {
-      {{{"Don't Look Up"}}, {{"dont", "a", "a"}, {"dont ", "a", "a"}, {"dont", "", "", R"(,"typos":false)"}}},
+      {{{"Don't Look Up"}}, {{"dont", "a", "a"}, {"dont ", "a", "a"}, {"dont", "a", "a", noTypos}, {"dont", "", "", R"(,"typos":false,"spacing":false)"}}},
       {{{"Men's Shoes"}}, {{"shoes mens", "a", "a"}, {"mens shoes", "a", "a"}}},
       {{{"20000 Leagues"}, {"20,000 Leagues"}}, {{"20000", "ab", "ab"}, {"20000 ", "ab", "ab"}}},
       {{{"werewolf"}, {"we're"}}, {{"were", "ab", "ab"}}},
       {{{"20"}, {"2.0"}}, {{"20", "a", "a"}}, R"("title_w")"},
       {{{"wifi router"}, {"wi fi cable"}},
-       {{"wifi", "ab", "ab"}, {"wifi ", "ab", "ab"}, {"wifi", "a", "a", R"(,"typos":false)"}}},
+       {{"wifi", "ab", "ab"}, {"wifi ", "ab", "ab"}, {"wifi", "ab", "ab", noTypos}, {"wifi", "a", "a", R"(,"typos":false,"spacing":false)"}}},
       {{{.title = "their", .repeat = 3000}, {"the i"}}, {{"thei", std::string(3000, 'a'), std::string(3000, 'a')}}},
       {{{"blade"}, {"", "glad"}}, {{"blad", "a", "a"}, {"blad ", "ab", "ab"}}, mixed},
       {{{"blade"}, {.title = "", .body = "glad", .repeat = 10}}, {{"blad", "a", "abbbbbbbbbb"}}, mixed},
@@ -1797,7 +2043,7 @@ TEST_F(InstantQueryTest, caretAndRemainingMatchContract) {
         auto req = runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{"q":"{}","fields":[{}],
             "relax":{}{}}}}},"limit":-1,"count_limit":-1,"fields":["label_s"],
             "ops":{{"labels":{{"field_facet":{{"field":"label_s"}}}}}}}})",
-            e.text, c.fields, relax ? R"({"below":10000,"missing":1})" : "false", e.settings));
+            e.text, c.fields, relax ? R"({"typos_below":10000,"missing_below":10000,"max_missing":1})" : "false", e.settings));
         ASSERT_OK(req);
         EXPECT_TRUE(req->respWarnings().empty());
         const auto& want = relax ? e.expanded : e.first;
@@ -1909,12 +2155,24 @@ TEST_F(InstantQueryTest, listSurvivesLayoutChanges) {
 
   // Reader-local document IDs break score ties by default.
   auto request = [](std::string_view text, size_t caret, int options) {
-    return std::format(R"({{"query":{{"instant_query":{{"q":"{}","caret":{},"fields":["title_name^2","body_un"],
-       "proximity":{},"relax":{}{}{}}}}},"limit":{},"count_limit":-1,"get_scores":true,"fields":["id"],
+    return std::format(R"({{"query":{{"instant_query":{{"q":"{}","caret":{},"fields":[{},"body_un"],
+       "proximity":{},"relax":{}{}{}{}{}{}}}}},"limit":{},"count_limit":-1,"get_scores":true,"fields":["id"],
        "sort":["score desc","key_i asc"],"ops":{{"kind":{{"field_facet":{{"field":"tag_s"}}}}}}}})",
-       text, caret, (options & 1) != 0, options & 2 ? R"({"below":24,"missing":2})" : "false",
+       text, caret, (options & 7) == 2 ? R"({"field":"title_name","weight":2,"spacing":false})" : R"("title_name^2")",
+       (options & 1) != 0, options == 15 ? R"({"typos_below":24,"missing_below":24,"max_missing":2})"
+           : std::format(R"({{"typos_below":{},"missing_below":{},"max_missing":{},"drop":"{}"}})",
+                         std::array{"0", "24", R"("always")"}[options % 3],
+                         std::array{"0", "12", R"("always")"}[(options / 3) % 3], (options / 2) % 3,
+                         std::array{"any", "first", "last"}[(options / 5) % 3]),
        options & 4 ? R"(,"popularity":{"field":"views_i","reference":1000})" : "",
-       options & 16 ? R"(,"recency":{"field":"released_dt","half_life":"7d"})" : "", options & 8 ? 10 : 100);
+       options & 16 ? R"(,"recency":{"field":"released_dt","half_life":"7d"})" : "",
+       (options & 7) == 6 ? R"(,"spacing":false)" : "",
+       std::array{"", R"(,"prefix":{"typos":"whole"},"typos":{"no_edits":["first_letter","digits"]})",
+                  R"(,"prefix":{"typos":false},"typos":{"no_edits":["digit_words"]})"}[options % 3],
+       options == 15 ? "" : std::format(R"(,"factors":{{"typos":{},"spacing":{},"missing":{},"whole_word":{}}})",
+           std::array{0.05, 0.15, 0.25}[options % 3], std::array{0.25, 0.45, 1.0}[(options / 2) % 3],
+           std::array{0.02, 0.2, 0.85}[(options / 3) % 3], std::array{1.0, 5.0, 64.0}[(options / 5) % 3]),
+       options & 8 ? 10 : 100);
   };
   std::vector<std::string> queries{request("bladerunner zzyzx", 17, 15)};
   for (int i = 0; i < 32; i++) {
@@ -1933,6 +2191,7 @@ TEST_F(InstantQueryTest, listSurvivesLayoutChanges) {
     const size_t caret = i % 3 == 2 ? 2 : text.size();
     queries.push_back(request(text, caret, i));
   }
+  SearchOverridesGuard scoring(TypoQuery::exhaustiveProximityForTests);
   for (bool merged : {false, true}) {
     if (merged) {
       for (auto* to : {&three, &twelve}) {
@@ -1942,7 +2201,9 @@ TEST_F(InstantQueryTest, listSurvivesLayoutChanges) {
     }
     for (const auto& query : queries) {
       SCOPED_TRACE(query);
+      TypoQuery::exhaustiveProximityForTests = true;
       auto want = runSelectionList(helper, query);
+      TypoQuery::exhaustiveProximityForTests = false;
       ASSERT_OK(want);
       EXPECT_TRUE(want->respWarnings().empty());
       if (&query == &queries.front()) {
@@ -2054,7 +2315,7 @@ TEST_F(InstantQueryTest, exactSpellingChoicesSurviveReindexing) {
     }
     auto request = std::format(R"({{"query":{{"instant_query":{{"q":"{}","fields":["body_un"],"proximity":{},"relax":{}}}}},
         "limit":-1,"count_limit":-1,"get_scores":true,"fields":["id"],"sort":["score desc","key_i asc"]}})",
-        text, i % 2 != 0, i % 3 ? R"({"below":100,"missing":1})" : "false");
+        text, i % 2 != 0, i % 3 ? R"({"typos_below":100,"missing_below":100,"max_missing":1})" : "false");
     auto want = runSelectionList(helper, request);
     auto clean = runSelectionList(many, request);
     auto copied = runSelectionList(reindexed, request);
@@ -2117,7 +2378,7 @@ TEST_F(InstantQueryTest, emptySingletonAndDeletedLists) {
   writer->setAutomaticMerges(false);
   constexpr auto query = R"({"query":{"instant_query":{"q":"blaed runn","fields":["title_name"],"typos":true,
       "proximity":true,"popularity":{"field":"views_i","reference":1000},
-      "recency":{"field":"released_dt","half_life":"1y"},"relax":{"below":10,"missing":1}}},
+      "recency":{"field":"released_dt","half_life":"1y"},"relax":{"typos_below":10,"missing_below":10,"max_missing":1}}},
       "count_limit":-1,"get_scores":true,"fields":["id"],"ops":{"kind":{"field_facet":{"field":"tag_s"}}}})";
   auto check = [&](int maxDoc, int live, int found) {
     auto reader = writer->snapshots.readers.getReader();
@@ -2206,6 +2467,7 @@ static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool ra
   constexpr auto body = R"({{"query":{{"instant_query":{{"q":"{}","fields":["title_name"],
       "qualifiers":{{"by":{{"fields":["author_name"]}},"kind":{{"fields":["tag_s"],"filter":true}}}},
       "proximity":true,"relax":false{}}}}},"limit":10,"get_scores":true,"fields":["id"],"max_parallel":-2{}}})";
+  auto pricing = LuxirTest::rng;
   for (auto q : {"(the | of) b", "by:herbert kind:yes b", "by:herbert blade r"}) {
     for (int execution : {0, 1, 2, 3, 4, 5, 6}) {
       SCOPED_TRACE(q);
@@ -2215,8 +2477,14 @@ static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool ra
           R"(,"min_score":0.01,"count_limit":-1,"ops":{"tag":{"field_facet":{"field":"tag_s"}}})",
           R"(,"collapse":"views_i","count_limit":-1,"ops":{"tag":{"field_facet":{"field":"tag_s"}}})",
           R"(,"sort":"views_i desc","count_limit":-1,"ops":{"tag":{"field_facet":{"field":"tag_s"}}})"};
-      auto json = std::format(body, q, execution == 3
-          ? std::format(R"(,"popularity":{{"field":"views_i","reference":19}}{})", recency) : "", extra[execution]);
+      std::string options = execution == 3
+          ? std::format(R"(,"popularity":{{"field":"views_i","reference":19}}{})", recency) : "";
+      if (execution >= 4) {
+        options += std::format(R"(,"factors":{{"typos":{},"spacing":{},"missing":{},"whole_word":{}}})",
+            std::array{0.03, 0.17, 0.39}[pricing() % 3], std::array{0.4, 0.8, 1.0}[pricing() % 3],
+            std::array{0.04, 0.24, 0.8}[pricing() % 3], std::array{1.0, 16.0, 1024.0}[pricing() % 3]);
+      }
+      auto json = std::format(body, q, options, extra[execution]);
       TypoQuery::disableCandidateConjunctionsForTests = true;
       TypoQuery::exhaustiveProximityForTests = execution != 0;
       auto want = runSelectionList(helper, json);
@@ -2236,7 +2504,7 @@ static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool ra
   for (int limit : {0, 10}) {
     SCOPED_TRACE(limit);
     auto json = std::format(R"({{"query":{{"instant_query":{{"q":"blade blue moon ",
-        "fields":["title_name"],"typos":false,"proximity":true,"relax":{{"below":8000,"missing":1}}{}}}}},
+        "fields":["title_name"],"typos":false,"proximity":true,"relax":{{"typos_below":8000,"missing_below":8000,"max_missing":1}}{}}}}},
         "limit":{},"count_limit":-1,"get_scores":true,"fields":["id"],
         "ops":{{"tag":{{"field_facet":{{"field":"tag_s","selected":["yes"]}}}}}}}})", recency, limit);
     TypoQuery::exhaustiveProximityForTests = true;
@@ -2386,7 +2654,7 @@ static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool ra
     SCOPED_TRACE(sort);
     auto request = std::format(R"({{"query":{{"instant_query":{{"q":"kind:yes blade b",
         "fields":["title_name"],"qualifiers":{{"kind":{{"fields":["wide_s"],"filter":true}}}},
-        "proximity":true,"typos":false,"relax":{{"below":20000,"missing":1}},
+        "proximity":true,"typos":false,"relax":{{"typos_below":20000,"missing_below":20000,"max_missing":1}},
         "popularity":{{"field":"front_i","reference":1,"strength":20}}}}}},"limit":10,"count_limit":0,
         "get_scores":true,"fields":["id"],"max_parallel":-2{}}})", sort);
     SkipStatsScope stats;
@@ -2513,7 +2781,7 @@ TEST_F(InstantQueryTest, splitRelaxedRankingRecordsCount) {
   ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
   SkipStatsScope stats;
   auto result = runSelectionList(helper, R"({"query":{"instant_query":{"q":"alpha beta ",
-      "fields":["title_name"],"typos":false,"proximity":true,"relax":{"below":128,"missing":1}}},
+      "fields":["title_name"],"typos":false,"spacing":false,"proximity":true,"relax":{"typos_below":128,"missing_below":128,"max_missing":1}}},
       "limit":10,"count_limit":-1,"get_scores":true,"fields":["id"],"max_parallel":-2})");
   ASSERT_OK(result);
   auto* root = static_cast<RootOp::Calc*>(result->rootCalc.get());
@@ -2537,7 +2805,7 @@ TEST_F(InstantQueryTest, incompleteTallyOmitsZeroCompleteCount) {
   auto run = [&](int limit) {
     return runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{
       "q":"alpha beta ","fields":["title_name"],"typos":false,
-      "relax":{{"below":1000,"missing":1}},"popularity":{{"field":"views_i","reference":20}}
+      "relax":{{"typos_below":1000,"missing_below":1000,"max_missing":1}},"popularity":{{"field":"views_i","reference":20}}
     }}}},"limit":10,"count_limit":{},"fields":["id"],"max_parallel":-2}})", limit));
   };
   auto bounded = run(23);
@@ -2588,10 +2856,10 @@ TEST_F(InstantQueryTest, rescoredWindowsMatchPull) {
            Case{"alpha b", R"(,"relax":false,"proximity":true)", "", -1, false},
            Case{"alpha b", R"(,"relax":false,"proximity":false)", R"(,"filter":["keep_i:1"])", 23, true},
            Case{"alpha beta ", R"(,"operator":"or","relax":false,"proximity":true)", "", -1, false},
-           Case{"alpha beta ", R"(,"relax":{"below":4000,"missing":1},"proximity":true)",
+           Case{"alpha beta ", R"(,"relax":{"typos_below":4000,"missing_below":4000,"max_missing":1},"proximity":true)",
                 R"(,"filter":["keep_i:1"],"ops":{"group":{"field_facet":{"field":"group_i"}}})", -1, false},
-           Case{"alpha beta ", R"(,"relax":{"below":4000,"missing":1},"proximity":true)", "", 23, true},
-           Case{"alpha beta ", R"(,"relax":{"below":4000,"missing":1},"proximity":true)",
+           Case{"alpha beta ", R"(,"relax":{"typos_below":4000,"missing_below":4000,"max_missing":1},"proximity":true)", "", 23, true},
+           Case{"alpha beta ", R"(,"relax":{"typos_below":4000,"missing_below":4000,"max_missing":1},"proximity":true)",
                 R"(,"filter":["keep_i:1"])", 23, true, false, "f_d", true},
            Case{"web cam ", R"(,"relax":false,"proximity":true)", "", -1, false},
            Case{"alpha b", R"(,"relax":false,"proximity":true)", "", -1, false, true},
@@ -2728,7 +2996,7 @@ TEST_F(InstantQueryTest, relaxWithSelections) {
         ASSERT_TRUE((*shown)->ok() && base->ok());
         if (expected == 2 || ((*shown)->getMatchCount() > 0 && base->getMatchCount() >= below)) break;
       }
-      auto actual = request(box("studio red headphones", std::format(R"({{"below":{}}})", below)),
+      auto actual = request(box("studio red headphones", std::format(R"({{"typos_below":0,"missing_below":{}}})", below)),
                             true, limit, countLimit);
       ASSERT_TRUE(actual->ok());
       SCOPED_TRACE(std::format("batch {}, trial {}, below {}", batch, trial, below));
@@ -2768,7 +3036,7 @@ TEST_F(InstantQueryTest, relaxWithDomainConsumingQuery) {
     int64_t prepared = KnnQuery::prepareCallsForTests.load();
     auto req = runSelectionList(helper, std::format(R"({{"profile":true,"query":{{"boolean":{{"required":[
         {{"instant_query":{{"q":"studio headphones","fields":["title_un"],"prefix":false,
-            "typos":false,"relax":{{"below":1}}}}}},
+            "typos":false,"relax":{{"typos_below":1,"missing_below":1}}}}}},
         {{"knn":{{"field":"body_v","query":[1,0],"k":2,"exact":true}}}}
       ]}}}},"min_score":0.01,"count_limit":-1,"fields":["id"],
       "ops":{{"brand":{{"field_facet":{{"field":"brand_s","selected":["{}"],"selection_mode":"{}"}}}}}}}})", brand, mode));

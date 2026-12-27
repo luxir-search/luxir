@@ -141,6 +141,10 @@ namespace MultiMatchQuery_ {
 enum class Mode { COMBINED = 0, PER_FIELD = 1 };
 BOOST_DESCRIBE_ENUM(Mode, COMBINED, PER_FIELD)
 }
+namespace Relax_ {
+enum class Drop : std::int32_t { ANY = 0, LAST = 1, FIRST = 2 };
+BOOST_DESCRIBE_ENUM(Drop, ANY, LAST, FIRST)
+}
 namespace CalendarGap_ {
 enum class Unit { UNKNOWN = 0, DAY = 1, WEEK = 2, MONTH = 3, QUARTER = 4, YEAR = 5 };
 }
@@ -1749,11 +1753,12 @@ struct Qualifier {
   std::span<const WeightedField> fields;
   bool filter = false;
 };
+struct TypoLengths { std::span<const int32_t> v; };
 struct Typos {
-  std::span<const int32_t> lengths;
+  std::optional<TypoLengths> lengths;
   bool off = false;
-  std::optional<std::string_view> no_edits = {};
-  std::span<const std::string_view> no_edit_words = {};
+  std::optional<ArrStr> no_edits = {};
+  std::optional<ArrStr> no_edit_words = {};
 };
 struct Proximity {
   bool off = false;
@@ -1775,6 +1780,7 @@ struct SimpleField {
   std::optional<float> weight;
   std::optional<FieldProximity> proximity = {};
   std::optional<Typos> typos = {};
+  std::optional<bool> spacing = {};
 };
 struct SimpleQuery {                                           // needs Qualifier,Typos
   using Operator = luxir::api::Match_::Operator;
@@ -1786,6 +1792,7 @@ struct SimpleQuery {                                           // needs Qualifie
   std::optional<Proximity> proximity = {};
   Operator operator_ = Operator::OPERATOR_UNSPECIFIED;
   int32_t min_match = 0;
+  std::optional<bool> spacing = {};
 };
 struct Popularity {
   std::string_view field;
@@ -1797,8 +1804,13 @@ struct Recency {
   std::string_view half_life;
   std::optional<double> strength;
 };
+namespace InstantPrefix_ {
+enum class CaretTypos : std::int32_t { ALL = 0, WHOLE = 1, NONE = 2 };
+}
 struct InstantPrefix {
+  using CaretTypos = InstantPrefix_::CaretTypos;
   bool off = false;
+  std::optional<CaretTypos> typos = {};
 };
 struct InstantField {
   std::string_view field;
@@ -1806,11 +1818,24 @@ struct InstantField {
   std::optional<InstantPrefix> prefix = {};
   std::optional<FieldProximity> proximity = {};
   std::optional<Typos> typos = {};
+  std::optional<bool> spacing = {};
+};
+struct RelaxThreshold {
+  std::variant<std::monostate, int64_t, bool> kind;
 };
 struct Relax {
-  std::optional<int64_t> below;
-  std::optional<int32_t> missing;
+  using Drop = Relax_::Drop;
+  std::optional<RelaxThreshold> typos_below;
+  std::optional<RelaxThreshold> missing_below;
+  std::optional<int32_t> max_missing;
+  std::optional<Drop> drop;
   bool off = false;
+};
+struct InstantFactors {
+  std::optional<double> typos;
+  std::optional<double> spacing;
+  std::optional<double> missing;
+  std::optional<double> whole_word;
 };
 struct InstantQuery {                                          // needs Qualifier,Typos,Relax,InstantPrefix
   using Operator = luxir::api::Match_::Operator;
@@ -1827,6 +1852,8 @@ struct InstantQuery {                                          // needs Qualifie
   std::optional<InstantPrefix> prefix = {};
   std::optional<Proximity> proximity = {};
   Operator operator_ = Operator::OPERATOR_UNSPECIFIED;
+  std::optional<bool> spacing = {};
+  std::optional<InstantFactors> factors = {};
 };
 struct RangeQuery {                                            // needs Val
   using Relation = luxir::api::RangeQuery_::Relation;

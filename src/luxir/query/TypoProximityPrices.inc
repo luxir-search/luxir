@@ -350,7 +350,7 @@ class ProximityPrices : public Prices {
     }
     const auto last = follow(states, n, [&](const Edge& edge) { return bestPart(edge); });
     for (size_t k = 1; k <= paths.omissions; ++k) {
-      for (size_t i = 0; i < n; ++i) limits[wholes() + k - 1][i] = times(OMISSION_FACTORS[k], last[k][i]);
+      for (size_t i = 0; i < n; ++i) limits[wholes() + k - 1][i] = times(omissionFactors[k], last[k][i]);
     }
   }
 
@@ -587,7 +587,7 @@ class ProximityPrices : public Prices {
       int32_t n = 0;
       for (; n < 256; ++n) {
         float u = completionPrice(a.weight, *a.bm25.scorer, n);
-        if (alone(wholeText(u, exact), longerBonus(field, u)) < batchFloor) break;
+        if (alone(a.textPrice(u, exact), longerBonus(field, u)) < batchFloor) break;
       }
       return n - 1;
     };
@@ -1204,7 +1204,7 @@ class ProximityPrices : public Prices {
       }
       // The matching term's text impact also bounds its tf-1 price.
       unit = std::min(unit, text);
-      if (term.form == Form::PREFIX) text = wholeText(unit, a.wholeAtCaret(true));
+      if (term.form == Form::PREFIX) text = a.textPrice(unit, true);
       if (!docs || unit == NO_MATCH || text == NO_MATCH) continue;
       float start = longerBonus(field, unit);
       add(text, start, docs);
@@ -1489,7 +1489,7 @@ public:
         }
       }
       if (paths.omissions > 0 && known && omitted && omitted[i] > 0) {
-        scores[i] = times(OMISSION_FACTORS[omitted[i]], missing[omitted[i]][i]);
+        scores[i] = times(omissionFactors[omitted[i]], missing[omitted[i]][i]);
         continue;
       }
       Probe probe;
@@ -1528,7 +1528,7 @@ public:
       if (paths.all() && !completePath && scores[i] == NO_MATCH && !missing.empty()) {
         size_t lacks = 1;
         while (lacks < paths.omissions && missing[lacks][i] == NO_MATCH) ++lacks;
-        scores[i] = times(OMISSION_FACTORS[lacks], missing[lacks][i]);
+        scores[i] = times(omissionFactors[lacks], missing[lacks][i]);
         if (omitted) omitted[i] = (uint8_t)lacks;
       } else if (omitted) {
         omitted[i] = 0;

@@ -1174,7 +1174,7 @@ message SimpleQuery {
   // Minimum number of top-level optional clauses that must match (mirrors
   // BooleanQuery.min_match).  Silently inapplicable when the parsed top
   // level cannot honor it (a single clause, required clauses from + or the
-  // AND operator).  With typos, a word that a field splits counts as its parts,
+  // AND operator). With spacing enabled, a word that a field splits counts as its parts,
   // so wi-fi can count as two, and the number is at most that of the clauses.
   int32 min_match = 4;
 
@@ -1211,25 +1211,31 @@ message SimpleQuery {
   // normalization.
   string analyzer = 6;
 
-  // Also finds plain words spelled a little differently, and words written
-  // together or apart. Quoted text, filters, excluded words and values of
-  // string and id fields are matched as typed. Works best without stemming.
+  // Also finds plain words spelled a little differently. Quoted text, filters,
+  // excluded words and values of string and id fields are matched as typed.
+  // Works best without stemming.
   // A list of fields with a text field in it cannot mix nested paths then.
   // Unset = false.
   Typos typos = 7;
 
   // Extra credit for nearby typed words. Unset = off.
   Proximity proximity = 8;
+
+  // Splits, joins and changes to marks. Unset follows effective field typos.
+  // With true, a list of fields cannot mix nested paths, as with typos.
+  optional bool spacing = 9;
 }
 
 message SimpleField {
   string field = 1;
   // Must be finite and > 0. Unset = 1.
   optional float weight = 2;
-  // Overrides the query's typo settings for this field. False leaves words
-  // uncorrected and still allows the query's spacing changes.
+  // Overrides supplied members of the query's typo settings. True enables
+  // corrections with the query's settings.
   Typos typos = 3;
   FieldProximity proximity = 4;
+  // Overrides the query's spacing switch for this field.
+  optional bool spacing = 5;
 }
 
 // In JSON true, false, or an object. An empty object turns proximity on.
@@ -1289,9 +1295,8 @@ message InstantQuery {
   // As SimpleQuery.analyzer.
   string analyzer = 5;
 
-  // As in SimpleQuery, but unset = true. With false no word is replaced, not even
-  // one that no document has; wi-fi still finds wifi and wi fi. Explicit
-  // lengths apply as given to the word at the caret too.
+  // As in SimpleQuery, but unset = true. Explicit lengths apply as given
+  // to the word at the caret too.
   Typos typos = 6;
 
   // A word or phrase scores best + tie * (sum - best) over the fields. Unset =
@@ -1322,6 +1327,28 @@ message InstantQuery {
 
   // Raises documents with dates close to now. Each entry multiplies the score.
   repeated Recency recency = 13;
+
+  // Splits, joins and changes to marks. Unset = true.
+  optional bool spacing = 14;
+
+  // Score factors for this query.
+  InstantFactors factors = 15;
+}
+
+message InstantFactors {
+  // For a letter correction of a word that already matches. Unset = 0.2.
+  // Positive and at most 1. It must not exceed spacing if letter corrections
+  // and spacing are both on, for the query or for any of its fields.
+  optional double typos = 1;
+  // For a paid split, join or change to marks. Positive and at most 1.
+  // Unset = 0.5.
+  optional double spacing = 2;
+  // Per missing word. Positive and at most 1. Unset = 0.1.
+  optional double missing = 3;
+  // Extra factor on the text score of a whole word at the caret, also of a
+  // corrected one.
+  // Finite and at least 1. Unset = 1.1.
+  optional double whole_word = 4;
 }
 
 message InstantField {
@@ -1333,11 +1360,23 @@ message InstantField {
   FieldProximity proximity = 4;
   // As SimpleField.typos. Omitted uses the query's settings.
   Typos typos = 5;
+  // Overrides the query's spacing switch for this field.
+  optional bool spacing = 6;
 }
 
-// In JSON true or false. A present message without fields is true.
+// In JSON true, false, or on the query {"typos": true | "whole" | false}.
 message InstantPrefix {
   bool off = 1;
+  enum CaretTypos {
+    ALL = 0;
+    WHOLE = 1;
+    NONE = 2;
+  }
+  // Letter corrections at the caret. ALL includes corrected beginnings,
+  // WHOLE allows only corrections to whole indexed words, and NONE leaves
+  // the letters as typed, also in fields where that word is finished.
+  // Unset = ALL. Only valid on InstantQuery.prefix.
+  optional CaretTypos typos = 2;
 }
 
 // Multiplies the score of its InstantQuery, and of nothing beside that query, by
@@ -1373,49 +1412,75 @@ message Recency {
   optional double strength = 3;
 }
 
-// How an InstantQuery goes on while its list has few results. In the first step a
-// document has every word, as typed or with other spaces and marks, and a word is
-// corrected only if no document has it. The second step adds the documents with
-// any correction, or without one of the words, and the third those without two.
-// Documents that lack a word rank behind all that the first step has found. In
-// JSON true, false, or {"below": 20, "missing": 2}. A present message without
-// fields is true.
+// A result count, or "always" in JSON.
+message RelaxThreshold {
+  oneof kind {
+    int64 count = 1;
+    bool always = 2;  // Must be true.
+  }
+}
+
+// How an InstantQuery finds more results. The first step has the documents with
+// every word, and corrects only words that are nowhere. Both thresholds read
+// its count. A second missing word reads the count after the first one is
+// allowed. JSON also accepts true and false.
 message Relax {
-  bool off = 1;  // Only the first step, everywhere. Cannot be combined with the others.
+  bool off = 1;  // Only the first step. Use false in JSON.
 
-  // The list goes on while it has fewer results than this before facet selections
-  // and filters excluded from a facet's counts, or none with them. Unset = 20.
-  // 0 is the same as off.
-  optional int64 below = 2;
+  // Admit corrections of present words and deferred splits at the caret
+  // below this count. Unset = 20. Use 0 for never, or "always" in JSON to
+  // have them in the first step, whose count then includes them.
+  RelaxThreshold typos_below = 2;
 
-  // How many words of the whole input a document may lack at most, 0 to 2. Unset =
-  // 2. 0 still allows corrections of words that some document has. Words after '+'
-  // or a name, in quotes or parentheses, or beside '|' are never missing, and one
-  // of the plain words always stays.
-  optional int32 missing = 3;
+  // Allow a missing word below this count. Unset = 20. Use 0 for never, or
+  // "always" in JSON to allow max_missing words at once after the first
+  // step, whatever its count. Both counts are before facet selections and
+  // filters excluded from facet counts. An empty selected list also relaxes.
+  RelaxThreshold missing_below = 3;
+
+  // Maximum missing words, 0 to 2. Unset = 2. The parts of a word that its
+  // analysis divides count one by one: wi-fi is two. Words required by syntax
+  // stay required, and at least one scoring match stays.
+  optional int32 max_missing = 4;
+
+  enum Drop {
+    ANY = 0;
+    LAST = 1;
+    FIRST = 2;
+  }
+  // Which words may be missing. Unset = ANY. With FIRST and LAST only the
+  // first or last word, or two words once two may be missing. Words that
+  // syntax requires, such as +word, are passed over.
+  optional Drop drop = 5;
+}
+
+// An explicit list, including an empty list that restores the default lengths.
+message TypoLengths {
+  repeated int32 v = 1;
 }
 
 // Typo tolerance for plain words. In JSON true, false, [4,8] or "4,8". A
 // present message without fields is true.
 message Typos {
-  bool off = 1;  // No typo tolerance. Cannot be combined with lengths.
+  bool off = 1;  // No letter corrections. Set lengths when enabling corrections.
 
   // Letters from which a word may differ by one edit and by two. One number:
   // never two edits. Each must be >= 1 and the second not below the first; more
   // than two are an error. Empty = 5 and 9, and 4 and 7 for a word at least 10
   // times as frequent as the typed one, or if that is nowhere. Numbers given
   // here apply exactly.
-  repeated int32 lengths = 2;
+  TypoLengths lengths = 2;  // A list in JSON.
 
-  // Unset lets digits change like letters. "digits" forbids inserting,
-  // removing, replacing or swapping any Unicode decimal digit in a
-  // correction. "digit_words" disables correction of typed words that
-  // contain one. Applies after analysis, including the unfinished word.
-  optional string no_edits = 3;
+  // A list of protections, also accepting one string in JSON. "digits"
+  // protects Unicode decimal digits from edits. "digit_words" protects entire
+  // typed words containing a digit. "first_letter" protects the first analyzed
+  // code point from removal, replacement, swaps and insertion before it.
+  // Applies at the caret too. An empty list clears inherited protections.
+  ArrStr no_edits = 3;
 
   // Words to leave as typed, analyzed for each field. Neither protection
   // disables exact completions or changes to spacing.
-  repeated string no_edit_words = 4;
+  ArrStr no_edit_words = 4;  // A list in JSON. An empty list clears inherited words.
 }
 
 // What a name typed as name:value in a SimpleQuery or an InstantQuery searches,

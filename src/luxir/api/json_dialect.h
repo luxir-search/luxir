@@ -776,6 +776,12 @@ struct ReadWeightedField {
                 return bool(ctx.error);
               }
             }
+            if constexpr (requires { value.spacing; }) {
+              if (key == "spacing") {
+                util::from_json<V>(value.spacing, ctx, vit, vend);
+                return bool(ctx.error);
+              }
+            }
             ctx.error = error_code::unknown_key;
           }
           return bool(ctx.error);
@@ -983,12 +989,18 @@ struct from<JSON, luxir::api::Typos> {
     bool isSwitch = readSwitch<O>(value, ctx, it, end, [&](std::string_view key, auto& vit, auto& vend) {
       static constexpr auto V = opening_handled_off<ws_handled_off<Opts>()>();
       if (key == "lengths") {
-        decltype(auto) lengths = ::hpp_proto::detail::as_modifiable(ctx, value.lengths);
+        decltype(auto) lengths = ::hpp_proto::detail::as_modifiable(ctx, value.lengths.emplace().v);
         util::parse_repeated<V>(false, lengths, ctx, vit, vend);
       } else if (key == "no_edits") {
-        util::from_json<V>(value.no_edits.emplace(), ctx, vit, vend);
+        decltype(auto) edits = ::hpp_proto::detail::as_modifiable(ctx, value.no_edits.emplace().v);
+        if (*vit == '"') {
+          edits.resize(1);
+          util::from_json<V>(edits[0], ctx, vit, vend);
+        } else {
+          util::parse_repeated<V>(false, edits, ctx, vit, vend);
+        }
       } else if (key == "no_edit_words") {
-        decltype(auto) words = ::hpp_proto::detail::as_modifiable(ctx, value.no_edit_words);
+        decltype(auto) words = ::hpp_proto::detail::as_modifiable(ctx, value.no_edit_words.emplace().v);
         util::parse_repeated<V>(false, words, ctx, vit, vend);
       } else {
         return false;
@@ -996,7 +1008,7 @@ struct from<JSON, luxir::api::Typos> {
       return true;
     });
     if (isSwitch) return;
-    decltype(auto) lengths = ::hpp_proto::detail::as_modifiable(ctx, value.lengths);
+    decltype(auto) lengths = ::hpp_proto::detail::as_modifiable(ctx, value.lengths.emplace().v);
     bool read = true;
     if (*it == '"') {
       std::string_view text;
@@ -1007,24 +1019,36 @@ struct from<JSON, luxir::api::Typos> {
     }
     // A root value may finish with the successful end_reached marker.
     if (bool(ctx.error) && ctx.error != error_code::end_reached) return;
-    if (!read || value.lengths.empty()) ctx.error = error_code::syntax_error;
+    if (!read || value.lengths->v.empty()) ctx.error = error_code::syntax_error;
   }
 };
 template <>
 struct to<JSON, luxir::api::Typos> {
-  template <auto Opts, class... Args>
-  static void op(const luxir::api::Typos& value, Args&&... args) noexcept {
-    if (value.no_edits) {
-      serialize<JSON>::template op<Opts>(glz::obj{"off", value.off, "lengths", value.lengths,
-          "no_edits", *value.no_edits, "no_edit_words", value.no_edit_words}, std::forward<Args>(args)...);
-    } else if (!value.no_edit_words.empty()) {
-      serialize<JSON>::template op<Opts>(glz::obj{"off", value.off, "lengths", value.lengths,
-          "no_edit_words", value.no_edit_words}, std::forward<Args>(args)...);
-    } else if (value.off || value.lengths.empty()) {
-      serialize<JSON>::template op<Opts>(!value.off, std::forward<Args>(args)...);
-    } else {
-      serialize<JSON>::template op<Opts>(value.lengths, std::forward<Args>(args)...);
+  template <auto Opts, class B>
+  static void op(const luxir::api::Typos& value, is_context auto& ctx, B& b, auto& ix) {
+    if (!value.no_edits && !value.no_edit_words) {
+      if (!value.lengths) {
+        serialize<JSON>::template op<Opts>(!value.off, ctx, b, ix);
+        return;
+      }
+      if (!value.off && !value.lengths->v.empty()) {
+        serialize<JSON>::template op<Opts>(value.lengths->v, ctx, b, ix);
+        return;
+      }
     }
+    char next = '{';
+    auto emit = [&](std::string_view key, const auto& member) {
+      dump(next, b, ix);
+      next = ',';
+      serialize<JSON>::template op<Opts>(key, ctx, b, ix);
+      dump<':'>(b, ix);
+      serialize<JSON>::template op<Opts>(member, ctx, b, ix);
+    };
+    if (value.off) emit("off", true);
+    if (value.lengths) emit("lengths", value.lengths->v);
+    if (value.no_edits) emit("no_edits", value.no_edits->v);
+    if (value.no_edit_words) emit("no_edit_words", value.no_edit_words->v);
+    dump<'}'>(b, ix);
   }
 };
 
@@ -1036,8 +1060,28 @@ struct from<JSON, luxir::api::InstantPrefix> {
     if constexpr (!check_ws_handled(Opts)) {
       if (skip_ws<Opts>(ctx, it, end)) return;
     }
-    if (!readSwitch<ws_handled<Opts>()>(value, ctx, it, end, [](auto&&...) { return false; })) {
+    static constexpr auto O = ws_handled<Opts>();
+    if (!readSwitch<O>(value, ctx, it, end, [&](std::string_view key, auto& vit, auto& vend) {
+      if (key != "typos") return false;
+      static constexpr auto V = opening_handled_off<ws_handled_off<Opts>()>();
+      using Mode = luxir::api::InstantPrefix::CaretTypos;
+      if (*vit == 't' || *vit == 'f') {
+        bool enabled = false;
+        util::from_json<V>(enabled, ctx, vit, vend);
+        value.typos = enabled ? Mode::ALL : Mode::NONE;
+      } else if (*vit == '"') {
+        std::string_view mode;
+        util::from_json<V>(mode, ctx, vit, vend);
+        if (mode == "whole") value.typos = Mode::WHOLE;
+        else ctx.error = error_code::syntax_error;
+      } else {
+        ctx.error = error_code::syntax_error;
+      }
+      if (bool(ctx.error)) ctx.custom_error_message = "Write prefix.typos as true, \"whole\", or false.";
+      return true;
+    })) {
       ctx.error = error_code::syntax_error;
+      ctx.custom_error_message = "Write prefix as true, false, or an object with typos.";
     }
   }
 };
@@ -1045,7 +1089,17 @@ template <>
 struct to<JSON, luxir::api::InstantPrefix> {
   template <auto Opts, class... Args>
   static void op(const luxir::api::InstantPrefix& value, Args&&... args) noexcept {
-    serialize<JSON>::template op<Opts>(!value.off, std::forward<Args>(args)...);
+    using Mode = luxir::api::InstantPrefix::CaretTypos;
+    auto emit = [&](const auto& mode) {
+      if (value.off) {
+        serialize<JSON>::template op<Opts>(glz::obj{"off", true, "typos", mode}, std::forward<Args>(args)...);
+      } else {
+        serialize<JSON>::template op<Opts>(glz::obj{"typos", mode}, std::forward<Args>(args)...);
+      }
+    };
+    if (!value.typos) serialize<JSON>::template op<Opts>(!value.off, std::forward<Args>(args)...);
+    else if (*value.typos == Mode::WHOLE) emit(std::string_view("whole"));
+    else emit(*value.typos == Mode::ALL);
   }
 };
 
@@ -1076,6 +1130,64 @@ struct ReadProximity {
 template <> struct from<JSON, luxir::api::Proximity> : ReadProximity<luxir::api::Proximity> {};
 template <> struct from<JSON, luxir::api::FieldProximity> : ReadProximity<luxir::api::FieldProximity> {};
 
+template <>
+struct from<JSON, luxir::api::InstantFactors> {
+  template <auto Opts>
+  static void op(luxir::api::InstantFactors& value,
+                 hpp_proto::concepts::is_non_owning_context auto& ctx, auto& it, auto& end) {
+    static constexpr auto V = opening_handled_off<ws_handled_off<Opts>()>();
+    std::string_view key;
+    decltype(auto) keyTarget = ::hpp_proto::detail::as_modifiable(ctx, key);
+    util::scan_object_fields<Opts, true>(
+        ctx, it, end, keyTarget, [](auto&, auto&) {},
+        [&](auto& vit, auto& vend) {
+          if (key == "typos") util::from_json<V>(value.typos, ctx, vit, vend);
+          else if (key == "spacing") util::from_json<V>(value.spacing, ctx, vit, vend);
+          else if (key == "missing") util::from_json<V>(value.missing, ctx, vit, vend);
+          else if (key == "whole_word") util::from_json<V>(value.whole_word, ctx, vit, vend);
+          else {
+            ctx.error = error_code::unknown_key;
+            ctx.custom_error_message = "Use typos, spacing, missing, or whole_word in factors.";
+          }
+          return bool(ctx.error);
+        }, [](auto&, auto&) {});
+  }
+};
+
+template <>
+struct from<JSON, luxir::api::RelaxThreshold> {
+  template <auto Opts>
+  static void op(luxir::api::RelaxThreshold& value,
+                 hpp_proto::concepts::is_non_owning_context auto& ctx, auto& it, auto& end) {
+    if constexpr (!check_ws_handled(Opts)) {
+      if (skip_ws<Opts>(ctx, it, end)) return;
+    }
+    static constexpr auto O = ws_handled<Opts>();
+    if (*it == '"') {
+      std::string_view text;
+      util::from_json<O>(text, ctx, it, end);
+      if (text == "always") value.kind = true;
+      else ctx.error = error_code::syntax_error;
+    } else {
+      util::from_json<O>(value.kind.emplace<int64_t>(), ctx, it, end);
+    }
+    if (bool(ctx.error) && ctx.error != error_code::end_reached) {
+      ctx.custom_error_message = "Use a nonnegative result count or \"always\".";
+    }
+  }
+};
+template <>
+struct to<JSON, luxir::api::RelaxThreshold> {
+  template <auto Opts, class... Args>
+  static void op(const luxir::api::RelaxThreshold& value, Args&&... args) noexcept {
+    if (auto* count = std::get_if<int64_t>(&value.kind)) {
+      serialize<JSON>::template op<Opts>(*count, std::forward<Args>(args)...);
+    } else {
+      serialize<JSON>::template op<Opts>(std::string_view("always"), std::forward<Args>(args)...);
+    }
+  }
+};
+
 // Relax: canonical object, true or false.
 template <>
 struct from<JSON, luxir::api::Relax> {
@@ -1088,33 +1200,56 @@ struct from<JSON, luxir::api::Relax> {
     static constexpr auto O = ws_handled<Opts>();
     bool isSwitch = readSwitch<O>(value, ctx, it, end, [&](std::string_view key, auto& vit, auto& vend) {
       static constexpr auto V = opening_handled_off<ws_handled_off<Opts>()>();
-      if (key == "below") util::from_json<V>(value.below, ctx, vit, vend);
-      else if (key == "missing") util::from_json<V>(value.missing, ctx, vit, vend);
-      else return false;
+      if (key == "typos_below") util::from_json<V>(value.typos_below, ctx, vit, vend);
+      else if (key == "missing_below") util::from_json<V>(value.missing_below, ctx, vit, vend);
+      else if (key == "max_missing") util::from_json<V>(value.max_missing, ctx, vit, vend);
+      else if (key == "drop") {
+        using Drop = luxir::api::Relax::Drop;
+        std::string_view text;
+        util::from_json<V>(text, ctx, vit, vend);
+        if (text == "any") value.drop = Drop::ANY;
+        else if (text == "last") value.drop = Drop::LAST;
+        else if (text == "first") value.drop = Drop::FIRST;
+        else {
+          ctx.error = error_code::syntax_error;
+          ctx.custom_error_message = "Write relax.drop as \"any\", \"last\", or \"first\".";
+        }
+      } else {
+        ctx.custom_error_message = "Use typos_below, missing_below, max_missing, or drop in relax.";
+        return false;
+      }
       return true;
     });
-    if (!isSwitch) ctx.error = error_code::syntax_error;
+    if (!isSwitch) {
+      ctx.error = error_code::syntax_error;
+      ctx.custom_error_message = "Write relax as true, false, or an object with relaxation settings.";
+    }
   }
 };
 template <>
 struct to<JSON, luxir::api::Relax> {
   template <auto Opts, class B>
   static void op(const luxir::api::Relax& value, is_context auto& ctx, B& b, auto& ix) {
-    if (value.off || (!value.below && !value.missing)) {
+    if (!value.typos_below && !value.missing_below && !value.max_missing && !value.drop) {
       serialize<JSON>::template op<Opts>(!value.off, ctx, b, ix);
       return;
     }
     char next = '{';
     auto emit = [&](std::string_view key, const auto& member) {
-      if (!member) return;
       dump(next, b, ix);
       next = ',';
       serialize<JSON>::template op<Opts>(key, ctx, b, ix);
       dump<':'>(b, ix);
-      serialize<JSON>::template op<Opts>(*member, ctx, b, ix);
+      serialize<JSON>::template op<Opts>(member, ctx, b, ix);
     };
-    emit("below", value.below);
-    emit("missing", value.missing);
+    if (value.off) emit("off", true);
+    if (value.typos_below) emit("typos_below", *value.typos_below);
+    if (value.missing_below) emit("missing_below", *value.missing_below);
+    if (value.max_missing) emit("max_missing", *value.max_missing);
+    if (value.drop) {
+      using Drop = luxir::api::Relax::Drop;
+      emit("drop", std::string_view(*value.drop == Drop::LAST ? "last" : *value.drop == Drop::FIRST ? "first" : "any"));
+    }
     dump<'}'>(b, ix);
   }
 };

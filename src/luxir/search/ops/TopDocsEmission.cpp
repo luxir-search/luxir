@@ -390,7 +390,7 @@ bool TopDocsReq::fewerThan(CalcBase& calc, int64_t n) const {
   return data->useFieldSort ? few(*data->fieldCollector) : few(*data->scoreCollector);
 }
 
-bool TopDocsReq::enoughWithoutSelections(std::span<const DomainHandle> domains) const {
+int64_t TopDocsReq::countWithoutSelections(std::span<const DomainHandle> domains) const {
   auto segments = view->segments();
   std::unique_ptr<Query::Weight::PreparedWeight> prepared;
   if (stepCountWeight && stepCountWeight->needsPrepare()) {
@@ -417,7 +417,7 @@ bool TopDocsReq::enoughWithoutSelections(std::span<const DomainHandle> domains) 
       int32_t card = matches ? matches->cachedCard() : seg.numLive();
       if (card >= 0) {
         n += card;
-        if (n >= step->enough) return true;
+        if (n >= step->enough) return n;
         continue;
       }
     }
@@ -442,10 +442,10 @@ bool TopDocsReq::enoughWithoutSelections(std::span<const DomainHandle> domains) 
         if (const auto* key = keyReader->read(seg.ord, doc)) counts->count(*key);
         n = counts->documents();
       } else ++n;
-      if (n >= step->enough) return true;
+      if (n >= step->enough) return n;
     }
   }
-  return false;
+  return n;
 }
 
 void TopDocsReq::handOnFirst(CalcBase& calc) {
@@ -478,16 +478,36 @@ void TopDocsReq::handOnFirst(CalcBase& calc) {
 
 bool TopDocsReq::endStep(CalcBase& calc) {
   bool few = step->enough > 0 && fewerThan(calc, step->enough);
-  bool again = few;
   std::string_view reason;
+  bool empty = false;
+  std::optional<int64_t> beforeSelections;
   if (preparation.withoutSelections) {
     auto domains = std::move(calc.stepDomains);
     // Without a domain consumer, a selection can only remove results.
-    bool empty = view->segments().empty() || fewerThan(calc, 1);
-    again = empty || ((few || logicalConsumesDomain(*preparation.domainQuery))
-        && !enoughWithoutSelections(domains));
-    reason = empty ? "none with selections" : "too few without selections";
+    empty = view->segments().empty() || fewerThan(calc, 1);
+    if (empty) reason = "none with selections";
+    else if (few || logicalConsumesDomain(*preparation.domainQuery)) {
+      beforeSelections = countWithoutSelections(domains);
+      reason = "too few without selections";
+    }
   }
+  auto opens = [&](ListStep::Threshold threshold) {
+    if (!threshold) return true;
+    if (*threshold <= 0) return false;
+    if (empty) return true;
+    if (beforeSelections) return *beforeSelections < *threshold;
+    if (preparation.withoutSelections) return false;
+    return *threshold == step->enough ? few : fewerThan(calc, *threshold);
+  };
+  bool again = false, counted = false;
+  for (size_t gate = 0; gate < step->gates.size(); ++gate) {
+    auto below = step->gates[gate].below;
+    if (!opens(below)) continue;
+    ++step->advances[gate];
+    again = true;
+    counted |= below.has_value();
+  }
+  if (again && !counted && !empty) reason = "always";
   if (stepRun && !stepRun->pieces.empty()) {
     auto& piece = stepRun->pieces.front();
     piece.wire.kind = "step";

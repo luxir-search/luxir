@@ -208,12 +208,15 @@ for.
 | Correct short words too | `"typos": [4,8]` |
 | Never change a digit: `rxt3080` finds `rtx3080`, `rtx3085` does not | `"typos": {"no_edits": "digits"}` |
 | Leave product codes alone, letters too | `"typos": {"no_edits": "digit_words"}` |
+| Keep the first letter and every digit | `"typos": {"no_edits": ["first_letter", "digits"]}` |
 | Leave certain words alone, such as brands | `"typos": {"no_edit_words": ["nike"]}` |
-| No corrections in one field | `{"field": "sku_name", "typos": false}` in `fields` |
-| No corrections: `wifi` finds only *WiFi*, but `wi-fi` still finds both | `instant_query` with `"typos": false` |
+| Leave letters as typed in one field | `{"field": "sku_name", "typos": false}` in `fields` |
+| Keep splits and joins with letters as typed | `instant_query` with `"typos": false`, or `simple_query` with `"typos": false, "spacing": true` |
+| Turn splits, joins and changes to marks off | `"spacing": false`, or in a field's entry |
 | Let users ask for exact words | nothing to do: quotes |
-| Every result must have all the words | `instant_query` with `"relax": false` |
-| Look for more only below 5 results | `"relax": {"below": 5}` |
+| Every result must have all the words | `instant_query` with `"relax": {"max_missing": 0}` |
+| Change what letter corrections cost | `instant_query` with [score factors](query-reference.md#score-factors) such as `"factors": {"typos": 0.3}` |
+| Look for more only below 5 results | `"relax": {"typos_below": 5, "missing_below": 5}` |
 | Popular documents first among similar ones | [`popularity`](query-reference.md#instant-query) of `instant_query` |
 | Titles before other fields | weights such as `title_name^3`, or in `instant_query` their order |
 

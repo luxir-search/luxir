@@ -355,13 +355,18 @@ can contain names or other private things.
 | Wish | Setting |
 |---|---|
 | No completion, only finished words | `"prefix": false`, or in a field's entry |
-| No corrections | `"typos": false` |
-| Digits have to be right: `rtx 3080` is not `rtx 3090` | `"typos": {"no_edits": "digits"}` |
-| Every result has all the words | `"relax": false` |
+| Correct the unfinished word only to a whole word | `"prefix": {"typos": "whole"}` |
+| Leave letters as typed | `"typos": false` |
+| Leave spacing as typed | `"spacing": false`, or in a field's entry |
+| Digits have to be right: `rtx 3080` is not `rtx 3090` | `"typos": {"no_edits": ["digits"]}` |
+| Every result has all the words | `"relax": {"max_missing": 0}` |
+| Allow dropping only the last typed words | `"relax": {"drop": "last"}` |
+| Never add more to a list with few results | `"relax": false` |
 | Popularity matters less, or more | `"strength"` in `popularity`, default `2` |
 | Popularity decides alone | a [`sort`](searching.md#sorting) by that field |
 | Recent dates matter more, or for longer | `"strength"` or `"half_life"` in `recency` |
 | Matches in several fields count together | `"tie": 0.3` |
+| Give a whole word at the caret no extra credit | `"factors": {"whole_word": 1}` |
 | Where the words stand does not matter | `"proximity": false` |
 | Last names count as much as first names | `"proximity": {"start": 0}` |
 | Any one of the words is enough | `"operator": "or"` |

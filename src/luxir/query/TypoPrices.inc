@@ -66,7 +66,7 @@ private:
   std::span<int32_t> docs;  // of a short list
   float highest = 0.0f;     // of any document
   ImpactsIndex impacts;
-  bool boostWhole;
+  float boostWhole;
   // For each distance, the first document or block that is not behind the last
   // windows, and the first group.
   std::array<int32_t, 2> at = {};
@@ -86,7 +86,7 @@ private:
 
 public:
   TermOutline(MemPool& pool, const TermsEnum::PostingsState& state, const Similarity::BM25Scorer& bm25,
-              float weight, bool once = false, uint8_t minNorm = 0, bool boostWhole = false)
+              float weight, bool once = false, uint8_t minNorm = 0, float boostWhole = 0.0f)
       : boostWhole(boostWhole) {
     if (state.docsEnd == state.docsStart) {
       docs = pool.make_span<int32_t>(1);
@@ -354,7 +354,7 @@ private:
                  const Similarity::BM25Scorer& bm25, bool split, uint8_t minNorm) {
     for (size_t i = 0; i <= (size_t)split; i++) {
       auto* info = split ? a.halves[i] : a.info;
-      lists[i] = pool.make<TermOutline>(pool, *info->docsState((size_t)ord), bm25, a.weight, false, minNorm, a.wholeAtCaret());
+      lists[i] = pool.make<TermOutline>(pool, *info->docsState((size_t)ord), bm25, a.weight, false, minNorm, a.wholeFactor());
     }
   }
 
@@ -419,7 +419,7 @@ private:
       } else if (begunPair) {
         to[w] = std::max(to[w], std::min(base, whole[w]));
       } else {
-        float boosted = wholeText(std::min(base, whole[w]), a.wholeAtCaret(true));
+        float boosted = a.textPrice(std::min(base, whole[w]), true);
         to[w] = std::max({to[w], base, boosted});
       }
     }
@@ -628,7 +628,7 @@ private:
         auto* bm25 = CachedFieldInfo::normFree(*field) ? a.bm25.normFree : a.bm25.scorer;
         if (a.completion) {
           float score = completionPrice(a.weight, *bm25, minNorm);
-          return wholeText(score, a.wholeAtCaret(a.wholeCount(segment.ord) > 0));
+          return a.textPrice(score, a.wholeCount(segment.ord) > 0);
         }
         auto upper = [&](const CachedTermInfo& term) {
           const auto& state = *term.docsState((size_t)segment.ord);
@@ -646,9 +646,9 @@ private:
           return score;
         };
         float score = a.phrase ? std::min(upper(*a.halves[0]), upper(*a.halves[1])) : upper(*a.info);
-        return wholeText(roundedClauseScore(a.weight * score), a.wholeAtCaret());
+        return a.textPrice(roundedClauseScore(a.weight * score));
       }
-      return wholeText(roundedClauseScore(a.weight * a.bm25.highestScore()), a.wholeAtCaret());
+      return a.textPrice(roundedClauseScore(a.weight * a.bm25.highestScore()));
     }
 
     template<class Offer>
@@ -688,6 +688,7 @@ private:
 
   MemPool& pool;
   const TypoWeight& weight;
+  const std::array<float, TypoQuery::MAX_OMISSIONS + 1> omissionFactors;
   IndexReader::Segment& segment;
   Query::Demand demand;
   Query::SupplierExecutionMode mode;
@@ -791,7 +792,7 @@ private:
       row.found = true;
       const auto& a = *terms[t].alternative;
       auto offer = [&](int32_t at, float price, bool exact) LUXIR_INLINE {
-        price = wholeText(price, a.wholeAtCaret(exact));
+        price = a.textPrice(price, exact);
         capture.hit((size_t)(&row - rows.data()), t, at, price, scores[at], exact);
         scores[at] = std::max(scores[at], price);
       };
@@ -930,7 +931,7 @@ private:
     if (!paths.all()) return scoreEnough(limits[0].data(), size);
     std::span<const Floats> last = follow(states, size, [this](const Edge& edge) { return bestPart(edge); });
     for (size_t k = 1; k <= paths.omissions; k++) {
-      for (size_t i = 0; i < size; i++) limits[wholes() + k - 1][i] = times(OMISSION_FACTORS[k], last[k][i]);
+      for (size_t i = 0; i < size; i++) limits[wholes() + k - 1][i] = times(omissionFactors[k], last[k][i]);
     }
   }
 
@@ -1109,10 +1110,10 @@ private:
             float price;
             if (completion) {
               if (pair && (!first || (*first)[n] == 0)) continue;
-              price = wholeText(bound.one[n], a.wholeAtCaret(exact));
+              price = a.textPrice(bound.one[n], exact);
             } else {
               if (frequencies[i] == 0) continue;
-              price = wholeText(roundedClauseScore(a.weight * upper[i]), a.wholeAtCaret());
+              price = a.textPrice(roundedClauseScore(a.weight * upper[i]));
             }
             (*row.scores)[i] = std::max((*row.scores)[i], price);
             if (units) {
@@ -1183,7 +1184,8 @@ private:
 public:
   Prices(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, Query::Demand demand,
          Query::SupplierExecutionMode mode, CompletionStates expansions, bool withProximity = false)
-      : pool(pool), weight(weight), segment(segment), demand(demand), mode(mode), paths(weight.getQuery()),
+      : pool(pool), weight(weight), omissionFactors(weight.getFactors().omissions), segment(segment),
+        demand(demand), mode(mode), paths(weight.getQuery()),
         states(paths), tie(weight.getQuery().getTie()), expansions(expansions) {
     using Alternative = TypoWeight::Alternative;
     auto allows = [](const Alternative& a, Reading reading) { return a.from <= reading; };
@@ -1212,7 +1214,7 @@ public:
         });
       };
       if (!std::ranges::all_of(lanes.first(kept), allowsMore)) continue;
-      lanes[kept++] = {reading, READING_FACTORS[(int)reading] * weight.getMultiplier()};
+      lanes[kept++] = {reading, weight.getFactors().readings[(size_t)reading] * weight.getMultiplier()};
     }
     lanes = lanes.first(kept);
 
@@ -1443,7 +1445,7 @@ public:
       size_t at = (size_t)lacking.at[(size_t)i];
       size_t lacks = known ? omitted[at] : 1;
       while (asks && lacks < paths.omissions && last[lacks][at] == NO_MATCH) lacks++;
-      scores[at] = times(OMISSION_FACTORS[lacks], last[lacks][at]);
+      scores[at] = times(omissionFactors[lacks], last[lacks][at]);
       if (omitted != nullptr) omitted[at] = (uint8_t)lacks;
     }
   }

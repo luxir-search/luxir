@@ -72,22 +72,26 @@ struct ProximityPlan {
   }
 
   template <class Edges>
-  static void validateScoreRange(const ProximityPlan& plan, const Edges& edges, float multiplier) {
+  static void validateScoreRange(const ProximityPlan* plan, const Edges& edges, float multiplier, bool raisedWhole) {
     double text = 0.0;
     double positional = 0.0;
     for (const auto& edge : edges) {
       double best = 0.0;
       for (const auto& a : edge.alternatives) {
         double price = (double)a.weight * a.bm25.highestScore();
-        text += a.wholeAtCaret(a.info != nullptr) ? (double)WHOLE_COMPLETION * price : price;
-        const auto& field = plan.fields[(size_t)a.field];
-        best = std::max(best, price * (double)field.factor * (double)field.shares.multiple.whole);
+        float whole = a.wholeFactor(a.info != nullptr);
+        text += whole > 0.0f ? (double)whole * price : price;
+        if (plan) {
+          const auto& field = plan->fields[(size_t)a.field];
+          best = std::max(best, price * (double)field.factor * (double)field.shares.multiple.whole);
+        }
       }
       positional += best;
     }
-    double bonus = positional * (double)plan.weight;
+    double bonus = plan ? positional * (double)plan->weight : 0.0;
     constexpr double max = std::numeric_limits<float>::max();
     if (bonus > max || text + bonus > max || (text + bonus) * (double)multiplier > max) {
+      if (raisedWhole) throw RequestError("The score bound exceeds the score range. Use a smaller factors.whole_word.");
       throw RequestError("proximity would exceed the score range");
     }
   }

@@ -55,15 +55,24 @@ struct FieldTypoPolicy {
   std::span<const std::string_view> noEditWords = {};
 };
 
-FieldTypoPolicy fieldTypoPolicy(const api::Typos& typos, std::string_view query);
+struct FieldTypoOptions {
+  FieldTypoPolicy defaults;
+  std::optional<bool> spacing;
+  bool instant;
+
+  FieldTypoPolicy resolve(const api::Typos* typos, std::optional<bool> fieldSpacing, std::string_view query) const;
+};
 
 // With fieldDefaults, group the fields by analysis and effective typo settings.
 // Without it, every group uses the same typo settings.
+// With noEditAtCaret the letters of the word at the caret stay in every field, also where
+// that word is finished.
 // named analyzes text instead of the analyzers of the fields, if there is one.
 // The result is in the arena.
 TypedText readTypedText(std::span<const TypedText::Unit> units, std::span<const ResolvedWeightedField> fields,
                         const Analyzer* named, FieldResolver& resolver, std::pmr::memory_resource& arena,
                         std::span<const TypedText::Source> source = {},
-                        std::span<const std::string_view> noEditWords = {}, bool literalOnly = false, const FieldTypoPolicy* fieldDefaults = nullptr);
+                        std::span<const std::string_view> noEditWords = {}, bool noEditAtCaret = false,
+                        bool spacing = true, const FieldTypoOptions* fieldDefaults = nullptr);
 
 } // namespace luxir

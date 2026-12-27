@@ -978,7 +978,9 @@ TEST(JsonDialect, TyposForms) {
     EXPECT_FALSE(P::read_json(q, query(typos), mr)) << typos;
   }
   for (auto typos : {R"({"lengths":[4],"no_edits":"digits","no_edit_words":["Nike"]})",
-                     R"({"no_edit_words":["Nike"]})", R"({"no_edits":"digit_words"})"}) {
+                     R"({"no_edit_words":["Nike"]})", R"({"no_edits":"digit_words"})",
+                     R"({"lengths":[],"no_edits":[],"no_edit_words":[]})",
+                     R"({"no_edits":["first_letter","digits"]})"}) {
     P::Query q, roundTrip;
     std::string out;
     ASSERT_TRUE(P::read_json(q, query(typos), mr));
@@ -986,9 +988,26 @@ TEST(JsonDialect, TyposForms) {
     ASSERT_TRUE(P::read_json(roundTrip, out, mr)) << out;
     const auto& want = *std::get<P::SimpleQuery>(q.kind).typos;
     const auto& got = *std::get<P::SimpleQuery>(roundTrip.kind).typos;
-    EXPECT_EQ(want.no_edits, got.no_edits);
-    EXPECT_TRUE(std::ranges::equal(want.no_edit_words, got.no_edit_words));
-    EXPECT_TRUE(std::ranges::equal(want.lengths, got.lengths));
+    ASSERT_EQ(want.no_edits.has_value(), got.no_edits.has_value());
+    if (want.no_edits) {
+      EXPECT_TRUE(std::ranges::equal(want.no_edits->v, got.no_edits->v));
+    }
+    ASSERT_EQ(want.no_edit_words.has_value(), got.no_edit_words.has_value());
+    if (want.no_edit_words) {
+      EXPECT_TRUE(std::ranges::equal(want.no_edit_words->v, got.no_edit_words->v));
+    }
+    ASSERT_EQ(want.lengths.has_value(), got.lengths.has_value());
+    if (want.lengths) {
+      EXPECT_TRUE(std::ranges::equal(want.lengths->v, got.lengths->v));
+    }
+
+    std::vector<std::byte> wire;
+    P::Query decoded;
+    ASSERT_TRUE(P::encode(q, wire));
+    ASSERT_TRUE(P::decode(decoded, P::copyToPaddedInput(wire, mr), mr));
+    std::string binary;
+    ASSERT_TRUE(P::write_json(decoded, binary));
+    EXPECT_EQ(out, binary);
   }
 }
 
@@ -1012,12 +1031,14 @@ TEST(JsonDialect, InstantQueryForms) {
   }
   EXPECT_EQ(R"({"instant_query":{"q":"dune"}})", written(R"({"q":"dune","popularity":[],"recency":[]})"));
   for (auto [relax, as] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
-           {"true", "true"}, {"false", "false"}, {"{}", "true"}, {R"({"off":true})", "false"}, {R"({"below":5})", R"({"below":5})"},
-           {R"( { "missing" : 0 } )", R"({"missing":0})"}, {R"({"missing":1,"below":0,"off":false})", R"({"below":0,"missing":1})"}}) {
+           {"true", "true"}, {"false", "false"}, {"{}", "true"}, {R"({"off":true})", "false"}, {R"({"typos_below":5})", R"({"typos_below":5})"},
+           {R"({"max_missing":0})", R"({"max_missing":0})"},
+           {R"({"max_missing":1,"missing_below":"always","typos_below":0,"drop":"last"})",
+            R"({"typos_below":0,"missing_below":"always","max_missing":1,"drop":"last"})"}}) {
     EXPECT_EQ(std::format(R"({{"instant_query":{{"relax":{}}}}})", as), written(std::format(R"({{"relax":{}}})", relax)));
   }
   P::Query q;
-  for (auto relax : {"20", R"("true")", "[]", R"({"above":2})", R"({"below":2.5})"}) {
+  for (auto relax : {"20", R"("true")", "[]", R"({"above":2})", R"({"typos_below":2.5})", R"({"drop":"middle"})"}) {
     EXPECT_FALSE(P::read_json(q, std::format(R"({{"instant_query":{{"relax":{}}}}})", relax), mr)) << relax;
   }
   EXPECT_EQ(R"({"instant_query":{"fields":[{"field":"sku_t","prefix":false}],"prefix":true,"caret":4}})",
@@ -1026,6 +1047,17 @@ TEST(JsonDialect, InstantQueryForms) {
             written(R"({"fields":[{"field":"title_t","typos":false}]})"));
   EXPECT_EQ(R"({"instant_query":{"fields":[{"field":"title_t","typos":[4,8]}]}})",
             written(R"({"fields":[{"field":"title_t","typos":"4,8"}]})"));
+  for (auto prefix : {R"({"typos":true})", R"({"typos":"whole"})", R"({"typos":false})"}) {
+    auto json = std::format(R"({{"prefix":{}}})", prefix);
+    EXPECT_EQ(std::format(R"({{"instant_query":{}}})", json), written(json));
+  }
+  std::string error;
+  EXPECT_FALSE(P::read_json(q, R"({"instant_query":{"prefix":{"typos":"some"}}})", mr, &error));
+  EXPECT_TRUE(error.contains("Write prefix.typos"));
+  EXPECT_EQ(R"({"instant_query":{"factors":{"typos":0.1,"spacing":0.25,"missing":0.2,"whole_word":32}}})",
+            written(R"({"factors":{"typos":0.1,"spacing":0.25,"missing":0.2,"whole_word":32}})"));
+  EXPECT_FALSE(P::read_json(q, R"({"instant_query":{"factors":{"typo":0.4}}})", mr, &error));
+  EXPECT_TRUE(error.contains("Use typos, spacing, missing, or whole_word"));
   EXPECT_FALSE(P::read_json(q, R"({"simple_query":{"prefix":true}})", mr));
   EXPECT_FALSE(P::read_json(q, R"({"simple_query":{"caret":4}})", mr));
 }

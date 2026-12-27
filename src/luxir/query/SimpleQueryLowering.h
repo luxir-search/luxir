@@ -62,7 +62,8 @@ struct SimpleQueryOptions {
   // own, as it is typed.
   std::optional<TypedWords::Rules> words;
   std::span<const std::string_view> noEditWords;
-  std::optional<FieldTypoPolicy> fieldTypos;
+  bool noEditAtCaret = false;  // the letters of the word at the caret stay, in every field
+  std::optional<FieldTypoOptions> fieldTypos;
   // A clause scores best + tie * (sum - best) over its fields.
   float tie = 1.0f;
   // See SimpleQuerySyntax.

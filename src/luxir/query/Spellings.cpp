@@ -493,10 +493,15 @@ class Chooser {
     }
   }
 
-  using NoEdits = TypedWords::Rules::NoEdits;
+  using NoEdits = TypedWords::NoEdits;
 
-  static bool allowsCorrections(const Word& word, TypedWords::Corrections policy) {
-    return !policy.off && !word.noEdit && (policy.noEdits != NoEdits::DIGIT_WORDS || !hasDecimalDigit(word.form));
+  static bool protects(NoEdits policy, NoEdits flag) {
+    return ((uint8_t)policy & (uint8_t)flag) != 0;
+  }
+
+  static bool allowsCorrections(const Word& word, const TypedWords::Corrections& policy) {
+    return !policy.off && !word.noEdit
+        && (!protects(policy.noEdits, NoEdits::DIGIT_WORDS) || !hasDecimalDigit(word.form));
   }
 
   // The links inside of a word, which are none if it has one place.
@@ -1021,7 +1026,7 @@ class Chooser {
   }
 
   Search search(const Word& word, bool beginning, bool allowedHere, std::function_ref<bool(int64_t)> atMost) {
-    auto policy = typed.corrections((size_t)word.group);
+    const auto& policy = typed.corrections((size_t)word.group);
     int always = 0, reach = 0;
     if (word.kind == Kind::TYPED && allowedHere && whole(word) && allowsCorrections(word, policy)) {
       int letters = fuzzy_units::count(word.form) - (beginning && !policy.lengths);
@@ -1030,8 +1035,11 @@ class Chooser {
       if (reach > always && typed.rules.common > 0
           && !atMost(groups[(size_t)word.group].mostDocuments / typed.rules.common)) reach = always;
     }
-    Search result{always, reach, policy.noEdits == NoEdits::DIGITS, {}};
-    if (reach) result.pattern.emplace(word.form, reach, beginning);
+    Search result{always, reach, protects(policy.noEdits, NoEdits::DIGITS), {}};
+    if (reach) {
+      int exact = protects(policy.noEdits, NoEdits::FIRST_LETTER) ? 1 : 0;
+      result.pattern.emplace(word.form, reach, beginning, true, exact);
+    }
     return result;
   }
 
@@ -1196,7 +1204,7 @@ public:
     searches.reserve(words.size());
     bool complete = true;
     for (const Word* word : words) {
-      bool correctPrefix = word->unfinished && !completionLimited
+      bool correctPrefix = word->unfinished && !completionLimited && typed.rules.correctBeginnings
           && (allowed == Reading::CORRECTED || free);
       auto& repairs = searches.emplace_back(search(*word, false, corrected <= allowed, fits),
           search(*word, true, correctPrefix, fits), SimilarTerms(scratch, typed.fields.size(), hasDeletes));
@@ -1224,7 +1232,8 @@ public:
     std::vector<Spelling> spellings;
     Splits splits;
     auto canSplit = [&](const Word& word) {
-      return word.kind == Kind::TYPED && whole(word) && spaced <= allowed && word.form.size() > 1;
+      return word.kind == Kind::TYPED && whole(word) && spaced <= allowed && word.form.size() > 1
+          && !typed.corrections((size_t)word.group).spacingOff;
     };
     bool allowBegun = !completionLimited && (absent ? !earlier : allowed == Reading::CORRECTED);
     std::vector<std::pair<size_t, std::span<const SimilarTerm>>> replacements;
@@ -1262,7 +1271,9 @@ public:
         }
       }
       if (earlier) spellings.append_range(marks);
-      else addMarks(repairs, word, forms, word.kind == Kind::JOIN ? writtenReading : spaced, spellings);
+      else if (!typed.corrections(group).spacingOff) {
+        addMarks(repairs, word, forms, word.kind == Kind::JOIN ? writtenReading : spaced, spellings);
+      }
 
       screen(repairs, word, forms, fits, upperBound);
       auto cut = cutCorrections(repairs.found.all());
@@ -1459,7 +1470,7 @@ bool SpellingChoice::isFor(const TypedWords& words) const {
   before.rules.loosest = words.rules.loosest;
   return before.rules == words.rules && std::ranges::equal(before.groupCorrections, words.groupCorrections)
       && std::ranges::equal(before.fields, words.fields) && std::ranges::equal(before.words, words.words)
-      && std::ranges::equal(before.places, words.places);
+      && std::ranges::equal(before.places, words.places, {}, &TypedWords::Place::next, &TypedWords::Place::next);
 }
 
 const Spellings& Spellings::choose(Query::Context& context, const TypedWords& typed, SpellingChoice* choice) {

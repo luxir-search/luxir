@@ -339,7 +339,7 @@ protected:
                              .mark = (int32_t)before.word.size(), .unfinished = unfinished});
         }
       }
-      words = {places, fields, written, {.lengths = q.lengths, .common = rules.common, .splitCount = rules.splitCount,
+      words = {places, fields, written, {.corrections = {.lengths = q.lengths}, .common = rules.common, .splitCount = rules.splitCount,
                                          .splitShare = rules.splitShare, .loosest = (Reading)q.loosest,
                                          .replaceMissing = q.replaceMissing}, corrections};
     }
@@ -1349,10 +1349,13 @@ std::vector<const TypoQuery*> numbered;
 [[maybe_unused]] const bool registered = [] {
   QueryRegistry::global().add("numbered_typo", [](PluginQueryContext& ctx) -> Query* {
     const TypoQuery& query = *numbered.at((size_t)ctx.params.requireInt("n"));
-    auto below = ctx.params.getInt("below");
+    auto below = ctx.params.getInt("threshold");
     TypoQuery::Relax relax;
-    if (below) relax.below = *below;
-    relax.missing = (int32_t)ctx.params.getInt("missing", relax.missing);
+    if (below) {
+      relax.typosBelow = *below;
+      relax.missingBelow = *below;
+    }
+    relax.maxMissing = (int32_t)ctx.params.getInt("max_missing", relax.maxMissing);
     ctx.params.rejectUnknown();
     if (below) {
       return TypoSteps::build(ctx.parse, ctx.steps, ctx.name, relax, [&](TypoSteps& steps) {
@@ -1373,8 +1376,8 @@ std::vector<const TypoQuery*> numbered;
     return parts.at((size_t)ctx.params.requireInt("n"));
   });
   QueryRegistry::global().add("numbered_box", [](PluginQueryContext& ctx) -> Query* {
-    int64_t below = ctx.params.requireInt("below");
-    int32_t missing = (int32_t)ctx.params.getInt("missing", TypoQuery::Relax().missing);
+    int64_t below = ctx.params.requireInt("threshold");
+    int32_t missing = (int32_t)ctx.params.getInt("max_missing", TypoQuery::MAX_OMISSIONS);
     return ctx.steps.build(ctx.parse, ctx.name, "the last step", [&](ListStep* list) -> StepSlot::Form {
       auto make = [&](size_t n, int32_t step) {
         TypedWords typed = numbered[n]->getTyped();
@@ -1390,7 +1393,7 @@ std::vector<const TypoQuery*> numbered;
       }
       auto& words = static_cast<const TypoQuery&>(*parts[0]);
       if (list && words.getOmissions() > 0) list->words = &words;
-      return {ctx.requireQuery("box"), last ? 0 : below};
+      return {ctx.requireQuery("box"), {last ? 0 : below}};
     });
   });
   return true;
@@ -2008,6 +2011,8 @@ TEST_F(TypoToleranceTest, rescoreWithPartialWordRows) {
     last.word = una::utf32to8(prefix);
     last.unfinished = true;
     q.minMatch = 0;
+    // A request that changes only spaces has corrections off, which these have not.
+    if (q.loosest == Oracle::Reading::SPACING) q.loosest = Oracle::Reading::CORRECTED;
     proximityFields(q);
     queries.push_back(std::move(q));
   }
@@ -2024,7 +2029,7 @@ TEST_F(TypoToleranceTest, rescoreWithPartialWordRows) {
     numbered = {&query};
     auto clear = scope_guard([] { numbered.clear(); });
     auto req = localReq(helper.getSearchEngine());
-    parseQueryRequest(std::format(R"json({{"query":{{"rescore":{{"query":{{"numbered_typo":{{"n":0,"below":700,"missing":1}}}},
+    parseQueryRequest(std::format(R"json({{"query":{{"rescore":{{"query":{{"numbered_typo":{{"n":0,"threshold":700,"max_missing":1}}}},
          "expr":"score * (factor_i / 7)"}}}},"limit":5,"count_limit":{},"get_scores":true,"fields":["id"]}})json",
          i % 2 == 0 ? -1 : 13), req->rawRequest(), req->mr);
     req->collection("main").execute(false);
@@ -2517,7 +2522,7 @@ TEST_F(TypoToleranceTest, proximityStepsWithFilterAndFacet) {
   auto run = [&](bool proximity, int32_t limit = 20) {
     auto req = localReq(helper.getSearchEngine());
     std::string json = std::string(R"({"query":{"instant_query":{"q":"dune mess","fields":["title_w"],)")
-        + (proximity ? R"("proximity":{"weight":1.4,"start":0,"whole":0.75},)" : "") + R"("relax":{"below":20,"missing":1}}},
+        + (proximity ? R"("proximity":{"weight":1.4,"start":0,"whole":0.75},)" : "") + R"("relax":{"typos_below":20,"missing_below":20,"max_missing":1}}},
         "filter":["cat_s:y","title_w:mess*"],"limit":20,"count_limit":-1,"get_scores":true,
         "fields":["id"],"ops":{"cats":{"field_facet":{"field":"cat_s"}}}})";
     json.replace(json.find(R"("limit":20)"), 10, std::format(R"("limit":{})", limit));
@@ -3278,7 +3283,7 @@ TEST_F(TypoToleranceTest, unfinishedWordsCanBeMissingInStepOne) {
     auto clear = scope_guard([] { numbered.clear(); });
     auto req = localReq(helper.getSearchEngine());
     auto filter = only ? std::format(R"(["id:{}"])", *only) : "[]";
-    parseQueryRequest(std::format(R"({{"query":{{"numbered_typo":{{"n":0,"below":{},"missing":1}}}},
+    parseQueryRequest(std::format(R"({{"query":{{"numbered_typo":{{"n":0,"threshold":{},"max_missing":1}}}},
                          "filter":{},"limit":10,"count_limit":-1,"get_scores":true,"fields":["id"]}})", below, filter),
                       req->rawRequest(), req->mr);
     req->collection("main").execute(-2);
@@ -3342,7 +3347,7 @@ TEST_F(TypoToleranceTest, completionOperations) {
 
   auto run = [&](std::string_view settings) {
     auto req = localReq(helper.getSearchEngine());
-    parseQueryRequest(std::format(R"({{"query":{{"numbered_typo":{{"n":0,"below":20,"missing":1}}}},
+    parseQueryRequest(std::format(R"({{"query":{{"numbered_typo":{{"n":0,"threshold":20,"max_missing":1}}}},
       "filter":["body_w:mess*"],"limit":20,"get_scores":true,"fields":["id"],{}}})", settings),
       req->rawRequest(), req->mr);
     req->collection("main").execute(-2);
@@ -3819,7 +3824,7 @@ TEST_F(TypoToleranceTest, completionLists) {
     numbered = {&query};
     auto clear = scope_guard([] { numbered.clear(); });
     auto req = localReq(helper.getSearchEngine());
-    parseQueryRequest(std::format(R"({{"query":{{"numbered_typo":{{"n":0,"below":{},"missing":1}}}},
+    parseQueryRequest(std::format(R"({{"query":{{"numbered_typo":{{"n":0,"threshold":{},"max_missing":1}}}},
       {}"limit":{},"count_limit":-1,"get_scores":true,"fields":["id"]}})", below, filtered ? R"("filter":["cat_s:y"],)" : "", limit),
       req->rawRequest(), req->mr);
     req->collection("main").execute(-2);
@@ -3900,7 +3905,7 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
       Typed typed(q, rules()), typedBeside(beside, rules());
       TypoQuery query(typed.words, q.tie, q.minMatch), besideQuery(typedBeside.words, beside.tie, 0);
       numbered = {&query, &besideQuery};
-      const std::string typo = std::format(R"({{"numbered_typo":{{"n":0,"below":BELOW,"missing":{}}}}})", missing);
+      const std::string typo = std::format(R"({{"numbered_typo":{{"n":0,"threshold":BELOW,"max_missing":{}}}}})", missing);
       // The score of the other one in the step, if it matches.
       auto other = [&](const Hit& hit, int32_t step) {
         auto found = others[step].find(hit.doc);
@@ -3913,7 +3918,7 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
         });
       };
       auto box = [&](std::string_view clauses) {
-        return std::format(R"({{"numbered_box":{{"below":BELOW,"missing":{},"box":{{"boolean":{{{}}}}}}}}})", missing, clauses);
+        return std::format(R"({{"numbered_box":{{"threshold":BELOW,"max_missing":{},"box":{{"boolean":{{{}}}}}}}}})", missing, clauses);
       };
       const std::string phrase = std::format(R"({{"constant_score":{{"score":1.5,"query":{{"phrase":{{"field":"body_w","text":"{} {}"}}}}}}}})",
                                              words->all[0], words->all[1]);
@@ -4180,7 +4185,7 @@ TEST_F(TypoToleranceTest, lineByFinalScores) {
       TopDocsReq::forgetFirstDocsForTests = !known;
       numbered = {&query};
       auto req = localReq(helper.getSearchEngine());
-      parseQueryRequest(std::format(R"({{"query":{{"rescore":{{"query":{{"numbered_typo":{{"n":0,"below":2}}}},"expr":"points_i"{}}}}},)"
+      parseQueryRequest(std::format(R"({{"query":{{"rescore":{{"query":{{"numbered_typo":{{"n":0,"threshold":2}}}},"expr":"points_i"{}}}}},)"
                                     R"("count_limit":-1,"fields":["id"],{}}})", rescore, settings), req->rawRequest(), req->mr);
       req->collection("main").execute();
       EXPECT_TRUE(req->ok()) << req->toString();
@@ -4261,7 +4266,7 @@ TEST_F(TypoToleranceTest, lineOfTheFirstStep) {
           SCOPED_TRACE(std::format("{} {} limit {} known {}", input.box, settings, limit, known));
           TopDocsReq::forgetFirstDocsForTests = !known;
           auto req = localReq(helper.getSearchEngine());
-          parseQueryRequest(std::format(R"({{"query":{{"rescore":{{"query":{{"numbered_box":{{"below":20,"box":{}}}}},"expr":"points_i"}}}},)"
+          parseQueryRequest(std::format(R"({{"query":{{"rescore":{{"query":{{"numbered_box":{{"threshold":20,"box":{}}}}},"expr":"points_i"}}}},)"
                                         R"("fields":["id"],{}"limit":{}}})", input.box, settings, limit), req->rawRequest(), req->mr);
           req->collection("main").execute(false);
           ASSERT_OK(req);
@@ -4310,7 +4315,7 @@ TEST_F(TypoToleranceTest, lineWithoutWhatWasNotListed) {
   SearchOverridesGuard guard(TopDocsReq::forgetFirstDocsForTests);
   auto search = [&](int below, std::string settings) {
     auto req = localReq(helper.getSearchEngine());
-    parseQueryRequest(std::format(R"({{"query":{{"rescore":{{"query":{{"numbered_typo":{{"n":0,"below":{}}}}},"expr":"score * points_i"}}}},)"
+    parseQueryRequest(std::format(R"({{"query":{{"rescore":{{"query":{{"numbered_typo":{{"n":0,"threshold":{}}}}},"expr":"score * points_i"}}}},)"
                                   R"("get_scores":true,"fields":["id"]{}}})", below, settings), req->rawRequest(), req->mr);
     req->collection("main").execute();
     EXPECT_TRUE(req->ok()) << req->toString();
@@ -4525,7 +4530,7 @@ TEST_F(TypoToleranceTest, workForOmissions) {
     numbered = {&query};
     SkipStatsScope stats;
     auto req = localReq(helper.getSearchEngine());
-    parseQueryRequest(std::format(R"({{"query":{{"numbered_typo":{{"n":0,"below":10}}}},{}"limit":10,"count_limit":{},"fields":["id"]}})",
+    parseQueryRequest(std::format(R"({{"query":{{"numbered_typo":{{"n":0,"threshold":10}}}},{}"limit":10,"count_limit":{},"fields":["id"]}})",
                                   filter, limit), req->rawRequest(), req->mr);
     req->collection("main").execute(false);
     numbered.clear();
@@ -4571,7 +4576,7 @@ TEST_F(TypoToleranceTest, workAfterTheFirstStep) {
     numbered = {&query};
     SkipStatsScope stats;
     auto req = localReq(helper.getSearchEngine());
-    parseQueryRequest(std::format(R"({{"query":{{"numbered_typo":{{"n":0,"below":10}}}},{}"fields":["id"]}})", settings),
+    parseQueryRequest(std::format(R"({{"query":{{"numbered_typo":{{"n":0,"threshold":10}}}},{}"fields":["id"]}})", settings),
                       req->rawRequest(), req->mr);
     req->collection("main").execute(false);
     numbered.clear();
@@ -4643,8 +4648,8 @@ TEST_F(TypoToleranceTest, laterStepWithLessAllowance) {
     }
     ASSERT_TRUE(limited.indexAll(indexed, UpdateMessage::COMMIT).success);
     last.clear();
-    for (const char* both : {R"({"numbered_typo":{"n":0,"below":10}},{"numbered_typo":{"n":1}})",
-                             R"({"numbered_typo":{"n":1}},{"numbered_typo":{"n":0,"below":10}})"}) {
+    for (const char* both : {R"({"numbered_typo":{"n":0,"threshold":10}},{"numbered_typo":{"n":1}})",
+                             R"({"numbered_typo":{"n":1}},{"numbered_typo":{"n":0,"threshold":10}})"}) {
       for (int limit : {1, 10}) {
         std::vector<std::string> lists[2];
         for (bool known : {false, true}) {
@@ -4711,7 +4716,7 @@ TEST_F(TypoToleranceTest, frontBesideSubOperations) {
   auto cleaner = scope_guard([] { Signal::clear(); });
   SkipStatsScope stats;
   auto req = localReq(helper.getSearchEngine());
-  parseQueryRequest(R"({"query":{"rescore":{"query":{"numbered_typo":{"n":0,"below":10}},"expr":"factor_i"}},"limit":10,"fields":["id"],"ops":{
+  parseQueryRequest(R"({"query":{"rescore":{"query":{"numbered_typo":{"n":0,"threshold":10}},"expr":"factor_i"}},"limit":10,"fields":["id"],"ops":{
       "a":{"query_facet":{"buckets":{"all":"title_w:gar*"}}},"b":{"query_facet":{"buckets":{"all":"body_w:gar*"}}}}})", req->rawRequest(), req->mr);
   req->collection("main").execute(-1);
   numbered.clear();
@@ -4745,7 +4750,7 @@ TEST_F(TypoToleranceTest, workOfSteps) {
     SkipStatsScope stats;
     auto req = localReq(helper.getSearchEngine());
     std::string json = std::format(R"({{"ops":{{"q":{{"top_docs":{{"query":{{"numbered_typo":{{"n":0{}}}}},"limit":10,"count_limit":-1}}}}{}}}}})",
-                                   below ? std::format(R"(,"below":{})", below) : "", more);
+                                   below ? std::format(R"(,"threshold":{})", below) : "", more);
     EXPECT_TRUE(api::read_json(req->rawRequest(), build::arenaStr(req->mr, json), req->mr)) << json;
     req->collection("main").execute(false);
     EXPECT_OK(req);
@@ -4764,7 +4769,7 @@ TEST_F(TypoToleranceTest, workOfSteps) {
   EXPECT_EQ(2, third.step);
   EXPECT_EQ(run(3, 0).examined, third.examined);
   // Nor does a list pay for the one beside it.
-  Work both = run(2, 30, R"(,"r":{"top_docs":{"query":{"numbered_typo":{"n":0,"below":31}},"limit":10}})");
+  Work both = run(2, 30, R"(,"r":{"top_docs":{"query":{"numbered_typo":{"n":0,"threshold":31}},"limit":10}})");
   EXPECT_EQ(0, both.step);
   EXPECT_EQ(second.examined, both.examined);
 }
@@ -4783,8 +4788,8 @@ TEST_F(TypoToleranceTest, stepsOnlyIfAskedFor) {
   auto cleaner = scope_guard([] { numbered.clear(); });
   struct Case { const char* relax; std::vector<std::string> list; int32_t steps; std::vector<std::string> filter; };
   for (const auto& [relax, list, steps, filter] : {
-           Case{"", {"0", "1"}, 0, {"0", "1"}}, {R"(,"below":0)", {"0"}, 0, {"0"}}, {R"(,"below":1)", {"0"}, 1, {"0", "1"}},
-           {R"(,"below":20,"missing":0)", {"0", "1"}, 2, {"0", "1"}}, {R"(,"below":20)", {"0", "1", "2"}, 2, {"0", "1"}}}) {
+           Case{"", {"0", "1"}, 0, {"0", "1"}}, {R"(,"threshold":0)", {"0"}, 0, {"0"}}, {R"(,"threshold":1)", {"0"}, 1, {"0", "1"}},
+           {R"(,"threshold":20,"max_missing":0)", {"0", "1"}, 2, {"0", "1"}}, {R"(,"threshold":20)", {"0", "1", "2"}, 2, {"0", "1"}}}) {
     SCOPED_TRACE(relax);
     std::string typo = std::format(R"({{"numbered_typo":{{"n":0{}}}}})", relax);
     for (bool filters : {false, true}) {
@@ -4802,7 +4807,7 @@ TEST_F(TypoToleranceTest, stepsOnlyIfAskedFor) {
       EXPECT_EQ(filters ? 0 : std::max(steps - 1, 0), stepOf(*req).step);
     }
   }
-  for (auto [relax, error] : {std::pair(R"(,"below":-1)", "relax.below"), {R"(,"below":20,"missing":3)", "relax.missing"}}) {
+  for (auto [relax, error] : {std::pair(R"(,"threshold":-1)", "relax.typos_below"), {R"(,"threshold":20,"max_missing":3)", "relax.max_missing"}}) {
     auto req = localReq(helper.getSearchEngine());
     parseQueryRequest(std::format(R"({{"query":{{"numbered_typo":{{"n":0{}}}}}}})", relax), req->rawRequest(), req->mr);
     req->collection("main").execute(false);
@@ -4844,7 +4849,7 @@ TEST_F(TypoToleranceTest, typedTextInSteps) {
       std::string settings;
       Oracle::Query plain{.fields = {{.name = "title_w", .weight = 2}, {.name = "body_w"}}, .tie = 0.25f};
       if (auto typos = rng() % 4; typos == 0) {
-        settings = R"(,"typos":false)";
+        settings = R"(,"typos":false,"spacing":false)";
         plain.loosest = TYPED;
         plain.replaceMissing = false;
       } else if (typos == 1) {
@@ -4908,7 +4913,7 @@ TEST_F(TypoToleranceTest, typedTextInSteps) {
       int32_t mayLack = std::clamp(places - std::max(needed, hasOtherScoringMatch ? 0 : 1), 0, missing);
       const bool goesOn[] = {!leaves.empty() && (plain.loosest == CORRECTED || mayLack > 0), mayLack > 1, false};
       int64_t below = std::array{0, 1, 10, 40, 500, 500}[rng() % 6];
-      std::string relax = std::format(R"(,"relax":{{"below":{},"missing":{}}})", below, missing);
+      std::string relax = std::format(R"(,"relax":{{"typos_below":{},"missing_below":{},"max_missing":{}}})", below, below, missing);
       SCOPED_TRACE(std::format("round {}: {}{}{}", round, q, settings, relax));
 
       auto run = [&](std::string_view text, const std::string& settings, int limit) {

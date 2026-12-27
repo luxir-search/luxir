@@ -3455,12 +3455,12 @@ public:
   void fillMetricGroupResponse(CalcBase& calc);
   // Whether what `found` counts is less than `n`. Exact for n <= step->enough.
   bool fewerThan(CalcBase& calc, int64_t n) const;
-  bool enoughWithoutSelections(std::span<const DomainHandle> domains) const;
+  int64_t countWithoutSelections(std::span<const DomainHandle> domains) const;
   // True when the list runs again with the next step and leaves its results out.
   bool endStep(CalcBase& calc);
   // Keeps what tells the later steps of the documents that the list had in step 0.
   void handOnFirst(CalcBase& calc);
-  bool mayRunAgain() const override { return step && step->enough > 0; }
+  bool mayRunAgain() const override { return step && step->mayAdvance(); }
 
 
 };

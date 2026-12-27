@@ -29,19 +29,22 @@ class FieldResolver;
 // that: it is the best path over the places.
 //
 // If some may be omitted, documents that have all words are joined by others that lack as
-// few as possible. These score as where words may be missing, times a tenth for each
-// place that they lack.
+// few as possible. These score as where words may be missing, times the factor for
+// missing words for each place that they lack.
 class TypoQuery final : public Query {
 public:
   static constexpr int32_t MAX_OMISSIONS = 2;
 
-  // What a list does to find more, see TypoSteps. First it has the documents with all
-  // words, and corrections only of those that are nowhere. While these are fewer than
-  // `below`, they are joined by those with any correction or a word less, and then by
-  // those with one less again, up to `missing`. With `below` 0 it stays with the first.
+  // What a list does to find more, see TypoSteps. Always is in the first step for
+  // corrections. For missing words it is in the second, with all that may be missing:
+  // documents that lack one stand behind those of the first.
   struct Relax {
-    int64_t below = 20;
-    int32_t missing = MAX_OMISSIONS;
+    enum class Drop { ANY, LAST, FIRST };
+
+    ListStep::Threshold typosBelow = 20;
+    ListStep::Threshold missingBelow = 20;
+    int32_t maxMissing = MAX_OMISSIONS;
+    Drop drop = Drop::ANY;
   };
 
 private:
@@ -117,18 +120,20 @@ public:
 class TypoSteps {
   ParseContext& context;
   const TypoQuery::Relax& relax;
-  // Null for the first step alone, or if there is no list every correction at once.
+  // Null for a query with one form, or in a place without steps.
   ListStep* list;
-  int32_t step;
+  bool expanded;      // with every correction
+  int32_t omissions;  // the most that a document may lack in this step
   SpellingChoice** choice;  // of the next query
-  bool goesOn = false;
+  static constexpr size_t TYPOS = 0, MISSING = 1;
+  ListStep::Gates gates{{{0, "typos_below"}, {0, "missing_below"}}};
 
-  TypoSteps(ParseContext& context, const TypoQuery::Relax& relax, ListStep* list, int32_t step);
+  TypoSteps(ParseContext& context, const TypoQuery::Relax& relax, ListStep* list, bool expanded);
 
 public:
   // The query that `make` builds of the ones it adds: in the step of its list, or all words
-  // with any correction where `steps` has no list. If it does not relax, it is in its first
-  // step everywhere.
+  // with any correction where `steps` has no list. If it has only one form, that is the same
+  // everywhere.
   static Query* build(ParseContext& context, const StepSlot& steps, std::string_view type, const TypoQuery::Relax& relax,
                       std::function_ref<Query*(TypoSteps& queries)> make);
 

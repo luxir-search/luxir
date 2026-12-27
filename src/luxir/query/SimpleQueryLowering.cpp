@@ -210,6 +210,7 @@ private:
         if (const Field* specified = settingsOf(*f.target)) {
           f.proximity = specified->proximity;
           f.typos = specified->typos;
+          f.spacing = specified->spacing;
         }
       }
     }
@@ -607,8 +608,9 @@ private:
     }
     Gathered words{.operands = std::move(operands), .mayLack = mayLack};
     auto layout = captureLayout ? layoutSource(words) : std::vector<TypedText::Source>{};
-    words.text = readTypedText(units, words.fields(), analyzer, resolver(), arena, layout, opts.noEditWords,
-                               opts.literalOnly, opts.fieldTypos ? &*opts.fieldTypos : nullptr);
+    words.text = readTypedText(units, words.fields(), analyzer, resolver(), arena, layout, opts.noEditWords, opts.noEditAtCaret,
+                               !opts.literalOnly && !opts.words->corrections.spacingOff,
+                               opts.fieldTypos ? &*opts.fieldTypos : nullptr);
     words.text.words.rules = *opts.words;
     return words;
   }
@@ -1200,6 +1202,7 @@ private:
     if (const Field* specified = settingsOf(*target)) {
       field.proximity = specified->proximity;
       field.typos = specified->typos;
+      field.spacing = specified->spacing;
     }
     return Binding{name, list({field}), qualifier->filter};
   }

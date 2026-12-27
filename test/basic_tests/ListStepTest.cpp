@@ -47,7 +47,7 @@ Query* makeSteps(PluginQueryContext& ctx) {
           list->record->budget.charge(shared);
           list->record->warnOnce("shared", "for all steps");
         }
-        return {ctx.parseQuery(steps.at((size_t)(list ? list->step : last))), (list ? list->step : 0) == last ? 0 : enough};
+        return {ctx.parseQuery(steps.at((size_t)(list ? list->step : last))), {(list ? list->step : 0) == last ? 0 : enough}};
       });
 }
 

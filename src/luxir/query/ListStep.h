@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -22,14 +24,30 @@ class TypoQuery;
 // has too few results, it runs again with the next one. The request keeps this
 // until its end, so that a step can build on what an earlier one has found.
 struct ListStep {
+  // Fewer results than this open a gate. 0 is never, and nullopt always.
+  using Threshold = std::optional<int64_t>;
+
+  // What a next step may add. The gates read the same count, each on its own, and
+  // the next step runs if any of them opens.
+  struct Gate {
+    Threshold below = 0;
+    std::string_view setting = {};  // that the threshold is from, if there are several
+
+    bool mayOpen() const { return below.value_or(1) > 0; }
+  };
+  using Gates = std::array<Gate, 2>;
+  static bool mayOpen(const Gates& gates) { return std::ranges::any_of(gates, &Gate::mayOpen); }
+
   const std::string_view name;  // of the list
   int32_t step = 0;
+  std::array<int32_t, 2> advances{};  // how often each gate has opened
 
   // What each parse of the query finds out about the step.
 
-  // From how many results on the list is content with this step; 0 for the
-  // last one. Results are what `found` counts: groups under collapse, what the
-  // cap leaves under diversify.
+  Gates gates = {};  // none may open in the last step
+  // The highest number that a gate asks for, or 0 if none counts: from there on the
+  // count tells nothing more. Results are what `found` counts: groups under collapse,
+  // what the cap leaves under diversify.
   int64_t enough = 0;
   // How many queries asked for the step. Only one can have steps.
   int32_t takers = 0;
@@ -56,12 +74,18 @@ struct ListStep {
 
   // Before each parse of the query.
   void startParse() {
-    enough = 0;
+    setGates({});
     takers = 0;
     words = nullptr;
   }
+  void setGates(const Gates& next) {
+    gates = next;
+    enough = 0;
+    for (const auto& gate : gates) enough = std::max(enough, gate.below.value_or(0));
+  }
+  bool mayAdvance() const { return mayOpen(gates); }
   // False for the query that has only one form.
-  bool any() const { return step != 0 || enough != 0; }
+  bool any() const { return step != 0 || mayAdvance(); }
 };
 
 // Where a query with steps finds those of its list. It is handed on to every
@@ -73,12 +97,11 @@ struct StepSlot {
 
   static constexpr int32_t MAX_STEPS = 16;
 
-  // One form of a query with steps. A step that another one follows sets
-  // `enough` (see ListStep), and so does the fixed form of a query that would
-  // have several steps.
+  // One form of a query with steps. A step that another one may follow has a gate
+  // that may open, and so does the fixed form of a query that would have several steps.
   struct Form {
     Query* query;
-    int64_t enough = 0;
+    ListStep::Gates gates = {};
   };
   // Builds a query with steps: `make` gets the list with the step to build, or
   // null for the fixed form, which explain calls `fixedForm`. A query whose own

@@ -544,33 +544,34 @@ static float tieOf(std::optional<float> tie, std::string_view label, float defau
   return value;
 }
 
-// A field can opt into correction even when the query's default is off.
+// A field can opt into correction even when the query's default is off. Returns whether
+// letter corrections and spacing are both on, for the query or for any of its fields.
 template <class Request>
-void setTypoOptions(SimpleQueryOptions& options, const Request& request, bool defaultsOn) {
-  FieldTypoPolicy defaults{{.off = !defaultsOn}};
-  if (request.typos) defaults = fieldTypoPolicy(*request.typos, options.query);
-  bool overrideOn = false;
+bool setTypoOptions(SimpleQueryOptions& options, const Request& request, bool defaultsOn) {
+  FieldTypoOptions fields{{{.off = !defaultsOn}}, request.spacing, defaultsOn};
+  fields.defaults = fields.resolve(request.typos ? &*request.typos : nullptr, {}, options.query);
+  const auto& defaults = fields.defaults;
+  bool corrects = !defaults.corrections.off;
+  bool spaces = !defaults.corrections.spacingOff;
   bool overrides = false;
   for (const auto& f : request.fields) {
-    if (f.typos) {
-      auto policy = fieldTypoPolicy(*f.typos, options.query);
-      overrideOn |= !policy.corrections.off;
+    if (f.typos || f.spacing) {
+      auto policy = fields.resolve(f.typos ? &*f.typos : nullptr, f.spacing, options.query);
+      corrects |= !policy.corrections.off;
+      spaces |= !policy.corrections.spacingOff;
       overrides |= policy.corrections != defaults.corrections
           || !std::ranges::equal(policy.noEditWords, defaults.noEditWords);
     }
   }
-  if (overrides && (overrideOn || !defaults.corrections.off)) options.fieldTypos = defaults;
-  if (defaultsOn || overrideOn || !defaults.corrections.off) {
-    options.words.emplace();
-    if (defaults.corrections.off && !overrideOn) {
-      options.words->loosest = Reading::TYPED;
-      options.words->replaceMissing = false;
-    } else {
-      options.words->lengths = defaults.corrections.lengths;
-      options.words->noEdits = defaults.corrections.noEdits;
-      options.noEditWords = defaults.noEditWords;
-    }
+  if (overrides && (corrects || spaces)) options.fieldTypos = fields;
+  if (defaultsOn || corrects || spaces) {
+    auto& rules = options.words.emplace();
+    rules.loosest = corrects ? Reading::CORRECTED : spaces ? Reading::SPACING : Reading::TYPED;
+    rules.replaceMissing = corrects || spaces;
+    rules.corrections = defaults.corrections;
+    if (!defaults.corrections.off) options.noEditWords = defaults.noEditWords;
   }
+  return corrects && spaces;
 }
 
 static std::optional<TypedProximity> proximityOptions(const std::optional<api::Proximity>& settings,
@@ -635,6 +636,7 @@ luxir::Query* ProtobufQueryParser::parseSimpleQuery(const luxir::api::SimpleQuer
     options.words.emplace();
     options.words->loosest = Reading::TYPED;
     options.words->replaceMissing = false;
+    options.words->corrections.spacingOff = true;
   }
 
   if (Query* typed = parseTyped(sq.q, options)) return typed;
@@ -642,6 +644,45 @@ luxir::Query* ProtobufQueryParser::parseSimpleQuery(const luxir::api::SimpleQuer
   QueryBuilder builder(
       pool, schema, context.coerceContext, context.opName, context.warnings, &context.fields);
   return builder.matchNoDocs();
+}
+
+// `ordered`: a query that can change letters and spacing pays no less for letters.
+static void setInstantFactors(SimpleQueryOptions& options, const api::InstantFactors& settings, bool ordered) {
+  using Factors = TypedWords::Factors;
+  auto& factors = options.words->factors;
+  auto discount = [](double value, std::string_view name, std::string_view toggle) {
+    if (value == 0.0) throw RequestError(std::format("factors.{} is zero. Use {}.", name, toggle));
+    if (!(value > 0.0 && value <= 1.0 && (float)value > 0.0f)) {
+      throw RequestError(std::format("Write factors.{} as a positive number at most 1, such as 0.5.", name));
+    }
+    return (float)value;
+  };
+  double typos = settings.typos.value_or(Factors::DEFAULT_TYPOS);
+  double spacing = settings.spacing.value_or(Factors::DEFAULT_SPACING);
+  factors.readings[(size_t)Reading::CORRECTED] = discount(typos, "typos", "\"typos\": false");
+  factors.readings[(size_t)Reading::SPACING] = discount(spacing, "spacing", "\"spacing\": false");
+  if (ordered && typos > spacing) {
+    auto shown = [](double value, bool given) { return std::format("{}{}", value, given ? "" : ", the default"); };
+    throw RequestError(std::format("factors.typos ({}) exceeds factors.spacing ({}). Set typos to at most {}, raise "
+                                   "spacing to at least {}, or turn one of them off.",
+                                   shown(typos, settings.typos.has_value()), shown(spacing, settings.spacing.has_value()),
+                                   spacing, typos));
+  }
+  if (settings.missing) {
+    double missing = *settings.missing;
+    factors.omissions[1] = discount(missing, "missing", "\"max_missing\": 0 in relax");
+    factors.omissions[2] = (float)(missing * missing);
+    if (factors.omissions[2] == 0.0f) {
+      throw RequestError("factors.missing is too small to price two omissions. Use a larger number, such as 0.1.");
+    }
+  }
+  if (settings.whole_word) {
+    double whole = *settings.whole_word;
+    if (!(whole >= 1.0 && whole <= std::numeric_limits<float>::max())) {
+      throw RequestError("Write factors.whole_word as a finite score factor of at least 1. Use 1 for no extra credit.");
+    }
+    factors.wholeWord = (float)whole;
+  }
 }
 
 luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQuery& iq, StepSlot steps) {
@@ -655,18 +696,49 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
   if (!iq.prefix || !iq.prefix->off) {
     options.caret = iq.caret ? fuzzy_units::prefixBytes(iq.q, *iq.caret) : iq.q.size();
   }
-  setTypoOptions(options, iq, true);
+  bool ordered = setTypoOptions(options, iq, true);
+  if (iq.factors) setInstantFactors(options, *iq.factors, ordered);
+  if (iq.prefix && iq.prefix->typos) {
+    if (iq.prefix->off) {
+      throw RequestError("Write 'prefix': false alone to finish every word, or set 'prefix.typos' to keep completing.");
+    }
+    using Wire = api::InstantPrefix::CaretTypos;
+    switch (*iq.prefix->typos) {
+      case Wire::ALL: break;
+      case Wire::WHOLE: options.words->correctBeginnings = false; break;
+      case Wire::NONE: options.noEditAtCaret = true; break;
+      default: throw RequestError("Write 'prefix.typos' as true, 'whole', or false.");
+    }
+  }
   TypoQuery::Relax relax;
   if (iq.relax) {
-    if (iq.relax->off && (iq.relax->below || iq.relax->missing)) {
-      throw RequestError("instant_query 'relax' takes 'off' or what it does, not both");
+    const auto& settings = *iq.relax;
+    auto threshold = [](const auto& wire, std::string_view key, ListStep::Threshold fallback) -> ListStep::Threshold {
+      if (!wire) return fallback;
+      if (auto* count = std::get_if<int64_t>(&wire->kind)) return *count;
+      if (auto* always = std::get_if<bool>(&wire->kind); always && *always) return std::nullopt;
+      throw RequestError(std::format("Write 'relax.{}' as a count or 'always'.", key));
+    };
+    if (settings.off && (settings.typos_below || settings.missing_below || settings.max_missing || settings.drop)) {
+      throw RequestError("Write 'relax': false by itself to keep the first step.");
     }
-    relax.below = iq.relax->off ? 0 : iq.relax->below.value_or(relax.below);
-    relax.missing = iq.relax->missing.value_or(relax.missing);
-    if (relax.below != 0 && !steps.list) {
-      throw RequestError(std::format("instant_query 'relax' cannot be on here: {}. It works for one query that the list "
-                                     "of a request requires, with 'relax' false for any other one there. Without it, "
-                                     "every correction is allowed at once", steps.fixed));
+    relax.typosBelow = settings.off ? ListStep::Threshold{0}
+        : threshold(settings.typos_below, "typos_below", relax.typosBelow);
+    relax.missingBelow = settings.off ? ListStep::Threshold{0}
+        : threshold(settings.missing_below, "missing_below", relax.missingBelow);
+    relax.maxMissing = settings.max_missing.value_or(relax.maxMissing);
+    using Wire = api::Relax::Drop;
+    using Drop = TypoQuery::Relax::Drop;
+    switch (settings.drop.value_or(Wire::ANY)) {
+      case Wire::ANY: relax.drop = Drop::ANY; break;
+      case Wire::LAST: relax.drop = Drop::LAST; break;
+      case Wire::FIRST: relax.drop = Drop::FIRST; break;
+      default: throw RequestError("Write 'relax.drop' as 'any', 'last', or 'first'.");
+    }
+    if ((relax.typosBelow != 0 || (relax.missingBelow != 0 && relax.maxMissing != 0)) && !steps.list) {
+      throw RequestError(std::format("instant_query 'relax' cannot be on here: {}. Leave 'relax' out to allow every "
+                                     "correction, or write 'relax': false to correct only words that are nowhere.",
+                                     steps.fixed));
     }
   }
   if (iq.popularity.size() > 1) throw RequestError("instant_query takes only one 'popularity' for now");
@@ -1156,17 +1228,17 @@ Query* StepSlot::build(ParseContext& context, std::string_view type, std::string
   if (list) {
     list->takers++;
     if (!list->record) list->record = &context.view.owner()->openRecord(list->name);
-    auto [query, enough] = make(list);
-    if (enough > 0 && list->step + 1 >= MAX_STEPS) {
+    auto form = make(list);
+    if (ListStep::mayOpen(form.gates) && list->step + 1 >= MAX_STEPS) {
       throw ApiError(ErrorKind::INTERNAL, "internal",
                      std::format("query type '{}' has more than {} steps", type, MAX_STEPS));
     }
-    list->enough = enough;
-    return query;
+    list->setGates(form.gates);
+    return form.query;
   }
-  auto [query, enough] = make(nullptr);
-  if (enough > 0) context.fields.note(std::format("op {}: only {}: {}", context.opName, fixedForm, fixed));
-  return query;
+  auto form = make(nullptr);
+  if (ListStep::mayOpen(form.gates)) context.fields.note(std::format("op {}: only {}: {}", context.opName, fixedForm, fixed));
+  return form.query;
 }
 
 luxir::Query* ProtobufQueryParser::parse(const luxir::api::Query& pquery, StepSlot steps) {

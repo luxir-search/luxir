@@ -28,7 +28,6 @@ enum class Reading : uint8_t {
   CORRECTED,  // letters may differ as well
 };
 inline constexpr Reading READINGS[] = {Reading::TYPED, Reading::SPACING, Reading::CORRECTED};
-inline constexpr float READING_FACTORS[] = {1.0f, 0.5f, 0.2f};
 
 // Words as they were typed, and the fields to look for them. The places are what
 // can be there or be missing; the words say what each group of fields has for
@@ -66,7 +65,7 @@ struct TypedWords {
     Kind kind = Kind::TYPED;
     int32_t mark = 0;       // JOIN: bytes of the form before a mark between the two, 0 for no mark
     bool unfinished = false;
-    bool noEdit = false;   // An analyzed no_edit_words entry matched this form.
+    bool noEdit = false;    // its letters stay as they are
 
     int32_t end() const { return first + places; }
     auto operator<=>(const Word&) const = default;
@@ -83,23 +82,34 @@ struct TypedWords {
     bool operator==(const Field&) const = default;
   };
 
-  enum class NoEdits : uint8_t { NONE, DIGITS, DIGIT_WORDS };
+  enum class NoEdits : uint8_t { NONE = 0, DIGITS = 1, DIGIT_WORDS = 2, FIRST_LETTER = 4 };
 
   struct Corrections {
-    std::optional<std::pair<int32_t, int32_t>> lengths = {};
-    NoEdits noEdits = NoEdits::NONE;
-    bool off = false;
-
-    bool operator==(const Corrections&) const = default;
-  };
-
-  struct Rules {
-    using NoEdits = TypedWords::NoEdits;
-
     // Letters from which a word may have one and two edits, exactly. Unset: 5
     // and 9, and 4 and 7 for a term that is `common` times as frequent as the
     // typed word, which any term is if the word is nowhere.
     std::optional<std::pair<int32_t, int32_t>> lengths = {};
+    NoEdits noEdits = NoEdits::NONE;
+    bool off = false;
+    bool spacingOff = false;
+
+    bool operator==(const Corrections&) const = default;
+  };
+
+  struct Factors {
+    static constexpr double DEFAULT_SPACING = 0.5;
+    static constexpr double DEFAULT_TYPOS = 0.2;
+    static constexpr float DEFAULT_WHOLE_WORD = 1.1f;
+
+    std::array<float, std::size(READINGS)> readings{1.0f, (float)DEFAULT_SPACING, (float)DEFAULT_TYPOS};
+    std::array<float, 3> omissions{1.0f, 0.1f, 0.01f};
+    float wholeWord = DEFAULT_WHOLE_WORD;
+
+    bool operator==(const Factors&) const = default;
+  };
+
+  struct Rules {
+    Corrections corrections = {};  // of every group, unless they differ
     int64_t common = 10;
     // A word in more than max(splitCount, documents / splitShare) documents is
     // not split: that costs most, and changes nothing.
@@ -111,11 +121,14 @@ struct TypedWords {
     // it. If it never is, the estimates decide. So a split is exact unless both halves
     // are in more documents.
     int64_t splitSample = 32768;
+    // CORRECTED also splits the unfinished word where its beginning is somewhere,
+    // even if letters may not change.
     Reading loosest = Reading::CORRECTED;
     // A word that is nowhere is replaced at no cost, in every reading. Without
     // this and with TYPED the loosest one, documents have the words as typed.
     bool replaceMissing = true;
-    NoEdits noEdits = NoEdits::NONE;
+    bool correctBeginnings = true;  // of the unfinished word, not only the whole
+    Factors factors = {};
 
     bool operator==(const Rules&) const = default;
   };
@@ -129,8 +142,8 @@ struct TypedWords {
   // Indexed by analysis group when the fields override the query's rules.
   std::span<const Corrections> groupCorrections = {};
 
-  Corrections corrections(size_t group) const {
-    return groupCorrections.empty() ? Corrections{rules.lengths, rules.noEdits} : groupCorrections[group];
+  const Corrections& corrections(size_t group) const {
+    return groupCorrections.empty() ? rules.corrections : groupCorrections[group];
   }
 
   bool operator==(const TypedWords& other) const {
