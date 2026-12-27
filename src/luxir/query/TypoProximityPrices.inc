@@ -557,6 +557,17 @@ class ProximityPrices : public Prices {
     return mask.first(at);
   }
 
+  // The documents with a begun split, if they are few and known.
+  std::span<const int32_t> pairMask(const ClosenessLabel& label, int64_t candidateBudget) const {
+    if (label.shape != ClosenessLabel::Shape::BEGUN_SPLIT) return {};
+    auto at = std::ranges::find(labels, &label, [](const auto* offered) { return &offered->label; });
+    assert(at != labels.end());
+    const auto* set = expansions[terms[(size_t)(at - labels.begin())].alternative->completion->slot].exactSet();
+    if (!set || set->type != DocSet::ARRAY) return {};
+    auto docs = ((const ArrDocSet*)set)->docs();
+    return (int64_t)docs.size() <= candidateBudget ? docs : std::span<const int32_t>{};
+  }
+
   double positionPostings(size_t field) const {
     double candidates = demand.expectedCandidates >= 0 ? demand.expectedCandidates : (double)demand.candidates;
     candidates = std::min(candidates, demand.scoredShare * segment.maxDoc());
@@ -640,7 +651,11 @@ class ProximityPrices : public Prices {
     field.source = postingClosenessSource(pool, plan.reader, segment, record, planned.ends,
                                           planned.begun, planned.hasBegun, planned.frequent, demand.candidates,
                                           plan.wordRows, planned.hasBegun ? positionPostings(f) : 0, plan.memory,
-                                          [this](int64_t budget) { return sparsePathMask(budget); },
+                                          [this](const ClosenessLabel& label, int64_t budget) {
+                                            auto pairs = pairMask(label, budget);
+                                            auto docs = sparsePathMask(pairs.empty() ? budget : (int64_t)pairs.size());
+                                            return docs.empty() ? pairs : docs;
+                                          },
                                           !directPrefix() ? ClosenessRangeMask{} :
                                               ClosenessRangeMask([this](int32_t from, int32_t to, auto& docs) {
                                                 return competitiveRange(from, to, docs);

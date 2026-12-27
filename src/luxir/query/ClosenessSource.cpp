@@ -313,7 +313,7 @@ class PostingClosenessSource final : public ClosenessSource {
     double best = std::min(batchCost, rangeCost);
     if (mask && best > openings && batches > 1) {
       auto budget = (int64_t)std::min(remaining, (best - openings) / (1 + positionsPerDoc));
-      walk.mask = mask(budget);
+      walk.mask = mask(*walk.label, budget);
       if (!walk.mask.empty()) {
         if (cost(1, (double)walk.mask.size(), (double)walk.mask.size()) < best) {
           walk.plan = Walk::Plan::MASK;

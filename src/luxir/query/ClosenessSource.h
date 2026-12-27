@@ -93,7 +93,7 @@ public:
 
 // An optional stable superset of rows in which this label can contribute
 // proximity. A request outside the superset still gets its exact positions.
-using ClosenessMask = std::function<std::span<const int32_t>(int64_t candidateBudget)>;
+using ClosenessMask = std::function<std::span<const int32_t>(const ClosenessLabel& label, int64_t candidateBudget)>;
 // Returns the covered end, or from if a dense walk costs less.
 using ClosenessRangeMask = std::function<int32_t(int32_t from, int32_t to, std::pmr::vector<int32_t>&)>;
 
