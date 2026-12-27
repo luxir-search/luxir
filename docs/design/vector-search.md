@@ -869,11 +869,16 @@ the live count is exact: it rides along with the segment's cached
 rank-liveness bitmap, which is rebuilt per delete generation in time
 proportional to the deleted docs (for a dense single-valued field the bitmap
 simply borrows the liveDocs bits). Filtered flat-scanned segments with deletions use a
-cheap upper bound for their live count instead. It contributes only to the whole-index reference breadth; the IVF
+cheap upper bound for their live count instead. It contributes only to the whole-index reference breadth and to the filter's
+selectivity; the IVF
 allocation denominator uses exact live counts.
 
 With default probes, the initial fraction expands by `s^(-1/4)`, where
-`s` is the eligible-vector fraction over the searched IVF slots. Default effort
+`s` is the eligible share of the field's live vectors over all segments,
+including segments without a match and exact slots. `N` below counts the same
+vectors, so effort does not depend on where the eligible vectors are stored: a
+filter whose matches fill a few segments scans the fraction it would scan after
+a merge. Default effort
 scans about `N^(-1/4)` of an index (`sqrt(N)` lists, `sqrt` of them probed), and
 the same rule applied to the `sN` eligible vectors gives the exponent. On SIFT
 1M and miracl 1M it keeps independent-filter recall at or above unfiltered

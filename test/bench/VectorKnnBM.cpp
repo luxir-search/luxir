@@ -1223,7 +1223,7 @@ void BM_VectorKnnFiltered(benchmark::State& state) {
     for (int64_t i = 0; i < data.size; i++) {
       auto v = data.row(i);
       auto doc = flatdoc("id", "d" + std::to_string(i), "bench_v", std::vector<float>(v.begin(), v.end()),
-                        "random_i", (int64_t)data.randomRank[(size_t)i]);
+                        "random_i", (int64_t)data.randomRank[(size_t)i], "order_i", i);
       for (size_t q = 0; q < data.queries.size(); q++)
         doc.emplace_back("near" + std::to_string(q) + "_i", (int64_t)data.nearRanks[q][(size_t)i]);
       docs.push_back(std::move(doc));
@@ -1267,7 +1267,7 @@ void BM_VectorKnnFiltered(benchmark::State& state) {
     auto& cur = req->collection("filtered_vectors").topDocs();
     cur.limit(10).countLimit().fields({"id"});
     cur.rawQuery() = qb::knn(cur.mr(), "bench_v", data.queries[(size_t)q], 10, 0, exact);
-    std::string field = correlation == 0 ? "random_i" : "near" + std::to_string(q) + "_i";
+    std::string field = correlation == 0 ? "random_i" : correlation == 4 ? "order_i" : "near" + std::to_string(q) + "_i";
     int64_t begin = correlation == 2 ? data.size - selected : correlation == 3 ? (data.size - selected) / 2 : 0;
     cur.filter(qb::range(cur.mr(), field, qb::valI64(cur.mr(), begin), nullptr,
                         nullptr, qb::valI64(cur.mr(), begin + selected)));
@@ -1311,7 +1311,7 @@ void BM_VectorKnnFiltered(benchmark::State& state) {
     q = (q + 1) % (int)data.queries.size();
   }
   double queries = (double)data.queries.size();
-  state.SetLabel(std::string(benchCodecName(codec)) + "/" + (correlation == 0 ? "independent" : correlation == 1 ? "near" : correlation == 2 ? "far" : "median"));
+  state.SetLabel(std::string(benchCodecName(codec)) + "/" + (correlation == 0 ? "independent" : correlation == 1 ? "near" : correlation == 2 ? "far" : correlation == 3 ? "median" : "leading segments"));
   state.counters["planned_exact"] = stats.plannedExact.load() / queries;
   state.counters["planned_ivf"] = stats.plannedIvf.load() / queries;
   state.counters["request_cost"] = KnnQuery::tuning.plannerCosts.requestCost;
@@ -1805,7 +1805,7 @@ TUNING_BENCHMARK(BM_VectorKnnFiltered)->UseRealTime()->ArgNames({"codec", "permy
     ->Apply([](benchmark::Benchmark* b) {
       for (int codec : {PQ, RABITQ2, RABITQ1})
         for (int selectivity : {1, 3, 10, 30, 100, 300, 1000, 3000})
-          for (int correlation : {0, 1, 2, 3}) {
+          for (int correlation : {0, 1, 2, 3, 4}) {
             for (int alpha : {0, 25, 50, 100}) b->Args({codec, selectivity, correlation, alpha, 1, 0, 1});
             b->Args({codec, selectivity, correlation, FILTERED_ALPHA100, 0, 0, 0});
             b->Args({codec, selectivity, correlation, FILTERED_ALPHA100, 0, 0, 1});
