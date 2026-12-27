@@ -448,6 +448,7 @@ struct SkipStats {
   static inline int64_t numericPartRounds = 0;
   static inline int64_t existsPartRounds = 0;
   static inline int64_t rangeFacetPointsArms = 0;
+  static inline int64_t rangeExtremePointsArms = 0;
   // Range facet zones (blocks or leaves) counted whole, without a decode.
   static inline int64_t rangeFacetZoneRuns = 0;
   // Range facet zones added whole to sub-op bucket domains.
@@ -831,6 +832,7 @@ struct SkipStats {
     numericPartRounds = 0;
     existsPartRounds = 0;
     rangeFacetPointsArms = 0;
+    rangeExtremePointsArms = 0;
     rangeFacetZoneRuns = 0;
     rangeFacetZoneDomainRuns = 0;
     bkdPrefixScanDocs = 0;
