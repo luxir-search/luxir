@@ -26,6 +26,12 @@ class RescoreQuery final : public Query {
   ValueProgram* program;
   std::optional<float> constantOutput;
 
+  // Where a weight finds the codes of a column.
+  struct Codes {
+    ColumnCodesSearch& search;
+    const IndexReader& reader;
+  };
+
   bool childNeedsScore(int32_t flags) const {
     return (flags & NEED_SCORES) != 0 && program->needsScore;
   }
@@ -152,6 +158,7 @@ class RescoreQuery final : public Query {
 
   static double scalarFactor(const ScalarValueResult& result, ValueType type, int32_t doc);
   class DocumentFloors;
+  struct FactorParts;
 
   class Scorer final : public Query::Scorer {
     Query::Scorer* child;
@@ -355,6 +362,7 @@ class RescoreQuery final : public Query {
     bool pruning;
     bool tallying;
     uint32_t factor;  // that the score is multiplied with, if a floor can use it
+    Codes codes;
 
     struct BulkState : BulkBuildState {
       BulkPlan childPlan;
@@ -405,11 +413,11 @@ class RescoreQuery final : public Query {
     Supplier(MemPool& pool, Query::ScorerSupplier* childSupplier,
              ValueProgram* program, ValueFieldInfos fieldInfos, IndexReader::Segment* segment,
              float multiplier,
-             bool needsChildScore, bool pruning, bool tallying)
+             bool needsChildScore, bool pruning, bool tallying, Codes codes)
       : pool(pool), childSupplier(childSupplier), program(program), fieldInfos(fieldInfos), segment(segment),
         multiplier(multiplier), needsChildScore(needsChildScore),
         pruning(pruning), tallying(tallying),
-        factor(pruning && needsChildScore && multiplier > 0.0f ? factorNode(*program) : UINT32_MAX) {}
+        factor(pruning && needsChildScore && multiplier > 0.0f ? factorNode(*program) : UINT32_MAX), codes(codes) {}
 
     int64_t cost() override { return childSupplier->cost(); }
 
@@ -478,13 +486,13 @@ class RescoreQuery final : public Query {
   static Query::ScorerSupplier* wrapSupplier(
       MemPool& targetPool, IndexReader::Segment& segment,
       Query::SegmentSource& childSource, ValueProgram& program, ValueFieldInfos fieldInfos,
-      float multiplier, bool needsChildScore, bool pruning, bool tallying,
+      float multiplier, bool needsChildScore, bool pruning, bool tallying, Codes codes,
       Query::SupplierExecutionMode executionMode) {
     Query::ScorerSupplier* childSupplier =
         childSource.scorerSupplier(targetPool, segment, executionMode);
     if (childSupplier == nullptr) return nullptr;
     return targetPool.make<Supplier>(
-        targetPool, childSupplier, &program, fieldInfos, &segment, multiplier, needsChildScore, pruning, tallying);
+        targetPool, childSupplier, &program, fieldInfos, &segment, multiplier, needsChildScore, pruning, tallying, codes);
   }
 
 public:
@@ -553,6 +561,7 @@ public:
     bool scored;
     bool needsChildScore;
     bool tallying;
+    Codes codes;
 
     class Prepared final : public Query::Weight::PreparedWeight {
       QueryPrep::PreparedSource child;
@@ -562,13 +571,14 @@ public:
       bool scored;
       bool needsChildScore;
       bool pruning;
+      Codes codes;
 
     public:
       Prepared(QueryPrep::PreparedSource&& child, ValueProgram* program, ValueFieldInfos fieldInfos,
                float multiplier, bool scored, bool needsChildScore,
-               bool pruning)
+               bool pruning, Codes codes)
         : child(std::move(child)), program(program), fieldInfos(fieldInfos), multiplier(multiplier),
-          scored(scored), needsChildScore(needsChildScore), pruning(pruning) {}
+          scored(scored), needsChildScore(needsChildScore), pruning(pruning), codes(codes) {}
 
       Query::Scorer* createScorerImpl(
           MemPool& targetPool, IndexReader::Segment& segment) override {
@@ -588,7 +598,7 @@ public:
           return source.scorerSupplier(targetPool, segment, executionMode);
         }
         return wrapSupplier(targetPool, segment, source, *program, fieldInfos, multiplier,
-                            needsChildScore, pruning, false, executionMode);
+                            needsChildScore, pruning, false, codes, executionMode);
       }
 
       void releaseSegmentState(IndexReader::Segment& segment) noexcept override {
@@ -614,7 +624,7 @@ public:
            float multiplier)
       : Query::Weight(context, query, flags), program(query.program),
         multiplier(multiplier), scored((flags & NEED_SCORES) != 0),
-        needsChildScore(query.childNeedsScore(flags)) {
+        needsChildScore(query.childNeedsScore(flags)), codes{context.columnCodes(), context.topReader} {
       if (scored) fieldInfos = program->resolveFields(context.pool, context.topReader);
       childWeight = context.buildForwardedChildWeight(query, *query.child, childFlags(flags, needsChildScore), 1.0f);
       bool product = needsChildScore && multiplier > 0.0f && query.hasScoreFactor();
@@ -643,7 +653,7 @@ public:
       }
       return std::make_unique<Prepared>(
           std::move(source), program, fieldInfos, multiplier, scored, needsChildScore,
-          allowsPruning());
+          allowsPruning(), codes);
     }
 
     Query::Scorer* createScorerImpl(
@@ -665,7 +675,7 @@ public:
       }
       return wrapSupplier(targetPool, segment, *childWeight, *program, fieldInfos,
                           multiplier, needsChildScore, allowsPruning(), tallying,
-                          executionMode);
+                          codes, executionMode);
     }
 
     void releaseSegmentState(IndexReader::Segment& segment) noexcept override {

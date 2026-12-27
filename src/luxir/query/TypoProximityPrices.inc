@@ -4,6 +4,7 @@
 // Shares the text readers and their row/edge maxima. Positional state lives
 // only in this policy; none is placed in the ordinary scorer or price rows.
 class ProximityPrices : public Prices {
+  friend class TextCeilings;
   static constexpr int32_t NONE = -1;
   using Ids = std::array<int32_t, BATCH>;
 

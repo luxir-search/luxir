@@ -399,15 +399,47 @@ public:
 
 #include "TypoPrices.inc"
 #include "TypoProximityPrices.inc"
+#include "TypoCeilings.inc"
 
 #include "TypoOutlook.inc"
 
 #include "TypoCounts.inc"
 
+// Prices documents that were dropped for their factor, by cursors of its own.
+class DropCheck {
+  ScoreFloorProvider& provider;
+  ProximityPrices& prices;
+
+public:
+  DropCheck(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, Query::SupplierExecutionMode mode,
+            size_t completions, ScoreFloorProvider& provider)
+      : provider(provider), prices(*pool.make<ProximityPrices>(pool, weight, segment, Query::Demand{}, mode,
+                                                               pool.make_span_zeroed<CompletionState>(completions))) {}
+
+  // The documents ascend, also from call to call.
+  void check(std::span<const int32_t> docs) {
+    std::array<float, Prices::BATCH> floors, scores;
+    for (size_t n; !docs.empty(); docs = docs.subspan(n)) {
+      n = std::min(docs.size(), floors.size());
+      if (!provider.floors(docs.first(n), std::span(floors).first(n))) throw std::logic_error("documents were dropped without a floor");
+      prices.score(docs.data(), (int32_t)n, scores.data(), prices.getHighest(), NO_MATCH);
+      for (size_t i = 0; i < n; i++) {
+        if (scores[i] >= floors[i]) {
+          throw std::logic_error(std::format("document {} was dropped with a score of {}, and {} is enough", docs[i], scores[i], floors[i]));
+        }
+      }
+    }
+  }
+};
+
 struct PricingFloors {
   ScoreFloorProvider* provider = nullptr;
+  TextCeilings* ceilings = nullptr;  // once there are so many matches that they pay
+  int64_t matches = 0;
   int32_t retry = 0;
   int32_t misses = 0;
+  // Of what the ceilings drop, and of what pricing drops: windows are ahead of batches.
+  std::array<DropCheck*, 2> checks = {};
 
   void observe(int32_t doc, size_t priced, size_t saved) {
     if (saved * 8 >= priced) {
@@ -485,7 +517,11 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
 
   Matches& open() {
     if (matches == nullptr) {
-      matches = pool.make<Matches>(pool, weight, segment, demand, mode, expansions, prices && prices->groupTerms());
+      auto by = prices && prices->groupTerms() ? Matches::GroupBy::TERM : Matches::GroupBy::READINGS;
+      if constexpr (positional) {
+        if (by != Matches::GroupBy::TERM && scoreFloors.provider && scoreFloors.provider->hasCeilings()) by = Matches::GroupBy::PRICE;
+      }
+      matches = pool.make<Matches>(pool, weight, segment, demand, mode, expansions, by);
     }
     return *matches;
   }
@@ -511,7 +547,7 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
   // Adds the matches of [from, to) to those of the window, in the order that they are
   // asked for: what is wanted for its score, and what else is read.
   int32_t gather(const Matches::Wanted& read, const Matches::Wanted& wanted, int32_t from, int32_t to) {
-    int32_t after = open().read(read, windowStart, from, to);
+    int32_t after = matches->read(read, from, to);
     if (all) matches->addComplete(wanted.readings, window());
     else if (wanted.readings != 0) matches->addEnough(window());
     if (found == nullptr) return after;
@@ -604,11 +640,14 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
     Matches::Wanted wanted = wantedBy(here);
     Matches::Wanted read = both(wanted, counted);
     int32_t after = windowEnd;
+    [[maybe_unused]] int32_t runs = 1;
+    open().begin(windowStart, windowEnd);
     if (window.passed.none()) {
       after = gather(read, wanted, windowStart, windowEnd);
     } else {
-      docs = 0;
+      docs = runs = 0;
       window.forRuns(true, [&](int32_t from, int32_t to) {
+        runs++;
         int32_t more = gather(read, wanted, from, to);
         if (to == windowEnd) after = more;
         docs += to - from;
@@ -622,6 +661,14 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
     if (prices == nullptr || here == 0) return;
     int64_t many = countIn(this->window());
     outlook->addRead(docs, many);
+    if constexpr (positional) {
+      if (scoreFloors.provider && many > 0) {
+        int64_t left = keepReaching(many);
+        if (SkipStats::enabled) SkipStats::typoCeilingRuns += runs > 1 && left < many;
+        many = left;
+        if (many == 0) return;
+      }
+    }
     if (looks && prices->hasJoint()) {
       prices->keepJoint(windowBits, windowStart, windowEnd, floor);
       int64_t left = countIn(this->window());
@@ -638,6 +685,44 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
     for (size_t k = most; k < wanted.omissible; k++) {
       for (size_t w = 0; w < words(); w++) windowBits[w] &= ~found->lacking[k][w];
     }
+  }
+
+  // Of the window's matches those that can still reach the floor of the parent
+  // with their factor. Returns how many are left.
+  [[gnu::noinline]] int64_t keepReaching(int64_t many) requires(positional) {
+    constexpr int64_t WORTH = 1024;
+    auto& [provider, ceilings, seen, retry, misses, checks] = scoreFloors;
+    if (!ceilings) {
+      seen += many;
+      if (!(floor > 0.0f) || !provider->hasCeilings()) return many;
+      if (TypoQuery::exhaustiveProximityForTests || (seen < WORTH && !TypoQuery::lookAheadForTests)) return many;
+      ceilings = pool.make<TextCeilings>(pool, weight, segment, *prices, *matches, *provider);
+    }
+    std::vector<uint64_t> before;
+    if (TypoQuery::checkDropsForTests) before.assign_range(windowBits.first(words()));
+    ceilings->keep(windowBits.first(words()), windowStart, windowEnd, *matches,
+                   omissions > 0 ? std::span<const Bits>(found->lacking).first(omissions) : std::span<const Bits>{});
+    if (!before.empty()) {
+      std::vector<int32_t> dropped;
+      for (size_t w = 0; w < before.size(); w++) {
+        for (uint64_t bits = before[w] & ~windowBits[w]; bits; bits &= bits - 1) {
+          dropped.push_back(windowStart + (int32_t)(w * 64) + std::countr_zero(bits));
+        }
+      }
+      checkDropped(0, dropped);
+    }
+    int64_t left = countIn(window());
+    if (SkipStats::enabled) {
+      SkipStats::typoDocsPassedOver += many - left;
+      SkipStats::typoCeilingCuts += many - left;
+    }
+    return left;
+  }
+
+  [[gnu::cold]] void checkDropped(size_t by, std::span<const int32_t> docs) requires(positional) {
+    auto*& check = scoreFloors.checks[by];
+    if (check == nullptr) check = pool.make<DropCheck>(pool, weight, segment, mode, expansions.size(), *scoreFloors.provider);
+    check->check(docs);
   }
 
   void scoreCurrent() {
@@ -662,6 +747,11 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
     scoreFloors.observe(docs[size - 1], (size_t)size, saved);
     for (int32_t i = 0; i < size; i++) {
       if (!(scores[i] >= floors[(size_t)i])) scores[i] = NO_MATCH;
+    }
+    if (TypoQuery::checkDropsForTests) {
+      std::vector<int32_t> dropped;
+      for (int32_t i = 0; i < size; i++) if (scores[i] == NO_MATCH) dropped.push_back(docs[i]);
+      checkDropped(1, dropped);
     }
   }
 
@@ -761,6 +851,13 @@ public:
   }
 
   void setScoreFloors(ScoreFloorProvider* provider) requires(positional) { scoreFloors = {provider}; }
+
+  // While documents are dropped by the floor of the parent, a caller that
+  // raises it often has less to score.
+  bool dropsByFloor() const {
+    if constexpr (positional) return scoreFloors.ceilings != nullptr;
+    return false;
+  }
 
   // Of any document. Windows are only looked at for a floor of the scorer's own,
   // which a parent can derive from this.
@@ -912,7 +1009,8 @@ public:
     if (from < limit) {
       windowStart = windowEnd = limit;
       sorted = false;
-      nextWindowTarget = open().read(wantedBy(lanes), start, from, limit);
+      open().begin(start, limit);
+      nextWindowTarget = matches->read(wantedBy(lanes), from, limit);
       Bits& to = *(Bits*)words.data();
       if (all) matches->addComplete(matches->widest().readings, to);
       else matches->addEnough(to);
@@ -1003,7 +1101,7 @@ public:
     scorer.setMinCompetitiveScore(minCompetitiveScore);
     int32_t next = min;
     int32_t found = scorer.fillWindows(docs.data(), scores.data(), wanted, next, max, filter);
-    wanted = std::min(wanted * 2, MOST);
+    wanted = scorer.dropsByFloor() ? Postings::DOCS_BLOCK_SIZE : std::min(wanted * 2, MOST);
     float floor = std::max(0.0f, minCompetitiveScore);
     for (int32_t i = 0; i < found; i++) {
       if (!(scores[(size_t)i] >= floor)) continue;

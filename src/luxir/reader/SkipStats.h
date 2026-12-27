@@ -514,6 +514,9 @@ struct SkipStats {
   // Documents scored by each reading of typed words that all have to match.
   static inline std::array<int64_t, 3> typoDocsByReading{};
   static inline int64_t typoDocsPassedOver{};
+  static inline int64_t typoCeilingCuts{};      // of those, by the lengths and codes of a factor
+  static inline int64_t typoFactorCuts{};       // of those, by the factor alone
+  static inline int64_t typoCeilingRuns{};      // windows they were cut from that were read in several runs
   static inline int64_t typoDocsScored{};       // by any reading, for a list or its front
   static inline int64_t proximityPositionDocs{};
   static inline int64_t proximityTextCuts{};
@@ -527,7 +530,7 @@ struct SkipStats {
   static void reset() {
     typoTermsExamined = 0;
     typoDocsByReading = {};
-    typoDocsPassedOver = 0;
+    typoDocsPassedOver = typoCeilingCuts = typoFactorCuts = typoCeilingRuns = 0;
     typoDocsScored = typoFrontDocsScored = 0;
     proximityPositionDocs = proximityTextCuts = proximityFactCuts = proximitySingletonProofs = 0;
     proximityEssentialCuts = proximityUnionWalks = proximityUnionPostings = 0;

@@ -4,6 +4,7 @@
 #include "luxir/query/RescoreQuery.h"
 
 #include "luxir/query/BooleanQuery.h"
+#include "luxir/search/ColumnCodes.h"
 
 namespace luxir {
 
@@ -52,21 +53,132 @@ inline LUXIR_INLINE double RescoreQuery::scalarFactor(const ScalarValueResult& r
   return type == ValueType::DOUBLE ? result.doubleValue : (double)result.intValue;
 }
 
+// The factors of a product, and the codes of the columns that they read.
+struct RescoreQuery::FactorParts {
+  struct Part {
+    uint32_t node;
+    uint32_t column = UINT32_MAX;  // the only one that it reads, if that has codes
+    const ColumnCodes* codes = nullptr;
+  };
+  std::vector<Part> parts;
+
+  // No parts if there are no codes, or if there is no bound.
+  FactorParts(const BoundValueProgram& expression, uint32_t factor, ValueFieldInfos fields, const Codes& codes, double scored) {
+    const auto& program = expression.program;
+    auto split = [&](auto&& self, uint32_t index) -> void {
+      const auto& node = program.nodes[index];
+      if (node.kind == ValueNodeKind::FUNCTION && node.opcode == ValueOpcode::MUL) {
+        for (uint8_t i = 0; i < node.childCount; i++) self(self, node.children[i]);
+      } else {
+        parts.push_back({index});
+      }
+    };
+    split(split, factor);
+    bool coded = false;
+    for (Part& part : parts) {
+      if (factorCeiling(expression.bounds(part.node)) < 0.0f) {
+        parts.clear();
+        return;
+      }
+      size_t columns = 0;
+      bool others = false;
+      program.walkNodes(part.node, [&](uint32_t index) {
+        const auto& node = program.nodes[index];
+        if (node.kind == ValueNodeKind::COLUMN) {
+          columns++;
+          part.column = index;
+        }
+        others |= node.kind == ValueNodeKind::DOCID || node.plugin != nullptr;
+      });
+      if (columns != 1 || others || program.nodes[part.column].source) {
+        part.column = UINT32_MAX;
+        continue;
+      }
+      const auto* info = fields[part.column].at(*expression.segment);
+      if (info) part.codes = codes.search.find(codes.reader, *expression.segment, *info, scored);
+      coded |= part.codes != nullptr;
+    }
+    if (!coded) parts.clear();
+  }
+};
+
 class RescoreQuery::DocumentFloors final : public ScoreFloorProvider {
   BoundValueProgram& expression;
   uint32_t factor;
-  const float& floor;
+  const float& outputFloor;
   float multiplier;
   std::span<ScalarValueResult> values;
+  std::span<const FactorParts::Part> parts;
+  std::span<Coded> coded;  // by column
+  bool worked = false;
 
 public:
   DocumentFloors(BoundValueProgram& expression, uint32_t factor,
                  const float& floor, float multiplier, std::span<ScalarValueResult> values)
-      : expression(expression), factor(factor), floor(floor), multiplier(multiplier), values(values) {}
+      : expression(expression), factor(factor), outputFloor(floor), multiplier(multiplier), values(values) {}
+
+  void setParts(MemPool& pool, const FactorParts& from) {
+    parts = pool.copy_span(std::span(from.parts));
+    std::vector<uint32_t> columns;
+    for (const auto& part : parts) {
+      if (part.codes && !std::ranges::contains(columns, part.column)) columns.push_back(part.column);
+    }
+    coded = pool.make_span<Coded>(columns.size());
+  }
+
+  float floor() const override {
+    return outputFloor > 0.0f ? Query::unscaleScoreFloor(outputFloor, multiplier) : 0.0f;
+  }
+
+  bool hasCeilings() const override { return !coded.empty(); }
+
+  // Holds for any function of the column: it is asked for its bounds with the
+  // values of each code.
+  std::span<const Coded> ceilings() override {
+    if (std::exchange(worked, true)) return coded;
+    std::vector<std::array<double, 256>> products;
+    std::vector<uint32_t> columns;
+    double rest = 1.0;
+    for (const auto& part : parts) {
+      const double most = factorCeiling(expression.bounds(part.node));
+      if (!part.codes) {
+        rest *= most;
+        continue;
+      }
+      size_t c = (size_t)(std::ranges::find(columns, part.column) - columns.begin());
+      if (c == columns.size()) {
+        columns.push_back(part.column);
+        products.emplace_back().fill(0.0);  // no document has the other codes
+        std::fill_n(products[c].begin(), part.codes->known().size() + 1, 1.0);
+        coded[c].byDoc = part.codes->byDoc();
+      }
+      auto known = part.codes->known();
+      for (size_t code = 0; code <= known.size(); code++) {
+        std::optional<BoundValueProgram::StoredRange> values;
+        if (code < known.size()) {
+          if (known[code].min > known[code].max) {
+            products[c][code] = 0.0;
+            continue;
+          }
+          values = {known[code].min, known[code].max};
+        }
+        double ceiling = factorCeiling(expression.boundsForColumnValues(part.node, part.column, values));
+        products[c][code] *= ceiling < 0.0 ? most : std::min(most, ceiling);
+      }
+    }
+    for (size_t c = 0; c < coded.size(); c++) {
+      for (size_t code = 0; code < products[c].size(); code++) {
+        double product = products[c][code] * (c == 0 ? rest : 1.0);
+        // Zero stays what it is: no document has the code, or its factor is zero.
+        coded[c].highest[code] = product == 0.0 ? 0.0f
+            : std::nextafter((float)std::min(product, (double)std::numeric_limits<float>::max()), std::numeric_limits<float>::infinity());
+      }
+    }
+    return coded;
+  }
 
   bool floors(std::span<const int32_t> docs, std::span<float> out) override {
-    if (!(floor > 0.0f)) return false;
-    float unboostedFloor = Query::unscaleScoreFloor(floor, multiplier);
+    float unboostedFloor = floor();
     if (!(unboostedFloor > 0.0f)) return false;
     ValueType type = expression.program.nodes[factor].type;
     while (!docs.empty()) {
@@ -139,6 +251,14 @@ class RescoreQuery::BulkScorer final : public luxir::BulkScorer {
   int32_t pendingRead = 0;
   int32_t pendingNext = PostingsReader::END;
   float pendingCeiling = 0.0f;
+  // Until the first window tells how many matches the filter leaves.
+  struct Coming {
+    MemPool& pool;
+    ValueFieldInfos fields;
+    Codes codes;
+    double matches;
+  };
+  std::optional<Coming> floors;
 
   struct ScoredRange {
     int32_t min;
@@ -298,9 +418,17 @@ public:
     return producer == Producer::TALLY && child->attachTally(tally);
   }
 
-  void tryDocumentFloors(MemPool& pool) {
-    child->attachScoreFloors(pool.make<DocumentFloors>(
-        *expression, factor, previousFloor, multiplier, factors));
+  void tryDocumentFloors(MemPool& pool, ValueFieldInfos fields, const Codes& codes, double matches) {
+    floors.emplace(pool, fields, codes, matches);
+  }
+
+  [[gnu::cold]] void attachFloors(DocSet* filter) {
+    auto& [pool, fields, codes, matches] = *floors;
+    if (filter != nullptr) matches *= (double)filter->card() / std::max(1, maxDoc);
+    auto* provider = pool.make<DocumentFloors>(*expression, factor, previousFloor, multiplier, factors);
+    provider->setParts(pool, FactorParts(*expression, factor, fields, codes, matches));
+    child->attachScoreFloors(provider);
+    floors.reset();
   }
 
   int32_t scoreNextWindow(ScoreWindow& out, DocSet* filter, int32_t min,
@@ -319,6 +447,7 @@ public:
       }
       if (pendingRead < pending.size) return finishBatch(out, filter, min, max, floor);
     }
+    if (floors) attachFloors(filter);
     ScoredRange range{min, max, ceiling};
     // Keep the producer on bounded ranges while the collector fills its
     // heap or holds the floor back to count matches.
@@ -511,7 +640,9 @@ luxir::BulkScorer* RescoreQuery::Supplier::buildBulk(MemPool& targetPool, const 
   auto* bulk = targetPool.make<BulkScorer>(child, expression, multiplier,
       finite ? ceiling : 0.0f, state.factor, constant, factors,
       validator, childBounds.hi, segment->maxDoc(), termProducer, tallying, zones);
-  if (tallying && ceiling > 0.0f && !factors.empty()) bulk->tryDocumentFloors(targetPool);
+  if (tallying && ceiling > 0.0f && !factors.empty()) {
+    bulk->tryDocumentFloors(targetPool, fieldInfos, codes, (double)childSupplier->cost());
+  }
   return bulk;
 }
 

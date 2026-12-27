@@ -148,6 +148,8 @@ protected:
   void checkDecimalScorers(bool proximity);
   void checkTally(Query::Weight& weight, IndexReader::Segment& segment, const std::vector<int32_t>& docs,
                   const std::vector<float>& scores);
+  void checkFactors(Query::Weight& weight, IndexReader::Segment& segment, const std::vector<int32_t>& docs,
+                    const std::vector<float>& scores);
   void checkFloors(Query::Weight& weight, IndexReader::Segment& segment, const std::vector<int32_t>& docs,
                    const std::vector<float>& scores);
   void checkLimits(Query::Weight& weight, IndexReader::Segment& segment, const std::vector<int32_t>& docs,
@@ -308,6 +310,17 @@ protected:
     return q;
   }
 
+  // Of the factors that a query can have also those that hardly change anything, and
+  // those that leave next to nothing of a score or are all that counts.
+  void randomFactors(Oracle::Query& q) {
+    auto any = [&](std::initializer_list<float> from) { return from.begin()[rng() % from.size()]; };
+    float spacing = any({1.0f, 0.9f, 0.5f, 0.1f, 1e-20f, 1e-38f, 1e-42f});
+    float missing = any({1.0f, 0.9f, 0.5f, 0.1f, 1e-15f, 3e-22f});
+    q.factors = {.readings = {1.0f, spacing, std::min(spacing, any({1.0f, 0.8f, 0.2f, 1e-3f, 1e-37f, 1e-44f}))},
+                 .lacking = {1.0f, missing, (float)((double)missing * missing)},
+                 .wholeWord = any({1.0f, 1.1f, 2.0f, 50.0f, 1e6f, 1e30f})};
+  }
+
   using Kind = TypedWords::Word::Kind;
 
   // The words as the engine takes them. It borrows the query's strings.
@@ -357,7 +370,8 @@ protected:
       }
       words = {places, fields, written, {.corrections = {.lengths = q.lengths}, .common = rules.common, .splitCount = rules.splitCount,
                                          .splitShare = rules.splitShare, .loosest = (Reading)q.loosest,
-                                         .replaceMissing = q.replaceMissing, .likelyFree = q.foundNone}, corrections};
+                                         .replaceMissing = q.replaceMissing, .likelyFree = q.foundNone,
+                                         .factors = {q.factors.readings, q.factors.lacking, q.factors.wholeWord}}, corrections};
     }
   };
 
@@ -1468,7 +1482,7 @@ std::string describe(const Oracle::Query& q) {
   for (const auto& field : q.fields) {
     if (!field.complete || !field.typos) out += std::format(" [{} prefix={} typos={}]", field.name, field.complete, field.typos);
   }
-  return out;
+  return out + std::format(" with factors {} {} {} {}", q.factors.readings[1], q.factors.readings[2], q.factors.lacking[1], q.factors.wholeWord);
 }
 
 std::string describe(const Oracle::Match& m) {
@@ -1640,6 +1654,87 @@ void TypoToleranceTest::checkTally(Query::Weight& weight, IndexReader::Segment& 
     auto all = domain.build();
     ASSERT_EQ(tally.matches, all->card());
     for (size_t m = 0; m < docs.size(); m++) ASSERT_EQ(isIn(m), all->get(docs[m])) << docs[m];
+  }
+}
+
+// Under a parent that multiplies each score with a factor of the document, every one
+// that reaches the floor of the parent is given, and all are counted.
+void TypoToleranceTest::checkFactors(Query::Weight& weight, IndexReader::Segment& segment,
+                                     const std::vector<int32_t>& docs, const std::vector<float>& scores) {
+  struct Factors final : ScoreFloorProvider {
+    std::vector<std::vector<uint8_t>> codes;
+    std::vector<Coded> coded;
+    std::vector<float> factors;
+    float to = 0.0f;
+    bool exact;
+
+    bool floors(std::span<const int32_t> docs, std::span<float> out) override {
+      if (!exact || !(to > 0.0f)) return false;
+      for (size_t i = 0; i < docs.size(); i++) out[i] = Query::unscaleScoreFloor(to, factors[(size_t)docs[i]]);
+      return true;
+    }
+    bool hasCeilings() const override { return true; }
+    std::span<const Coded> ceilings() override { return coded; }
+    float floor() const override { return to; }
+  };
+  if (docs.empty()) return;
+  int32_t maxDoc = segment.maxDoc();
+  for (int n = 0; n < 8; n++) {
+    MemPool pool;
+    Factors by;
+    by.exact = n % 2 == 0;
+    // With factors that are much alike and a high floor the texts alone rule out parts
+    // of a window, and without a count these are passed over before it is read.
+    const bool alike = n >= 4;
+    const bool counts = n / 2 % 2 == 0;
+    by.factors.assign((size_t)maxDoc, 1.0f);
+    float most = 1.0f;
+    for (int column = 0; column < 1 + n / 2 % 3; column++) {
+      auto& codes = by.codes.emplace_back((size_t)maxDoc);
+      auto& highest = by.coded.emplace_back().highest;
+      highest.fill(0.0f);
+      const int used = 1 + (int)(rng() % 256);
+      for (size_t doc = 0; doc < codes.size(); doc++) {
+        codes[doc] = (uint8_t)(rng() % (uint32_t)used);
+        float factor = std::exp2((alike ? 0.1f : 5.0f) * ((float)(rng() % 1000) / 1000.0f - 0.4f));
+        highest[codes[doc]] = std::max(highest[codes[doc]], factor);
+        by.factors[doc] *= factor;
+      }
+      most *= std::ranges::max(highest);
+    }
+    for (size_t c = 0; c < by.codes.size(); c++) by.coded[c].byDoc = by.codes[c].data();
+    auto* supplier = weight.scorerSupplier(pool, segment);
+    BulkScorer* bulk = supplier->buildBulk(pool, supplier->planBulk(Query::ScorerSupplier::BulkUse::SCORED_WINDOWS, {}));
+    MatchTally tally{.enough = INT64_MAX};
+    if (counts) { ASSERT_TRUE(bulk->attachTally(&tally)); }
+    if (!bulk->attachScoreFloors(&by)) return;
+    auto total = [&](size_t m) { return scores[m] * by.factors[(size_t)docs[m]]; };
+    size_t m = 0;
+    ScoreWindow window;
+    for (int32_t cursor = 0; cursor != PostingsReader::END && cursor < maxDoc;) {
+      if ((alike && cursor == 0) || rng() % 3 == 0) {
+        float next = total(rng() % docs.size());
+        for (int more = alike ? 100 : n; more > 0; more--) next = std::max(next, total(rng() % docs.size()));
+        by.to = std::max(by.to, next);
+      }
+      int32_t max = rng() % 3 ? maxDoc : std::min(maxDoc, cursor + 1 + (int32_t)(rng() % 9000));
+      float floor = by.to > 0.0f ? Query::unscaleScoreFloor(by.to, most * 1.0001f) : std::numeric_limits<float>::lowest();
+      int32_t next = bulk->scoreNextWindow(window, nullptr, cursor, max, floor);
+      cursor = next == PostingsReader::END ? max : next;
+      int32_t i = 0;
+      for (; m < docs.size() && docs[m] < cursor; m++) {
+        bool given = i < window.size && window.docs[(size_t)i] == docs[m];
+        if (total(m) >= by.to) {
+          ASSERT_TRUE(given) << docs[m];
+          ASSERT_EQ(std::bit_cast<uint32_t>(scores[m]), std::bit_cast<uint32_t>(window.scores[(size_t)i])) << docs[m];
+        } else if (given) {
+          ASSERT_LE(window.scores[(size_t)i], scores[m]) << docs[m];
+        }
+        i += given;
+      }
+      ASSERT_EQ(window.size, i);
+      if (counts) { ASSERT_EQ((int64_t)m, tally.matches); }
+    }
   }
 }
 
@@ -1850,6 +1945,8 @@ void TypoToleranceTest::checkScorers(const Oracle::Query& q) {
       checkFloors(*scoring, segment, expected, all);
       if (HasFailure()) return;
       checkTally(*scoring, segment, expected, all);
+      if (HasFailure()) return;
+      checkFactors(*scoring, segment, expected, all);
       if (HasFailure()) return;
     }
     checkLimits(*scoring, segment, expected, all);
@@ -2065,7 +2162,84 @@ TEST_F(TypoToleranceTest, proximityScorers) {
         field.start = decimal();
         field.whole = decimal();
       }
+      if (rng() % 2) randomFactors(q);
+      SCOPED_TRACE(describe(q));
       ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+    }
+  }
+}
+
+// With a split, parts of a window whose texts are too long to be among the best are
+// passed over before its postings are read, and the others are read in several runs.
+// The long texts are side by side, enough of them to fill blocks of postings: the
+// limits are those of the blocks.
+TEST_F(TypoToleranceTest, splitsInPartsOfAWindow) {
+  static constexpr const char* WORDS[] = {"blade", "runner", "spider", "man", "bladed", "sun", "moon", "star"};
+  SkipStatsScope stats;
+  for (int round = 0; round < 3; round++) {
+    docs.assign(4200 + rng() % 1500, {});
+    for (size_t i = 0; i < docs.size(); i++) {
+      docs[i].deleted = rng() % 11 == 0;
+      auto& title = docs[i].fields["title_w"].emplace_back();
+      size_t first = rng() % 8 * 2;  // often two that are one word in the query
+      if (first < 4) {
+        for (size_t w : {first, first + 1}) title.push_back({WORDS[w], (int32_t)title.size()});
+      }
+      for (size_t n = 1 + rng() % 4; n > 0; n--) title.push_back({WORDS[rng() % std::size(WORDS)], (int32_t)title.size()});
+      for (size_t n = i / 768 % 2 * 40; n > 0; n--) title.push_back({"water", (int32_t)title.size()});
+    }
+    ASSERT_NO_FATAL_FAILURE(indexProximityScorers(docs.size()));
+    for (const char* split : {"bladerunner", "spiderman"}) {
+      for (const char* begun : {"", "s", "mo"}) {
+        Oracle::Query q{.places = {{.word = split}}, .fields = {{.name = "title_w"}}, .loosest = Oracle::Reading::SPACING, .replaceMissing = false};
+        if (*begun) q.places.push_back({.word = begun, .position = 1, .unfinished = true});
+        proximityFields(q);
+        if (round == 2) randomFactors(q);
+        SCOPED_TRACE(std::format("round {} {}", round, describe(q)));
+        ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+        if (HasFailure()) return;
+      }
+    }
+  }
+  EXPECT_GT(SkipStats::typoCeilingRuns, 0);
+}
+
+TEST_F(TypoToleranceTest, proximityWithAnyFactors) {
+  for (int round = 0; round < 8; round++) {
+    words.emplace(rng);
+    for (auto& word : words->all) {  // without marks, at which the schema breaks words
+      auto letters = una::utf8to32u(word);
+      std::erase_if(letters, [](char32_t c) { return !std::u32string_view(U"abce3\u00e9\u0436").contains(c); });
+      word = letters.empty() ? "a" : una::utf32to8(letters);
+    }
+    docs.assign(round % 4 == 0 ? 3000 : 60 + rng() % 400, {});
+    for (auto& doc : docs) {
+      doc.deleted = rng() % 9 == 0;
+      for (auto field : FIELDS) if (rng() % 3 != 0) write(doc, field, 8);
+    }
+    ASSERT_NO_FATAL_FAILURE(indexProximityScorers(docs.size() / (1 + rng() % 3) + 1));
+    for (int i = 0; i < 16; i++) {
+      auto q = randomQuery(1 + rng() % 4);
+      std::erase_if(q.fields, [](const auto& field) { return field.name == "missing_w"; });
+      q.tie = rng() % 2 ? 0.0f : 0.3f;
+      q.foundNone = rng() % 4 == 0;
+      if (rng() % 2) {
+        auto& last = q.places.back();
+        auto text = una::utf8to32u(last.word);
+        last.word = una::utf32to8(text.substr(0, std::min(text.size(), 1 + rng() % 3)));
+        last.unfinished = true;
+      }
+      // Closeness is tested with fields of one group.
+      bool complete = rng() % 5 != 0, typos = rng() % 4 != 0;
+      for (auto& field : q.fields) {
+        field.complete = complete;
+        field.typos = typos;
+      }
+      proximityFields(q);
+      randomFactors(q);
+      SCOPED_TRACE(std::format("round {}: {}", round, describe(q)));
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      if (HasFailure()) return;
     }
   }
 }
@@ -3262,7 +3436,7 @@ TEST_F(TypoToleranceTest, likelyCorrections) {
         }
       }
     }
-    indexUncached(docs.size() / (1 + rng() % 4) + 1);
+    indexProximityScorers(docs.size() / (1 + rng() % 4) + 1);
     for (int i = 0; i < 16; i++) {
       Oracle::Query q{.fields = {{.name = "title_w"}, {.name = "body_w", .weight = 1.5f}}, .foundNone = true};
       q.fields[1].typos = rng() % 4 != 0;
@@ -3303,7 +3477,12 @@ TEST_F(TypoToleranceTest, likelyCorrections) {
           partly += readings.size() == 2;
         }
       }
-      if (i % 4 == 0) checkScorers(q);
+      if (i % 4 == 0) {
+        if (Oracle::spellingGroups(q.fields).size() == 1) proximityFields(q);
+        if (rng() % 2) randomFactors(q);
+        SCOPED_TRACE(describe(q));
+        checkScorers(q);
+      }
       ASSERT_FALSE(HasFailure());
     }
   }
@@ -3468,6 +3647,8 @@ TEST_F(TypoToleranceTest, rowsOfLetters) {
         }
       }
       if (closeness) proximityFields(q);
+      if (rng() % 2) randomFactors(q);
+      SCOPED_TRACE(describe(q));
       checkScorers(q);
       ASSERT_FALSE(HasFailure());
     }
@@ -3742,6 +3923,7 @@ TEST_F(TypoToleranceTest, randomCaretCorrections) {
       q.fields[rng() % 2].complete = rng() % 2 != 0;
       q.fields[rng() % 2].typos = rng() % 3 != 0;
       if (i % 3 == 0) q.places.pop_back();
+      if (rng() % 2) randomFactors(q);
       SCOPED_TRACE(describe(q));
       checkScorers(q);
       ASSERT_FALSE(HasFailure());
@@ -4100,6 +4282,7 @@ TEST_F(TypoToleranceTest, scorers) {
       auto q = randomQuery(longQueries ? 6 + rng() % 2 : 1 + rng() % 5);
       q.tie = rng() % 2 ? 0.0f : 0.3f;
       if (longQueries && q.minMatch > 0) q.minMatch = (int32_t)(q.places.size() - rng() % 3);
+      if (rng() % 2) randomFactors(q);
       SCOPED_TRACE(std::format("round {} query {}: {}", round, i, describe(q)));
       checkScorers(q);
       if (HasFailure()) return;

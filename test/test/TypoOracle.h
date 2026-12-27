@@ -55,12 +55,9 @@ public:
   // Largest factor first. A free spelling belongs to every reading.
   enum class Reading : uint8_t { TYPED, SPACING, CORRECTED };
   static constexpr Reading READINGS[] = {Reading::TYPED, Reading::SPACING, Reading::CORRECTED};
-  static constexpr float FACTORS[] = {1.0f, 0.5f, 0.2f};
-  static constexpr float LACKING[] = {1.0f, 0.1f, 0.01f};  // by places that the document lacks
 
   static constexpr int32_t MAX_CORRECTIONS = 64;
   static constexpr float FURTHER_EDIT = 0.25f;
-  static constexpr float WHOLE_WORD = 1.1f;
 
   struct Token {
     std::string text = {};
@@ -143,6 +140,12 @@ public:
 
   enum class Paths { TEXT_WINNERS, EXHAUSTIVE };
 
+  struct Factors {
+    std::array<float, 3> readings{1.0f, 0.5f, 0.2f};
+    std::array<float, 3> lacking{1.0f, 0.1f, 0.01f};  // by places that the document lacks
+    float wholeWord = 1.1f;
+  };
+
   struct Query {
     std::vector<Place> places = {};
     std::vector<Field> fields = {};
@@ -159,6 +162,7 @@ public:
     bool foundNone = false;      // the list was empty before letters of words that exist could change
     std::optional<Popularity> popularity = {};
     float boost = 1.0f;
+    Factors factors = {};
   };
 
   // Choices that may still change.
@@ -957,7 +961,7 @@ private:
     float score = times(query.fields[field].weight * s.discount,
                         s.scorers[field].score((float)tf, SmallFloat::intToByte4((int32_t)length)));
     return whole && query.fields[field].complete && s.atCaret
-        ? times(score, WHOLE_WORD) : score;
+        ? times(score, query.factors.wholeWord) : score;
   }
 
   static int32_t changes(const Spelling& s) {
@@ -1258,7 +1262,7 @@ private:
       if (!scorePart(doc, reading, part)) return;
       text += part.score;
     }
-    keepBest({.score = times(times(query.boost, FACTORS[(size_t)reading]), text), .parts = parts,
+    keepBest({.score = times(times(query.boost, query.factors.readings[(size_t)reading]), text), .parts = parts,
               .text = text, .guarded = query.omissions > 0 && reading != Reading::CORRECTED}, best);
   }
 
@@ -1268,7 +1272,7 @@ private:
       if (reading > query.loosest) break;
       Part part{.unit = &unit};
       if (!scorePart(doc, reading, part)) continue;
-      part.score = times(times(query.boost, FACTORS[(size_t)reading]), part.score);
+      part.score = times(times(query.boost, query.factors.readings[(size_t)reading]), part.score);
       if (!chosen || part.score > chosen->score) chosen = std::move(part);
     }
     return chosen;
@@ -1284,7 +1288,7 @@ private:
       text += part.score;
     }
     if (query.omissions == 0) lacks = 0;
-    keepBest({.score = times(LACKING[lacks], text), .parts = parts, .text = text, .lacks = lacks}, best);
+    keepBest({.score = times(query.factors.lacking[(size_t)lacks], text), .parts = parts, .text = text, .lacks = lacks}, best);
   }
 
   struct TextPath {
@@ -1329,7 +1333,7 @@ private:
   void scoreCompletePath(const Document& doc, const TextPath& path, Reading reading,
                          std::optional<Match>& best) const {
     float bonus = closeness(doc, reading, path.parts);
-    float factor = times(query.boost, FACTORS[(size_t)reading]);
+    float factor = times(query.boost, query.factors.readings[(size_t)reading]);
     float score = times(factor, roundedClauseScore(path.text + bonus));
     if (!allRequired()) {
       float mixed = 0.0f;

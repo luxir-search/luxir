@@ -305,8 +305,8 @@ public:
   }
 
   template <typename T>
-  std::span<T> copy_span(std::span<T> span) {
-    T* arr = make_arr<T>(span.size());
+  std::span<std::remove_const_t<T>> copy_span(std::span<T> span) {
+    auto* arr = make_arr<std::remove_const_t<T>>(span.size());
     std::copy(span.begin(), span.end(), arr);
     return {arr, span.size()};
   }

@@ -2096,33 +2096,49 @@ int32_t BoundValueProgram::columnWindowUpTo(int32_t doc) {
   return upTo;
 }
 
-const ValueBounds& BoundValueProgram::boundsForColumnWindow(
-    uint32_t root, const ValueBounds& scoreBounds) {
+template <class LeafBounds>
+const ValueBounds& BoundValueProgram::foldBounds(uint32_t root, LeafBounds&& leafBounds) {
   if (windowScratch.empty()) {
     windowScratch = pool->make_span<ValueBounds>(nodes.size());
   }
   for (uint32_t index = 0; index <= root; index++) {
     const ValueNode& node = program.nodes[index];
-    const BoundValueNode& bound = nodes[index];
     ValueBounds& out = windowScratch[index];
-    if (node.kind == ValueNodeKind::SCORE) {
-      out = scoreBounds;
-      out.type = ValueType::DOUBLE;
-    } else if (node.kind == ValueNodeKind::FUNCTION && node.plugin == nullptr) {
+    if (node.kind == ValueNodeKind::FUNCTION && node.plugin == nullptr) {
       std::array<ValueBounds, VALUE_MAX_ARITY> children{};
       for (uint8_t child = 0; child < node.childCount; child++) {
         children[child] = windowScratch[node.children[child]];
       }
       out = node.function->bounds(
           node, std::span<const ValueBounds>(children.data(), node.childCount));
-    } else if (bound.hasWindowBounds) {
-      out = bound.windowBounds;
     } else {
-      out = bound.bounds;
+      out = leafBounds(index);
     }
     if (invalid(out)) out = ValueBounds::unbounded(node.type, true);
   }
   return windowScratch[root];
+}
+
+const ValueBounds& BoundValueProgram::boundsForColumnWindow(
+    uint32_t root, const ValueBounds& scoreBounds) {
+  return foldBounds(root, [&](uint32_t index) {
+    const BoundValueNode& bound = nodes[index];
+    if (program.nodes[index].kind != ValueNodeKind::SCORE) {
+      return bound.hasWindowBounds ? bound.windowBounds : bound.bounds;
+    }
+    ValueBounds score = scoreBounds;
+    score.type = ValueType::DOUBLE;
+    return score;
+  });
+}
+
+const ValueBounds& BoundValueProgram::boundsForColumnValues(
+    uint32_t root, uint32_t column, std::optional<StoredRange> values) {
+  const ValueNode& node = program.nodes[column];
+  assert(node.kind == ValueNodeKind::COLUMN && !(program.nodes[root].flags & ValueNode::READS_SCORE));
+  ValueBounds narrowed = values ? decodeColumnBounds(node, values->min, values->max, false, false)
+                                : ValueBounds::unbounded(node.type, true, true);
+  return foldBounds(root, [&](uint32_t index) { return index == column ? narrowed : nodes[index].bounds; });
 }
 
 std::string_view BoundValueProgram::firstUnboundedNode() const {

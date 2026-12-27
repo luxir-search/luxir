@@ -88,24 +88,29 @@ public:
     }
   };
 
-private:
-  // The terms of an edge that the same readings allow, or a single term
-  // when the scorer needs its own candidate mask.
+public:
+  // The terms of an edge that the same readings allow, and of those the ones that
+  // are priced alike or a single term, when the scorer needs their own masks.
+  enum class GroupBy { READINGS, PRICE, TERM };
   struct Group {
     uint8_t readings;
     size_t begin;
     size_t end;
     int64_t docs;        // that they have, added up
     Bits* bits;
-    int64_t window = 0;  // the last one it was read for
-    bool any = false;    // whether it may have a document there
+    int64_t run = 0;     // the last one it was read for
+    int64_t window = 0;  // the one of that run
+    bool any = false;    // whether it may have a document in the window
     int32_t next = 0;    // no unread document is before it
+    std::span<const TypoWeight::Alternative* const> alternatives = {};  // by price
   };
 
+private:
   struct Edge {
     int32_t first;
     int32_t places;
     std::span<Group> groups;
+    size_t source;  // in the weight
 
     int32_t end() const { return first + places; }
   };
@@ -133,17 +138,21 @@ private:
   std::span<Bits> lacking;  // the documents that lack at most so many of the places read so far
   Bits* covered;
   Bits* part;
-  // Of the window that was read last.
+  // Of the window. What is read of it adds up over its runs.
   int64_t window = 0;
-  Wanted wanted;
+  int32_t base = 0;
   size_t words = 0;
+  bool joined = false;  // some may have a join
+  // Of the run that was read last.
+  int64_t run = 0;
+  Wanted wanted;
   std::span<const Place> ordered;
   bool none = false;    // no document of it can match
-  bool joined = false;  // some may have a join
 
-  void read(Group& group, int32_t base, int32_t from, int32_t to) {
+  void read(Group& group, int32_t from, int32_t to) {
+    group.run = run;
+    if (group.window != window) group.any = false;
     group.window = window;
-    group.any = false;
     if (group.next >= to) return;
     group.next = END;
     for (size_t t = group.begin; t < group.end; t++) {
@@ -158,21 +167,21 @@ private:
 
   // Reads what an edge or a place has by the wanted readings, and returns the next
   // document that has it.
-  int32_t read(Edge& edge, int32_t base, int32_t from, int32_t to) {
+  int32_t read(Edge& edge, int32_t from, int32_t to) {
     int32_t after = END;
     for (Group& group : edge.groups) {
       if (!(group.readings & wanted.readings)) continue;
-      if (group.window != window) {
-        read(group, base, from, to);
+      if (group.run != run) {
+        read(group, from, to);
         joined |= group.any && edge.places > 1;
       }
       after = std::min(after, group.next);
     }
     return after;
   }
-  int32_t read(const Place& place, int32_t base, int32_t from, int32_t to) {
+  int32_t read(const Place& place, int32_t from, int32_t to) {
     int32_t after = END;
-    for (Edge* edge : place.edges) after = std::min(after, read(*edge, base, from, to));
+    for (Edge* edge : place.edges) after = std::min(after, read(*edge, from, to));
     return after;
   }
 
@@ -202,14 +211,18 @@ private:
     for (const Edge* edge : place.edges) add(*edge, readings, to);
   }
 
-  // Shrinks [from, to) to the documents found, false if there are none.
-  bool narrow(const Bits& bits, int32_t base, int32_t& from, int32_t& to) const {
-    size_t first = 0;
-    while (first < words && bits[first] == 0) first++;
-    if (first == words) return false;
-    size_t last = words - 1;
+  // Shrinks [from, to) to the documents found there, false if there are none. Of the
+  // window nothing is found behind it, but there may be some of the runs before.
+  bool narrow(const Bits& bits, int32_t& from, int32_t& to) const {
+    size_t first = (size_t)(from - base) >> 6;
+    size_t last = (size_t)(to - 1 - base) >> 6;
+    uint64_t found = bits[first] & ~0ULL << ((from - base) & 63);
+    while (found == 0) {
+      if (first == last) return false;
+      found = bits[++first];
+    }
     while (bits[last] == 0) last--;
-    from = base + (int32_t)(first * 64) + std::countr_zero(bits[first]);
+    from = base + (int32_t)(first * 64) + std::countr_zero(found);
     to = base + (int32_t)(last * 64) + 64 - std::countl_zero(bits[last]);
     return true;
   }
@@ -269,7 +282,7 @@ private:
 
 public:
   Matches(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, const Query::Demand& demand,
-          Query::SupplierExecutionMode mode, CompletionStates expansions, bool byTerm)
+          Query::SupplierExecutionMode mode, CompletionStates expansions, GroupBy by)
       : pool(pool), weight(weight), segment(segment), demand(demand), mode(mode), paths(weight.getQuery()), states(paths),
         covered(pool.make<Bits>()), part(pool.make<Bits>()) {
     std::vector<SpellingDocs> present;
@@ -277,6 +290,7 @@ public:
     size_t kept = 0;
     std::vector<const TypoWeight::Alternative*> alternatives;
     std::vector<Group> groups;
+    auto byPrice = [](const TypoWeight::Alternative* a) { return std::pair(a->priceOrder(), a->completion != nullptr); };
     for (const TypoWeight::Edge& from : weight.getEdges()) {
       alternatives.clear();
       groups.clear();
@@ -284,21 +298,28 @@ public:
         if (a.docFreq(segment) > 0) alternatives.push_back(&a);
       }
       if (alternatives.empty()) continue;
-      if (byTerm) {
-        std::ranges::stable_sort(alternatives, {}, &TypoWeight::Alternative::priceOrder);
-      } else {
-        std::ranges::stable_sort(alternatives, {}, &TypoWeight::Alternative::from);
-      }
-      for (const auto* a : alternatives) {
-        if (byTerm || groups.empty() || groups.back().readings != allowedFrom(a->from)) {
+      if (by == GroupBy::TERM) std::ranges::stable_sort(alternatives, {}, &TypoWeight::Alternative::priceOrder);
+      else if (by == GroupBy::PRICE) std::ranges::stable_sort(alternatives, {}, byPrice);
+      else std::ranges::stable_sort(alternatives, {}, &TypoWeight::Alternative::from);
+      std::span<const TypoWeight::Alternative* const> priced;
+      if (by != GroupBy::READINGS) priced = pool.copy_span(std::span<const TypoWeight::Alternative* const>(alternatives));
+      for (size_t i = 0; i < alternatives.size(); i++) {
+        const auto* a = alternatives[i];
+        bool begins = groups.empty() || by == GroupBy::TERM
+            || (by == GroupBy::PRICE ? byPrice(a) != byPrice(alternatives[i - 1]) : groups.back().readings != allowedFrom(a->from));
+        if (begins) {
           groups.push_back({.readings = allowedFrom(a->from), .begin = present.size(),
                             .end = 0, .docs = 0, .bits = pool.make<Bits>()});
         }
         present.emplace_back(*a, segment, expansions);
         groups.back().end = present.size();
         groups.back().docs += a->docFreq(segment);
+        if (!priced.empty()) {
+          size_t begin = i - (groups.back().end - groups.back().begin - 1);
+          groups.back().alternatives = priced.subspan(begin, i - begin + 1);
+        }
       }
-      edges[kept++] = {from.first, from.places, pool.copy_span(std::span(groups))};
+      edges[kept++] = {from.first, from.places, pool.copy_span(std::span(groups)), (size_t)(&from - weight.getEdges().data())};
       paths.reachBack(from.places);
     }
     edges = edges.first(kept);
@@ -313,15 +334,24 @@ public:
   // What a document may have at most.
   Wanted widest() const { return {ALL_READINGS, paths.omissible()}; }
 
-  // Reads the documents of [from, to) that may be wanted, bit 0 being base, and returns
-  // the first one from which on there may be more: to, or a later one. Windows ascend.
-  int32_t read(Wanted what, int32_t base, int32_t from, int32_t to) {
-    assert(base <= from && from < to && to - base <= WINDOW_SIZE);
+  // Begins a window, bit 0 being start. Windows ascend.
+  void begin(int32_t start, int32_t end) {
+    assert(start < end && end - start <= WINDOW_SIZE);
     window++;
+    base = start;
+    words = (size_t)(end - start + 63) >> 6;
+    joined = false;
+  }
+
+  // Reads the documents of [from, to) that may be wanted, and returns the first one
+  // from which on there may be more: to, or a later one. A window is read in one run or
+  // several ascending ones, which all want the same.
+  int32_t read(Wanted what, int32_t from, int32_t to) {
+    assert(base <= from && from < to && (size_t)(to - base) <= words * 64);
+    run++;
     wanted = what;
-    words = (size_t)(to - base + 63) >> 6;
     ordered = placesBy(wanted.readings);
-    none = joined = false;
+    none = false;
     // Of so many places a match has one. Behind them, or a needed one, there are only
     // the documents that have some.
     size_t leads = wanted.omissible + 1;
@@ -331,13 +361,13 @@ public:
     int32_t after = to;
     int32_t afterLeads = END;
     for (size_t p = 0; p < ordered.size(); p++) {
-      if (narrows && !narrow(lacking[most], base, from, to)) {
+      if (narrows && !narrow(lacking[most], from, to)) {
         none = true;
         break;
       }
       const Place& place = ordered[p];
       bool needed = place.needed || wanted.omissible == 0;
-      int32_t next = read(place, base, from, to);
+      int32_t next = read(place, from, to);
       if (needed) after = std::max(after, next);
       if (p < leads) afterLeads = std::min(afterLeads, next);
       if (p + 1 == leads) after = std::max(after, afterLeads);
@@ -413,11 +443,21 @@ public:
     }
   }
 
+  // Calls fn(edge of the weight, first place, places, group).
+  template <class Fn>
+  void forGroups(Fn&& fn) const {
+    for (const Edge& edge : edges) {
+      for (const Group& group : edge.groups) fn(edge.source, edge.first, edge.places, group);
+    }
+  }
+
+  // The documents of a group in the window, or null if there are none.
+  const Bits* bitsOf(const Group& group) const { return group.window == window && group.any ? group.bits : nullptr; }
+
   // One gathered place with a group per term, in price order.
   const Bits* termBits(size_t term) const {
     assert(typed.size() == 1 && edges.size() == 1);
-    const auto& group = edges.front().groups[term];
-    return group.window == window && group.any ? group.bits : nullptr;
+    return bitsOf(edges.front().groups[term]);
   }
 
   void reset() {

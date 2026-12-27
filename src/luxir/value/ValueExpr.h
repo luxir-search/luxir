@@ -298,6 +298,13 @@ public:
     return boundsForColumnWindow(program.rootNode, scoreBounds);
   }
   const ValueBounds& boundsForColumnWindow(uint32_t node, const ValueBounds& scoreBounds);
+  // Bounds of a node that reads no score over documents whose values of one
+  // numeric column are in [min, max], as stored, or which have none.
+  struct StoredRange {
+    int64_t min;
+    int64_t max;
+  };
+  const ValueBounds& boundsForColumnValues(uint32_t node, uint32_t column, std::optional<StoredRange> values);
   std::string_view firstUnboundedNode() const;
 
   ValueResult evalColumn(uint32_t node, int32_t docid, float score);
@@ -319,6 +326,9 @@ private:
                              std::span<ScalarValueResult> results, bool forward);
   void propagateBounds(const ValueBounds& scoreBounds);
   int32_t narrowColumnToWindow(uint32_t node, int32_t doc);
+  // Bounds of a node from those of the leaves, which leafBounds(index) gives.
+  template <class LeafBounds>
+  const ValueBounds& foldBounds(uint32_t node, LeafBounds&& leafBounds);
 };
 
 } // namespace luxir

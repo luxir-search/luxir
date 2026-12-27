@@ -147,6 +147,19 @@ struct ScoreWindow {
 // in an increasing batch of verified matches. False leaves the window floor in use.
 struct ScoreFloorProvider {
   virtual bool floors(std::span<const int32_t> docs, std::span<float> out) = 0;
+
+  // A bound of the factor that the parent multiplies scores with, without
+  // reading what the factor reads: the product of what each of these has for
+  // the code of a document.
+  struct Coded {
+    const uint8_t* byDoc;
+    std::array<float, 256> highest;
+  };
+  virtual bool hasCeilings() const { return false; }
+  // Worked out by the first call.
+  virtual std::span<const Coded> ceilings() { return {}; }
+  // What a score times its factor needs, inclusive. Not positive: nothing.
+  virtual float floor() const { return 0.0f; }
 };
 
 // NOTE: no virtual destructor, so subclasses should not be owned or deleted through this type.

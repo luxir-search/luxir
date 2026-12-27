@@ -481,9 +481,11 @@ private:
 #include "TypoJoint.inc"
 
 class ProximityPrices;
+class TextCeilings;
 
 class Prices {
   friend class ProximityPrices;
+  friend class TextCeilings;
 
 public:
   static constexpr int32_t BATCH = PRICE_BATCH;
