@@ -109,11 +109,22 @@ TEST_F(TypedTextTest, unitsJoinIfNothingStandsBetween) {
             show({{"state"}, {"of"}, {"art"}}, {"stopped", "words"}));
 }
 
+// Three and more are one word as well, all of them. A letter at the caret may be the
+// beginning of the next one.
+TEST_F(TypedTextTest, singleLettersJoin) {
+  EXPECT_EQ("     [0:h 0:h+m/2 0:+hms/3 1:m 1:m+s/2 2:s 2:s+pinafore/2 3:pinafore]",
+            show({{"H M S Pinafore"}}, {"words"}));
+  EXPECT_EQ(" |  [0:h 0:h+m/2 1:m 2:s]", show({{"h"}, {"m", true}, {"s"}}, {"words"}));
+  EXPECT_EQ("    [0:h 0:h+5/2 1:5 1:5+s/2 2:s]", show({{"h 5 s"}}, {"words"}));
+  EXPECT_EQ("     [0:h 0:h+m/2 0:+hms/3 0:+hmsp/4 1:m 1:m+s/2 2:s 2:s+p/2 3:p]",
+            show({{.text = "h m s p", .caret = 7}}, {"words"}));
+}
+
 TEST_F(TypedTextTest, pointInsideAWordIsAHyphenAsWell) {
   EXPECT_EQ(".  [0:c 0:c.e/2 0:c+e/2 1:e] [0:c.e./2] [0:=c.e./2]", show({{"c.e."}}, {"words", "whole", "tag"}));
-  EXPECT_EQ("..  [0:f 0:f+b/2 0:f.b.i/3 1:b 1:b+i/2 2:i]", show({{"f.b.i"}}, {"words"}));
+  EXPECT_EQ("..  [0:f 0:f+b/2 0:f.b.i/3 0:+fbi/3 1:b 1:b+i/2 2:i]", show({{"f.b.i"}}, {"words"}));
   // Both readings join with their neighbors.
-  EXPECT_EQ(" .   [0:a 0:a+c/2 0:a+c.e/3 1:c 1:c.e/2 1:c+e/2 1:c.e+b/3 2:e 2:e+b/2 3:b]",
+  EXPECT_EQ(" .   [0:a 0:a+c/2 0:a+c.e/3 0:+aceb/4 1:c 1:c.e/2 1:c+e/2 1:c.e+b/3 2:e 2:e+b/2 3:b]",
             show({{"a"}, {"c.e"}, {"b"}}, {"words"}));
   EXPECT_EQ("   [0:3.5 0:3.5+st/2 1:st]", show({{"3.5"}, {".st."}}, {"words"}));
 }

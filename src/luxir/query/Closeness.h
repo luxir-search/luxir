@@ -69,9 +69,10 @@ struct RunShares {
 
 } // namespace closeness
 
-// One occurrence at a tf-1 price. The inclusive extent has width 0 or 1.
+// One occurrence at a tf-1 price, of one word or up to three in a row.
 struct ClosenessPlace {
   enum class Kind : uint8_t { LITERAL, FINISHED, BEGUN };
+  static constexpr int32_t WIDEST = 2;  // last - first
 
   int32_t first;
   int32_t last;

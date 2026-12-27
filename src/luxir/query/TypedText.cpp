@@ -101,6 +101,8 @@ class Reader {
     int32_t position = 0;              // of the next token, if no filter drops one before it
     std::vector<Token> tokens = {};    // of the unit
     std::optional<Token> last = {};    // of the units before
+    // The single letters typed one after the other, up to the last token.
+    std::vector<std::pair<Token, TypedLayout::Word>> letters = {};
   };
 
   struct Geometry {
@@ -181,12 +183,18 @@ class Reader {
     return keep(out);
   }
 
-  // Two words written together, if that is one word for the group.
-  bool join(Group& group, const Token& a, const Token& b) {
-    if (a.position + 1 != b.position || a.first + a.places != b.first) return false;
-    if (places[(size_t)b.first - 1].next == Link::BARRIER) return false;
-    std::string together(a.typed);
-    together += b.typed;
+  // Whether nothing is between two tokens of a group that stands in the way of a join.
+  bool touch(const Token& a, const Token& b) const {
+    return a.position + 1 == b.position && a.first + a.places == b.first
+        && places[(size_t)b.first - 1].next != Link::BARRIER;
+  }
+
+  // Words written together, if that is one word for the group.
+  bool join(Group& group, std::span<const Token* const> tokens) {
+    const Token& a = *tokens.front();
+    const Token& b = *tokens.back();
+    std::string together;
+    for (const Token* token : tokens) together += token->typed;
     TokenChain& chain = *group.chain;
     const luxir::Token& token = chain.getToken();
     chain.setValue(together);
@@ -201,10 +209,29 @@ class Reader {
     // is known from what it does not change.
     std::string first(a.typed);
     chain.normalizeTerm(first);
-    bool seam = form.size() > first.size() && form.starts_with(first);
-    words.push_back({.form = form, .group = group.id, .first = a.first, .places = a.places + b.places,
-                     .kind = Kind::JOIN, .mark = seam ? (int32_t)first.size() : 0, .unfinished = b.unfinished});
+    bool seam = tokens.size() == 2 && form.size() > first.size() && form.starts_with(first);
+    words.push_back({.form = form, .group = group.id, .first = a.first, .places = b.first + b.places - a.first,
+                     .kind = Kind::JOIN, .mark = seam ? (int32_t)first.size() : 0,
+                     .unfinished = tokens.size() == 2 && b.unfinished});
     return true;
+  }
+
+  // Three and more single letters are also read as one word, h m s as HMS and H.M.S.: the
+  // whole run, and without a letter at the caret, where the next word may begin. The word
+  // is complete: whoever types the letters one by one goes on with a space.
+  void joinLetters(Group& group, Geometry* geometry) {
+    std::vector<const Token*> tokens;
+    for (const auto& [token, _] : group.letters) tokens.push_back(&token);
+    for (; tokens.size() > 2; tokens.pop_back()) {
+      if (join(group, tokens) && geometry) {
+        const auto& from = group.letters.front().second;
+        const auto& to = group.letters[tokens.size() - 1].second;
+        if (to.run < 0 || from.run != to.run) geometry->words.emplace_back();
+        else geometry->words.push_back({to.run, from.first, to.last, TypedLayout::Origin::JOIN});
+      }
+      if (!tokens.back()->unfinished) break;
+    }
+    group.letters.clear();
   }
 
   // Places for the tokens of a unit, and the words over them. A barrier stands
@@ -259,8 +286,16 @@ class Reader {
     }
     for (Group& group : texts) {
       for (const Token& token : group.tokens) {
-        bool joined = group.spacing && group.last && group.last->kind == Kind::TYPED && token.kind == Kind::TYPED
-            && join(group, *group.last, token);
+        bool touches = group.spacing && group.last && group.last->kind == Kind::TYPED && token.kind == Kind::TYPED
+            && touch(*group.last, token);
+        bool joined = touches && join(group, std::array<const Token*, 2>{&*group.last, &token});
+        if (!touches) joinLetters(group, geometry);
+        if (token.kind == Kind::TYPED && TypedWords::casedLetters(token.form).size() == 1) {
+          auto& at = group.letters.emplace_back(token, TypedLayout::Word{}).second;
+          if constexpr (Capture) at = geometry->groups[(size_t)(&group - texts.data())].tokens[(size_t)(&token - group.tokens.data())];
+        } else {
+          joinLetters(group, geometry);
+        }
         if constexpr (Capture) {
           auto& state = geometry->groups[(size_t)(&group - texts.data())];
           const auto& current = state.tokens[(size_t)(&token - group.tokens.data())];
@@ -359,7 +394,9 @@ public:
       if (results[i].places > 0) barrier = false;
       barrier = barrier || apart || units[i].barrier;
     }
-    auto what = [](const Word& word) { return std::tuple(word.group, word.first, word.places, word.kind); };
+    for (Group& group : texts) joinLetters(group, geometry ? &*geometry : nullptr);
+    // Over the same places, c.e and b are one join, and the letters c, e and b another.
+    auto what = [](const Word& word) { return std::tuple(word.group, word.first, word.places, word.kind, word.joinsLetters()); };
     const TypedLayout* layout = nullptr;
     if constexpr (Capture) {
       while (nextSource < source.size()) silent(source[nextSource++], *geometry, primary);

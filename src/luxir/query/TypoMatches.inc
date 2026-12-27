@@ -8,7 +8,7 @@ struct SpellingDocs {
   const TermsEnum::PostingsState* state;
   Query::Weight* phrase;
   DocsOnlyEnum* docs = nullptr;
-  PhraseQuery::Scorer* pairs = nullptr;
+  PhraseQuery::AnyScorer* pairs = nullptr;
   CompletionState* expansion;
 
   SpellingDocs() = default;
@@ -31,7 +31,7 @@ struct SpellingDocs {
                Query::SupplierExecutionMode mode, Bits& bits, int32_t base, int32_t from, int32_t to) {
     if (expansion) return expansion->read(pool, weight, segment, demand, mode, bits, base, from, to);
     if (phrase != nullptr) {
-      if (pairs == nullptr) pairs = (PhraseQuery::Scorer*)phrase->createScorer(pool, segment);
+      if (pairs == nullptr) pairs = (PhraseQuery::AnyScorer*)phrase->createScorer(pool, segment);
       return pairs->membershipScan(from, to, bits.data(), base);
     }
     if (state->docsEnd == state->docsStart) {

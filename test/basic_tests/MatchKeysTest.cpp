@@ -74,6 +74,27 @@ TEST_F(MatchKeysTest, countsOfHits) {
   EXPECT_EQ("1:000 2:000 3:000 4:000 5:000 6:000 7:000", rows(box(""), byId));
   // A quote matches as it is, or not.
   EXPECT_EQ("1:000 2:010", rows(box("\\\"the\\\" martian"), byId));
+  helper.indexAll({flatdoc("id", "8", "title_un", "c s lewis")}, UpdateMessage::COMMIT);
+  EXPECT_EQ("8:001", rows(box("cs lewis"), byId));
+}
+
+TEST_F(MatchKeysTest, initialsBesideACorrectedWord) {
+  helper.indexAll({flatdoc("id", "8", "title_un", "j. r. r. tolkien")}, UpdateMessage::COMMIT);
+  EXPECT_EQ("8:011", rows(box("jrr tolkein", "")));
+  helper.indexAll({flatdoc("id", "9", "title_un", "tolkein street")}, UpdateMessage::COMMIT);
+  EXPECT_EQ("8:011", rows(box("jrr tolkein", R"("relax":{"max_missing":0})")));
+  EXPECT_EQ("", rows(box("jrr tolkein", R"("relax":false)")));
+}
+
+// The same word stands at two places, with initials beside one neighbor and not the other.
+TEST_F(MatchKeysTest, initialsOfARepeatedWord) {
+  helper.clear();
+  helper.indexAll({flatdoc("id", "1", "title_un", "C. S. Lewis on Forester"), flatdoc("id", "2", "title_un", "Anderson M. D. Clinic"),
+                   flatdoc("id", "3", "title_un", "CS Studies"), flatdoc("id", "4", "title_un", "CS Today"),
+                   flatdoc("id", "5", "title_un", "MD Studies"), flatdoc("id", "6", "title_un", "MD Today")}, UpdateMessage::COMMIT);
+  EXPECT_EQ("1:100 3:100 4:100", rows(box("cs forester", ""), R"("sort":["_missing_","id"])"));  // the letters stand elsewhere
+  EXPECT_EQ("1:101 3:200 4:200", rows(box("cs lewis cs forester", "")));
+  EXPECT_EQ("2:101", rows(box("md anderson md clinic", R"("relax":{"max_missing":1})")));
 }
 
 TEST_F(MatchKeysTest, sorts) {

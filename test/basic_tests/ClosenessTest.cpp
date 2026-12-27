@@ -187,7 +187,8 @@ TEST(ClosenessTest, RandomAgainstProduct) {
           int32_t first = start + i + (i >= hole ? extra : 0);
           for (size_t stack = random(4); stack > 0; --stack) {
             auto& list = occurrences[random(n)];
-            int32_t width = random(3) == 0 && i + 1 < length && i + 1 != hole ? 1 : 0;
+            int32_t width = random(3) == 0 ? (int32_t)random(3) : 0;
+            if (i + width >= (i < hole ? hole : length)) width = 0;
             float price = std::ldexp((float)random(10000) / 37.0f, (int)random(180) - 150);
             list.push_back({first, first + width, price, (Kind)random(3)});
           }

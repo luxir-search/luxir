@@ -449,8 +449,9 @@ class ProximityPrices : public Prices {
 
   // Every path that can receive a positional bonus covers every typed place.
   // A place covered by finite term lists can anchor that path even if it is
-  // far from the begun word, or occurs in another field. A split's first
-  // half is sufficient for this superset.
+  // far from the begun word, or occurs in another field. The documents of a
+  // split are read if it is part of the anchor. Elsewhere its rarest word is
+  // sufficient for this superset.
   std::span<const int32_t> sparsePathMask(int64_t candidateBudget) {
     if (!pathMask.empty()) return pathMask.size() <= (size_t)candidateBudget ? pathMask : std::span<const int32_t>{};
     if (paths.places() < 2 || candidateBudget <= 0) return {};
@@ -464,14 +465,14 @@ class ProximityPrices : public Prices {
     };
     auto visit = [&](const Edge& edge, auto&& term) {
       for (size_t r = edge.begin; r < edge.end; ++r) {
-        for (size_t t = rows[r].begin; t < rows[r].end; ++t) term(anchor(*terms[t].alternative));
+        for (size_t t = rows[r].begin; t < rows[r].end; ++t) term(anchor(*terms[t].alternative), terms[t].alternative->phrase);
       }
     };
     ReadRequestPoll poll;
     for (const auto& edge : edges) {
       poll();
       int64_t count = 0;
-      visit(edge, [&](const CachedTermInfo* info) {
+      visit(edge, [&](const CachedTermInfo* info, Query::Weight*) {
         if (!info) count = ceiling;
         else count = std::min(ceiling, count + info->docFreq(segment.ord));
       });
@@ -484,27 +485,29 @@ class ProximityPrices : public Prices {
     if (*at == ceiling || *at == 0) return {};
     auto place = (int32_t)(at - costs.begin());
     std::vector<const TermsEnum::PostingsState*> postings;
-    auto collect = [&](int32_t place) {
+    std::vector<Query::Weight*> phrases;
+    auto collect = [&](int32_t place, bool anchors) {
       postings.clear();
       bool finite = true;
       for (const auto& edge : edges) {
         poll();
         if (edge.first > place || edge.first + edge.places <= place) continue;
-        visit(edge, [&](const CachedTermInfo* info) {
+        visit(edge, [&](const CachedTermInfo* info, Query::Weight* phrase) {
           if (!info) finite = false;
+          else if (anchors && phrase) phrases.push_back(phrase);
           else if (const auto* state = info->docsState((size_t)segment.ord)) postings.push_back(state);
         });
       }
       return finite;
     };
-    if (!collect(place)) return {};
-    auto docs = gatherPositionMask(postings);
+    if (!collect(place, true)) return {};
+    auto docs = gatherPositionMask(postings, phrases);
 
     // The other places can reject most of this set. Probe only these
     // candidates, using postings that are independent of the text cursors.
     auto retained = pool.make_span<uint8_t>(docs.size());
     for (int32_t other = 0; other < (int32_t)costs.size() && !docs.empty(); ++other) {
-      if (other == place || !collect(other) || postings.size() > docs.size()) continue;
+      if (other == place || !collect(other, false) || postings.size() > docs.size()) continue;
       auto hits = retained.first(docs.size());
       std::ranges::fill(hits, 0);
       for (const auto* state : postings) {
@@ -526,13 +529,19 @@ class ProximityPrices : public Prices {
     return pathMask = docs;
   }
 
-  std::span<int32_t> gatherPositionMask(std::span<const TermsEnum::PostingsState* const> postings) {
+  std::span<int32_t> gatherPositionMask(std::span<const TermsEnum::PostingsState* const> postings,
+                                        std::span<Query::Weight* const> phrases) {
     ReadRequestPoll check;
     MemPool scratch(pool.upstream_resource());
     auto bits = scratch.make_span_zeroed<uint64_t>(((size_t)segment.maxDoc() + 63) / 64);
     for (const auto* state : postings) {
       check();
       gatherUnionPostings(*state, bits, segment.maxDoc());
+    }
+    for (auto* phrase : phrases) {
+      check();
+      auto* pairs = (PhraseQuery::AnyScorer*)phrase->createScorer(scratch, segment);
+      if (pairs) pairs->membershipScan(0, segment.maxDoc(), bits.data(), 0);
     }
     size_t count = 0;
     for (uint64_t word : bits) count += std::popcount(word);

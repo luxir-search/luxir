@@ -1094,6 +1094,45 @@ TEST_F(InstantQueryTest, rareInitialsDoNotWinABeginning) {
   }
 }
 
+// Initials are often typed together. A name has them with spaces, with points, or together.
+TEST_F(InstantQueryTest, initialsTypedTogether) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "lewis", "title_un", "C. S. Lewis"), flatdoc("id", "points", "title_un", "C.S. Lewis"),
+                               flatdoc("id", "far", "title_un", "C and S and Lewis"), flatdoc("id", "apart", "title_un", "Lewis, by C. S. Dent"),
+                               flatdoc("id", "tolkien", "title_un", "J R R Tolkien"), flatdoc("id", "ymca", "title_un", "The Y.M.C.A. Story"),
+                               flatdoc("id", "hms", "title_un", "HMS Pinafore"), flatdoc("id", "h.m.s", "title_un", "H.M.S. Pinafore"),
+                               flatdoc("id", "cs", "title_un", "CS Studies"), flatdoc("id", "cs2", "title_un", "CS Today"),
+                               flatdoc("id", "cs3", "title_un", "CS 101"), flatdoc("id", "cs4", "title_un", "CS")},
+                              UpdateMessage::COMMIT).success);
+  using Ids = std::set<std::string>;
+  auto found = [&](std::string_view q, std::string settings = "") {
+    Ids ids;
+    for (const auto& [id, _] : scores(type(q, settings + R"(,"proximity":false,"relax":false)", true))) ids.insert(id);
+    return ids;
+  };
+  // The letters stand directly beside the other word, once that is finished.
+  EXPECT_EQ((Ids{"lewis", "points", "apart"}), found("cs lew"));
+  EXPECT_EQ((Ids{"lewis", "points"}), found("cs lewis "));
+  EXPECT_EQ(Ids{"points"}, found("lewis cs "));  // that is one word there
+  EXPECT_EQ(Ids{"apart"}, found("cs dent "));
+  EXPECT_EQ(Ids{"tolkien"}, found("jrr tolkien "));
+  EXPECT_EQ(Ids{"tolkien"}, found("jrr t"));
+  EXPECT_EQ(Ids{"ymca"}, found("ymca "));
+  EXPECT_EQ((Ids{"hms", "h.m.s"}), found("h m s pinafore "));
+  // It is a change of spacing, not of letters.
+  EXPECT_EQ(Ids{"tolkien"}, found("jrr tolkien ", R"(,"typos":false)"));
+  EXPECT_EQ(Ids{}, found("jrr tolkien ", R"(,"spacing":false)"));
+  auto price = [&](std::string settings) { return scores(type("jrr tolkien ", R"(,"proximity":false)" + settings)).at("tolkien"); };
+  EXPECT_FLOAT_EQ(2 * price(""), price(R"(,"factors":{"spacing":1})"));
+  // Alone they may be anywhere, but the word itself comes first.
+  auto alone = scores(type("cs ", R"(,"proximity":false)"));
+  EXPECT_TRUE(alone.contains("apart"));
+  EXPECT_GT(alone.at("cs"), alone.at("lewis"));
+  // The other word can be corrected.
+  EXPECT_EQ(Ids{"tolkien"}, found("jrr tolkein "));
+  EXPECT_EQ(Ids{}, found("jrr tolkein ", R"(,"typos":false)"));
+}
+
 // Both words of "harry poter" are somewhere, but no document has both. Then the word that
 // stands beside harry so often counts as if it had been typed.
 TEST_F(InstantQueryTest, likelyCorrectionsAreFree) {
@@ -1128,6 +1167,13 @@ TEST_F(InstantQueryTest, likelyCorrectionsAreFree) {
   // Both are common words that meet by chance.
   fill({{"and content other", 75}, {"content other and", 75}, {"other content and", 75}, {"and other content", 75}, {"consent form", 1}});
   EXPECT_FLOAT_EQ(0.2f, keeps("and consent", "and content"));
+
+  // Tolkien is free beside JRR. Then the initials beside it only cost their spacing.
+  fill({{"J. R. R. Tolkien", 1}, {"JRR Tolkien", 1}, {"Tolkein Street", 1}, {"other people", 300}});
+  std::string plain = R"(,"proximity":false)";
+  auto full = scores(type("jrr tolkien ", R"(,"factors":{"spacing":1})" + plain)), hits = scores(type("jrr tolkein ", plain));
+  EXPECT_FLOAT_EQ(0.5f, hits["0"] / full["0"]);
+  EXPECT_FLOAT_EQ(1.0f, hits["1"] / full["1"]);
 }
 
 TEST_F(InstantQueryTest, thousandsAreSpacing) {
@@ -1906,6 +1952,23 @@ void expectSameList(const api::DocList& want, const api::DocList& got, std::stri
   expectSameRows(want, got, facetName);
 }
 
+// The letters are highlighted, and so is an unfinished name behind them.
+TEST_F(InstantQueryTest, initialsAreHighlighted) {
+  helper.clear();
+  // More documents have CS than C. S., or that would be found anywhere.
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_un", "Lewis and C. S. Dent on C. S. Lewis, C"), flatdoc("id", "2", "title_un", "CS"),
+                               flatdoc("id", "3", "title_un", "CS Today")}, UpdateMessage::COMMIT).success);
+  for (auto [q, marked] : {std::pair("cs lew", "<em>Lewis</em> and <em>C</em>. <em>S</em>. Dent on <em>C</em>. <em>S</em>. <em>Lewis</em>, C"),
+                           {"cs lewis ", "<em>Lewis</em> and C. S. Dent on <em>C</em>. <em>S</em>. <em>Lewis</em>, C"}}) {
+    auto req = runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{"q":"{}","fields":["title_un"]}}}},
+        "limit":1,"highlight":{{}},"fields":["title_un"],"document_format":"rows"}})", q));
+    ASSERT_OK(req);
+    std::string rows;
+    ASSERT_TRUE(api::write_json(*req->docList(), rows));
+    EXPECT_NE(std::string::npos, rows.find(marked)) << rows;
+  }
+}
+
 } // namespace
 
 TEST_F(InstantQueryTest, borrowedBonusAndRelaxThreshold) {
@@ -2414,9 +2477,10 @@ TEST_F(InstantQueryTest, typedTextWithSparseFieldFeatures) {
   schema.set(helper.collection());
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "no_norms", "blade runner"),
       flatdoc("id", "2", "docs_only", "blade runner"), flatdoc("id", "3", "freqs_only", "blade blade runner"),
-      flatdoc("id", "4", "stopped", "gone blade runner")}, UpdateMessage::COMMIT).success);
+      flatdoc("id", "4", "stopped", "gone blade runner"), flatdoc("id", "5", "no_norms", "c s lewis", "docs_only", "c s lewis"),
+      flatdoc("id", "6", "freqs_only", "c s lewis")}, UpdateMessage::COMMIT).success);
   constexpr auto fields = R"({"instant_query":{"fields":["no_norms","docs_only","freqs_only","no_docs","stopped"],"proximity":true}})";
-  for (const auto* text : {"blaed runn", "bladerunner", "\"blade runn", "\"blade runner\"", "gone blade", "gone "}) {
+  for (const auto* text : {"blaed runn", "bladerunner", "\"blade runn", "\"blade runner\"", "gone blade", "gone ", "cs lew", "cs"}) {
     SCOPED_TRACE(text);
     auto req = run(fields, text, true);
     ASSERT_OK(req);

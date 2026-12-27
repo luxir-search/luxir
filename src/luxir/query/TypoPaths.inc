@@ -74,6 +74,7 @@ public:
       }
     } else {
       words.push_back({spelling.term, e, spelling.kind == Spelling::Kind::COMPLETION});
+      if (!spelling.middle.empty()) words.push_back({spelling.middle, e, false});
       if (!spelling.second.empty()) words.push_back({spelling.second, e, !spelling.begun.empty()});
     }
     joined |= edge.places > 1;

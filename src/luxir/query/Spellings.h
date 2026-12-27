@@ -11,6 +11,7 @@
 #include <span>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "Query.h"
 
@@ -44,6 +45,10 @@ struct TypedWords {
   // a point outside a decimal, or a comma that groups thousands.
   static bool isMark(std::string_view between, std::string_view before, std::string_view after);
 
+  // The letters of a word, or none if anything in it is not a letter of a script with
+  // case. Only those are written as initials.
+  static std::vector<std::string_view> casedLetters(std::string_view word);
+
   struct Place {
     Link next = Link::SPACE;
     bool needed : 1 = false;  // must match even in a query that allows places to be missing
@@ -54,7 +59,7 @@ struct TypedWords {
   struct Word {
     enum class Kind : uint8_t {
       TYPED,
-      JOIN,   // two neighbors written together
+      JOIN,   // two neighbors written together, or three and more single letters
       VALUE,  // of a string or an id, or not to be changed: found only as it is
     };
 
@@ -68,6 +73,8 @@ struct TypedWords {
     bool noEdit = false;    // its letters stay as they are
 
     int32_t end() const { return first + places; }
+    // One of the single letters from each place.
+    bool joinsLetters() const { return kind == Kind::JOIN && places > 2 && casedLetters(form).size() == (size_t)places; }
     auto operator<=>(const Word&) const = default;
   };
 
@@ -165,7 +172,7 @@ struct TypedWords {
 struct Spelling {
   enum class Kind : uint8_t {
     TYPED,
-    SPLIT,       // two words, the second right behind the first
+    SPLIT,       // two words, the second right behind the first, or a row of single letters
     MARK,        // with one more hyphen, apostrophe or point, or without any
     CORRECTION,  // with other letters
     COMPLETION,  // every term starting with the written form
@@ -178,8 +185,17 @@ struct Spelling {
     UNSEEN,  // SPLIT: some may, but none of those that were read
   };
 
+  // Words of which the text has one directly in front of a row or behind it: another typed word,
+  // and what else can stand for that.
+  struct Neighbor {
+    std::span<const std::string_view> forms = {};
+    bool before = false;
+  };
+
   std::string_view term;
   std::string_view second = {};  // SPLIT: the other half
+  std::string_view middle = {};  // SPLIT: between the halves, in a row of three letters
+  Neighbor beside = {};          // SPLIT: found only where the two touch, if there is any
   int32_t group = 0;
   Kind kind = Kind::TYPED;
   Reading from = Reading::TYPED;  // The strongest reading that allows it.
@@ -202,7 +218,26 @@ struct Spelling {
         : docFreq[field] > 0 ? Presence::SEEN : Presence::ABSENT;
   }
   bool allowedIn(Reading reading) const { return from <= reading; }
-  // SPLIT: finds the documents. Its scorers are of the class PhraseQuery::Scorer.
+
+  // SPLIT: what stands in a row, without a neighbor.
+  struct Row {
+    static constexpr size_t MAX = 3;
+    std::array<std::string_view, MAX> words = {};
+    size_t count = 0;
+
+    std::span<const std::string_view> all() const { return std::span(words).first(count); }
+  };
+  Row row() const { return middle.empty() ? Row{{term, second}, 2} : Row{{term, middle, second}, 3}; }
+  // SPLIT: what may stand at each position of the text, with the neighbor.
+  struct Slots {
+    static constexpr int32_t POSITIONS[] = {0, 1, 2, 3};
+    std::array<std::span<const std::string_view>, std::size(POSITIONS)> words = {};
+    size_t count = 0;
+
+    std::span<std::span<const std::string_view>> all() { return std::span(words).first(count); }
+  };
+  Slots slots(MemPool& pool) const;
+  // SPLIT: finds the documents. Its scorers are of the class PhraseQuery::AnyScorer.
   Query::Weight& phrase(Query::Context& context, std::string_view field) const;
 };
 
@@ -236,6 +271,20 @@ struct Spelling {
 // one, and in at least ten times as many as chance predicts. Alone its frequency says less:
 // many right words are ten times as rare as one that is a letter away.
 //
+// Initials are often typed together. A word of two or three letters is also read as a row
+// of single letters, "cs lewis" as "c s lewis", where the row stands directly beside a
+// typed neighbor, with the marks or the correction that the neighbor may have: a row beside
+// one that costs as a correction is one too. It can be anywhere if nothing else was typed, or
+// as long as the word behind it is unfinished. That is a change of spacing at its usual price,
+// however rare the row is; a small sample is enough for its frequency. A word in more than ten
+// times the documents of one that can be split is not read so: "of" and "us" are in too many
+// texts. Nor is a row if all that has to stand there, letters and neighbor, is in more than 25
+// times as many. What is too frequent to be looked for anywhere can still be found beside a
+// neighbor.
+//
+// Rows and likely corrections depend on the text around a word. The rest depends on
+// the word alone, so a word that is repeated, and the next step of a list, take it over.
+//
 // Known loss: "thename", which is in 2 documents, is not split into "the name",
 // which is in 59,109, because by chance it would be in 76,440. Letting a split
 // pass that is in many times the documents of the word would not tell such cases
@@ -259,17 +308,25 @@ struct Spellings {
     std::span<TermPresence* const> terms = {};
   };
 
+  // A short word as a row of single letters, wherever those stand.
+  struct Initials {
+    Spelling row;
+    std::span<const int64_t> rarest;  // documents that have its rarest letter, by field
+  };
+
   // What covers the same neighboring places, in all groups.
   struct Edge {
     int32_t first = 0;
     int32_t places = 1;
     int64_t candidates = 0;  // corrections there were before the best were kept
     // Group by group the word as written, also if it is nowhere, then its split,
-    // then marks and the kept corrections. All of the others are somewhere.
+    // then marks, the kept corrections, and rows of its letters. All of the others are
+    // somewhere.
     std::span<const Spelling> spellings = {};
     // The shared price per field for whole corrections, including corrected
     // beginnings when the place was absent.
     std::span<const int64_t> correctionDocFreq = {};
+    std::span<const Initials> initials = {};  // of the groups that can have rows
 
     int32_t end() const { return first + places; }
     static bool sharesCorrectionPrice(const Spelling& s) {
@@ -286,6 +343,8 @@ struct Spellings {
   // By the last place they cover, then by the first, from the last to the first.
   // None for a join that no reading allows.
   std::span<const Edge> edges = {};
+  // The same without what depends on the text around, for the next step of a list.
+  std::span<const Edge> ofWords = {};
   // The second reading spans points and keeps its own presence.
   std::span<std::array<Presence, 2>> present = {};
   bool completionLimited = false;

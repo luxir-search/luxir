@@ -70,6 +70,7 @@ class PostingClosenessSource final : public ClosenessSource {
   struct Ordinals {
     const Label* label;
     uint32_t left;
+    uint32_t middle;
     uint32_t exact;
     uint32_t first;
     uint32_t past;
@@ -209,9 +210,10 @@ class PostingClosenessSource final : public ClosenessSource {
       check();
       if (ready.label == &label) return ready;
     }
-    Ordinals set{&label, NO_ORDINAL, NO_ORDINAL, 0, 0, {}};
+    Ordinals set{&label, NO_ORDINAL, NO_ORDINAL, NO_ORDINAL, 0, 0, {}};
     bool pair = label.shape == Shape::SPLIT || label.shape == Shape::BEGUN_SPLIT;
     if (pair) set.left = ordinal(label.term);
+    if (!label.middle.empty()) set.middle = ordinal(label.middle);
     std::string_view word = pair ? label.second : label.term;
     const auto kinds = label.kinds(begun);
     if (label.shape == Shape::TERMS && kinds.completion) {
@@ -253,9 +255,15 @@ class PostingClosenessSource final : public ClosenessSource {
     const auto kinds = label.kinds(begun);
     const auto words = readRow();
     bool pair = label.shape == Shape::SPLIT || label.shape == Shape::BEGUN_SPLIT;
+    const int32_t width = label.middle.empty() ? 1 : 2;
     auto wants = [&](uint32_t ord) {
       return ord == set.exact || (set.first <= ord && ord < set.past)
           || std::ranges::binary_search(set.terms, ord);
+    };
+    auto isAt = [&](int32_t position, uint32_t ord) {
+      auto at = std::ranges::lower_bound(words, position, {}, &WordOccurrence::first);
+      for (; at != words.end() && at->first == position; ++at) if (at->ordinal == ord) return true;
+      return false;
     };
     size_t at = 0;
     for (const auto& word : words) {
@@ -264,10 +272,10 @@ class PostingClosenessSource final : public ClosenessSource {
       Kind how = *kinds.at(word.ordinal == set.exact);
       if (!pair) {
         out.push_back({word.first, word.last, how});
-      } else if (word.first > 0) {
-        auto previous = std::ranges::lower_bound(words, word.first - 1, {}, &WordOccurrence::first);
+      } else if (word.first >= width && (width == 1 || isAt(word.first - 1, set.middle))) {
+        auto previous = std::ranges::lower_bound(words, word.first - width, {}, &WordOccurrence::first);
         ReadRequestPoll check;
-        for (; previous != words.end() && previous->first == word.first - 1; ++previous) {
+        for (; previous != words.end() && previous->first == word.first - width; ++previous) {
           check();
           if (previous->ordinal == set.left) out.push_back({previous->first, word.last, how});
         }
@@ -473,18 +481,32 @@ class PostingClosenessSource final : public ClosenessSource {
     } else if (auto* left = literal(label.term, label.firstTerm)) {
       auto from = left->at(doc);
       if (from.empty()) return out;
+      const int32_t width = label.middle.empty() ? 1 : 2;
+      std::span<const int32_t> middle;
+      if (width == 2) {
+        auto* cursor = literal(label.middle, nullptr);
+        if (cursor) middle = cursor->at(doc);
+        if (middle.empty()) return out;
+      }
       auto pair = [&](Cursor* right, Kind kind) {
         if (!right) return;
         auto to = right->at(doc);
         if (to.empty()) return;
         const int32_t* next = to.data();
         const int32_t* end = next + to.size();
+        const int32_t* between = middle.data();
+        const int32_t* pastMiddle = between + middle.size();
         size_t visited = 0;
         for (int32_t position : from) {
           if ((visited++ & 255) == 0) pollReadRequest();
-          if (next == end || position >= END - 1) break;
-          next = screaming::gallopLowerBound(next, end, position + 1);
-          if (next != end && *next == position + 1) out.push_back({position, position + 1, kind});
+          if (next == end || position >= END - width) break;
+          next = screaming::gallopLowerBound(next, end, position + width);
+          if (next == end || *next != position + width) continue;
+          if (width == 2) {
+            between = screaming::gallopLowerBound(between, pastMiddle, position + 1);
+            if (between == pastMiddle || *between != position + 1) continue;
+          }
+          out.push_back({position, position + width, kind});
         }
       };
       if (label.shape == Shape::SPLIT) pair(literal(label.second, label.secondTerm), *label.kinds(begun).exact);

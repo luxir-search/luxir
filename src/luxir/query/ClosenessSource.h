@@ -15,8 +15,9 @@ struct CachedTermInfo;
 class RequestMemTracker;
 class WordRowsSearch;
 
-// An admitted indexed label. A split has a second term; a begun split
-// takes the right term from the beginning. A corrected union uses words.
+// An admitted indexed label. A split has a second term, and a row of three letters one
+// between the two; a begun split takes the right term from the beginning. A corrected
+// union uses words.
 struct ClosenessLabel {
   enum class Shape : uint8_t { TERM, PREFIX, TERMS, SPLIT, BEGUN_SPLIT };
   using Kind = ClosenessPlace::Kind;
@@ -36,6 +37,7 @@ struct ClosenessLabel {
   CachedTermInfo* secondTerm = nullptr;
   bool literal = false;       // the exact spelling, allowing for a join or split
   bool corrected = false;     // corrected prefixes have no exact/finished member
+  std::string_view middle = {};
 
   Kinds kinds(bool begun) const {
     const auto whole = literal ? Kind::LITERAL : Kind::FINISHED;
@@ -65,7 +67,7 @@ struct PricedClosenessLabel {
 //
 // Routes provide the same absolute, inclusive extents, preserving stacks
 // (including different kinds at one extent), stop-word holes and gaps between
-// values. Splits contribute every adjacent pair, with width one. The slot is
+// values. Splits contribute every adjacent pair, or row of three. The slot is
 // sorted by (first,last). The separate [S,E) list includes empty values when
 // covered. Without ends, one open interval represents the field, whose
 // indexed value gaps still prevent cross-value links. A lead probe checks for

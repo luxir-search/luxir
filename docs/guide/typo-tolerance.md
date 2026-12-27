@@ -117,6 +117,11 @@ one letter away: `startrek` finds *Star Trek* before *Starred*, which is two let
 away. The same holds while the second word is still being typed, as in `bladeru`. The
 [reference](query-reference.md#typos) has the exact rules.
 
+Initials are a matter of spacing too. `jrr tolkien` finds *J. R. R. Tolkien* and `h m s
+pinafore` finds *HMS Pinafore*: such a word counts a half. The letters have to stand
+directly beside the name, once that is typed. `ymca` finds *Y.M.C.A.*, in full if the
+index has no *YMCA*.
+
 Two words that exist can still be wrong together. If nothing matches `harry poter`,
 although some document has the name *Poter*, then *Potter* counts in full: it follows
 *Harry* far more often than *Poter* does. If a document has both words as typed, *Potter*

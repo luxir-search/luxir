@@ -1089,7 +1089,7 @@ Three numbers say how a result has the text of an
 |---|---|
 | `_missing_` | Words that the document lacks, where a list with [few results](query-reference.md#few-results) went on to documents without them. A `simple_query` leaves out none, so it has the number only where a document need not match it, as under `optional`. |
 | `_typos_` | Letters that were changed, also in words that no document has as they were typed. |
-| `_spacing_` | Spaces and marks that were changed, as in `bladerunner` for *Blade Runner* or `wi-fi` for *wifi*. |
+| `_spacing_` | Words with other spaces or marks, as in `bladerunner` for *Blade Runner* or `wi-fi` for *wifi*. A word counts once, also if several differ, as in `jrr` for *J. R. R.* |
 
 Name them in `fields` to return them:
 

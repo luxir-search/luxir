@@ -32,7 +32,8 @@ namespace luxir::test {
 // The typed words are places. An interpretation covers them with single words
 // and with joins, two neighbors written as one word. A word may be spelled in
 // several ways: as typed, as two words (a split), with or without a mark,
-// corrected; a join only with or without a mark. A field takes its best
+// corrected, or as a row of single letters; a join only with or without marks. Single
+// letters in a row may be one word as well. A field takes its best
 // spelling. A reading says which spellings are allowed and has a factor. If all
 // words are required, a document scores the best of
 //
@@ -187,10 +188,14 @@ public:
     int64_t rawCount = 0;               // for ordering corrections
     std::vector<int64_t> docFreq = {};  // per searched field, for the score
     std::vector<Similarity::BM25Scorer> scorers = {};
+    // A split into single letters, and the words of which it has to touch one, if any.
+    std::vector<std::string> letters = {};
+    std::set<std::string> neighbors = {};
+    bool neighborFirst = false;
     size_t bestField = 0;               // a split's best field, before choosing in each group
   };
 
-  // A typed word, or two neighbors written as one word.
+  // A typed word, or neighbors written as one word.
   struct Unit {
     int32_t place = 0;
     int32_t places = 1;
@@ -252,7 +257,7 @@ private:
   std::set<std::string> dictionary;           // the words of the searched fields
   std::vector<Unit> singles;                  // by place
   std::vector<std::optional<Unit>> joins;     // by first place
-  std::vector<std::vector<Unit>> wider;       // original analysis covering more than two places
+  std::vector<std::vector<Unit>> wider;       // letters or original analysis covering more than two places
 
   // Rounds a product on its own, so that no compiler fuses it with a sum.
   static float times(float a, float b) {
@@ -322,10 +327,23 @@ private:
     int32_t last = 0;
     bool whole = false;
   };
+  static bool has(const Value& value, int32_t position, std::string_view word) {
+    return std::ranges::any_of(value, [&](const Token& t) { return t.position == position && t.text == word; });
+  }
+  static bool touches(const Value& value, const Span& row, const Spelling& s) {
+    int32_t beside = s.neighborFirst ? row.first - 1 : row.last + 1;
+    return s.neighbors.empty() || std::ranges::any_of(s.neighbors, [&](const auto& word) { return has(value, beside, word); });
+  }
   static std::vector<Span> findIn(const Value& value, const Spelling& s, bool complete) {
     std::vector<Span> found;
     bool beginning = s.beginning && complete;
     for (const Token& a : value) {
+      if (!s.letters.empty()) {
+        int32_t next = a.position;
+        if (std::ranges::all_of(s.letters, [&](const auto& letter) { return has(value, next++, letter); })
+            && a.text == s.letters.front()) found.push_back({a.position, next - 1, true});
+        continue;
+      }
       if (s.kind != Kind::SPLIT) {
         if (matches(beginning, s.word, a.text)) found.push_back({a.position, a.position, a.text == s.word});
         continue;
@@ -354,6 +372,14 @@ private:
       if (!findIn(value, s, field.complete).empty()) return true;
     }
     return false;
+  }
+
+  // Initials are in a document whose text has them beside their neighbor. Then all that
+  // stand there count as places.
+  static bool besideNeighbor(const Document& doc, const Field& field, const Spelling& s) {
+    return s.neighbors.empty() || std::ranges::any_of(valuesOf(doc, field), [&](const Value& value) {
+      return std::ranges::any_of(findIn(value, s, field.complete), [&](const Span& row) { return touches(value, row, s); });
+    });
   }
 
   // The document frequencies of a spelling, and its count for decisions: the
@@ -548,7 +574,24 @@ private:
     return MARKS.contains(c);
   }
 
-  // The word with one mark inside it, and without its own.
+  static bool hasCase(char32_t c) {
+    una::codepoint::prop p(c);
+    return p.General_Category_Ll() || p.General_Category_Lu();
+  }
+
+  static std::string withPoints(std::u32string_view letters) {
+    std::u32string form(1, letters.front());
+    for (char32_t c : letters.substr(1)) form += {U'.', c};
+    return utf8(form);
+  }
+
+  // Only letters, and not a word of very many documents.
+  bool mayBeInitials(const Unit& unit) const {
+    return std::ranges::all_of(codePoints(unit.word), hasCase)
+        && unit.count <= 10 * std::max(rules.splitCount, liveDocuments / rules.splitShare);
+  }
+
+  // The word with one mark inside it, without its own, and with points between all letters.
   std::set<std::string> markedForms(const Unit& unit) const {
     std::u32string word = codePoints(unit.word);
     std::set<std::string> forms;
@@ -563,11 +606,13 @@ private:
     }
     if (!bare.empty() && bare != word) forms.insert(utf8(bare));
     if (auto grouped = thousandsForm(word); !grouped.empty()) forms.insert(utf8(grouped));
+    if (word.size() > 2 && mayBeInitials(unit)) forms.insert(withPoints(word));
     return forms;
   }
 
   // The two words of a join with a mark between them.
   std::set<std::string> markedJoins(const Unit& unit) const {
+    if (unit.places > 2) return {withPoints(codePoints(unit.word))};
     std::set<std::string> forms;
     std::u32string first = codePoints(query.places[(size_t)unit.place].word);
     std::u32string second = codePoints(query.places[(size_t)unit.place + 1].word);
@@ -588,6 +633,11 @@ private:
       Spelling s{.kind = Kind::MARK, .word = form, .from = marked};
       countDocuments(s);
       if (s.count == 0) continue;
+      // Fields that are analyzed apart each need a document that is not deleted.
+      for (const auto& group : groups) {
+        if (std::ranges::any_of(group, [&](size_t f) { return liveFreq[f].contains(form) && liveFreq[f].at(form) > 0; })) continue;
+        for (size_t f : group) s.docFreq[f] = 0;
+      }
       // Of a single word whose end is still to come the form is one more way to go on.
       // It must not win for being the rarest of them.
       if (unit.unfinished && query.places.size() == 1) {
@@ -691,14 +741,88 @@ private:
     }
   }
 
+  // Initials typed together: c s lewis for cs lewis. In a text of several words they are that
+  // only where a neighbor touches them, in one of the forms that it can have in the document.
+  // A neighbor behind them that is not a whole word yet has too many of those, so then they can
+  // be anywhere. They are priced by how rare the row is, and are a correction where only a
+  // corrected neighbor stands beside them that costs as one. Alone they must not win for being
+  // rare against the word itself, or what it begins.
+  std::vector<Spelling> rowsOf(const Unit& unit) const {
+    std::vector<Spelling> rows;
+    std::u32string word = codePoints(unit.word);
+    if (word.size() < 2 || word.size() > 3 || !mayBeInitials(unit) || query.loosest == Reading::TYPED) return rows;
+    const int64_t many = 25 * std::max(rules.splitCount, liveDocuments / rules.splitShare);
+    const bool alone = query.places.size() == 1;
+    size_t at = (size_t)unit.place;
+    const Unit* before = at > 0 && query.places[at - 1].next != Link::BARRIER ? &singles[at - 1] : nullptr;
+    const Unit* behind = at + 1 < query.places.size() && query.places[at].next != Link::BARRIER ? &singles[at + 1] : nullptr;
+    Spelling row{.kind = Kind::SPLIT, .atCaret = unit.unfinished, .from = Reading::SPACING};
+    for (char32_t c : word) row.letters.push_back(utf8({&c, 1}));
+    row.word = row.letters.front();
+    row.second = row.letters.back();
+    countDocuments(row, true);
+    auto documentsOf = [&](size_t f, const std::string& each) {
+      auto found = docFreq[f].find(each);
+      return found == docFreq[f].end() ? 0 : found->second;
+    };
+    auto rarestLetter = [&](size_t f) {
+      return std::ranges::min(row.letters | std::views::transform([&](const auto& c) { return documentsOf(f, c); }));
+    };
+    for (const auto& group : groups) {
+      if (word.size() == 2 && std::ranges::any_of(unit.spellings, [&](const Spelling& s) {
+            return s.kind == Kind::SPLIT && !s.beginning && s.letters.empty() && s.word == row.word
+                && std::ranges::any_of(group, [&](size_t f) { return s.docFreq[f] > 0; });
+          })) continue;
+      const bool open = alone || (behind && behind->unfinished && query.fields[group.front()].complete);
+      auto anywhere = [&](size_t f) { return open && rarestLetter(f) <= many; };
+      // Takes the fields in which the row can be found so.
+      auto add = [&](Spelling s, auto&& isFound) {
+        for (size_t f = 0; f < s.docFreq.size(); f++) {
+          if (!std::ranges::contains(group, f) || !isFound(f)) s.docFreq[f] = 0;
+          if (s.docFreq[f] == 0 || !alone) continue;
+          s.docFreq[f] = std::max(s.docFreq[f], unit.unfinished && query.fields[f].complete
+              ? beginningFrequency(query.fields[f], unit.word) : documentsOf(f, unit.word));
+        }
+        makeScorers(s);
+        s.count = std::ranges::max(s.docFreq);
+        if (s.count > 0) rows.push_back(std::move(s));
+      };
+      if (open) add(row, anywhere);
+      for (const Unit* neighbor : {before, behind}) {
+        if (!neighbor) continue;
+        for (bool corrected : {false, true}) {
+          Spelling s = row;
+          s.neighborFirst = neighbor == before;
+          if (corrected) s.from = Reading::CORRECTED;
+          std::vector<int64_t> docs(query.fields.size());  // that have any of the forms, added up
+          for (const Spelling& form : neighbor->spellings) {
+            bool single = form.kind == Kind::TYPED || form.kind == Kind::MARK || (form.kind == Kind::CORRECTION && !form.once);
+            if (!single || (form.from == Reading::CORRECTED) != corrected) continue;
+            // Another field may offer it, or have the word.
+            for (size_t f : group) {
+              if (form.docFreq[f] == 0 || documentsOf(f, form.word) == 0) continue;
+              docs[f] += documentsOf(f, form.word);
+              s.neighbors.insert(form.word);
+            }
+          }
+          // Of all that has to stand there, something must not be in very many documents.
+          add(s, [&](size_t f) { return !anywhere(f) && docs[f] > 0 && std::min(rarestLetter(f), docs[f]) <= many; });
+        }
+      }
+    }
+    return rows;
+  }
+
   Unit makeUnit(int32_t place, int32_t places) const {
-    bool join = places == 2;
+    bool join = places > 1;
     Unit unit{.place = place, .places = places};
     for (int32_t i = 0; i < places; i++) unit.word += query.places[(size_t)(place + i)].word;
-    unit.unfinished = query.places[(size_t)(place + places - 1)].unfinished;
+    // Letters typed one by one are a complete word.
+    unit.unfinished = places < 3 && query.places[(size_t)(place + places - 1)].unfinished;
 
     Spelling typed{.word = unit.word, .beginning = unit.unfinished, .once = unit.unfinished, .join = join};
-    if (join && query.places[(size_t)place].next != Link::HYPHEN) typed.from = Reading::SPACING;
+    auto inside = std::span(query.places).subspan((size_t)place, (size_t)places - 1);
+    if (!std::ranges::all_of(inside, [](const Place& p) { return p.next == Link::HYPHEN; })) typed.from = Reading::SPACING;
     if (typed.from > query.loosest) return unit;
     countDocuments(typed);
     unit.count = typed.count;
@@ -769,7 +893,6 @@ private:
     std::erase_if(unit.spellings, [&](const Spelling& s) {
       return s.kind == Kind::SPLIT && s.from > query.loosest;
     });
-    if (query.foundNone && !join) freeLikely(unit);
     return unit;
   }
 
@@ -787,7 +910,6 @@ private:
   // Its literal belongs to that field and shares the edge with any join over
   // the same places. One edge can never count as two complete paths.
   void addOriginals() {
-    wider.resize(singles.size());
     for (size_t f = 0; f < query.fields.size(); f++) {
       for (const auto& source : query.fields[f].source) {
         size_t at = (size_t)source.place;
@@ -867,6 +989,7 @@ private:
         bool whole = false;
         for (const Value& value : valuesOf(doc, query.fields[f])) {
           for (const Span& p : findIn(value, s, query.fields[f].complete)) {
+            if (!touches(value, p, s)) continue;
             tf++;
             whole |= p.whole;
           }
@@ -1064,7 +1187,7 @@ private:
             if (!edgeInField(unit, field)) continue;
             auto literalForm = originalForm(unit, field);
             for (const Spelling& s : unit.spellings) {
-              if (!allowed(s, reading) || s.docFreq[f] == 0) continue;
+              if (!allowed(s, reading) || s.docFreq[f] == 0 || !besideNeighbor(doc, field, s)) continue;
               bool written = false;
               if (s.kind == Kind::TYPED) {
                 written = literalForm == s.word;
@@ -1073,7 +1196,7 @@ private:
                   written |= std::ranges::all_of(between, [](const Place& place) { return place.next == Link::SPACE; });
                 }
               } else if (s.kind == Kind::SPLIT && literalForm) {
-                written = *literalForm == s.word + s.second;
+                written = *literalForm == (s.letters.empty() ? s.word + s.second : unit.word);
               }
               for (const Span& p : findIn(value, s, field.complete)) {
                 bool literal = written && p.whole;
@@ -1311,7 +1434,8 @@ private:
       for (const Spelling& s : unit.spellings) {
         bool has = false;
         for (size_t f = 0; f < query.fields.size(); f++) {
-          has = has || (s.docFreq[f] != 0 && edgeInField(unit, query.fields[f]) && isIn(doc, query.fields[f], s));
+          has = has || (s.docFreq[f] != 0 && edgeInField(unit, query.fields[f]) && isIn(doc, query.fields[f], s)
+                        && besideNeighbor(doc, query.fields[f], s));
         }
         bool spaced = s.join || s.kind == Kind::SPLIT || s.kind == Kind::MARK;
         if (has) {
@@ -1325,6 +1449,21 @@ private:
   }
 
 public:
+  // Where three and more single letters were typed one after the other, as first place and
+  // number of places. A letter that is still being typed may begin the next word.
+  static std::vector<std::pair<int32_t, int32_t>> letterRuns(std::span<const Place> places) {
+    std::vector<std::pair<int32_t, int32_t>> runs;
+    auto isLetter = [](const Place& p) { return codePoints(p.word).size() == 1 && hasCase(codePoints(p.word)[0]); };
+    for (size_t i = 0, end; i < places.size(); i = std::max(end, i + 1)) {
+      for (end = i; end < places.size() && isLetter(places[end]); end++) {
+        if (end > i && (places[end - 1].next == Link::BARRIER || places[end].position != places[end - 1].position + 1)) break;
+      }
+      if (end - i > 2) runs.emplace_back((int32_t)i, (int32_t)(end - i));
+      if (end - i > 3 && places[end - 1].unfinished) runs.emplace_back((int32_t)i, (int32_t)(end - i - 1));
+    }
+    return runs;
+  }
+
   TypoOracle(std::vector<Document> documents, Query query)
       : TypoOracle(std::move(documents), std::move(query), Rules()) {}
 
@@ -1361,10 +1500,18 @@ public:
     if (this->query.minMatch > 0) this->query.minMatch = std::max(this->query.minMatch, needed);
     this->query.omissions = std::min(this->query.omissions, (int32_t)n - std::max(needed, 1));
     for (size_t i = 0; i < n; i++) singles.push_back(makeUnit((int32_t)i, 1));
+    // What the words around tell. What a correction costs tells what one beside it does.
+    if (this->query.foundNone) for (Unit& unit : singles) freeLikely(unit);
+    for (Unit& unit : singles) unit.spellings.append_range(rowsOf(unit));
     for (size_t i = 0; i < n; i++) {
       bool neighbors = joinsNext(i);
       joins.push_back(neighbors ? std::optional(makeUnit((int32_t)i, 2)) : std::nullopt);
       if (neighbors && joins.back()->spellings.empty()) joins.back().reset();
+    }
+    wider.resize(singles.size());
+    for (auto [place, places] : letterRuns(this->query.places)) {
+      auto unit = makeUnit(place, places);
+      if (!unit.spellings.empty()) wider[(size_t)place].push_back(std::move(unit));
     }
     addOriginals();
   }
@@ -1377,6 +1524,8 @@ public:
   const Unit& word(size_t place) const { return singles[place]; }
   // The same for a typed word and the next one written together, if they may be.
   const std::optional<Unit>& join(size_t place) const { return joins[place]; }
+  // Those of three and more, which begin at the place.
+  std::span<const Unit> joinsOfLetters(size_t place) const { return wider[place]; }
 
   static float popularityFactor(const Popularity& p, const std::vector<double>& values) {
     double value = 0.0;

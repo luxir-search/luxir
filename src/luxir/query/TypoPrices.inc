@@ -455,7 +455,7 @@ public:
 
 private:
   struct PairScorer {
-    PhraseQuery::Scorer& phrase;
+    PhraseQuery::AnyScorer& phrase;
     const Similarity::BM25Scorer& bm25;
     float weight;
     std::optional<NormsReader::Iterator> norms = {};
@@ -679,7 +679,7 @@ private:
       if (pairs != nullptr) return *pairs;
       const auto& a = *alternative;
       auto [norms, bm25] = a.bm25.at(pool, segment, weight.getField(a.field));
-      auto& phrase = *(PhraseQuery::Scorer*)a.phrase->createScorer(pool, segment);
+      auto& phrase = *(PhraseQuery::AnyScorer*)a.phrase->createScorer(pool, segment);
       pairs = pool.make<PairScorer>(phrase, *bm25, a.weight);
       if (norms != nullptr) pairs->norms.emplace(*norms);
       return *pairs;

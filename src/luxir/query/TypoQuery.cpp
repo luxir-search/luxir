@@ -81,7 +81,7 @@ public:
     uint8_t spacing;
     float weight;    // the field's, times the spelling's discount
     float wholeBoost;  // 0 where whole-word credit does not apply
-    std::array<CachedTermInfo*, 2> halves = {};  // the terms of a pair, for its scores
+    std::array<CachedTermInfo*, 2> halves = {};  // the two rarest terms of a phrase, for its scores
     FieldBm25 bm25 = {};  // one for all corrections in a field
     Completion* completion = nullptr;
 
@@ -215,14 +215,22 @@ public:
             a.completion = pool.make<Completion>(Completion{*source, {}, edge.first, edge.end(), completions++, upper});
           }
           if (!scored) continue;
+          std::array<CachedTermInfo*, 2> ends = {};  // the terms of a pair, or of a row's first and last letter
           if (begun) {
-            a.halves[0] = context.getDeferredTermInfo(query, *fields[f], s.term,
-                                                     TERM_STATS | TERM_DOCS | (positions ? TERM_POSITIONS : 0));
+            a.halves[0] = ends[0] = context.getDeferredTermInfo(query, *fields[f], s.term,
+                                                               TERM_STATS | TERM_DOCS | (positions ? TERM_POSITIONS : 0));
           } else if (split) {
-            std::ranges::transform(std::array{s.term, s.second}, a.halves.begin(), [&](std::string_view term) {
+            auto get = [&](std::string_view term) {
               return context.getCachedTerminfo(*fields[f], term,
                                              TERM_STATS | TERM_DOCS | (positions ? TERM_POSITIONS : 0));
-            });
+            };
+            ends = {get(s.term), get(s.second)};
+            std::array<CachedTermInfo*, 4> all = {ends[0], ends[1]};
+            size_t count = 2;
+            if (!s.middle.empty()) all[count++] = get(s.middle);
+            if (s.beside.forms.size() == 1) all[count++] = get(s.beside.forms.front());
+            auto documents = [](const CachedTermInfo* term) { return term ? term->termStats.docFreq : 0; };
+            std::ranges::partial_sort_copy(std::span(all).first(count), a.halves, {}, documents, documents);
           }
           if (proximity) {
             proximity->fields[f].hasBegun |= completes || begun;
@@ -236,8 +244,8 @@ public:
             if (geometry[f].origin == TypedLayout::Origin::MARK && s.kind != Spelling::Kind::MARK) ++changes;
             if (geometry[f].origin != TypedLayout::Origin::ORIGINAL) changes += edge.places - 1;
             proximityAlternatives.push_back({&s, {shape, s.term, s.second, terms,
-                s.kind == Spelling::Kind::SPLIT ? a.halves[0] : a.info, a.halves[1],
-                exact != ProximityPlan::Exact::NONE, correctedBeginning},
+                s.kind == Spelling::Kind::SPLIT ? ends[0] : a.info, ends[1],
+                exact != ProximityPlan::Exact::NONE, correctedBeginning, s.middle},
                 changes, exact == ProximityPlan::Exact::ORIGINAL});
           }
           bool shared = !a.completion && Spellings::Edge::sharesCorrectionPrice(s);
@@ -1323,9 +1331,8 @@ void TypoQuery::visitImpl(QueryVisitor& visitor, Context& context, float boost) 
           prefix->visit(visitor, context, weight);
           continue;
         }
-        std::span<const std::string_view> slots[] = {{&s.term, 1}, {&s.second, 1}};
-        static constexpr int32_t POSITIONS[] = {0, 1};
-        visitor.phrase(typed.fields[f].name, slots, POSITIONS, 0, weight);
+        auto slots = s.slots(context.pool);
+        visitor.phrase(typed.fields[f].name, slots.all(), std::span(Spelling::Slots::POSITIONS).first(slots.count), 0, weight);
       }
     }
   }

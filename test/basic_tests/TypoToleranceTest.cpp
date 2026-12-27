@@ -344,6 +344,16 @@ protected:
                              .mark = (int32_t)before.word.size(), .unfinished = unfinished});
         }
       }
+      for (auto [place, count] : Oracle::letterRuns(q.places)) {
+        std::string word;
+        for (int32_t i = place; i < place + count; i++) word += q.places[(size_t)i].word;
+        for (size_t g = 0; g < groups.size(); g++) {
+          const auto& field = q.fields[groups[g].front()];
+          if (field.value) continue;
+          written.push_back({.form = together.emplace_back(word), .group = (int32_t)g, .first = place, .places = count,
+                             .kind = Kind::JOIN});
+        }
+      }
       words = {places, fields, written, {.corrections = {.lengths = q.lengths}, .common = rules.common, .splitCount = rules.splitCount,
                                          .splitShare = rules.splitShare, .loosest = (Reading)q.loosest,
                                          .replaceMissing = q.replaceMissing, .likelyFree = q.foundNone}, corrections};
@@ -450,7 +460,7 @@ void expectSame(const Oracle::Unit& expected, const Spellings::Edge& actual, Rea
   SCOPED_TRACE(expected.word);
   EXPECT_EQ(expected.place, actual.first);
   EXPECT_EQ(expected.places, actual.places);
-  if (expected.places == 2 && expected.spellings.front().join) {
+  if (expected.places > 1 && expected.spellings.front().join) {
     EXPECT_EQ(expected.count > 0, writtenCount(actual) > 0);
   } else {
     EXPECT_EQ(expected.spellings.front().rawCount, writtenCount(actual));
@@ -463,7 +473,9 @@ void expectSame(const Oracle::Unit& expected, const Spellings::Edge& actual, Rea
         : e.kind == Oracle::Kind::SPLIT ? Spelling::Kind::SPLIT
         : e.kind == Oracle::Kind::MARK ? Spelling::Kind::MARK : Spelling::Kind::CORRECTION;
     auto at = std::ranges::find_if(actual.spellings, [&](const Spelling& s) {
-      return s.term == e.word && s.second == e.second && s.kind == kind && s.begun.empty() == !e.beginning;
+      return s.term == e.word && s.second == e.second && s.kind == kind && s.middle.empty() == (e.letters.size() < 3)
+          && std::ranges::is_permutation(s.beside.forms, e.neighbors) && s.beside.before == e.neighborFirst
+          && s.begun.empty() == !e.beginning && (e.neighbors.empty() || (int)s.from == (int)e.from);
     });
     ASSERT_NE(at, actual.spellings.end());
     const Spelling& a = *at;
@@ -496,6 +508,13 @@ void expectSame(const Oracle& expected, size_t places, const Spellings& actual, 
       ASSERT_NE(edge, actual.edges.end());
       expectSame(*expected.join(p - 1), *edge++, loosest);
     }
+    for (size_t first = p; first-- > 0;) {
+      for (const auto& letters : expected.joinsOfLetters(first)) {
+        if (first + (size_t)letters.places != p + 1) continue;
+        ASSERT_NE(edge, actual.edges.end());
+        expectSame(letters, *edge++, loosest);
+      }
+    }
   }
   EXPECT_EQ(edge, actual.edges.end());
 }
@@ -515,8 +534,11 @@ void expectSame(const Spellings& expected, const Spellings& actual) {
       const Spelling& s = e.spellings[j];
       const Spelling& t = a.spellings[j];
       SCOPED_TRACE(s.term);
-      EXPECT_EQ(std::tie(s.term, s.second, s.group, s.kind, s.from, s.edits, s.spacing, s.discount, s.count),
-                std::tie(t.term, t.second, t.group, t.kind, t.from, t.edits, t.spacing, t.discount, t.count));
+      EXPECT_TRUE(std::ranges::equal(s.beside.forms, t.beside.forms));
+      EXPECT_EQ(std::tie(s.term, s.second, s.middle, s.beside.before, s.group, s.kind, s.from, s.edits,
+                         s.spacing, s.atCaret, s.discount, s.count),
+                std::tie(t.term, t.second, t.middle, t.beside.before, t.group, t.kind, t.from, t.edits,
+                         t.spacing, t.atCaret, t.discount, t.count));
       EXPECT_TRUE(std::ranges::equal(s.docFreq, t.docFreq));
     }
   }
@@ -534,22 +556,36 @@ struct SpellingSteps {
   Warnings warnings;
   MemPool pool;
   SpellingChoice choice{budget, warnings};
+  std::shared_ptr<FilterCache::UseRegistry> uses;  // the steps of a list share it
   int32_t step = 0;
 
   SpellingSteps(IndexReader& reader, int64_t limit = 0) : reader(reader), budget({.maxTermsExamined = limit}) {}
 
   const Spellings& next(TypedWords typed, bool share = true) {
-    if (step == 0) typed.rules.loosest = std::min(typed.rules.loosest, Reading::SPACING);
+    if (step == 0) {
+      typed.rules.loosest = std::min(typed.rules.loosest, Reading::SPACING);
+      typed.rules.likelyFree = false;
+    }
     auto* query = pool.make<TypoQuery>(typed, 0.0f, 0, step++, share ? &choice : nullptr);
     MultiTermBudget other(budget.getLimits());
     std::vector<api::Warning> reported;
-    Query::Context context(pool, reader, share ? &other : &budget, &reported);
+    Query::Context context(pool, reader, share ? &other : &budget, &reported, {}, uses);
+    uses = context.filterUses;
     const auto& chosen = query->spellings(context);
     EXPECT_EQ(0, other.termsExamined());
     EXPECT_TRUE(!share || reported.empty());
     return chosen;
   }
 };
+
+// Each step takes over from the one before it what it would have chosen alone.
+void expectSameSteps(IndexReader& reader, const TypedWords& typed) {
+  SpellingSteps shared(reader), fresh(reader);
+  for (int32_t step = 0; step < 3; step++) {
+    SCOPED_TRACE(step);
+    expectSame(fresh.next(typed, false), shared.next(typed));
+  }
+}
 
 } // namespace
 
@@ -3280,6 +3316,166 @@ TEST_F(TypoToleranceTest, marksOfALoneBeginning) {
       ASSERT_FALSE(HasFailure());
     }
   }
+}
+
+// Initials beside names and elsewhere, in one word, with points, and one by one.
+TEST_F(TypoToleranceTest, rowsOfLetters) {
+  SearchOverridesGuard route(ClosenessSource::routeForTests);
+  constexpr ClosenessSource::Route ROUTES[] = {ClosenessSource::Route::AUTO, ClosenessSource::Route::CURSORS,
+                                               ClosenessSource::Route::MASKED, ClosenessSource::Route::ROWS};
+  // The words are in more documents than the letters, or a split would find those anywhere.
+  constexpr std::string_view INDEXED[] = {"c", "s", "j", "r", "cs", "cs", "cs", "cs", "csl", "c.s", "jr", "jr", "jr", "jr", "jrr",
+                                          "j.r.r", "lewis", "lewin", "le", "fear", "f.e.a.r"};
+  constexpr std::string_view TYPED[] = {"cs", "jrr", "jr", "rj", "sc", "rr", "lewis", "lewin", "lewiz", "lew", "l", "c", "s", "j", "r", "fear"};
+  const std::vector<std::vector<std::string>> names = {{"c", "s", "lewis"}, {"lewis", "c", "s"}, {"j", "r", "r", "lewin"},
+                                                       {"lewis", "j", "r"}, {"c", "s", "j", "r", "r"}};
+  // Among other words lewin stands beside jrr far more often than by chance, and lewim never.
+  const std::vector<std::vector<std::string>> likely = {{"jrr", "lewin"}, {"j", "r", "r", "lewin"}, {"lewim"}};
+  size_t beside = 0, anywhere = 0, alone = 0, joined = 0, besideFree = 0;
+  for (int round = 0; round < 16; round++) {
+    const bool likelyRound = round % 4 == 3;
+    docs.assign(60 + rng() % 200, {});
+    for (auto& doc : docs) {
+      doc.deleted = rng() % 9 == 0;
+      for (auto field : {"title_w", "body_w"}) {
+        if (rng() % 4 == 0) continue;
+        auto& value = doc.fields[field].emplace_back();
+        for (size_t n = 1 + rng() % 3; n > 0; n--) {
+          const auto& row = likelyRound ? likely : names;
+          if (rng() % (likelyRound ? 12 : 5) == 0) for (const auto& word : row[rng() % row.size()]) value.push_back({word, (int32_t)value.size()});
+          else value.push_back({likelyRound ? "other" : std::string(INDEXED[rng() % std::size(INDEXED)]), (int32_t)value.size()});
+        }
+      }
+    }
+    ASSERT_NO_FATAL_FAILURE(indexProximityScorers(docs.size() / (1 + rng() % 3) + 1));
+    for (int i = 0; i < 24; i++) {
+      ClosenessSource::routeForTests = ROUTES[rng() % std::size(ROUTES)];
+      Oracle::Query q{.fields = {{.name = "title_w"}, {.name = "body_w", .weight = 0.7f}}, .tie = rng() % 2 ? 0.0f : 0.3f,
+                      .foundNone = rng() % 4 == 0};
+      if (rng() % 3 == 0) q.fields.pop_back();
+      // Closeness is tested with fields of one group.
+      bool closeness = rng() % 3 > 0, complete = rng() % 5 != 0, typos = rng() % 4 != 0;
+      for (auto& field : closeness ? std::span(q.fields) : std::span(q.fields).last(1)) {
+        field.complete = complete;
+        field.typos = typos;
+      }
+      for (int32_t n = 1 + (int32_t)(rng() % 4); (int32_t)q.places.size() < n;) {
+        q.places.push_back({.word = std::string(TYPED[rng() % std::size(TYPED)]), .position = (int32_t)q.places.size(),
+                            .next = (Oracle::Link)(rng() % 5 > 1 ? 0 : rng() % 3)});
+      }
+      if (rng() % 2) q.places = {{"lewis", 0}, {"jr", 1}, {"lewin", 2}};
+      if (rng() % 3 == 0) q.places = {{std::array{"cs", "jrr"}[rng() % 2], 0}, {std::array{"lewis", "lew", "lewiz"}[rng() % 3], 1}};
+      if (rng() % 6 == 0) q.places = {{"cs", 0}, {"lewis", 1}, {"cs", 2}, {std::array{"lewin", "jr", "cs"}[rng() % 3], 3}};
+      if (rng() % 6 == 0) q.places = {{std::array{"cs", "jrr", "jr"}[rng() % 3], 0}};
+      if (rng() % 5 == 0) {
+        q.places = {{"j", 0}, {"r", 1, rng() % 2 ? Oracle::Link::HYPHEN : Oracle::Link::SPACE}, {"r", 2}, {"l", 3}};
+        if (rng() % 2) q.places.pop_back();
+      }
+      // The letters can be anywhere.
+      const bool begun = rng() % 6 == 0;
+      if (begun) q.places = {{"jrr", 0}, {std::array{"l", "le", "lew"}[rng() % 3], 1}};
+      q.places.back().unfinished = begun || rng() % 2;
+      q.loosest = (Oracle::Reading)(rng() % 3);
+      if (likelyRound && rng() % 3) {
+        q.places = {{"jrr", 0}, {"lewim", 1}};
+        q.loosest = Oracle::Reading::CORRECTED;
+        q.foundNone = true;
+      }
+      if (rng() % 3 == 0) q.minMatch = 1;
+      else q.omissions = (int32_t)(rng() % 2);
+      SCOPED_TRACE(std::format("round {}: {}", round, describe(q)));
+      {
+        Typed typed(q, rules());
+        MemPool pool;
+        Query::Context context(pool, *reader);
+        const auto& spellings = Spellings::choose(context, typed.words);
+        if (!q.places.back().unfinished && Oracle::spellingGroups(q.fields).size() == 1) {
+          expectSame(Oracle(docs, q, rules()), q.places.size(), spellings, typed.words.rules.loosest);
+        }
+        expectSameSteps(*reader, typed.words);
+        for (const auto& edge : spellings.edges) {
+          joined += edge.places > 2 && writtenCount(edge) > 0;
+          for (const auto& s : edge.spellings) {
+            beside += !s.beside.forms.empty();
+            besideFree += s.from == Reading::SPACING && q.places.back().word == "lewim" && std::ranges::contains(s.beside.forms, std::string_view("lewin"));
+            alone += s.kind == Spelling::Kind::SPLIT && q.places.size() == 1;
+            anywhere += !s.middle.empty() && s.beside.forms.empty() && q.places.size() > 1;
+          }
+        }
+      }
+      if (closeness) proximityFields(q);
+      checkScorers(q);
+      ASSERT_FALSE(HasFailure());
+    }
+  }
+  EXPECT_GT(beside, 50u);
+  EXPECT_GT(besideFree, 10u);
+  EXPECT_GT(anywhere, 3u);
+  EXPECT_GT(alone, 5u);
+  EXPECT_GT(joined, 10u);
+}
+
+// The price of a row comes from a part of its documents.
+TEST_F(TypoToleranceTest, rowsFromSamples) {
+  docs.assign(6000, {});
+  for (size_t i = 0; i < docs.size(); i++) {
+    auto& value = docs[i].fields["title_w"].emplace_back();
+    for (auto word : {i % 3 ? "c" : "s", i % 3 ? "s" : "c", "lewis"}) value.push_back({word, (int32_t)value.size()});
+  }
+  indexUncached(docs.size() / 2);
+  Oracle::Query q{.places = {{"cs", 0}, {"lewis", 1}}, .fields = {{.name = "title_w"}}};
+  for (int64_t sample : {2048, 32768, 1 << 20}) {
+    Typed typed(q, rules());
+    typed.words.rules.splitSample = sample;
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    const auto& cs = Spellings::choose(context, typed.words).edges.front().spellings;
+    auto row = std::ranges::find(cs, Spelling::Kind::SPLIT, &Spelling::kind);
+    ASSERT_NE(cs.end(), row);
+    EXPECT_NEAR(4000, row->docFreq[0], sample < 1 << 20 ? 400 : 0) << sample;
+  }
+}
+
+// A row is not looked up by letters or a neighbor of very many documents. And a word of
+// very many is not T.H.E.
+TEST_F(TypoToleranceTest, frequentWordsAreNoInitials) {
+  docs.assign(60, {});
+  for (size_t i = 0; i < docs.size(); i++) {
+    auto& value = docs[i].fields["title_w"].emplace_back();
+    for (auto word : {"a", "a", i % 3 ? "the" : "milne"}) value.push_back({word, (int32_t)value.size()});
+    if (i < 5) value.push_back({"aa", 3});  // too many for a split of the usual kind
+    if (i < 5) value.push_back({"zz", 6});
+    if (i == 1) for (auto word : {"z", "z", "the"}) value.push_back({word, (int32_t)value.size() + 7});
+    if (i < 1) value.push_back({"t.h.e", 4});
+    if (i < 1) value.push_back({"a.a.a", 5});
+  }
+  indexUncached(docs.size());
+  std::vector<std::string> notes;
+  auto found = [&](std::vector<Oracle::Place> places, Spelling::Kind kind = Spelling::Kind::SPLIT) {
+    Oracle::Query q{.places = std::move(places), .fields = {{.name = "title_w"}}};
+    Oracle::Rules rules{.splitCount = 1, .splitShare = 1000};
+    Typed typed(q, rules);
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    notes.clear();
+    context.planningContext().proofNotes = &notes;
+    const auto& spellings = Spellings::choose(context, typed.words);
+    if (!q.places.back().unfinished) expectSame(Oracle(docs, q, rules), q.places.size(), spellings, typed.words.rules.loosest);
+    return std::ranges::contains(spellings.edges.front().spellings, kind, &Spelling::kind);
+  };
+  using Notes = std::vector<std::string>;
+  EXPECT_FALSE(found({{"aa", 0}}));
+  EXPECT_EQ(Notes{"'aa': not read as initials anywhere in 'title_w', more than 25 documents have each letter"}, notes);
+  EXPECT_FALSE(found({{"aa", 0}, {"the", 1}}));
+  EXPECT_EQ("'aa': not read as initials beside 'the' in 'title_w', more than 25 documents have each of them", notes.back());
+  EXPECT_TRUE(found({{"aa", 0}, {"milne", 1}}));
+  EXPECT_TRUE(found({{"zz", 0}, {"the", 1}}));
+  // What cannot be looked for anywhere is found once the word behind it is all there.
+  EXPECT_TRUE(found({{"aa", 0}, {.word = "milne", .position = 1, .unfinished = true}}));
+  EXPECT_FALSE(found({{"aa", 0}, {.word = "miln", .position = 1, .unfinished = true}}));
+  EXPECT_FALSE(found({{"the", 0}}, Spelling::Kind::MARK));
+  EXPECT_EQ(Notes{"'the': not read as initials, more than 10 documents have it"}, notes);
+  EXPECT_TRUE(found({{"aaa", 0}}, Spelling::Kind::MARK));
 }
 
 TEST_F(TypoToleranceTest, caretCorrectionDistanceAndCounts) {

@@ -119,7 +119,6 @@ class ClosenessKernel {
       int64_t valueIndex = 0;
       int64_t end = (int64_t)previous.size();
       auto firstAt = [&](int64_t i) { return previous[(size_t)i].first; };
-      auto lastAt = [&](int64_t i) { return previous[(size_t)i].last; };
       size_t count = 0;
       bool terminal = k + 1 == slots.size();
       for (size_t i = 0; i < slot.places.size();) {
@@ -145,7 +144,7 @@ class ClosenessKernel {
         state.value = valueIndex;
         const auto value = field.values[(size_t)valueIndex];
         assert(value.start <= place.first && place.first <= place.last && place.last < value.end
-               && (int64_t)place.last - place.first <= 1);
+               && (int64_t)place.last - place.first <= ClosenessPlace::WIDEST);
 
         if (k == 0) {
           state.exact = state.price;
@@ -186,18 +185,22 @@ class ClosenessKernel {
               }
             }
           } else {
-            forwardIndex = screaming::gallopLowerBound(forwardIndex, end, (int64_t)place.first - high, lastAt);
+            // Only the first positions ascend if places differ in width.
+            forwardIndex = screaming::gallopLowerBound(forwardIndex, end,
+                (int64_t)place.first - high - ClosenessPlace::WIDEST, firstAt);
             int64_t forwardEnd = (int64_t)place.first - low;
-            for (int64_t j = forwardIndex; j < end && lastAt(j) <= forwardEnd; ++j) {
+            for (int64_t j = forwardIndex; j < end && firstAt(j) <= forwardEnd; ++j) {
               const auto& from = previous[(size_t)j];
-              if (sameValue(from)) forward(from, (int64_t)place.first - from.last);
+              int64_t distance = (int64_t)place.first - from.last;
+              if (low <= distance && distance <= high && sameValue(from)) forward(from, distance);
             }
             if (state.backwardPrice != absent) {
-              backwardIndex = screaming::gallopLowerBound(backwardIndex, end, (int64_t)place.last + low, firstAt);
+              backwardIndex = screaming::gallopLowerBound(backwardIndex, end, (int64_t)place.first + low, firstAt);
               int64_t backwardEnd = (int64_t)place.last + high;
               for (int64_t j = backwardIndex; j < end && firstAt(j) <= backwardEnd; ++j) {
                 const auto& from = previous[(size_t)j];
-                if (sameValue(from)) backward(from, (int64_t)from.first - place.last);
+                int64_t distance = (int64_t)from.first - place.last;
+                if (low <= distance && sameValue(from)) backward(from, distance);
               }
             }
           }

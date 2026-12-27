@@ -948,6 +948,26 @@ With `"typos": false`, `bladerunner` still finds *Blade Runner* in
 also turns off generated joins across typed hyphens and alternate readings of
 points. The field's ordinary analysis still applies.
 
+Initials follow this setting too, in fields that index positions:
+
+- A typed word of two or three letters also stands for those letters one by one:
+  `cs lewis` finds *C. S. Lewis* and `jrr tolkien` finds *J. R. R. Tolkien*. The letters
+  have to stand directly beside a word that stands beside them in the query, in the same
+  order. That word can be a corrected one, as in `jrr tolkein`. As long as the word behind
+  them is unfinished, as in `cs lew`, they can be anywhere. That also holds if nothing
+  else was typed, but then they count as no rarer than the word itself.
+- Three or more letters typed one by one also stand for one word: `h m s pinafore` finds
+  *HMS Pinafore*, and *H.M.S. Pinafore*.
+- A word of three letters or more is also looked up with points between all of them:
+  `ymca` finds *Y.M.C.A.*
+
+Two limits keep this fast. A word in more than 10,000 documents, or one in 80 of a larger
+collection, is not read as initials. That leaves out words like `of` and `the`. And of the
+letters and the word beside them, one has to be in no more than 25,000 documents, or one in
+32. Where all letters are as frequent as the `a` in `aa`, they are found in `aa milne`, but
+not alone or beside a word that is frequent as well.
+[`?explain=resolved`](http-api.md#explain-modes) names what a limit left out.
+
 A word gets a free correction only when it has no as-typed match in any searched
 field, including fields that offer no corrections.
 
