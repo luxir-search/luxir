@@ -180,13 +180,18 @@ class PairCount {
     const TermsEnum::PostingsState* state;
     int64_t firstBlock;
     const DecodedFieldRecord* field = nullptr;
+    PairSize size = {};  // of a begun split
+    // Of the blocks read, the documents that have it.
+    std::unique_ptr<DocSet> having = nullptr;
+    int64_t blocksRead = 0;
+
+    int64_t blocks() const { return (state->docFreq + BLOCK - 1) / BLOCK; }
   };
 
   MemPool* pool;
   Query::Weight* phrase = nullptr;
   std::vector<Half> halves;
   std::vector<int64_t> sample;  // the blocks read
-  std::vector<std::pair<size_t, std::unique_ptr<DocSet>>> exactSets;
   int64_t blocks = 0;
   int64_t docs;  // that have the rarest word
   int64_t read = 0;
@@ -234,7 +239,7 @@ class PairCount {
       TermsEnum terms(*pool, segment.postingsReader(), *record);
       if (!terms.seek(split.term)) continue;
       auto* left = pool->make<TermsEnum::PostingsState>(terms.docsState());
-      halves.push_back({&segment, left, blocks, record});
+      halves.push_back({&segment, left, blocks, record, {suffix.terms, left->docFreq, left->totalTermFreq}});
       docs += left->docFreq;
       blocks += (left->docFreq + BLOCK - 1) / BLOCK;
     }
@@ -281,13 +286,20 @@ class PairCount {
     std::vector<PrefixPair::Range> ranges;
     auto readPrefix = [&] {
       if (ranges.empty()) return;
-      const Half& half = halves[h];
-      auto docs = PrefixPair::read(*half.segment, *half.field, split.term, split.second, ranges);
-      // The count chooses the spelling. The exact set supplies raw membership.
+      Half& half = halves[h];
+      auto size = half.size;
+      size.leftDocs = (int32_t)std::min<int64_t>(size.leftDocs, (int64_t)ranges.size() * BLOCK);
+      size.leftPositions = (int64_t)((double)size.leftPositions * size.leftDocs / half.size.leftDocs);
+      auto docs = PrefixPair::read(*half.segment, *half.field, split.term, split.second, ranges, size);
+      // The count chooses the spelling. The set supplies raw membership once all blocks were read.
       auto* live = half.segment->liveDocSet();
       found += live ? DocSet::intersectionCard(docs.get(), live) : docs->card();
-      if ((int64_t)ranges.size() == (half.state->docFreq + BLOCK - 1) / BLOCK) {
-        exactSets.emplace_back((size_t)half.segment->ord, std::move(docs));
+      half.blocksRead += (int64_t)ranges.size();
+      if (half.having) {
+        std::array both{half.having.get(), docs.get()};
+        half.having = DocSet::union_(both);
+      } else {
+        half.having = std::move(docs);
       }
       ranges.clear();
     };
@@ -326,23 +338,24 @@ public:
   PairCount(MemPool& pool, int64_t docs, int64_t lastParts, bool proven)
       : pool(&pool), docs(docs), lastParts(lastParts), judged(!proven) {}
 
-  std::span<int32_t> prefixUpper(Query::Context& context, const PrefixFrequency& prefix) const {
-    auto upper = context.pool.make_span_zeroed<int32_t>(context.numSegments());
+  // Of the split as it was counted. The documents go with it where all were read.
+  BegunSplit begun(Query::Context& context, const PrefixFrequency& prefix) {
+    size_t n = context.numSegments();
+    auto upper = context.pool.make_span_zeroed<int32_t>(n);
+    std::span segments(arenaCreate<std::unique_ptr<BegunSplit::Segment[]>>(
+        context.arena(), std::make_unique<BegunSplit::Segment[]>(n))->get(), n);
     auto frequencies = prefix.segments();
-    for (const Half& half : halves) {
+    for (Half& half : halves) {
       auto ord = (size_t)half.segment->ord;
+      auto& pair = segments[ord];
       upper[ord] = std::min(half.state->docFreq, frequencies[ord].upper());
+      pair.size = half.size;
+      if (half.blocksRead == half.blocks() && PrefixPair::docsForTests == PrefixPair::Docs::AUTO) {
+        auto* docs = pair.docs.keep(context.planningContext().memoryTracker, std::move(half.having));
+        if (docs) upper[ord] = docs->card();
+      }
     }
-    return upper;
-  }
-
-  std::span<DocSet*> takeExact(Query::Context& context) {
-    if (exactSets.empty()) return {};
-    auto sets = context.pool.make_span_zeroed<DocSet*>(context.numSegments());
-    for (auto& [ord, set] : exactSets) {
-      sets[ord] = arenaCreate<std::unique_ptr<DocSet>>(context.arena(), std::move(set))->get();
-    }
-    return sets;
+    return {upper, segments};
   }
 
   int64_t docsRead() const { return read; }
@@ -970,7 +983,7 @@ class Chooser {
           docFreq[f] = count.estimate();
           unseen[f] = docFreq[f] == 0 && count.most() > 0;
           if (split.begun && (docFreq[f] > 0 || unseen[f])) {
-            begun[f] = {count.prefixUpper(context, split.prefixes[i]), count.takeExact(context)};
+            begun[f] = count.begun(context, split.prefixes[i]);
           }
         }
         Spelling spelling = split.spelling;

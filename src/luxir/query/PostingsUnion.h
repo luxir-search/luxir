@@ -37,6 +37,11 @@ void gatherUnionPostings(const TermsEnum::PostingsState& state, std::span<uint64
 // that share them.
 class UnionGatherer {
 public:
+  // Costs in postings: gathering a list, and finding and decoding the block of one that has
+  // docs in a window.
+  static constexpr int64_t LIST_COST = 50;
+  static constexpr int64_t BLOCK_COST = 20;
+
   int32_t cursorWindows = 0;  // Windows that those filled through cursors.
 
   // Null when the request has no memory for the bitset.

@@ -32,6 +32,7 @@
 #include "luxir/query/MatchCounts.h"
 #include "luxir/query/MultiTermQuery.h"
 #include "luxir/query/ParseContext.h"
+#include "luxir/query/PrefixPair.h"
 #include "luxir/query/ProtobufQueryParser.h"
 #include "luxir/query/QueryRegistry.h"
 #include "luxir/query/QueryStats.h"
@@ -2326,6 +2327,67 @@ TEST_F(TypoToleranceTest, exactBegunSplitKeepsRawPostings) {
                   .fields = {{.name = "body_w"}}, .lengths = {{4, 8}}};
   proximityFields(q);
   ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+}
+
+// They may be the documents that were counted, or be read in windows or all at once.
+TEST_F(TypoToleranceTest, begunSplitsHoweverTheyAreRead) {
+  using Docs = PrefixPair::Docs;
+  SearchOverridesGuard guard(PrefixPair::docsForTests);
+  for (int round = 0; round < 4; round++) {
+    docs.assign(5000 + rng() % 5000, {});
+    for (size_t i = 0; i < docs.size(); i++) {
+      docs[i].deleted = round % 2 && rng() % 7 == 0;
+      for (auto field : {"title_w", "body_w"}) {
+        auto& value = docs[i].fields[field].emplace_back();
+        for (int32_t position = 0, n = 1 + (int32_t)(rng() % 5); position < n; position += 1 + (int32_t)(rng() % 2)) {
+          auto kind = rng() % 40;
+          value.push_back({kind < 6 ? "blade" : kind < 8 ? "runner" : kind < 10 ? "ru" + std::to_string(rng() % 900)
+              : kind == 10 ? "old" : "other", position});
+        }
+      }
+    }
+    indexProximityScorers(docs.size() / (1 + rng() % 2) + 1);
+    for (auto from : {Docs::AUTO, Docs::WINDOWS, Docs::WHOLE}) {
+      PrefixPair::docsForTests = from;
+      for (bool old : {false, true}) {
+        Oracle::Query q{.places = {{"bladeru", (int32_t)old, Oracle::Link::SPACE, false, true}},
+                        .fields = {{.name = "title_w", .weight = 1.4f}, {.name = "body_w"}}, .tie = 0.1f};
+        if (old) q.places.insert(q.places.begin(), {"old", 0});
+        q.omissions = old && round >= 2;
+        proximityFields(q);
+        SCOPED_TRACE(std::format("round {}, documents {}: {}", round, (int)from, describe(q)));
+        checkScorers(q);
+        ASSERT_FALSE(HasFailure());
+
+        // Beside filters that leave many documents, and few, by the text alone.
+        q.closeness = 0.0f;
+        q.omissions = 0;
+        Typed typed(q, rules());
+        TypoQuery query(typed.words, q.tie, q.minMatch);
+        numbered = {&query};
+        auto clear = scope_guard([] { numbered.clear(); });
+        auto all = Oracle(docs, q, rules()).ranked();
+        for (std::string_view filter : {"cat_s:x", "group_i:7"}) {
+          auto expected = all;
+          std::erase_if(expected, [&](const Oracle::Match& hit) {
+            return filter == "cat_s:x" ? hit.doc % 3 != 0 : groupOf((size_t)hit.doc) != 7;
+          });
+          auto req = localReq(helper.getSearchEngine());
+          parseQueryRequest(std::format(R"({{"query":{{"numbered_typo":{{"n":0}}}},"filter":["{}"],"limit":10,
+                                         "count_limit":-1,"get_scores":true,"fields":["id"]}})", filter), req->rawRequest(), req->mr);
+          req->collection("main").execute(-2);
+          ASSERT_OK(req);
+          EXPECT_EQ((int64_t)expected.size(), req->docList()->found) << filter;
+          expected.resize(std::min(expected.size(), (size_t)10));
+          ASSERT_EQ((int32_t)expected.size(), req->docList()->row_count) << filter;
+          if (expected.empty()) continue;
+          auto ids = std::get<api::ColStr>(req->docList()->columns.at("id").kind).v;
+          for (size_t i = 0; i < ids.size(); i++) EXPECT_EQ(std::to_string(expected[i].doc), ids[i]) << filter;
+        }
+      }
+    }
+  }
+  EXPECT_GT(matched, 1000u);
 }
 
 TEST_F(TypoToleranceTest, completionUsesHalfLengthNormalization) {

@@ -3,14 +3,54 @@
 
 #pragma once
 
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <mutex>
+
 #include "PrefixFrequencyStats.h"
 #include "Query.h"
 
 namespace luxir {
 
+// The documents of a segment that have a begun split, once somebody has read them all: the
+// count for which it was chosen, or the first reader who was to see most of them. The
+// readers of a list share them, and so do its steps.
+class PairDocs {
+  std::mutex making;
+  std::unique_ptr<DocSet> docs;
+  std::atomic<DocSet*> made{nullptr};
+  RequestMemTracker* memory = nullptr;
+  size_t charged = 0;
+
+  DocSet* publish(RequestMemTracker& tracker, std::unique_ptr<DocSet> all, size_t charge);
+
+public:
+  ~PairDocs();
+
+  DocSet* get() const { return made.load(std::memory_order_acquire); }
+
+  // Both return null if the request has no memory for them.
+  DocSet* keep(RequestMemTracker& tracker, std::unique_ptr<DocSet> all);
+  DocSet* getOrMake(RequestMemTracker& tracker, int32_t maxDoc, std::function_ref<std::unique_ptr<DocSet>()> make);
+};
+
+// The postings of a begun split.
+struct PairSize {
+  TermFreqStats ends = {};  // the terms that the second half begins, in all of the segment
+  int32_t leftDocs = 0;
+  int64_t leftPositions = 0;
+};
+
+// A split with an unfinished second half, in one field.
 struct BegunSplit {
-  std::span<const int32_t> upper;
-  std::span<DocSet* const> exact;
+  struct Segment {
+    PairSize size;
+    PairDocs docs;
+  };
+
+  std::span<const int32_t> upper;  // documents, by segment
+  std::span<Segment> segments = {};
 };
 
 // The exact positional prefix reader for a split or an open quote. The
@@ -21,8 +61,17 @@ public:
     int32_t from, to;
   };
 
+  // How the documents are found, for tests. AUTO keeps those that were counted, and else
+  // chooses by the price.
+  enum class Docs { AUTO, WINDOWS, WHOLE };
+  static inline Docs docsForTests = Docs::AUTO;
+
+  // So many positions of the left term are held at a time, or four times as many if that is all.
+  static inline size_t mostPositions = 1 << 18;
+
+  // The left term has the given size in the ranges.
   static std::unique_ptr<DocSet> read(IndexReader::Segment& segment, const DecodedFieldRecord& field,
-      std::string_view left, std::string_view right, std::span<const Range> ranges);
+      std::string_view left, std::string_view right, std::span<const Range> ranges, const PairSize& size);
   static Query::Weight* weight(Query::Context& context, const Query& owner, CachedFieldInfo& field,
       std::string_view left, std::string_view right, const BegunSplit& plan);
   static Query::Weight* phraseWeight(Query::Context& context, const Query& owner, CachedFieldInfo& field,

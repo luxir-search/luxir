@@ -3,6 +3,8 @@
 
 #include "PrefixPair.h"
 
+#include <optional>
+
 #include "ImpactsIndex.h"
 #include "PostingsUnion.h"
 #include "QueryPrep.h"
@@ -10,6 +12,7 @@
 #include "luxir/reader/PosEnum.h"
 #include "luxir/reader/NormsReader.h"
 #include "luxir/store/ReadScopeBinding.h"
+#include "luxir/util/Signal.h"
 #include "luxir/util/thread.h"
 
 namespace luxir {
@@ -19,76 +22,165 @@ using State = TermsEnum::PostingsState;
 constexpr int32_t END = PostingsReader::END;
 constexpr int32_t WINDOW = DocsEnumMeta::L1_DOCS;
 
-struct Literal {
+// A list with the positions of its documents.
+struct Places {
   DocsPosEnum docs;
   PosEnum positions;
-  int32_t offset;
 
-  Literal(const State& state, int32_t offset) : docs(state), positions(docs), offset(offset) {}
+  explicit Places(const State& state) : docs(state), positions(docs) {}
 };
 
-// Positions owed to the last slot of the phrase, only for the current window.
-// The suffix is read as a union, one position list at a time. Each list is
-// scheduled in the doc range containing its next possible document.
-class PhraseWindow {
-  struct Pending {
-    const State* state;
-    int32_t next;
-    size_t link;
-  };
+struct Literal : Places {
+  int32_t offset;
 
-  struct Pulse {
-    int32_t doc, position;
-    bool operator<(const Pulse& other) const { return doc < other.doc; }
-  };
+  Literal(const State& state, int32_t offset) : Places(state), offset(offset) {}
+};
 
-  MemPool& pool;
-  IndexReader::Segment& segment;
-  const DecodedFieldRecord& field;
-  std::string_view prefix;
-  std::span<Literal*> literals;
-  Literal* lead;
-  std::vector<Pending, MemPool::allocator<Pending>>& pending;
-  std::vector<Pulse, MemPool::allocator<Pulse>>& pulses;
-  std::vector<uint32_t, MemPool::allocator<uint32_t>>& owed;
-  std::vector<size_t, MemPool::allocator<size_t>>& starts;
-  std::vector<int32_t, MemPool::allocator<int32_t>>& candidates;
-  static constexpr size_t NO_LIST = (size_t)-1;
-  std::span<size_t> buckets;
-  size_t firstBucket = 0;
-  size_t nextPulse = 0;
-  bool initialized = false;
+// Documents that have the literals of a phrase, in order, and in each the positions that the
+// last word can take. The suffix lists are read against them one at a time. Few lists have any
+// of the documents, so positions are opened only for a hit.
+class Candidates {
+  template<class T> using Vector = std::vector<T, MemPool::allocator<T>>;
+  static constexpr size_t NONE = (size_t)-1;
+
+  Vector<int32_t>& docs;
+  Vector<size_t>& starts;  // of the positions owed to each, and their end
+  Vector<uint32_t>& owed;  // the low bit marks a position that a list has supplied
+  Vector<int32_t>& counts;
+  // A bit for each candidate, whose number is taken modulo the bits. It turns away nearly
+  // all other documents.
+  Vector<uint64_t>& filter;
+  size_t remaining = 0;
   bool frequencies;
 
-  void schedule(size_t i, int32_t next) {
-    auto& bucket = buckets[(size_t)next / WINDOW];
-    pending[i].next = next;
-    pending[i].link = std::exchange(bucket, i);
+  size_t find(const int32_t*& at, int32_t doc) const {
+    if (!(filter[((size_t)doc >> 6) & (filter.size() - 1)] >> (doc & 63) & 1)) return NONE;
+    const auto* end = docs.data() + docs.size();
+    at = screaming::gallopLowerBound(at, end, doc);
+    return at != end && *at == doc ? (size_t)(at - docs.data()) : NONE;
   }
 
-  void init() {
-    buckets = pool.make_span<size_t>((size_t)(segment.maxDoc() + (int64_t)WINDOW - 1) / WINDOW);
-    std::ranges::fill(buckets, NO_LIST);
-    MemPool scratch;
-    TermsEnum terms(scratch, segment.postingsReader(), field);
-    PrefixTermsEnum suffix(terms, prefix);
-    size_t visited = 0;
-    while (suffix.next()) {
-      if ((visited++ & 255) == 0) pollReadRequest();
-      auto state = terms.postingsState();
-      if (state.pulsedPos >= 0) {
-        pulses.push_back({state.pulsedDoc, state.pulsedPos - 1});
-      } else {
-        size_t i = pending.size();
-        pending.push_back({pool.make<State>(state), 0, NO_LIST});
-        schedule(i, DocsOnlyEnum::firstDocLowerBound(state));
+  bool complete(size_t i) const {
+    return frequencies ? (size_t)counts[i] == starts[i + 1] - starts[i] : counts[i] != 0;
+  }
+
+  // Whether the document needs no later position of the same list. `at` starts at those it is owed.
+  bool supply(size_t i, const uint32_t*& at, int32_t position) {
+    const auto* end = owed.data() + starts[i + 1];
+    uint32_t code = (uint32_t)position << 1;
+    at = screaming::gallopLowerBound(at, end, code);
+    if (at == end) return true;
+    if (*at != code) return false;
+    owed[(size_t)(at - owed.data())] |= 1;
+    counts[i]++;
+    if (!complete(i)) return false;
+    remaining--;
+    return true;
+  }
+
+public:
+  Candidates(MemPool& pool, bool frequencies)
+    : docs(*pool.make_vec<int32_t>()), starts(*pool.make_vec<size_t>()), owed(*pool.make_vec<uint32_t>()),
+      counts(*pool.make_vec<int32_t>()), filter(*pool.make_vec<uint64_t>()), frequencies(frequencies) {
+    clear();
+  }
+
+  void clear() {
+    pollReadRequest();
+    docs.clear();
+    starts.assign(1, 0);
+    owed.clear();
+  }
+
+  // The positions owed to a document come first, in order.
+  void owe(int32_t position) { owed.push_back((uint32_t)position << 1); }
+  void add(int32_t doc) {
+    if (owed.size() == starts.back()) return;
+    docs.push_back(doc);
+    starts.push_back(owed.size());
+  }
+
+  bool empty() const { return docs.empty(); }
+  size_t positions() const { return owed.size(); }
+  bool unfinished() const { return remaining != 0; }
+  int32_t last() const { return docs.back(); }
+
+  // All were added. Lists can be read.
+  void finish() {
+    counts.assign(docs.size(), 0);
+    remaining = docs.size();
+    size_t bits = std::min((size_t)(docs.back() - docs.front()) + 1, 16 * docs.size());
+    filter.assign(std::bit_ceil(bits / 64 + 1), 0);
+    for (int32_t doc : docs) filter[((size_t)doc >> 6) & (filter.size() - 1)] |= 1ULL << (doc & 63);
+  }
+
+  // Of a term with a single position.
+  void read(int32_t doc, int32_t position) {
+    const int32_t* at = docs.data();
+    size_t i = find(at, doc);
+    if (i == NONE || complete(i)) return;
+    const auto* next = owed.data() + starts[i];
+    supply(i, next, position);
+  }
+
+  // Reads a list, which has no document before `from` that was not read. Returns its first
+  // one behind the last candidate.
+  int32_t read(const State& state, int32_t from) {
+    const int32_t* at = docs.data();
+    const int32_t* end = at + docs.size();
+    const int32_t last = docs.back();
+    if (state.docsStart == state.docsEnd) {
+      if (state.pulsedDoc > last) return state.pulsedDoc;
+      size_t i = find(at, state.pulsedDoc);
+      if (i != NONE && !complete(i)) {
+        const auto* next = owed.data() + starts[i];
+        PosEnum::visitPulsed(state, [&](int32_t position) { return !supply(i, next, position); });
       }
+      return END;
     }
-    std::ranges::sort(pulses, {}, &Pulse::doc);
-    initialized = true;
+    DocsOnlyEnum list(state);
+    std::optional<Places> places;
+    int32_t doc = list.advance(std::max(from, docs.front()));
+    while (doc <= last) {
+      auto block = list.peekDocBlock();
+      const int32_t* blockEnd = block.data() + block.size();
+      const int32_t behind = block.back();
+      const int32_t* past = behind > last ? screaming::gallopLowerBound(block.data(), blockEnd, last + 1) : blockEnd;
+      for (int32_t found : std::span(block.data(), past)) {
+        size_t i = find(at, found);
+        if (i == NONE || complete(i)) continue;
+        if (!places) places.emplace(state);
+        places->docs.advance(found);
+        places->positions.startPositions();
+        const auto* next = owed.data() + starts[i];
+        for (int32_t p = 0, n = places->docs.termFreq(); p < n; p++) {
+          if (supply(i, next, places->positions.nextPosition())) break;
+        }
+      }
+      if (past != blockEnd) return *past;
+      // A block that has none of the candidates is not read.
+      at = screaming::gallopLowerBound(at, end, behind + 1);
+      list.consumeDocBlock((int32_t)block.size());
+      doc = at == end ? list.next() : list.advance(*at);
+    }
+    return doc;
   }
 
-  bool allLiterals(int32_t& doc) {
+  // The documents to which a list has supplied a position, and how many were.
+  template<class Emit>
+  void supplied(Emit&& emit) const {
+    for (size_t i = 0; i < docs.size(); i++) {
+      if (counts[i]) emit(docs[i], counts[i]);
+    }
+  }
+};
+
+// The words of a phrase before the last one.
+class Literals {
+  std::span<Literal*> literals;
+  Literal* lead = nullptr;
+
+  bool all(int32_t& doc) {
     for (auto* slot : literals) {
       if (slot == lead) continue;
       if (slot->docs.docId() < doc) slot->docs.advance(doc);
@@ -100,7 +192,7 @@ class PhraseWindow {
     return true;
   }
 
-  void positionsOwed() {
+  void owePositions(Candidates& candidates) {
     for (auto* lit : literals) lit->positions.startPositions();
     auto* first = literals.front();
     int32_t at = first->positions.nextPosition();
@@ -115,7 +207,7 @@ class PhraseWindow {
         if (wanted != base) break;
       }
       if (wanted == base) {
-        if (base != previous) owed.push_back((uint32_t)base << 1);
+        if (base != previous) candidates.owe(base);
         previous = base;
         at = first->positions.nextPosition();
       } else {
@@ -125,13 +217,8 @@ class PhraseWindow {
   }
 
 public:
-  PhraseWindow(MemPool& pool, IndexReader::Segment& segment, const DecodedFieldRecord& field,
-      std::span<const State* const> states, std::span<const int32_t> positions, std::string_view prefix,
-      bool frequencies)
-    : pool(pool), segment(segment), field(field), prefix(prefix), literals(pool.make_span<Literal*>(states.size())),
-      lead(nullptr), pending(*pool.make_vec<Pending>()), pulses(*pool.make_vec<Pulse>()),
-      owed(*pool.make_vec<uint32_t>()),
-      starts(*pool.make_vec<size_t>()), candidates(*pool.make_vec<int32_t>()), frequencies(frequencies) {
+  Literals(MemPool& pool, std::span<const State* const> states, std::span<const int32_t> positions)
+    : literals(pool.make_span<Literal*>(states.size())) {
     for (size_t i = 0; i < states.size(); i++) {
       literals[i] = pool.make<Literal>(*states[i], positions.back() - positions[i]);
       if (!lead || literals[i]->docs.numDocs() < lead->docs.numDocs()) lead = literals[i];
@@ -140,134 +227,124 @@ public:
 
   DocsPosEnum& leadingDocs() const { return lead->docs; }
 
-  void clear() {
-    pollReadRequest();
-    candidates.clear();
-    starts.clear();
-    owed.clear();
-  }
-
-  // A top-k read may reject a leading candidate before decoding its positions,
-  // using the leading term's frequency and the norm.
-  template<class Eligible>
-  int32_t collect(int32_t from, int32_t to, Eligible&& eligible) {
-    int32_t doc = lead->docs.docId();
-    if (doc < from) doc = lead->docs.advance(from);
+  // `following` is the first document at or after another that is of interest. A top-k read
+  // may reject a leading candidate before decoding its positions, using the leading term's
+  // frequency and the norm. Returns a document before which it has no more.
+  template<class Following, class Eligible>
+  int32_t collect(Candidates& candidates, int32_t from, int32_t to, Following&& following, Eligible&& eligible) {
+    int32_t doc = std::max(from, lead->docs.docId());
     while (doc < to) {
-      if (!allLiterals(doc)) continue;
+      int32_t wanted = following(doc);
+      if (wanted >= to) return wanted;
+      if (lead->docs.docId() < wanted) {
+        doc = lead->docs.advance(wanted);
+        if (doc != wanted) continue;
+      }
+      if (!all(doc)) continue;
       if (eligible(doc, lead->docs.termFreq())) {
-        size_t start = owed.size();
-        positionsOwed();
-        if (owed.size() != start) {
-          candidates.push_back(doc);
-          starts.push_back(start);
-        }
+        owePositions(candidates);
+        candidates.add(doc);
       }
       doc = lead->docs.next();
     }
     return doc;
   }
+};
 
-  template<class Emit>
-  void verify(Emit&& emit) {
-    if (candidates.empty()) return;
-    assert(candidates.size() <= WINDOW);
-    if (!initialized) init();
-    starts.push_back(owed.size());
-    std::array<int32_t, WINDOW> counts;
-    std::fill_n(counts.begin(), candidates.size(), 0);
-    size_t remaining = candidates.size();
-    int32_t first = candidates.front();
-    int32_t last = candidates.back();
-    auto* end = candidates.data() + candidates.size();
-    // The low bit marks a position already supplied by another alternative.
-    auto hasPosition = [&](size_t i, const uint32_t*& at, const uint32_t* end, int32_t wanted) {
-      uint32_t code = (uint32_t)wanted << 1;
-      at = screaming::gallopLowerBound(at, end, code);
-      if (at == end || *at != code) return false;
-      if (!frequencies) {
-        counts[i] = 1;
-        remaining--;
-        return true;
-      }
-      owed[(size_t)(at - owed.data())] |= 1;
-      if ((size_t)++counts[i] == starts[i + 1] - starts[i]) remaining--;
-      return false;
-    };
-    if (nextPulse != pulses.size()) {
-      const auto* pulse = pulses.data() + nextPulse;
-      const auto* pulseEnd = pulses.data() + pulses.size();
-      const auto* candidate = candidates.data();
-      for (; candidate != end;) {
-        pulse = screaming::gallopLowerBound(pulse, pulseEnd, Pulse{*candidate, 0});
-        if (pulse == pulseEnd || pulse->doc > last) break;
-        candidate = screaming::gallopLowerBound(candidate, end, pulse->doc);
-        if (*candidate != pulse->doc) continue;
-        size_t i = (size_t)(candidate++ - candidates.data());
-        int32_t id = pulse->doc;
-        for (; pulse != pulseEnd && pulse->doc == id; pulse++) {
-          const auto* at = owed.data() + starts[i];
-          if (hasPosition(i, at, owed.data() + starts[i + 1], pulse->position)) break;
-        }
-      }
-      nextPulse = (size_t)(pulse - pulses.data());
+// The suffix lists for windows read in order. Each is scheduled in the doc range that has
+// its next possible document.
+class SuffixLists {
+  struct Pending {
+    const State* state;  // null: a term with one position
+    int32_t next;
+    int32_t position;
+    size_t link;
+  };
+
+  static constexpr size_t NO_LIST = (size_t)-1;
+
+  MemPool& pool;
+  IndexReader::Segment& segment;
+  const DecodedFieldRecord& field;
+  std::string_view prefix;
+  std::vector<Pending, MemPool::allocator<Pending>>& pending;
+  std::span<size_t> buckets;
+  size_t firstBucket = 0;
+
+  void schedule(size_t i, int32_t next) {
+    auto& bucket = buckets[(size_t)next / WINDOW];
+    pending[i].next = next;
+    pending[i].link = std::exchange(bucket, i);
+  }
+
+  void init() {
+    buckets = pool.make_span<size_t>((size_t)(segment.maxDoc() + (int64_t)WINDOW - 1) / WINDOW);
+    std::ranges::fill(buckets, NO_LIST);
+    each(segment, field, prefix, [&](const State& state) {
+      bool one = state.pulsedPos >= 0;
+      pending.push_back({one ? nullptr : pool.make<State>(state), 0, one ? state.pulsedPos - 1 : 0, NO_LIST});
+      schedule(pending.size() - 1, DocsOnlyEnum::firstDocLowerBound(state));
+      return true;
+    });
+  }
+
+public:
+  SuffixLists(MemPool& pool, IndexReader::Segment& segment, const DecodedFieldRecord& field, std::string_view prefix)
+    : pool(pool), segment(segment), field(field), prefix(prefix), pending(*pool.make_vec<Pending>()) {}
+
+  // Every list of the segment in the order of the dictionary, until told to stop.
+  template<class Visit>
+  static void each(IndexReader::Segment& segment, const DecodedFieldRecord& field, std::string_view prefix, Visit&& visit) {
+    MemPool scratch;
+    TermsEnum terms(scratch, segment.postingsReader(), field);
+    PrefixTermsEnum suffix(terms, prefix);
+    size_t visited = 0;
+    while (suffix.next()) {
+      if ((visited++ & 255) == 0) pollReadRequest();
+      if (!visit(terms.postingsState())) return;
     }
+  }
+
+  // Later candidates come behind these.
+  void read(Candidates& candidates) {
+    if (candidates.empty()) return;
+    if (buckets.empty()) init();
+    candidates.finish();
+    int32_t last = candidates.last();
     size_t lastBucket = (size_t)last / WINDOW;
     size_t visits = 0;
-    while (remaining && firstBucket <= lastBucket) {
+    while (candidates.unfinished() && firstBucket <= lastBucket) {
       auto& bucket = buckets[firstBucket];
       size_t i = std::exchange(bucket, NO_LIST);
       while (i != NO_LIST) {
-        auto& entry = pending[i];
-        size_t following = entry.link;
-        int32_t resume = entry.next;
-        if (remaining && resume <= last) {
+        auto entry = pending[i];
+        int32_t next = entry.next;
+        if (candidates.unfinished() && next <= last) {
           if ((visits++ & 255) == 0) pollReadRequest();
-          DocsPosEnum next(*entry.state);
-          PosEnum nextPositions(next);
-          const int32_t* candidate = candidates.data();
-          resume = next.advance(std::max(first, resume));
-          while (resume <= last) {
-            candidate = screaming::gallopLowerBound(candidate, end, resume);
-            if (*candidate != resume) {
-              resume = next.advance(*candidate);
-              continue;
-            }
-            size_t c = (size_t)(candidate++ - candidates.data());
-            size_t begin = starts[c], past = starts[c + 1];
-            if ((!frequencies && counts[c] == 0) || (frequencies && (size_t)counts[c] < past - begin)) {
-              nextPositions.startPositions();
-              const auto* at = owed.data() + begin;
-              const auto* pastPositions = owed.data() + past;
-              for (int32_t p = 0, n = next.termFreq(); p < n; p++) {
-                int32_t wanted = nextPositions.nextPosition();
-                if (hasPosition(c, at, pastPositions, wanted) || at == pastPositions) break;
-              }
-            }
-            if (candidate == end) {
-              resume = next.next();
-              break;
-            }
-            resume = next.advance(*candidate);
+          if (entry.state) next = candidates.read(*entry.state, next);
+          else {
+            candidates.read(next, entry.position);
+            next = END;
           }
         }
-        if (resume != END) schedule(i, resume);
-        i = following;
+        if (next != END) schedule(i, next);
+        i = entry.link;
       }
       // Lists ahead of the last candidate can still be in this bucket.
       if (firstBucket == lastBucket || bucket != NO_LIST) break;
       firstBucket++;
     }
-    for (size_t i = 0; i < candidates.size(); i++) {
-      if (counts[i]) emit(candidates[i], counts[i]);
-    }
   }
 };
+
+constexpr auto everyDoc = [](int32_t doc) { return doc; };
 
 class PairScorer final : public WindowScorer<PairScorer, Query::Scorer> {
   friend class WindowScorer<PairScorer, Query::Scorer>;
 
-  PhraseWindow& phrase;
+  Literals& literals;
+  SuffixLists& suffix;
+  Candidates& candidates;
   const Similarity::BM25Scorer* bm25;
   const NormsReader* norms;
   std::span<float> scores;
@@ -291,10 +368,11 @@ class PairScorer final : public WindowScorer<PairScorer, Query::Scorer> {
       // Keep the verifier's full window. Inside it, term frequency and
       // the actual length reject candidates before their positions are read.
     }
-    phrase.clear();
-    nextWindowTarget = std::max(windowEnd, phrase.collect(from, windowEnd,
+    candidates.clear();
+    nextWindowTarget = std::max(windowEnd, literals.collect(candidates, from, windowEnd, everyDoc,
         [&](int32_t doc, int32_t tf) { return floor == 0 || bm25->score((float)tf, norm(doc)) >= floor; }));
-    phrase.verify([&](int32_t doc, int32_t tf) {
+    suffix.read(candidates);
+    candidates.supplied([&](int32_t doc, int32_t tf) {
       int32_t bit = doc - windowStart;
       windowBits[(size_t)(bit >> 6)] |= 1ULL << (bit & 63);
       if (bm25) scores[(size_t)bit] = bm25->score((float)tf, norm(doc));
@@ -302,11 +380,11 @@ class PairScorer final : public WindowScorer<PairScorer, Query::Scorer> {
   }
 
 public:
-  PairScorer(MemPool& pool, int32_t maxDoc, PhraseWindow& phrase,
+  PairScorer(MemPool& pool, int32_t maxDoc, Literals& literals, SuffixLists& suffix, Candidates& candidates,
              const Similarity::BM25Scorer* bm25, const NormsReader* norms, bool prunes)
     : WindowScorer(pool.make_span<uint64_t>(WINDOW_WORDS), maxDoc),
-      phrase(phrase), bm25(bm25), norms(norms), scores(bm25 ? pool.make_span<float>(WINDOW) : std::span<float>{}) {
-    if (bm25 && prunes) impacts.build(pool, phrase.leadingDocs(), *bm25, 1.0f, true);
+      literals(literals), suffix(suffix), candidates(candidates), bm25(bm25), norms(norms), scores(bm25 ? pool.make_span<float>(WINDOW) : std::span<float>{}) {
+    if (bm25 && prunes) impacts.build(pool, literals.leadingDocs(), *bm25, 1.0f, true);
   }
 
   float score() override { return bm25 ? scores[(size_t)(docid - windowStart)] : 0.0f; }
@@ -316,6 +394,88 @@ public:
   }
 };
 
+// All prices are in postings, like those of UnionGatherer: this one is of advancing the left list
+// to a document and opening its positions there. With it the side that is read first was the
+// faster one, or lost less than 3 ms, for 94 texts on 28M documents.
+constexpr int64_t SEEK_COST = 75;
+
+int64_t suffixCost(const PairSize& pair) {
+  return pair.ends.sum + pair.ends.terms * UnionGatherer::LIST_COST;
+}
+
+// Of a bitset over the segment. Two cache lines are a posting.
+int64_t bitsetCost(int32_t maxDoc) { return maxDoc / 1024; }
+
+// The lists that have documents in one of so many equal parts of the segment. Each part opens
+// them again.
+double openedLists(const PairSize& pair, double parts) {
+  return pair.ends.terms * -std::expm1(-(double)pair.ends.sum / std::max(pair.ends.terms, 1) / parts);
+}
+constexpr double OPEN_COST = UnionGatherer::LIST_COST + UnionGatherer::BLOCK_COST;
+
+// The most positions of the left word to hold at a time. The lists are read faster against a part
+// of them, but two or three parts do not make up for opening the lists again.
+int64_t positionsAtOnce(const PairSize& pair) {
+  auto part = (int64_t)PrefixPair::mostPositions;
+  return pair.leftPositions > 4 * part ? part : 4 * part;
+}
+
+// Of all positions of the left word.
+int64_t leftFirstCost(const PairSize& pair) {
+  double parts = 1 + (double)(pair.leftPositions / positionsAtOnce(pair));
+  return pair.leftPositions + (int64_t)((parts - 1) * openedLists(pair, parts) * OPEN_COST);
+}
+
+// Beside a left word that is frequent, the documents of the suffix are found first, and the
+// positions of the word are read in those only, of which there are so many by chance. If there
+// are more, that costs no more than all positions.
+int64_t suffixFirstCost(const PairSize& pair, int32_t maxDoc) {
+  double both = pair.leftDocs * -std::expm1(-(double)pair.ends.sum / maxDoc);
+  return suffixCost(pair) + (int64_t)(both * SEEK_COST) + std::min(pair.ends.sum, bitsetCost(maxDoc));
+}
+
+bool wholePays(const PairSize& pair, int32_t maxDoc, const Query::Demand& demand) {
+  double all = maxDoc / WINDOW + 1;
+  double windows = (double)(std::min<int64_t>(demand.span, maxDoc) / WINDOW + 1);
+  if (!demand.drains && demand.expectedWindows >= 0) windows = std::min(windows, (double)demand.expectedWindows);
+  windows = std::min(windows, (double)demand.candidates);
+  double window = (double)(pair.leftPositions + pair.ends.sum) / all + openedLists(pair, all) * OPEN_COST;
+  int64_t whole = suffixCost(pair) + std::min(leftFirstCost(pair), suffixFirstCost(pair, maxDoc)) + bitsetCost(maxDoc);
+  return (double)whole <= windows * window;
+}
+
+// The documents of a segment that have a term with the prefix, in order. If they are few, a bitset
+// of a large segment costs more to clear and to search than all lists.
+std::vector<int32_t> readFewEnds(IndexReader::Segment& segment, const DecodedFieldRecord& field, std::string_view prefix) {
+  std::vector<int32_t> docs;
+  SuffixLists::each(segment, field, prefix, [&](const State& state) {
+    if (state.docsStart == state.docsEnd) {
+      docs.push_back(state.pulsedDoc);
+    } else {
+      DocsOnlyEnum list(state);
+      for (int32_t doc = list.next(); doc != END; doc = list.next()) docs.push_back(doc);
+    }
+    return true;
+  });
+  std::ranges::sort(docs);
+  return docs;
+}
+
+std::unique_ptr<RAMBitDocSet> readEnds(IndexReader::Segment& segment, const DecodedFieldRecord& field, std::string_view prefix) {
+  int32_t maxDoc = segment.maxDoc();
+  auto docs = std::make_unique<RAMBitDocSet>(maxDoc);
+  std::span words(docs->mutableBits().words, FixedBitSet::sizeInWords(maxDoc));
+  MemPool pool;
+  TermsEnum terms(pool, segment.postingsReader(), field);
+  PrefixTermsEnum suffix(terms, prefix);
+  size_t visited = 0;
+  while (suffix.next()) {
+    if ((visited++ & 255) == 0) pollReadRequest();
+    terms.addShortLists(suffix.acceptedRun(), words, maxDoc, [&](const State& list) { gatherUnionPostings(list, words, maxDoc); });
+  }
+  return docs;
+}
+
 class PairWeight final : public Query::Weight {
   CachedFieldInfo& field;
   std::span<const std::string_view> terms;
@@ -323,6 +483,7 @@ class PairWeight final : public Query::Weight {
   std::string_view prefix;
   BegunSplit plan;
   std::span<CachedTermInfo*> literals;
+  RequestMemTracker& memory;
   const Similarity::BM25Scorer* sim = nullptr;
   const Similarity::BM25Scorer* normFree = nullptr;
 
@@ -332,18 +493,41 @@ class PairWeight final : public Query::Weight {
     return upper;
   }
 
+  // Reads all documents of the segment at once if that costs no more than the windows into
+  // which this reader is expected to look. Null if it does not pay.
+  DocSet* whole(IndexReader::Segment& segment, const Query::Demand& demand) const {
+    if (plan.segments.empty()) return nullptr;
+    auto& pair = plan.segments[(size_t)segment.ord];
+    if (auto* docs = pair.docs.get()) return docs;
+    using Docs = PrefixPair::Docs;
+    if (PrefixPair::docsForTests == Docs::AUTO ? !wholePays(pair.size, segment.maxDoc(), demand)
+        : PrefixPair::docsForTests == Docs::WINDOWS) return nullptr;
+    const auto* record = field.segInfos.at(segment);
+    if (!record || !FieldType::hasPositions(record->flags)) return nullptr;
+    return pair.docs.getOrMake(memory, segment.maxDoc(), [&] {
+      Signal::emit("begunSplitDocs");
+      std::array all{PrefixPair::Range{0, segment.maxDoc()}};
+      return PrefixPair::read(segment, *record, terms.front(), prefix, all, pair.size);
+    });
+  }
+
   class Supplier final : public Query::ScorerSupplier {
     PairWeight& weight;
     IndexReader::Segment& segment;
 
     class Plan final : public Query::ScorerPlan {
       const Supplier& supplier;
+      DocSet* docs = nullptr;
 
       Query::Scorer* buildScorer(MemPool& target) override {
-        return supplier.weight.createScorer(target, supplier.segment);
+        docs = supplier.weight.whole(supplier.segment, demand());
+        return docs ? QueryPrep::createDocSetScorer(target, docs, supplier.segment)
+                    : supplier.weight.createScorer(target, supplier.segment);
       }
 
     public:
+      DocSet* exactDocSet() const override { return docs; }
+
       Plan(const Supplier& supplier, const Query::PlanContext& context, Query::ScorerShape shape, int64_t docs)
         : Query::ScorerPlan(context, shape, docs), supplier(supplier) {}
     };
@@ -378,7 +562,8 @@ public:
       std::string_view prefix, BegunSplit plan, bool quote, int32_t flags = 0, float multiplier = 1.0f,
       int64_t prefixDocFreq = 0)
     : Query::Weight(context, owner, flags),
-      field(field), terms(terms), positions(positions), prefix(prefix), plan(plan) {
+      field(field), terms(terms), positions(positions), prefix(prefix), plan(plan),
+      memory(context.planningContext().memoryTracker) {
     if (!needsScores()) traits |= IS_CONSTANT_SCORING;
     if (!quote) return;
     literals = context.pool.make_span<CachedTermInfo*>(terms.size());
@@ -396,7 +581,7 @@ public:
   }
 
   DocSet* exact(IndexReader::Segment& segment) const {
-    return plan.exact.empty() ? nullptr : plan.exact[(size_t)segment.ord];
+    return plan.segments.empty() ? nullptr : plan.segments[(size_t)segment.ord].docs.get();
   }
 
   Query::Scorer* createScorerImpl(MemPool& pool, IndexReader::Segment& segment) override {
@@ -419,11 +604,13 @@ public:
         states.push_back(*state);
       }
     }
-    auto* phrase = pool.make<PhraseWindow>(pool, segment, *record, std::span<const State* const>(states),
-                                          positions, prefix, needsScores());
+    auto* words = pool.make<Literals>(pool, std::span<const State* const>(states), positions);
+    auto* suffix = pool.make<SuffixLists>(pool, segment, *record, prefix);
+    auto* candidates = pool.make<Candidates>(pool, needsScores());
     bool hasNorms = sim && !CachedFieldInfo::normFree(*record);
     auto* norms = hasNorms ? pool.make<NormsReader>(segment.postingsReader(), *record) : nullptr;
-    return pool.make<PairScorer>(pool, segment.maxDoc(), *phrase, hasNorms ? sim : normFree, norms, allowsPruning());
+    return pool.make<PairScorer>(pool, segment.maxDoc(), *words, *suffix, *candidates,
+                                 hasNorms ? sim : normFree, norms, allowsPruning());
   }
 
   Query::CountShortcut countShortcutImpl(IndexReader::Segment& segment, DocSet* domain) override {
@@ -440,26 +627,92 @@ public:
 
 }  // namespace
 
+PairDocs::~PairDocs() {
+  if (memory) memory->release(charged);
+}
+
+DocSet* PairDocs::publish(RequestMemTracker& tracker, std::unique_ptr<DocSet> all, size_t charge) {
+  all->card();  // Readers only read.
+  charged = charge;
+  memory = &tracker;
+  docs = std::move(all);
+  made.store(docs.get(), std::memory_order_release);
+  return docs.get();
+}
+
+DocSet* PairDocs::keep(RequestMemTracker& tracker, std::unique_ptr<DocSet> all) {
+  std::lock_guard lock(making);
+  if (docs) return docs.get();
+  size_t size = all->ramBytesUsed();
+  return tracker.tryCharge(size) ? publish(tracker, std::move(all), size) : nullptr;
+}
+
+DocSet* PairDocs::getOrMake(RequestMemTracker& tracker, int32_t maxDoc, std::function_ref<std::unique_ptr<DocSet>()> make) {
+  std::lock_guard lock(making);
+  if (docs) return docs.get();
+  // How many there are is not known before they are read.
+  size_t most = RAMBitDocSet::ramBytesForSize(maxDoc);
+  if (!tracker.tryCharge(most)) return nullptr;
+  auto excess = scope_guard([&]() noexcept { tracker.release(most - charged); });
+  auto all = make();
+  size_t size = std::min(most, all->ramBytesUsed());
+  return publish(tracker, std::move(all), size);
+}
+
+// The suffix lists are read in one pass, or in parts if the positions are too many to be held at
+// a time.
 std::unique_ptr<DocSet> PrefixPair::read(IndexReader::Segment& segment, const DecodedFieldRecord& field,
-    std::string_view left, std::string_view right, std::span<const Range> ranges) {
+    std::string_view left, std::string_view right, std::span<const Range> ranges, const PairSize& size) {
+  static constexpr std::array<int32_t, 2> positions{0, 1};
   DocSetBuilder result(segment.maxDoc());
   MemPool pool;
   TermsEnum terms(pool, segment.postingsReader(), field);
   if (ranges.empty() || !terms.seek(left)) return result.build();
-  auto state = terms.postingsState();
-  std::array states{(const State*)&state};
-  const std::array<int32_t, 2> positions{0, 1};
-  PhraseWindow phrase(pool, segment, field, states, positions, right, false);
-  // The sample hands us one leading postings block in each range. Group
-  // disjoint blocks without retaining more positions than one window holds.
-  constexpr size_t blocks = WINDOW / Postings::DOCS_BLOCK_SIZE;
-  while (!ranges.empty()) {
-    auto batch = ranges.first(std::min(ranges.size(), blocks));
-    phrase.clear();
-    for (auto [from, to] : batch) phrase.collect(from, to, [](int32_t, int32_t) { return true; });
-    phrase.verify([&](int32_t doc, int32_t) { result.add(doc); });
-    ranges = ranges.subspan(batch.size());
+  const State state = terms.postingsState();
+  std::array states{&state};
+  Literals literals(pool, states, positions);
+  Candidates candidates(pool, false);
+  const auto most = (size_t)positionsAtOnce(size);
+  std::optional<SuffixLists> parts;
+  auto match = [&](bool last) {
+    if (candidates.empty()) return;
+    // One pass is fastest in the order of the file. Between parts each list keeps its place.
+    if (last && !parts) {
+      candidates.finish();
+      SuffixLists::each(segment, field, right, [&](const State& list) {
+        candidates.read(list, 0);
+        return candidates.unfinished();
+      });
+    } else {
+      if (!parts) parts.emplace(pool, segment, field, right);
+      parts->read(candidates);
+    }
+    candidates.supplied([&](int32_t doc, int32_t) { result.add(doc); });
+    candidates.clear();
+  };
+  auto collect = [&](auto&& following) {
+    for (auto [from, to] : ranges) {
+      while (from < to) {
+        auto end = (int32_t)std::min<int64_t>((int64_t)from + WINDOW, to);
+        from = literals.collect(candidates, from, end, following, [](int32_t, int32_t) { return true; });
+        if (candidates.positions() >= most) match(false);
+      }
+    }
+  };
+  if (leftFirstCost(size) <= suffixFirstCost(size, segment.maxDoc())) {
+    collect(everyDoc);
+  } else if (size.ends.sum <= bitsetCost(segment.maxDoc())) {
+    auto ends = readFewEnds(segment, field, right);
+    collect([&, at = std::as_const(ends).data()](int32_t doc) mutable {
+      const int32_t* end = ends.data() + ends.size();
+      at = screaming::gallopLowerBound(at, end, doc);
+      return at == end ? END : *at;
+    });
+  } else {
+    auto ends = readEnds(segment, field, right);
+    collect([&](int32_t doc) { return ends->bits().nextSetBit(doc); });
   }
+  match(true);
   return result.build();
 }
 
@@ -476,7 +729,7 @@ Query::Weight* PrefixPair::phraseWeight(Query::Context& context, const Query& ow
     std::span<const PrefixUseStats::Segment> frequencies, int64_t prefixDocFreq, int32_t flags, float multiplier) {
   auto upper = context.pool.make_span<int32_t>(frequencies.size());
   std::ranges::transform(frequencies, upper.begin(), [](const auto& stats) { return stats.upper(); });
-  return context.pool.make<PairWeight>(context, owner, field, terms, positions, prefix, BegunSplit{upper, {}},
+  return context.pool.make<PairWeight>(context, owner, field, terms, positions, prefix, BegunSplit{upper},
                                         true, flags, multiplier, prefixDocFreq);
 }
 
