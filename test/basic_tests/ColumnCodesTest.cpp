@@ -288,7 +288,8 @@ TEST_F(ColumnCodesTest, typedTextRankedByColumns) {
                              "thesea s", "thestars", "ni ght s", "seastone t", "cs", "cs t", "tale cs", "s c s", "st -ash"}) {
     for (std::string_view factors : {popular, recent, both, several}) {
       for (std::string_view more : {"", R"(,"count_limit":-1)", R"(,"filter":["keep_i:1"],"count_limit":-1)",
-                                    R"(,"filter":["votes_i:[5 TO *]"],"count_limit":50)"}) {
+                                    R"(,"filter":["votes_i:[5 TO *]"],"count_limit":50)", R"(,"filter":["votes_i:[5 TO *]"])",
+                                    R"(,"filter":["-keep_i:1"])"}) {
         for (int n = 0; n < 2; n++) {
           const auto& box = boxes[rng() % boxes.size()];
           TypoQuery::lookAheadForTests = rng() % 2;
@@ -319,6 +320,40 @@ TEST_F(ColumnCodesTest, typedTextRankedByColumns) {
   }
   // Some requests have few matches, and others are scored in another way.
   for (const auto& [more, times] : asked) EXPECT_GT(times[1], times[0] / 4) << more << " of " << times[0];
+
+  // Beside a filter nothing is left out that somebody has to see.
+  auto facets = [](const api::DocList& list) {
+    std::string json;
+    if (const auto* op = list.ops.find("kept")) {
+      EXPECT_TRUE(api::write_json(**op, json));
+    }
+    return json;
+  };
+  for (std::string_view more : {R"(,"ops":{"kept":{"field_facet":{"field":"keep_i"}}})", R"(,"min_score":0.1,"count_limit":-1)", R"(,"min_score":0.1)",
+                                R"(,"collapse":"votes_i")", R"(,"collapse":"votes_i","count_limit":-1,"ops":{"kept":{"field_facet":{"field":"keep_i"}}})"}) {
+    for (std::string_view q : {"s", "the s", "stone t"}) {
+      for (std::string_view filter : {"votes_i:[5 TO *]", "-keep_i:1"}) {
+        for (std::string_view box : {"", R"(,"relax":{"typos_below":3000,"missing_below":3000,"max_missing":1})"}) {
+          SCOPED_TRACE(std::format("{} {} {} {}", q, filter, more, box));
+          TypoQuery::lookAheadForTests = true;
+          auto answer = [&](bool exhaustive) {
+            SearchOverridesGuard guard(TypoQuery::exhaustiveProximityForTests);
+            TypoQuery::exhaustiveProximityForTests = exhaustive;
+            return run(q, popular, box, std::format(R"(,"filter":["{}"]{})", filter, more), false);
+          };
+          auto exhaustive = answer(true), pruned = answer(false);
+          ASSERT_OK(exhaustive);
+          ASSERT_OK(pruned);
+          const auto& want = *exhaustive->docList();
+          const auto& got = *pruned->docList();
+          EXPECT_GT(want.row_count, 0);
+          EXPECT_EQ(hits(want), hits(got));
+          EXPECT_EQ(facets(want), facets(got));
+          EXPECT_TRUE(want.found == got.found || !more.contains("count_limit"));
+        }
+      }
+    }
+  }
 
   // A second factor, which is the same for all documents, does not blur the first.
   TypoQuery::lookAheadForTests = true;

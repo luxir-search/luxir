@@ -391,6 +391,7 @@ class RescoreQuery final : public Query {
       bool pruning;
       uint32_t factor;
       bool batches;
+      Codes codes;
 
     protected:
       Query::Scorer* buildScorer(MemPool& targetPool) override;
@@ -406,7 +407,7 @@ class RescoreQuery final : public Query {
               planContext, shape, cost),
           childPlan(childPlan), program(program), fieldInfos(supplier.fieldInfos), segment(segment),
           multiplier(multiplier), needsChildScore(needsChildScore),
-          pruning(pruning), factor(factor), batches(batches) {}
+          pruning(pruning), factor(factor), batches(batches), codes(supplier.codes) {}
     };
 
   public:

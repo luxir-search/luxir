@@ -8766,6 +8766,13 @@ class BooleanQuery::Weight final : public Query::Weight {
     if (!CandidateConjunctionScorer::admits(floors || (allowsPruning && !scoresAfterMembership), req.cost)) {
       return &body;
     }
+    // The clause can use them, too: what cannot reach its own is gone before the other
+    // clauses are asked. But a floor is that of the whole hit, so only without other
+    // scores; beside optional clauses and for another policy there are none at all.
+    // Whoever has to see every match does not raise them: an exact count, a facet,
+    // a collapse that needs all, or the count that a relaxed list goes by. A min_score
+    // raises them to what a match has to have.
+    if (floors && req.scoring.size() == 1) req.scoring[0]->attachScoreFloors(floors);
     // A look ahead at a window costs as much as several hundred candidates that
     // have floors of their own: it does not pay where another clause leads to fewer.
     // The eighth is a share of the documents. The sixteenth that a look counts

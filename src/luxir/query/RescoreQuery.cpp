@@ -103,21 +103,30 @@ struct RescoreQuery::FactorParts {
 };
 
 class RescoreQuery::DocumentFloors final : public ScoreFloorProvider {
+public:
+  // Where codes are found, for so many matches, if somebody asks for ceilings.
+  struct Coming {
+    MemPool& pool;
+    ValueFieldInfos fields;
+    Codes codes;
+    double matches;
+  };
+
+private:
   BoundValueProgram& expression;
   uint32_t factor;
   const float& outputFloor;
   float multiplier;
   std::span<ScalarValueResult> values;
-  std::span<const FactorParts::Part> parts;
-  std::span<Coded> coded;  // by column
+  mutable std::optional<Coming> coming;
+  mutable std::span<const FactorParts::Part> parts;
+  mutable std::span<Coded> coded;  // by column
   bool worked = false;
 
-public:
-  DocumentFloors(BoundValueProgram& expression, uint32_t factor,
-                 const float& floor, float multiplier, std::span<ScalarValueResult> values)
-      : expression(expression), factor(factor), outputFloor(floor), multiplier(multiplier), values(values) {}
-
-  void setParts(MemPool& pool, const FactorParts& from) {
+  [[gnu::noinline]] void findCodes() const {
+    auto& pool = coming->pool;
+    FactorParts from(expression, factor, coming->fields, coming->codes, coming->matches);
+    coming.reset();
     parts = pool.copy_span(std::span(from.parts));
     std::vector<uint32_t> columns;
     for (const auto& part : parts) {
@@ -126,11 +135,19 @@ public:
     coded = pool.make_span<Coded>(columns.size());
   }
 
+public:
+  DocumentFloors(BoundValueProgram& expression, uint32_t factor, const float& floor, float multiplier,
+                 std::span<ScalarValueResult> values, const Coming& coming)
+      : expression(expression), factor(factor), outputFloor(floor), multiplier(multiplier), values(values), coming(coming) {}
+
   float floor() const override {
     return outputFloor > 0.0f ? Query::unscaleScoreFloor(outputFloor, multiplier) : 0.0f;
   }
 
-  bool hasCeilings() const override { return !coded.empty(); }
+  bool hasCeilings() const override {
+    if (coming) findCodes();
+    return !coded.empty();
+  }
 
   // Holds for any function of the column: it is asked for its bounds with the
   // values of each code.
@@ -212,7 +229,8 @@ Query::Scorer* RescoreQuery::Supplier::Plan::buildScorer(MemPool& pool) {
     if (ceilingFor(child) < 0.0f) return nullptr;
     documentFloor = pool.make<float>(-std::numeric_limits<float>::infinity());
     return pool.make<DocumentFloors>(*expression, factor, *documentFloor, multiplier,
-        pool.make_span<ScalarValueResult>(BoundValueProgram::SCALAR_BLOCK_SIZE));
+        pool.make_span<ScalarValueResult>(BoundValueProgram::SCALAR_BLOCK_SIZE),
+        DocumentFloors::Coming{pool, fieldInfos, codes, (double)childPlan->cost()});
   };
   auto* child = batches ? childPlan->build(pool, makeFloors) : childPlan->build(pool);
   if (child == nullptr) return nullptr;
@@ -252,13 +270,7 @@ class RescoreQuery::BulkScorer final : public luxir::BulkScorer {
   int32_t pendingNext = PostingsReader::END;
   float pendingCeiling = 0.0f;
   // Until the first window tells how many matches the filter leaves.
-  struct Coming {
-    MemPool& pool;
-    ValueFieldInfos fields;
-    Codes codes;
-    double matches;
-  };
-  std::optional<Coming> floors;
+  std::optional<DocumentFloors::Coming> floors;
 
   struct ScoredRange {
     int32_t min;
@@ -423,11 +435,8 @@ public:
   }
 
   [[gnu::cold]] void attachFloors(DocSet* filter) {
-    auto& [pool, fields, codes, matches] = *floors;
-    if (filter != nullptr) matches *= (double)filter->card() / std::max(1, maxDoc);
-    auto* provider = pool.make<DocumentFloors>(*expression, factor, previousFloor, multiplier, factors);
-    provider->setParts(pool, FactorParts(*expression, factor, fields, codes, matches));
-    child->attachScoreFloors(provider);
+    if (filter != nullptr) floors->matches *= (double)filter->card() / std::max(1, maxDoc);
+    child->attachScoreFloors(floors->pool.make<DocumentFloors>(*expression, factor, previousFloor, multiplier, factors, *floors));
     floors.reset();
   }
 

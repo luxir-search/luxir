@@ -28,6 +28,7 @@ class Outlook {
   static constexpr double NORM_WORD = 0.125;
   static constexpr double SHARE = 1.0 / 32;
   static constexpr double READ = 1.0 / 16;  // a match that is read and not scored
+  static constexpr double CODES = 0.25;     // to ask 64 documents for the most that they can have
 
   using Limits = Prices::Limits;
 
@@ -39,11 +40,13 @@ class Outlook {
 
   Pricing& prices;
   int32_t maxDoc;
-  double worth;  // of a match, on average
+  double scoredShare;  // of the matches, by the clauses beside the text
+  double worth;        // of a match, on average
   bool singlePlace;
   size_t many = FIRST;
   Account far;
   std::array<Account, 2> close;  // coarse parts, or word masks for one place
+  Account codes;
   Windows windows;
   bool looked = false;  // at these windows
   int32_t passed = 0;   // the documents before this one cannot have floor
@@ -114,7 +117,7 @@ public:
   };
 
   Outlook(Pricing& prices, int32_t maxDoc, double scoredShare, bool singlePlace)
-      : prices(prices), maxDoc(maxDoc),
+      : prices(prices), maxDoc(maxDoc), scoredShare(scoredShare),
         worth(READ + (1.0 - READ) * scoredShare),
         singlePlace(singlePlace) {}
 
@@ -127,6 +130,17 @@ public:
     docsRead += docs;
     matchesRead += matches;
   }
+
+  // Whether to ask the codes of a window's documents which of its matches cannot reach
+  // floors of their own. All of them are read by then, so only prices can be saved.
+  bool affordsCodes(size_t words, int64_t matches) {
+    double cost = (double)std::min((int64_t)words, matches) * CODES;
+    bool pays = scoredShare * (codes.saved + (double)matchesRead * SHARE) > codes.spent;
+    if ((!pays || cost > scoredShare * (double)matches) && !TypoQuery::lookAheadForTests) return false;
+    codes.spent += cost;
+    return true;
+  }
+  void savedByCodes(int64_t matches) { codes.saved += (double)matches; }
 
   // The first window that can have floor, or what is left of it from this document
   // on. It is empty if there is none, and longer if nothing was looked at. Who reads

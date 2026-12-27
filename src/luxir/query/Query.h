@@ -2511,6 +2511,13 @@ public:
     virtual void setMinCompetitiveScore(float minScore) {
       unused(minScore);
     }
+    /// Floors of single documents, in units of this scorer's own output score,
+    /// before anything is read. As with the floor above, it may leave out the
+    /// matches below them. Returns whether it uses them.
+    virtual bool attachScoreFloors(ScoreFloorProvider* provider) {
+      unused(provider);
+      return false;
+    }
     virtual float getMaxScore(int32_t upTo) {
       unused(upTo);
       return std::numeric_limits<float>::infinity();

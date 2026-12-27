@@ -433,9 +433,15 @@ public:
 };
 
 struct PricingFloors {
+  static constexpr double WORTH = 1024;  // the matches to score before there are ceilings
+  // What those take to make for a factor, and for each group of terms, in prices.
+  static constexpr double FACTOR = 200;
+  static constexpr double GROUP = 40;
+
   ScoreFloorProvider* provider = nullptr;
+  bool signposts = false;            // for a caller that skips along with other clauses
   TextCeilings* ceilings = nullptr;  // once there are so many matches that they pay
-  int64_t matches = 0;
+  double matches = 0;                // that were scored without them
   int32_t retry = 0;
   int32_t misses = 0;
   // Of what the ceilings drop, and of what pricing drops: windows are ahead of batches.
@@ -610,7 +616,8 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
 
   void fillWindow(int32_t target, int32_t end) {
     sorted = true;
-    windowSize = target == nextWindowTarget ? std::clamp(windowSize * 4, FIRST_WINDOW, WINDOW_SIZE) : FIRST_WINDOW;
+    // Of other clauses with a document in most windows, the next one is near.
+    windowSize = target - nextWindowTarget <= windowSize ? std::clamp(windowSize * 4, FIRST_WINDOW, WINDOW_SIZE) : FIRST_WINDOW;
     windowStart = target;
     windowEnd = domain.end(filter, target, (int32_t)std::min<int64_t>(end, (int64_t)target + windowSize));
     Matches::Wanted counted = this->counted();
@@ -663,10 +670,16 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
     outlook->addRead(docs, many);
     if constexpr (positional) {
       if (scoreFloors.provider && many > 0) {
+        int32_t last = lastInWindow();
         int64_t left = keepReaching(many);
         if (SkipStats::enabled) SkipStats::typoCeilingRuns += runs > 1 && left < many;
         many = left;
-        if (many == 0) return;
+        if (many == 0) {
+          // The other clauses may lead far from here. So that they are asked before
+          // more is read, one match stays.
+          if (scoreFloors.signposts) windowBits[(size_t)(last - windowStart) >> 6] |= 1ULL << ((last - windowStart) & 63);
+          return;
+        }
       }
     }
     if (looks && prices->hasJoint()) {
@@ -687,17 +700,27 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
     }
   }
 
+  int32_t lastInWindow() const {
+    size_t w = words() - 1;
+    while (windowBits[w] == 0) w--;
+    return windowStart + (int32_t)(w * 64) + 63 - std::countl_zero(windowBits[w]);
+  }
+
   // Of the window's matches those that can still reach the floor of the parent
   // with their factor. Returns how many are left.
   [[gnu::noinline]] int64_t keepReaching(int64_t many) requires(positional) {
-    constexpr int64_t WORTH = 1024;
-    auto& [provider, ceilings, seen, retry, misses, checks] = scoreFloors;
+    auto& [provider, signposts, ceilings, seen, retry, misses, checks] = scoreFloors;
     if (!ceilings) {
-      seen += many;
-      if (!(floor > 0.0f) || !provider->hasCeilings()) return many;
-      if (TypoQuery::exhaustiveProximityForTests || (seen < WORTH && !TypoQuery::lookAheadForTests)) return many;
-      ceilings = pool.make<TextCeilings>(pool, weight, segment, *prices, *matches, *provider);
+      seen += demand.scoredShare * (double)many;
+      if (!(provider->floor() > 0.0f) || !provider->hasCeilings()) return many;
+      if (TypoQuery::exhaustiveProximityForTests) return many;
+      double left = demand.scoredShare * ((double)many + outlook->expect(maxDoc - windowEnd));
+      double cost = PricingFloors::FACTOR;
+      matches->forGroups([&](size_t, int32_t, int32_t, const Matches::Group&) { cost += PricingFloors::GROUP; });
+      if ((seen < PricingFloors::WORTH || left < cost) && !TypoQuery::lookAheadForTests) return many;
     }
+    if (!outlook->affordsCodes(words(), many)) return many;
+    if (!ceilings) ceilings = pool.make<TextCeilings>(pool, weight, segment, *prices, *matches, *provider);
     std::vector<uint64_t> before;
     if (TypoQuery::checkDropsForTests) before.assign_range(windowBits.first(words()));
     ceilings->keep(windowBits.first(words()), windowStart, windowEnd, *matches,
@@ -712,6 +735,7 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
       checkDropped(0, dropped);
     }
     int64_t left = countIn(window());
+    outlook->savedByCodes(many - left);
     if (SkipStats::enabled) {
       SkipStats::typoDocsPassedOver += many - left;
       SkipStats::typoCeilingCuts += many - left;
@@ -851,6 +875,19 @@ public:
   }
 
   void setScoreFloors(ScoreFloorProvider* provider) requires(positional) { scoreFloors = {provider}; }
+
+  // Whoever offers them here takes one match after another.
+  bool attachScoreFloors(ScoreFloorProvider* provider) override {
+    if constexpr (positional) {
+      assert(matches == nullptr);
+      double most = demand.scoredShare * (double)weight.mostMatches(segment);
+      bool pays = most >= PricingFloors::WORTH + PricingFloors::FACTOR || TypoQuery::lookAheadForTests;
+      if (prices == nullptr || !pays || !provider->hasCeilings()) return false;
+      scoreFloors = {provider, true};
+      return true;
+    }
+    return false;
+  }
 
   // While documents are dropped by the floor of the parent, a caller that
   // raises it often has less to score.
