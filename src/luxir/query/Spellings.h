@@ -270,8 +270,11 @@ struct Spelling {
 // Rules::likelyFree is about words that are somewhere and still wrong, as in "harry poter".
 // The correction of such a word is likely if some field has it beside a neighbor, as that
 // is typed, in at least ten times as many documents as any field has the word itself beside
-// one, and in at least ten times as many as chance predicts. Alone its frequency says less:
-// many right words are ten times as rare as one that is a letter away.
+// one, and in at least ten times as many as chance predicts. If both words are in more than a
+// sixteenth of splitSample documents, a sample of so many comes first and rules out what it does
+// not speak for. Where the largest sample does not have all documents either, ten of it must have
+// the correction. Alone its frequency says less: many right words are ten times as rare as one
+// that is a letter away.
 //
 // Initials are often typed together. A word of two or three letters is also read as a row
 // of single letters, "cs lewis" as "c s lewis", where the row stands directly beside a

@@ -12,6 +12,7 @@
 #include <limits>
 #include <map>
 #include <ranges>
+#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -1302,52 +1303,46 @@ class Chooser {
     if (highest == 0 || exhausted()) return;
 
     static constexpr int64_t MANY = 10;
-    const int64_t first = splitParts(), last = 16 * first;
-    int64_t least = 0, most = 0, estimate = 0;  // of the word as typed
-    {
-      auto guard = scratch.rewindScopeGuard();
-      std::vector<Pair> pairs;
-      for (const auto& at : words) addPairs(pairs, at, at.word->form, at.docFreq, 1);
-      for (int64_t parts = first; parts <= last; parts *= 4) {
-        for (auto& pair : pairs) {
-          if (pair.count.least() == pair.count.most()) continue;
-          readSample(pair, parts);
-          least = std::max(least, pair.count.least());
-          if (MANY * least > highest) return;
-        }
-      }
-      for (const auto& pair : pairs) {
+    auto enough = [](int64_t asTyped) { return std::max<int64_t>(MANY * asTyped, 1); };
+    auto guard = scratch.rewindScopeGuard();
+    std::vector<Pair> typedPairs;
+    for (const auto& at : words) addPairs(typedPairs, at, at.word->form, at.docFreq, 1);
+    std::set<std::string_view> proven;
+    // The first sample rules out nearly all of them, the largest one confirms the others.
+    const int64_t first = splitParts();
+    for (int64_t parts : {first, 16 * first}) {
+      int64_t least = 0, most = 0, estimate = 0;  // of the word as typed
+      for (auto& pair : typedPairs) {
+        if (pair.count.least() < pair.count.most()) readSample(pair, parts);
+        least = std::max(least, pair.count.least());
         most = std::max(most, pair.count.most());
         estimate = std::max(estimate, pair.count.estimate());
+        if (MANY * least > highest) return;
       }
-    }
-
-    auto enough = [](int64_t asTyped) { return std::max<int64_t>(MANY * asTyped, 1); };
-    auto likely = [&](std::string_view term, const auto& offers) {
-      pollReadRequest();
-      auto guard = scratch.rewindScopeGuard();
-      std::vector<Pair> pairs;
-      for (auto [at, s] : offers) addPairs(pairs, *at, term, s->docFreq, enough(least));
-      for (auto& pair : pairs) pair.count.open(context, pair.words, typed.fields[pair.field].name);
-      std::ranges::sort(pairs, std::ranges::greater(), [](const Pair& pair) { return pair.count.most(); });
-      for (int64_t parts = first; parts <= last; parts *= 4) {
+      auto likely = [&](std::string_view term, const auto& offers) {
+        pollReadRequest();
+        auto guard = scratch.rewindScopeGuard();
+        std::vector<Pair> pairs;
+        for (auto [at, s] : offers) addPairs(pairs, *at, term, s->docFreq, enough(least));
+        for (auto& pair : pairs) pair.count.open(context, pair.words, typed.fields[pair.field].name);
         std::erase_if(pairs, [&](const Pair& pair) {
           return pair.count.most() < enough(least) || !pair.count.upperEvidence().tenfold;
         });
+        std::ranges::sort(pairs, std::ranges::greater(), [](const Pair& pair) { return pair.count.most(); });
+        bool estimated = false;
         for (auto& pair : pairs) {
           readSample(pair, parts);
-          if (pair.count.least() >= enough(most) && pair.count.lowerEvidence().tenfold) return true;
+          if (pair.count.least() >= enough(most) && pair.count.lowerEvidence().tenfold) return proven.insert(term).second;
+          estimated |= pair.count.estimate() >= enough(estimate) && pair.count.sampleEvidence().tenfold
+              && (parts == first || pair.count.least() >= MANY);
         }
+        return estimated;
+      };
+      for (auto term = terms.begin(); term != terms.end();) {
+        if (proven.contains(term->first) || (!exhausted() && likely(term->first, term->second))) ++term;
+        else term = terms.erase(term);
       }
-      // Undecided only if a pair has more documents than the largest sample.
-      return std::ranges::any_of(pairs, [&](const Pair& pair) {
-        return pair.count.estimate() >= enough(estimate) && pair.count.sampleEvidence().tenfold;
-      });
-    };
-    for (auto term = terms.begin(); term != terms.end();) {
-      if (exhausted()) return;
-      if (likely(term->first, term->second)) ++term;
-      else term = terms.erase(term);
+      if (proven.size() == terms.size()) break;
     }
     if (terms.empty()) return;
     auto spellings = pool.make_span<Spelling>(edge.spellings.size());

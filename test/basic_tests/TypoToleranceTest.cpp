@@ -3415,7 +3415,8 @@ TEST_F(TypoToleranceTest, completionScorers) {
 }
 
 // Words that exist beside others that differ by a letter. Some pairs of words are written
-// often, and the rest meets by chance. The samples end early or have all documents.
+// often, and the rest meets by chance. The smaller samples miss some, but nothing is likely that
+// is not in all documents.
 TEST_F(TypoToleranceTest, likelyCorrections) {
   constexpr auto forms = std::to_array<std::array<const char*, 3>>({{"potter", "poter", "pottery"}, {"springs", "spring", "sprints"},
                                                                     {"content", "consent", "contents"}, {"harry", "hairy", "harris"}});
@@ -3474,7 +3475,9 @@ TEST_F(TypoToleranceTest, likelyCorrections) {
               return e.kind == Oracle::Kind::CORRECTION && e.word == s.term && std::ranges::equal(e.docFreq, s.docFreq, {}, isIn, isIn);
             });
             ASSERT_NE(oracle.word(p).spellings.end(), expected) << s.term;
-            EXPECT_EQ((int)expected->from, (int)s.from) << s.term << " for " << q.places[p].word << ", sample " << sample;
+            if (sample == 32768 || s.from == Reading::TYPED) {
+              EXPECT_EQ((int)expected->from, (int)s.from) << s.term << " for " << q.places[p].word << ", sample " << sample;
+            }
             readings.insert(s.from);
           }
           free += readings.contains(Reading::TYPED);
@@ -3520,7 +3523,7 @@ TEST_F(TypoToleranceTest, likelyCorrectionsFromSamples) {
     }
   }
   // What is read for all words together is limited.
-  for (auto [reads, judged] : {std::pair(1, 0), {10000, 1}, {1 << 20, 2}}) {
+  for (auto [reads, judged] : {std::pair(1, 0), {15000, 1}, {1 << 20, 2}}) {
     Oracle::Query q{.places = {{"harry", 0}, {"poter", 1}, {"harry", 2}, {"poter", 3}}, .fields = {{.name = "body_w"}}, .foundNone = true};
     Typed typed(q, rules());
     typed.words.rules.likelyReads = reads;
@@ -3531,6 +3534,56 @@ TEST_F(TypoToleranceTest, likelyCorrectionsFromSamples) {
       free += (int)std::ranges::count_if(edge.spellings, [](const auto& s) { return s.edits > 0 && s.from == Reading::TYPED; });
     }
     EXPECT_EQ(judged, free) << reads;
+  }
+}
+
+// All documents with "potter" are in the first sample, "porter" needs more of them.
+TEST_F(TypoToleranceTest, provenCorrectionsOutlastTheBudget) {
+  std::vector<Doc> bodies;
+  for (int i = 0; i < 9000; i++) {
+    const char* name = i < 40 ? "harry potter" : i < 45 ? "harry of poter" : i % 3 ? "harry porter" : "harry of";
+    bodies.push_back(flatdoc("body_w", std::string(name) + " of of of of of of of of of of of of of"));
+  }
+  ASSERT_TRUE(helper.indexAll(bodies, UpdateMessage::COMMIT, 1).success);
+  reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  for (int64_t reads : {2090, 1 << 20}) {
+    Oracle::Query q{.places = {{"harry", 0}, {"poter", 1}}, .fields = {{.name = "body_w"}}, .foundNone = true};
+    Typed typed(q, rules());
+    typed.words.rules.likelyReads = reads;
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    const auto& edges = Spellings::choose(context, typed.words).edges;
+    std::set<std::string_view> free;
+    for (const auto& s : std::ranges::find(edges, 1, &Spellings::Edge::first)->spellings) {
+      if (s.edits > 0 && s.from == Reading::TYPED) free.insert(s.term);
+    }
+    EXPECT_EQ(reads == 2090 ? std::set<std::string_view>{"potter"} : std::set<std::string_view>({"porter", "potter"}), free);
+  }
+}
+
+// The first sample is one block of 40. What it does not have is not likely, and what only it has
+// is not confirmed.
+TEST_F(TypoToleranceTest, likelyCorrectionsAreConfirmed) {
+  constexpr int block = Postings::DOCS_BLOCK_SIZE, first = 13;
+  for (auto [inFirst, inOthers] : {std::pair(true, true), {true, false}, {false, true}}) {
+    helper.clear();
+    std::vector<Doc> bodies;
+    for (int i = 0; i < 40 * block; i++) {
+      bool together = i / block == first ? inFirst : inOthers;
+      bodies.push_back(flatdoc("body_w", std::string(together ? "harry potter" : "harry of potter") + " of poter of of of of of of of of of of of of"));
+    }
+    ASSERT_TRUE(helper.indexAll(bodies, UpdateMessage::COMMIT, 1).success);
+    reader = helper.getIndexWriter()->snapshots.readers.getReader();
+    Oracle::Query q{.places = {{"harry", 0}, {"poter", 1}}, .fields = {{.name = "body_w"}}, .foundNone = true};
+    Typed typed(q, rules());
+    typed.words.rules.splitSample = 16 * block;
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    const auto& edges = Spellings::choose(context, typed.words).edges;
+    const auto& spellings = std::ranges::find(edges, 1, &Spellings::Edge::first)->spellings;
+    auto potter = std::ranges::find(spellings, std::string_view("potter"), &Spelling::term);
+    ASSERT_NE(spellings.end(), potter);
+    EXPECT_EQ(inFirst && inOthers, potter->from == Reading::TYPED) << inFirst << inOthers;
   }
 }
 
