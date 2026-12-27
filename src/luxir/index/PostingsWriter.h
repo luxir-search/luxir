@@ -600,6 +600,8 @@ public:
     return (SpaceOrdinal)(spaces.size() - 1);
   }
 
+  std::string_view spacePath(SpaceOrdinal ordinal) const { return spaces.at((size_t)ordinal).path; }
+
   // Attach the final row count and encoded ownership after indexing.
   void finishSpace(SpaceOrdinal ordinal, int32_t count, OwnershipDescriptor ownership) {
     if (finished || ordinal == SpaceOrdinal::ROOT || !findSpace(ordinal)
