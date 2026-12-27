@@ -59,6 +59,27 @@ class TextCeilings {
     std::array<uint64_t, TypoQuery::MAX_OMISSIONS> lacking;  // so many places
   };
 
+  // Documents of several words side by side. A factor leaves few of a word, and there may be
+  // few matches to begin with, while 64 are asked for the price of one.
+  struct Packed {
+    // Up to so many of a word: if there are more, two such words do not fit together. To
+    // move that many one after another, as on AVX2 and NEON, costs more than it saves.
+    static constexpr int32_t MOST = GATHERS_BYTES_AT_ONCE ? 32 : 12;
+    using Row = std::array<uint8_t, 2 * 64>;  // up to 64 are written behind those that are there
+    struct Part {
+      size_t word;
+      int32_t at;
+      uint64_t docs;
+    };
+
+    int32_t size = 0;   // in documents
+    size_t count = 0;   // of the words that they are from
+    std::array<Part, 64> parts;
+    Row factor;
+    std::span<Row> lengths;  // by field, 0 where they are not known
+    Word word = {};
+  };
+
   MemPool& pool;
   int32_t maxDoc;
   size_t places;
@@ -67,6 +88,7 @@ class TextCeilings {
   size_t count = 0;               // of them
   std::span<Field> fields;
   Word word = {};
+  Packed packed;
   std::span<uint64_t> present;  // by place and field, of the word
   std::span<uint64_t> literal;
   std::span<ByteBlock> units;   // by field
@@ -205,9 +227,12 @@ public:
     present = pool.make_span<uint64_t>(places * fields.size());
     literal = pool.make_span<uint64_t>(places * fields.size());
     units = pool.make_span<ByteBlock>(fields.size());
-    word.lengths = pool.make_span<ByteBlock>(fields.size());
-    word.here = pool.make_span<uint64_t>(classes.size());
-    word.whole = pool.make_span<uint64_t>(classes.size());
+    for (Word* to : {&word, &packed.word}) {
+      to->lengths = pool.make_span<ByteBlock>(fields.size());
+      to->here = pool.make_span_zeroed<uint64_t>(classes.size());
+      to->whole = pool.make_span_zeroed<uint64_t>(classes.size());
+    }
+    packed.lengths = pool.make_span_zeroed<Packed::Row>(fields.size());
 
     struct Made { Prices256 text, wholeText, unit; };
     std::vector<Made> made(from.size());
@@ -438,6 +463,52 @@ private:
     return kept;
   }
 
+  // Adds those of a word of the window, and what is known of them.
+  void pack(size_t w, uint64_t docs, int32_t first, std::span<const Matches::Bits> lacking) {
+    using screaming::BitSet;
+    const int32_t at = packed.size, many = std::popcount(docs);
+    packed.parts[packed.count++] = {w, at, docs};
+    packed.size += many;
+    if (!coded.empty()) gatherBytes((const uint8_t*)&word.factor, docs, packed.factor.data() + at);
+    for (size_t f = 0; f < fields.size(); f++) {
+      const Field& field = fields[f];
+      uint8_t* to = packed.lengths[f].data() + at;
+      if (field.flat) {
+        gatherBytes(field.flat + first, docs, to);
+      } else if (field.packed) {
+        std::array<int32_t, 64> ids;
+        size_t i = 0;
+        for (uint64_t rest = docs; rest; rest &= rest - 1) ids[i++] = first + std::countr_zero(rest);
+        field.packed->byDocValues(ids.data(), many, to);
+      }
+    }
+    for (size_t c = 0; c < count; c++) {
+      const Class& from = *found[c];
+      uint64_t here = BitSet::extractBits((*from.bits)[w], docs);
+      packed.word.here[c] |= here << at;
+      if (here && from.whole) packed.word.whole[c] |= (here & BitSet::extractBits((*from.wholeDocs)[w], docs)) << at;
+    }
+    for (size_t k = 0; k < lacking.size(); k++) packed.word.lacking[k] |= BitSet::extractBits(lacking[k][w], docs) << at;
+  }
+
+  // Asks for those that are there, and tells the words that they are from.
+  void keepPacked(std::span<uint64_t> bits, size_t omitted) {
+    if (packed.size == 0) return;
+    Word& all = packed.word;
+    all.docs = packed.size == 64 ? ~0ull : (1ull << packed.size) - 1;
+    if (!coded.empty()) all.factor = ByteBlock::load(packed.factor.data());
+    for (size_t f = 0; f < fields.size(); f++) all.lengths[f] = ByteBlock::load(packed.lengths[f].data());
+    uint64_t kept = keepWord(all, omitted);
+    for (const auto& part : std::span(packed.parts).first(packed.count)) {
+      bits[part.word] = screaming::BitSet::depositBits(kept >> part.at, part.docs);
+    }
+    packed.size = 0;
+    packed.count = 0;
+    std::ranges::fill(all.here, 0);
+    std::ranges::fill(all.whole, 0);
+    all.lacking.fill(0);
+  }
+
 public:
   // Drops the documents of a window that cannot reach the floor: that of the parent, or
   // this one. lacking tells which ones lack so many places.
@@ -462,9 +533,18 @@ public:
       int32_t first = start + (int32_t)(w * 64);
       word.docs = coded.empty() ? bits[w] : keepByFactor(bits[w], first, word.factor);
       byFactor += (uint64_t)std::popcount(bits[w] & ~word.docs);
-      if (word.docs != 0) gather(w, first, lacking);
-      bits[w] = word.docs == 0 ? 0 : keepWord(word, lacking.size());
+      bits[w] = 0;
+      const int32_t many = std::popcount(word.docs);
+      if (many == 0) continue;
+      if (many > Packed::MOST) {
+        gather(w, first, lacking);
+        bits[w] = keepWord(word, lacking.size());
+        continue;
+      }
+      if (packed.size + many > 64) keepPacked(bits, lacking.size());
+      pack(w, word.docs, first, lacking);
     }
+    keepPacked(bits, lacking.size());
     if (SkipStats::enabled) SkipStats::typoFactorCuts += (int64_t)byFactor;
   }
 };

@@ -197,4 +197,18 @@ using ByteBlock = NeonByteBlock;
 using ByteBlock = PortableByteBlock;
 #endif
 
+// Moves the bytes that the mask has next to each other, in order. Others are not read.
+// There has to be room for 64.
+#if defined(__AVX512VBMI__) && defined(__AVX512VBMI2__)
+inline constexpr bool GATHERS_BYTES_AT_ONCE = true;
+LUXIR_INLINE inline void gatherBytes(const uint8_t* from, uint64_t mask, uint8_t* to) {
+  _mm512_storeu_si512(to, _mm512_maskz_compress_epi8(mask, _mm512_maskz_loadu_epi8(mask, from)));
+}
+#else
+inline constexpr bool GATHERS_BYTES_AT_ONCE = false;
+inline void gatherBytes(const uint8_t* from, uint64_t mask, uint8_t* to) {
+  for (; mask; mask &= mask - 1) *to++ = from[std::countr_zero(mask)];
+}
+#endif
+
 } // namespace luxir

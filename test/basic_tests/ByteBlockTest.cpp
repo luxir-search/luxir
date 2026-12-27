@@ -5,6 +5,7 @@
 
 #include "test/LuxirTest.h"
 #include "luxir/util/ByteBlock.h"
+#include "luxir/util/screaming.h"
 
 namespace luxir::test {
 namespace {
@@ -37,6 +38,29 @@ TEST(ByteBlockTest, likeThePlainLoops) {
 #if defined(__AVX2__)
     ASSERT_EQ(plain, run.template operator()<Avx2ByteBlock>()) << round;
 #endif
+  }
+}
+
+// Bytes and bits that a mask has are moved side by side, and bits back again.
+TEST(ByteBlockTest, sideBySide) {
+  std::mt19937_64 rng(18);
+  for (int round = 0; round < 2000; round++) {
+    uint64_t mask = rng();
+    for (int fewer = round % 6; fewer-- > 0;) mask &= rng();
+    if (round % 50 == 0) mask = round % 100 == 0 ? ~0ull : 0;
+    std::array<uint8_t, 65> from;
+    std::ranges::generate(from, [&] { return (uint8_t)rng(); });
+    std::array<uint8_t, 64> to;
+    gatherBytes(from.data() + 1, mask, to.data());
+    uint64_t bits = rng(), low = screaming::BitSet::extractBits(bits, mask), want = 0;
+    int at = 0;
+    for (int i = 0; i < 64; i++) {
+      if (!(mask >> i & 1)) continue;
+      ASSERT_EQ(from[(size_t)i + 1], to[(size_t)at]) << round;
+      want |= (bits >> i & 1) << at++;
+    }
+    ASSERT_EQ(want, low) << round;
+    ASSERT_EQ(bits & mask, screaming::BitSet::depositBits(low, mask)) << round;
   }
 }
 
