@@ -841,7 +841,10 @@ private:
       out.literal = std::move(prefixAndState.first);
       out.afterLiteral = prefixAndState.second;
       // Only an automaton query scans with it, and a fitted prefix replaces that.
-      if (!out.fittedPrefix) out.commonSuffix = out.dfa.commonSuffix();
+      if (!out.fittedPrefix) {
+        out.commonSuffix = out.dfa.commonSuffix();
+        out.infix = automaton::requiredLiteral(out.dfa.view(), out.afterLiteral, out.commonSuffix);
+      }
     }
     return out;
   }
@@ -856,7 +859,9 @@ private:
     std::string_view exactOrPrefixCopy = normal ? std::string_view() : poolCopy(compiled.literal);
     DfaScanPlan scanPlan{normal ? poolCopy(compiled.literal) : std::string_view(),
                          poolCopy(compiled.commonSuffix),
-                         normal ? compiled.afterLiteral : compiled.dfa.start()};
+                         normal ? compiled.afterLiteral : compiled.dfa.start(),
+                         poolCopy(compiled.infix.bytes), compiled.infix.decides,
+                         poolCopy(compiled.infix.dense)};
     automaton::ByteDfaView frozen = compiled.dfa.freeze(pool);
     return pool.make<AutomatonQuery>(field, queryKind, caseInsensitive, patternCopy, frozen,
                                      compiled.kind, exactOrPrefixCopy, scanPlan,

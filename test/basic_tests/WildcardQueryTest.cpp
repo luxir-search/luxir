@@ -93,6 +93,10 @@ TEST_F(WildcardQueryE2ETest, suffixScanPlanPlumbing) {
       builder.createRegexQuery("foo_s", ".*ization"));
   ASSERT_NE(regex, nullptr);
   EXPECT_EQ(regex->getScanPlan().commonSuffix, "ization");
+  auto* infix = dynamic_cast<AutomatonQuery*>(builder.createWildcardQuery("foo_s", "*graph*"));
+  ASSERT_NE(infix, nullptr);
+  EXPECT_EQ(infix->getScanPlan().literal, "graph");
+  EXPECT_TRUE(infix->getScanPlan().literalDecides);
 }
 
 // A general pattern is not fitted to the indexed-term length, so its filter

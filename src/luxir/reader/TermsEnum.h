@@ -14,6 +14,7 @@
 #include "SkipStats.h"
 #include "TermFreqStats.h"
 #include "TrieReader.h"
+#include "luxir/util/LiteralSearch.h"
 #include "luxir/util/screaming.h"
 
 #include <algorithm>
@@ -46,11 +47,11 @@ class TermsEnum {
   // currTerm's buffer holds a full PackedTerm plus COPY_SLACK, and the index
   // files are padded past every term block, so a short copy into currTerm may
   // move a fixed COPY_SLACK bytes: gcc inlines that as one vector move, with no
-  // libc call.
+  // libc call. A literal search may read past the term too.
   static constexpr size_t COPY_SLACK = 16;
   static_assert(COPY_SLACK <= kReadViewSlack);
   static constexpr size_t TERM_BUFFER_BYTES =
-      PackedTerm::getMemSize(PackedTerm::MAX_BYTES) + COPY_SLACK;
+      PackedTerm::getMemSize(PackedTerm::MAX_BYTES) + std::max(COPY_SLACK, LiteralSearch::OVERREAD);
   LUXIR_INLINE void copyIntoTerm(char* dst, const char* src, size_t len) {
     assert(dst >= (char*) currTerm.ptr()
            && dst + std::max(len, COPY_SLACK) <= (char*) currTerm.ptr() + TERM_BUFFER_BYTES);

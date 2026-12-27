@@ -8,6 +8,7 @@
 
 #include "luxir/util/StrRef.h"
 #include "luxir/util/automaton/ByteDfa.h"
+#include "luxir/util/automaton/RequiredLiteral.h"
 
 namespace luxir {
 
@@ -28,6 +29,8 @@ struct TermPattern {
   // NORMAL: the DFA state after `literal`, and the suffix every match ends with.
   automaton::ByteDfa::State afterLiteral = 0;
   std::string commonSuffix;
+  // NORMAL: a literal every match contains after `literal`.
+  automaton::RequiredLiteral infix;
   // NORMAL on a field whose long values are fitted: the pattern sees fitted
   // bytes, not the discarded ones.
   std::optional<TermPolicy> fittedPolicy;

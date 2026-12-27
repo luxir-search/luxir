@@ -22,6 +22,7 @@
 #include "luxir/server/JsonRequest.h"
 #include "luxir/reader/DfaIntersectEnum.h"
 #include "luxir/reader/FuzzySeekEnum.h"
+#include "luxir/util/automaton/RequiredLiteral.h"
 #include "luxir/util/automaton/WildcardCompiler.h"
 
 using namespace luxir;
@@ -581,19 +582,22 @@ TEST_F(MultiTermLimitsTest, enumsContinueAndStopAcrossSlices) {
   verify([&](TermsEnum& te) { return index.pool.make<ExplicitTermsEnum>(te, explicitTerms); }, 31, noStats);
   SimilarPattern similar("v1050", 2, false, true, 1);
   verify([&](TermsEnum& te) { return index.pool.make<FuzzySeekEnum>(index.pool, te, similar); }, 31, noStats);
-  // No suffix uses the smart path; a cyclic pattern with a suffix uses linear
-  // ranges; all-live transitions have their own fused sequential path.
+  // No suffix uses the smart path; a cyclic pattern with a suffix, or one with
+  // a required literal, uses linear ranges; all-live transitions have their own
+  // fused sequential path.
   struct DfaCase { const char* pattern; size_t acceptedAtStop; bool linear; };
   for (auto [pattern, acceptedAtStop, linear] : {
-      DfaCase{"v?0??", 31, false}, DfaCase{"*7", 3, true}, DfaCase{"*", 31, false}}) {
+      DfaCase{"v?0??", 31, false}, DfaCase{"*7", 3, true}, DfaCase{"*7*", 3, true}, DfaCase{"*", 31, false}}) {
     SCOPED_TRACE(pattern);
     automaton::Budget budget;
     auto dfa = automaton::compileWildcard(pattern, budget);
     auto view = dfa.view();
     auto [prefix, state] = view.commonPrefixAndState();
     std::string suffix = dfa.commonSuffix();
+    auto literal = automaton::requiredLiteral(view, state, suffix);
     verify([&](TermsEnum& te) {
-      return index.pool.make<DfaIntersectEnum>(index.pool, te, view, DfaScanPlan{prefix, suffix, state});
+      return index.pool.make<DfaIntersectEnum>(index.pool, te, view,
+          DfaScanPlan{prefix, suffix, state, literal.bytes, literal.decides, literal.dense});
     }, acceptedAtStop, [&](const DfaIntersectEnum& terms) {
       if (linear) {
         EXPECT_GT(terms.linearTerms(), 0);
