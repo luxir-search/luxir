@@ -2393,6 +2393,44 @@ TEST_F(KnnQueryTest, filteredCoverageBudgetAndCaps) {
   EXPECT_DOUBLE_EQ(live.budget, liveScaled.budget);
 }
 
+TEST_F(KnnQueryTest, filterFillingOneSegmentKeepsTheMergedEffort) {
+  ForceIvfGuard forceIvf;
+  IvfTestGuard ivf(16);
+  SearchOverridesGuard saved(KnnQuery::statsForTests);
+  CollectionHelper h("main");
+  h.getIndexWriter()->setAutomaticMerges(false);
+  installVecSchema(h.collection(), api::VectorMetric::L2, pqAnn(16, 2, 2), 4);
+  std::mt19937 rng(32);
+  std::normal_distribution<float> gauss;
+  for (int seg = 0; seg < 4; seg++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 256; i++) docs.push_back(flatdoc("id", std::to_string(seg * 256 + i),
+        "keep_s", seg == 0 ? "yes" : "no",
+        "embedding_v", std::vector<float>{gauss(rng), gauss(rng), gauss(rng), gauss(rng)}));
+    h.indexAll(docs, UpdateMessage::COMMIT);
+  }
+  auto budget = [&](bool filter, size_t segments) {
+    EXPECT_EQ(segments, h.getIndexWriter()->snapshots.readers.getReader()->segments().size());
+    KnnQuery::Stats stats;
+    KnnQuery::statsForTests = &stats;
+    auto req = localReq(luxirNode->getSearchEngine());
+    auto& cur = req->collection("main").topDocs();
+    configKnn(cur, "embedding_v", {0, 0, 0, 0}, 5, 0, 12, false, 0);
+    if (filter) addMatchFilter(cur, "keep_s", "yes");
+    req->execute();
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    KnnQuery::statsForTests = nullptr;
+    return stats.initialBudget.load();
+  };
+  h.commit({"*"});
+  double plain = budget(false, 4), split = budget(true, 4);
+  EXPECT_DOUBLE_EQ(std::min(1.0, plain * std::sqrt(2.0)), split);
+  CollectionHelper::UpdateBuilder merge;
+  h.submit(merge.commit(true, 1));
+  h.commit({"*"});
+  EXPECT_DOUBLE_EQ(split, budget(true, 1));
+}
+
 TEST_F(KnnQueryTest, exactWitnessesDoNotReplaceFilteredCoverage) {
   ForceIvfGuard forceIvf;
   IvfTestGuard ivf(16);
@@ -6745,7 +6783,10 @@ TEST_F(KnnQueryTest, examinedSamplingSlackAvoidsExtraBreadth) {
   EXPECT_FALSE(rounds[0].result.breadthExhausted);
 }
 
-TEST_F(KnnQueryTest, documentCompletionPreservesSatisfiedPool) {
+// Completing segment 0 exactly leaves the scan fraction of segment 1 as it was:
+// its share of the lists is not all scanned yet, and the next round scans the
+// rest of it without repeating a list or folding the domain again.
+TEST_F(KnnQueryTest, documentCompletionPreservesScannedPool) {
   ForceIvfGuard forceIvf;
   IvfTestGuard ivf(16);
   SearchOverridesGuard saved(KnnQuery::tuning, KnnQuery::statsForTests);
@@ -6784,10 +6825,13 @@ TEST_F(KnnQueryTest, documentCompletionPreservesSatisfiedPool) {
       EXPECT_EQ(expected, resultIds(*req));
       ASSERT_EQ(1u, stats.completions.size());
       EXPECT_EQ(0, stats.completions[0].segment);
-      ASSERT_EQ(2u, rounds.size());
-      EXPECT_EQ(VectorSearchRound::COMPLETION, rounds.back().kind);
-      EXPECT_EQ(0, rounds.back().result.work.physicalEntries);
-      EXPECT_EQ(1, stats.segmentWork[1].ivfRounds);
+      ASSERT_EQ(3u, rounds.size());
+      EXPECT_EQ(VectorSearchRound::COMPLETION, rounds[1].kind);
+      EXPECT_EQ(0, rounds[1].result.work.physicalEntries);
+      EXPECT_EQ(VectorSearchRound::BREADTH, rounds[2].kind);
+      EXPECT_GE(rounds[2].result.coveredFraction, rounds[0].target);
+      EXPECT_EQ(2, stats.segmentWork[1].ivfRounds);
+      EXPECT_LE(stats.segmentWork[1].physicalEntries, 1025); // No list twice.
       EXPECT_EQ(1, stats.segmentWork[1].foldDocs); // The one-doc complement.
       EXPECT_EQ(17, stats.segmentWork[1].foldWords); // One fold, no reopening.
     }

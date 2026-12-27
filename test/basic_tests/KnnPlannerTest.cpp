@@ -20,16 +20,17 @@ double cost(std::span<const KnnPlanner::Segment> segments, const KnnPlanner::Req
             const KnnPlanner::Costs& costs, uint64_t mask) {
   double exact = 0, linear = 0, fixed = 0, boundedDims = 0, intervalDims = 0, physicalDims = 0;
   double boundedReads = 0, intervalReads = 0, physicalReads = 0, intervalVectors = 0;
-  int64_t live = 0, eligible = 0, docs = 0, exactDocs = 0, bounded = 0, boundedLive = 0, physicalDocs = 0, slots = 0;
+  int64_t live = 0, allLive = 0, eligible = 0, docs = 0, exactDocs = 0, bounded = 0, boundedLive = 0, physicalDocs = 0, slots = 0;
   for (size_t i = 0; i < segments.size(); i++) {
     const auto& s = segments[i];
     auto p = KnnPlanner::price(s, req, costs);
+    allLive += s.liveVectors; eligible += s.eligibleVectors;
     if (KnnPlanner::canIvf(s) && s.bounded) {
       physicalDims += (double)s.vectors * KnnPlanner::scoreDims(s); physicalReads += (double)s.vectors; physicalDocs += s.docsWithField;
     }
     if ((mask >> i & 1) && KnnPlanner::canIvf(s)) {
       linear += p.a; fixed += p.b; live += s.liveVectors; slots++;
-      eligible += s.eligibleVectors; docs += s.eligibleDocs;
+      docs += s.eligibleDocs;
       if (s.bounded) {
         bounded += s.eligibleDocs; boundedLive += s.liveVectors;
         boundedDims += (double)s.eligibleVectors * KnnPlanner::scoreDims(s); boundedReads += (double)s.eligibleVectors;
@@ -40,7 +41,7 @@ double cost(std::span<const KnnPlanner::Segment> segments, const KnnPlanner::Req
       }
     } else { exact += p.exactCost; exactDocs += s.eligibleDocs; }
   }
-  double p0 = live ? KnnPlanner::initialScanFraction(req, (double)eligible / live) : 0;
+  double p0 = live ? KnnPlanner::initialScanFraction(req, (double)eligible / allLive) : 0;
   double coverage = p0;
   if (live && !req.nprobe) coverage = std::min(1.0, std::max({coverage,
       bounded ? (double)std::min({req.boundedTarget, bounded, boundedLive}) / bounded : 0,
@@ -233,6 +234,31 @@ TEST(KnnPlannerTest, predictedRoundGrowthAndPin) {
   effort = KnnPlanner::effort(totals, req);
   EXPECT_DOUBLE_EQ(effort.initial, effort.coverage);
   EXPECT_EQ(effort.rounds, 1);
+}
+
+TEST(KnnPlannerTest, effortIgnoresWhichSegmentsHoldTheMatches) {
+  KnnPlanner::Costs costs;
+  auto initial = [&](std::vector<int64_t> eligible, int64_t vectors, int32_t nprobe) {
+    KnnPlanner::Request req{.k = 10, .boundedTarget = 100, .nprobe = nprobe, .referenceBreadth = 1024};
+    std::vector<KnnPlanner::Segment> segments;
+    std::vector<KnnPlanner::Price> prices;
+    for (int64_t count : eligible) {
+      auto s = segment(count);
+      s.vectors = s.liveVectors = s.docsWithField = s.maxDoc = vectors;
+      s.unfiltered = count == vectors;
+      segments.push_back(s); prices.push_back(KnnPlanner::price(s, req, costs));
+    }
+    auto totals = KnnPlanner::exactTotals(segments, prices, req);
+    for (size_t i = 0; i < segments.size(); i++)
+      if (KnnPlanner::canIvf(segments[i])) KnnPlanner::addIvf(totals, segments[i], prices[i], 1);
+    return KnnPlanner::effort(totals, req).initial;
+  };
+  for (int32_t nprobe : {0, 16}) {
+    double merged = initial({100000}, 1000000, nprobe);
+    EXPECT_DOUBLE_EQ(merged, initial(std::vector<int64_t>(10, 10000), 100000, nprobe));
+    EXPECT_DOUBLE_EQ(merged, initial({100000, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 100000, nprobe));
+    EXPECT_DOUBLE_EQ(merged, nprobe ? 16.0 / 1024 : std::pow(0.1, -0.25) / 32);
+  }
 }
 
 TEST(KnnPlannerTest, pinnedSharedPoolWithUnequalMultiplicity) {
