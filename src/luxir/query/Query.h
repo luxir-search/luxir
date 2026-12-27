@@ -437,6 +437,14 @@ public:
   // into a surrounding Boolean would hide that tally from the list.
   virtual bool prefersExternalFiltersForTally() const noexcept { return false; }
 
+  // The same query over the documents that all of `filter` and none of
+  // `prohibited` match, for a query that wants them below itself. Null leaves
+  // them beside it.
+  virtual Query* takeFilters(MemPool& pool, std::span<Query*> filter, std::span<Query*> prohibited) const {
+    unused(pool, filter, prohibited);
+    return nullptr;
+  }
+
   // Positional prices are substantially dearer than membership.
   virtual bool hasPositionalPrices() const noexcept { return false; }
 

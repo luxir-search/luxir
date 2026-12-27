@@ -54,6 +54,7 @@ public:
     R3_REQUIRED_DISJUNCTION_HOIST = 1u << 2,
     R4_SINGLE_CLAUSE_UNWRAP = 1u << 3,
     R5_MATCH_ALL_ELIMINATE = 1u << 4,
+    R6_FILTERS_BELOW = 1u << 5,
   };
 
   // Snapshot of the normalized query-pointer plan before scoring duplicate
@@ -420,6 +421,16 @@ private:
       auto* seed = pool.make<AllQuery>();
       seed->markPlannerGenerated();
       plan.mandatory.push_back(seed);
+    }
+
+    if (plan.minShouldMatch == 0 && plan.mandatory.size() == 1 && plan.optional.empty()
+        && !(plan.filter.empty() && plan.prohibited.empty())) {
+      if (Query* filtered = plan.mandatory[0]->takeFilters(pool, plan.filter, plan.prohibited)) {
+        plan.mandatory[0] = filtered;
+        plan.filter.clear();
+        plan.prohibited.clear();
+        plan.ruleMask |= R6_FILTERS_BELOW;
+      }
     }
 
     if (plan.prohibited.empty() && plan.filter.empty()) {
@@ -1161,6 +1172,9 @@ public:
     validate(optional, multiplier);
     validate(prohibited, 1.0f);
     validate(filter, 1.0f);
+    // The tree that takes the filters below has a plan of its own, which rules
+    // out segments and says what needs preparation only once it is validated.
+    if (plan.ruleMask & R6_FILTERS_BELOW) plan.singleChild->validateLogical(context, multiplier);
     plan.validated = true;
   }
 

@@ -11,6 +11,7 @@
 #include <set>
 
 #include "luxir/index/NormsWriter.h"
+#include "luxir/query/BooleanQuery.h"
 #include "luxir/query/ClosenessSource.h"
 #include "luxir/query/KnnQuery.h"
 #include "luxir/query/QueryStats.h"
@@ -2248,26 +2249,53 @@ static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool ra
     expectSameCounts(*exhaustive->docList(), *competitive->docList());
     expectSameRows(*exhaustive->docList(), *competitive->docList(), "tag");
   }
-  constexpr auto independentFilter = R"({"query":{"instant_query":{"q":"b","fields":["title_name"],
-      "prefix":true,"proximity":true,"relax":false}},"filter":["wide_s:yes"],"limit":10,
-      "count_limit":0,"get_scores":true,"fields":["id"],"max_parallel":-2})";
-  TypoQuery::disableCandidateConjunctionsForTests = true;
-  auto want = runSelectionList(helper, independentFilter);
   // The wide filter has matches only in the first segment. Competitive
   // pruning can shrink its batches before the child sees them.
-  batched.store(false);
-  floored.store(false);
-  TypoQuery::disableCandidateConjunctionsForTests = false;
-  auto got = runSelectionList(helper, independentFilter);
-  ASSERT_OK(want);
-  ASSERT_OK(got);
-  auto ids = std::get<api::ColStr>(want->docList()->columns.at("id").kind).v;
-  ASSERT_FALSE(ids.empty());
-  EXPECT_EQ(ids.front(), std::to_string(lateTitle));
-  expectSameCounts(*want->docList(), *got->docList());
-  expectSameRows(*want->docList(), *got->docList(), "tag");
-  EXPECT_TRUE(batched.load());
-  EXPECT_TRUE(floored.load());
+  constexpr std::string_view popularity = R"(,"popularity":{"field":"views_i","reference":19})";
+  auto typed = [](std::string_view boost) {
+    return std::format(R"({{"instant_query":{{"q":"b","fields":["title_name"],"prefix":true,"proximity":true,"relax":false{}}}}})", boost);
+  };
+  auto top = [&](const std::string& query, std::string_view filter) {
+    return runSelectionList(helper, std::format(R"({{"query":{},"filter":[{}],"limit":10,"count_limit":0,"get_scores":true,
+        "fields":["id"],"max_parallel":-2}})", query, filter));
+  };
+  auto inBoolean = std::format(R"({{"boolean":{{"required":[{}],"filter":["wide_s:yes"]}}}})", typed(popularity));
+  for (auto [boost, query, filter] : std::initializer_list<std::tuple<std::string_view, std::string, std::string_view>>{
+           {"", typed(""), R"("wide_s:yes")"}, {popularity, typed(popularity), R"("wide_s:yes")"},
+           {popularity, typed(popularity), R"("*:*","wide_s:yes")"}, {popularity, inBoolean, ""}}) {
+    SCOPED_TRACE(query);
+    SCOPED_TRACE(filter);
+    SearchOverridesGuard fold(disableTopDocsFilterFold);
+    disableTopDocsFilterFold = true;
+    auto want = top(typed(boost), R"("wide_s:yes")");
+    disableTopDocsFilterFold = false;
+    batched.store(false);
+    floored.store(false);
+    auto got = top(query, filter);
+    ASSERT_OK(want);
+    ASSERT_OK(got);
+    auto ids = std::get<api::ColStr>(want->docList()->columns.at("id").kind).v;
+    ASSERT_FALSE(ids.empty());
+    if (boost.empty()) {
+      EXPECT_EQ(ids.front(), std::to_string(lateTitle));
+    }
+    expectSameRows(*want->docList(), *got->docList(), "tag");
+    EXPECT_TRUE(batched.load());
+    EXPECT_TRUE(floored.load());
+  }
+  // A filter that everything passes leaves the query as it is without one.
+  for (auto [filter, rules] : {std::pair(R"("wide_s:yes")", BooleanQuery::R6_FILTERS_BELOW),
+                               std::pair(R"("*:*")", BooleanQuery::R5_MATCH_ALL_ELIMINATE)}) {
+    auto list = top(typed(popularity), filter);
+    ASSERT_OK(list);
+    auto& root = *static_cast<RootOp::Calc*>(list->rootCalc.get());
+    auto* query = dynamic_cast<const BooleanQuery*>(static_cast<const TopDocsReq&>(*root.getOp().subOps.at("q")).query);
+    ASSERT_NE(query, nullptr);
+    MemPool pool;
+    auto view = query->normalizationForTest(pool);
+    EXPECT_EQ(view.ruleMask, rules | BooleanQuery::R4_SINGLE_CLAUSE_UNWRAP);
+    EXPECT_EQ(view.singleChildType, std::type_index(typeid(RescoreQuery)));
+  }
 
   constexpr auto qualified = R"({{"instant_query":{{"q":"kind:yes b","fields":["title_name"],
       "qualifiers":{{"kind":{{"fields":["wide_s"],"filter":true}}}},

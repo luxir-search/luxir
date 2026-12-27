@@ -3,7 +3,22 @@
 
 #include "luxir/query/RescoreQuery.h"
 
+#include "luxir/query/BooleanQuery.h"
+
 namespace luxir {
+
+// A factor changes no match. Below it the filters are beside the clause that
+// skips by score, which gets the floors of this factor.
+Query* RescoreQuery::takeFilters(MemPool& pool, std::span<Query*> filter, std::span<Query*> prohibited) const {
+  if (!hasScoreFactor() || !(child->getKind() == QueryKind::TYPO || child->hasPositionalPrices())) return nullptr;
+  auto required = pool.make_span<Query*>(1);
+  required[0] = child;
+  auto* filtered = pool.make<BooleanQuery>(required, std::span<Query*>{}, pool.copy_span(prohibited), pool.copy_span(filter));
+  filtered->markPlannerGenerated();
+  auto* query = pool.make<RescoreQuery>(filtered, program, constantOutput);
+  query->markPlannerGenerated();
+  return query;
+}
 
 uint32_t RescoreQuery::factorNode(const ValueProgram& program) {
   const ValueNode& root = program.root();

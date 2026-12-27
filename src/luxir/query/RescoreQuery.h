@@ -502,6 +502,7 @@ public:
   bool prefersExternalFiltersForTally() const noexcept override {
     return child->getKind() == QueryKind::TYPO && hasScoreFactor();
   }
+  Query* takeFilters(MemPool& pool, std::span<Query*> filter, std::span<Query*> prohibited) const override;
   const std::optional<float>& getConstantOutput() const {
     return constantOutput;
   }
