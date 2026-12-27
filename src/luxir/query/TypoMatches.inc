@@ -1,13 +1,62 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+// The documents of one spelling, window by window and ascending.
+struct SpellingDocs {
+  using Bits = std::array<uint64_t, DocsEnumMeta::L1_DOCS / 64>;
+
+  const TermsEnum::PostingsState* state;
+  Query::Weight* phrase;
+  DocsOnlyEnum* docs = nullptr;
+  PhraseQuery::Scorer* pairs = nullptr;
+  CompletionState* expansion;
+
+  SpellingDocs() = default;
+  SpellingDocs(const TypoWeight::Alternative& a, IndexReader::Segment& segment, CompletionStates states)
+      : state(a.phrase == nullptr && !a.completion ? a.info->docsState((size_t)segment.ord) : nullptr),
+        phrase(a.phrase), expansion(a.completion ? &states[a.completion->slot] : nullptr) {
+    if (expansion) expansion->setAlternative(*a.completion);
+  }
+
+  int32_t firstUnread() const { return state != nullptr ? DocsOnlyEnum::firstDocLowerBound(*state) : 0; }
+
+  void reset() {
+    assert(phrase == nullptr);
+    if (docs != nullptr) docs->reset();
+    if (expansion) expansion->reset();
+  }
+
+  // Reads a term's documents of [from, to) and returns the next one.
+  int32_t read(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, const Query::Demand& demand,
+               Query::SupplierExecutionMode mode, Bits& bits, int32_t base, int32_t from, int32_t to) {
+    if (expansion) return expansion->read(pool, weight, segment, demand, mode, bits, base, from, to);
+    if (phrase != nullptr) {
+      if (pairs == nullptr) pairs = (PhraseQuery::Scorer*)phrase->createScorer(pool, segment);
+      return pairs->membershipScan(from, to, bits.data(), base);
+    }
+    if (state->docsEnd == state->docsStart) {
+      int32_t bit = state->pulsedDoc - base;
+      if (state->pulsedDoc >= from) bits[bit >> 6] |= 1ULL << (bit & 63);
+      return END;
+    }
+    if (docs == nullptr) docs = pool.make<DocsOnlyEnum>(*state);
+    DocsOnlyEnum& list = *docs;
+    int32_t doc = list.docId();
+    if (doc < from) doc = list.advance(from);
+    if (doc >= to) return doc;
+    list.intoBitSet(bits, base, to);
+    // It stops on the last document before to.
+    return list.docId() == END ? END : list.nextDoc();
+  }
+};
+
 // What the documents of a window have of the places, from cursors that read no
 // frequencies. The places that fewest documents have are read first, and the others
 // only as far as there still is a document that may match.
 class Matches {
 public:
   static constexpr int32_t WINDOW_SIZE = DocsEnumMeta::L1_DOCS;
-  using Bits = std::array<uint64_t, WINDOW_SIZE / 64>;
+  using Bits = SpellingDocs::Bits;
 
   // The places that documents may have by any of these readings, and how many of them
   // they may lack.
@@ -22,52 +71,6 @@ public:
   };
 
 private:
-  struct Reader {
-    const TermsEnum::PostingsState* state;
-    Query::Weight* phrase;
-    DocsOnlyEnum* docs = nullptr;
-    PhraseQuery::Scorer* pairs = nullptr;
-    CompletionState* expansion;
-
-    Reader() = default;
-    Reader(const TypoWeight::Alternative& a, IndexReader::Segment& segment, CompletionStates states)
-        : state(a.phrase == nullptr && !a.completion ? a.info->docsState((size_t)segment.ord) : nullptr),
-          phrase(a.phrase), expansion(a.completion ? &states[a.completion->slot] : nullptr) {
-      if (expansion) expansion->setAlternative(*a.completion);
-    }
-
-    int32_t firstUnread() const { return state != nullptr ? DocsOnlyEnum::firstDocLowerBound(*state) : 0; }
-
-    void reset() {
-      assert(phrase == nullptr);
-      if (docs != nullptr) docs->reset();
-      if (expansion) expansion->reset();
-    }
-
-    // Reads a term's documents of [from, to) and returns the next one.
-    int32_t read(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, const Query::Demand& demand,
-                 Query::SupplierExecutionMode mode, Bits& bits, int32_t base, int32_t from, int32_t to) {
-      if (expansion) return expansion->read(pool, weight, segment, demand, mode, bits, base, from, to);
-      if (phrase != nullptr) {
-        if (pairs == nullptr) pairs = (PhraseQuery::Scorer*)phrase->createScorer(pool, segment);
-        return pairs->membershipScan(from, to, bits.data(), base);
-      }
-      if (state->docsEnd == state->docsStart) {
-        int32_t bit = state->pulsedDoc - base;
-        if (state->pulsedDoc >= from) bits[bit >> 6] |= 1ULL << (bit & 63);
-        return END;
-      }
-      if (docs == nullptr) docs = pool.make<DocsOnlyEnum>(*state);
-      DocsOnlyEnum& list = *docs;
-      int32_t doc = list.docId();
-      if (doc < from) doc = list.advance(from);
-      if (doc >= to) return doc;
-      list.intoBitSet(bits, base, to);
-      // It stops on the last document before to.
-      return list.docId() == END ? END : list.nextDoc();
-    }
-  };
-
   // The terms of an edge that the same readings allow, or a single term
   // when the scorer needs its own candidate mask.
   struct Group {
@@ -99,7 +102,7 @@ private:
   IndexReader::Segment& segment;
   const Query::Demand& demand;
   Query::SupplierExecutionMode mode;
-  std::span<Reader> terms;
+  std::span<SpellingDocs> terms;
   std::span<int32_t> next;  // by term: no unread document is before it
   std::span<Edge> edges;    // ordered as in the weight
   std::span<Place> typed;   // as in the query
@@ -251,7 +254,7 @@ public:
           Query::SupplierExecutionMode mode, CompletionStates expansions, bool byTerm)
       : pool(pool), weight(weight), segment(segment), demand(demand), mode(mode), paths(weight.getQuery()), states(paths),
         covered(pool.make<Bits>()), part(pool.make<Bits>()) {
-    std::vector<Reader> present;
+    std::vector<SpellingDocs> present;
     edges = pool.make_span<Edge>(weight.getEdges().size());
     size_t kept = 0;
     std::vector<const TypoWeight::Alternative*> alternatives;
@@ -284,7 +287,7 @@ public:
     findPlaces();
     terms = pool.copy_span(std::span(present));
     next = pool.make_span<int32_t>(terms.size());
-    std::ranges::transform(terms, next.begin(), &Reader::firstUnread);
+    std::ranges::transform(terms, next.begin(), &SpellingDocs::firstUnread);
     if (paths.joins() || !states.byOmitted) cells = pool.make_span<Bits>(paths.rows * states.count);
     lacking = pool.make_span<Bits>(states.byOmitted ? states.count : 1);
   }

@@ -29,6 +29,7 @@
 #include "luxir/query/ClosenessSource.h"
 #include "luxir/search/WordRows.h"
 #include "luxir/query/BooleanQuery.h"
+#include "luxir/query/MatchCounts.h"
 #include "luxir/query/MultiTermQuery.h"
 #include "luxir/query/ParseContext.h"
 #include "luxir/query/ProtobufQueryParser.h"
@@ -138,8 +139,11 @@ protected:
   size_t perSegment = 0;  // documents, by indexDocs
   std::shared_ptr<IndexReader> reader;
   size_t matched = 0, corrected = 0, joined = 0, lacking = 0;  // by checkScorers
+  size_t counted = 0;  // documents that lack words or have changed letters, by checkCounts
 
   void checkScorers(const Oracle::Query& q);
+  void checkCounts(Query::Context& context, const TypedPart& typed, int64_t places,
+                   const std::function<std::optional<Oracle::Count>(int32_t)>& expected);
   void checkDecimalScorers(bool proximity);
   void checkTally(Query::Weight& weight, IndexReader::Segment& segment, const std::vector<int32_t>& docs,
                   const std::vector<float>& scores);
@@ -510,8 +514,8 @@ void expectSame(const Spellings& expected, const Spellings& actual) {
       const Spelling& s = e.spellings[j];
       const Spelling& t = a.spellings[j];
       SCOPED_TRACE(s.term);
-      EXPECT_EQ(std::tie(s.term, s.second, s.group, s.kind, s.from, s.edits, s.discount, s.count),
-                std::tie(t.term, t.second, t.group, t.kind, t.from, t.edits, t.discount, t.count));
+      EXPECT_EQ(std::tie(s.term, s.second, s.group, s.kind, s.from, s.edits, s.spacing, s.discount, s.count),
+                std::tie(t.term, t.second, t.group, t.kind, t.from, t.edits, t.spacing, t.discount, t.count));
       EXPECT_TRUE(std::ranges::equal(s.docFreq, t.docFreq));
     }
   }
@@ -1610,6 +1614,48 @@ void TypoToleranceTest::checkLimits(Query::Weight& weight, IndexReader::Segment&
   }
 }
 
+// Counts of some documents, or of some that match, at a time.
+void TypoToleranceTest::checkCounts(Query::Context& context, const TypedPart& typed, int64_t places,
+                                    const std::function<std::optional<Oracle::Count>(int32_t)>& expected) {
+  for (bool matched : {true, false}) {
+    const auto& counts = MatchCounts::make(context, typed, matched);
+    int32_t base = 0;
+    for (auto& segment : reader->segments()) {
+      auto finest = (MatchKey)(rng() % 3);
+      auto& counter = counts.reader(context.pool, segment, finest);
+      std::vector<int32_t> asked;
+      std::vector<int64_t> costs;
+      uint32_t apart = rng() % 2 ? 3 : 40;
+      size_t batch = 1 + rng() % 200;
+      for (int32_t doc = (int32_t)(rng() % 5); doc < segment.maxDoc(); doc += 1 + (int32_t)(rng() % apart)) {
+        auto of = expected(base + doc);
+        if (!of && matched) continue;
+        asked.push_back(doc);
+        Oracle::Count count = of.value_or(Oracle::Count{.missing = (int32_t)places});
+        for (auto key : {MatchKey::MISSING, MatchKey::TYPOS, MatchKey::SPACING}) {
+          int64_t n = key == MatchKey::MISSING ? count.missing : key == MatchKey::TYPOS ? count.typos : count.spacing;
+          auto range = counts.ranges()[(size_t)key];
+          EXPECT_LE(range.least, n) << base + doc;
+          EXPECT_GE(range.most, n) << base + doc;
+        }
+        costs.push_back(MatchCost::of(MatchKey::MISSING, count.missing)
+                        + (finest >= MatchKey::TYPOS ? MatchCost::of(MatchKey::TYPOS, count.typos) : 0)
+                        + (finest >= MatchKey::SPACING ? MatchCost::of(MatchKey::SPACING, count.spacing) : 0));
+        counted += count.missing > 0 || count.typos > 0;
+      }
+      std::vector<int64_t> found(asked.size());
+      for (size_t i = 0; i < asked.size(); i += batch) {
+        size_t n = std::min(batch, asked.size() - i);
+        counter.read(std::span(asked).subspan(i, n), std::span(found).subspan(i, n));
+      }
+      for (size_t i = 0; i < asked.size(); i++) {
+        ASSERT_EQ(costs[i], found[i]) << base + asked[i] << " matched " << matched << " finest " << (int)finest;
+      }
+      base += segment.maxDoc();
+    }
+  }
+}
+
 // Every way to ask a scorer, against the reference's documents, scores and
 // readings of each segment.
 void TypoToleranceTest::checkScorers(const Oracle::Query& q) {
@@ -1634,6 +1680,10 @@ void TypoToleranceTest::checkScorers(const Oracle::Query& q) {
   query.validateLogical(context.planningContext());
   auto* scoring = query.createWeight(context, Query::NEED_SCORES, q.boost);
   auto* matching = query.createWeight(context, 0);
+  if (q.places.size() <= 8) {
+    checkCounts(context, TypedPart::of(pool, query), query.requiredPlaces(), [&](int32_t doc) { return oracle.counts(doc); });
+    if (HasFailure()) return;
+  }
   bool splits = std::ranges::any_of(query.spellings(context).edges, [](const auto& edge) {
     return std::ranges::contains(edge.spellings, Spelling::Kind::SPLIT, &Spelling::kind);
   });
@@ -3632,10 +3682,66 @@ TEST_F(TypoToleranceTest, scorers) {
   EXPECT_GT(corrected, 25u);
   EXPECT_GT(joined, 50u);
   EXPECT_GT(lacking, 25u);
+  EXPECT_GT(counted, 100u);
   // Not every document is looked up again for what a further reading allows.
   auto& lookedUp = SkipStats::typoDocsByReading;
   EXPECT_GT(lookedUp[(int)Reading::CORRECTED], 0);
   EXPECT_GT(lookedUp[(int)Reading::TYPED], lookedUp[(int)Reading::CORRECTED]);
+}
+
+// What a query with several lists of words requires: both of two, some of three, and not
+// a last one. A word that only ranks says nothing.
+TEST_F(TypoToleranceTest, countsOfParts) {
+  indexRandom(3, 200);
+  for (int i = 0; i < 20; i++) {
+    std::deque<Oracle::Query> queries;
+    std::deque<Oracle> oracles;
+    std::deque<Typed> typed;
+    std::deque<TypoQuery> parts;
+    for (size_t n = 0; n < 7; n++) {
+      auto& q = queries.emplace_back(randomQuery(1 + rng() % 2));
+      q.minMatch = q.omissions = 0;
+      if (n == 0) q.omissions = 1;
+      oracles.emplace_back(docs, q, rules());
+      parts.emplace_back(typed.emplace_back(q, rules()).words, 0.0f, 0, q.omissions);
+    }
+    auto list = [&](size_t from, size_t to) {
+      std::vector<Query*> out;
+      for (size_t n = from; n < to; n++) out.push_back(&parts[n]);
+      return out;
+    };
+    auto any = list(2, 5), without = list(5, 6), ranks = list(6, 7);
+    int32_t atLeast = 1 + (int32_t)(rng() % 2);
+    BooleanQuery some({}, any, {}, {}, atLeast);
+    std::vector<Query*> all{&parts[0], &some};
+    std::vector<Query*> filter{&parts[1]};
+    BooleanQuery whole(all, ranks, without, filter);
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    int64_t places = (int64_t)(queries[0].places.size() + queries[1].places.size());
+    std::vector<int64_t> each;
+    for (size_t n = 2; n < 5; n++) each.push_back((int64_t)queries[n].places.size());
+    std::ranges::sort(each);
+    for (int32_t n = 0; n < atLeast; n++) places += each[(size_t)n];
+    checkCounts(context, TypedPart::of(pool, whole), places, [&](int32_t doc) -> std::optional<Oracle::Count> {
+      std::vector<Oracle::Count> costs;
+      for (size_t n = 2; n < 5; n++) if (auto count = oracles[n].counts(doc)) costs.push_back(*count);
+      auto first = oracles[0].counts(doc), second = oracles[1].counts(doc);
+      if (!first || !second || oracles[5].counts(doc) || costs.size() < (size_t)atLeast) return {};
+      std::ranges::sort(costs);
+      costs.resize((size_t)atLeast);
+      costs.insert(costs.end(), {*first, *second});
+      Oracle::Count sum;
+      for (const auto& c : costs) {
+        sum.missing += c.missing;
+        sum.typos += c.typos;
+        sum.spacing += c.spacing;
+      }
+      return sum;
+    });
+    ASSERT_FALSE(HasFailure());
+  }
+  EXPECT_GT(counted, 10u);
 }
 
 // Half of many words, of which the documents have a few more or less.

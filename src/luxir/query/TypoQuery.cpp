@@ -22,6 +22,7 @@
 #include "ClosenessSource.h"
 #include "ImpactsIndex.h"
 #include "ValueIntervals.h"
+#include "MatchCounts.h"
 #include "ParseContext.h"
 #include "PhraseQuery.h"
 #include "PostingsUnion.h"
@@ -31,10 +32,12 @@
 #include "QueryVisitor.h"
 #include "ReadDeclarer.h"
 #include "TermQuery.h"
+#include "ToParentQuery.h"
 #include "TypedLayout.h"
 #include "TypedProximity.h"
 #include "WindowFillBulkScorer.h"
 #include "luxir/search/OpRecord.h"
+#include "luxir/search/OwnershipRelation.h"
 #include "luxir/util/ApiError.h"
 
 namespace luxir {
@@ -74,6 +77,8 @@ public:
     Query::Weight* phrase;
     int32_t field;
     Reading from;
+    uint8_t typos;    // letters that differ, and spaces and marks (see MatchCounts)
+    uint8_t spacing;
     float weight;    // the field's, times the spelling's discount
     float wholeBoost;  // 0 where whole-word credit does not apply
     std::array<CachedTermInfo*, 2> halves = {};  // the terms of a pair, for its scores
@@ -81,6 +86,12 @@ public:
     Completion* completion = nullptr;
 
     auto priceOrder() const { return std::pair(field, from); }
+
+    // Counts that are asked for, as far as the finest one.
+    int64_t cost(MatchKey finest) const {
+      return (finest >= MatchKey::TYPOS ? MatchCost::of(MatchKey::TYPOS, typos) : 0)
+          + (finest >= MatchKey::SPACING ? MatchCost::of(MatchKey::SPACING, spacing) : 0);
+    }
 
     float wholeFactor(bool exact = false) const { return !completion || exact ? wholeBoost : 0.0f; }
     float textPrice(float score, bool exact = false) const {
@@ -158,6 +169,9 @@ public:
     for (const Spellings::Edge& edge : query.spellings(context).edges) {
       alternatives.clear();
       proximityAlternatives.clear();
+      // Here a word that was typed with a point inside is found in pieces.
+      bool dividesPoint = edge.first > 0
+          && query.getTyped().places[(size_t)edge.first - 1].next == TypedWords::Link::POINT;
       std::span<TypedLayout::Word> geometry;
       if (proximity) {
         geometry = pool.make_span<TypedLayout::Word>(fields.size());
@@ -182,7 +196,8 @@ public:
           Alternative& a = alternatives.emplace_back(Alternative{
               .info = info,
               .phrase = split ? &s.phrase(context, typedFields[f].name) : nullptr,
-              .field = (int32_t)f, .from = s.from, .weight = typedFields[f].weight * s.discount,
+              .field = (int32_t)f, .from = s.from, .typos = (uint8_t)s.edits,
+              .spacing = (uint8_t)(s.spacing + dividesPoint), .weight = typedFields[f].weight * s.discount,
               .wholeBoost = s.atCaret ? getFactors().wholeWord : 0.0f});
           if (completes) {
             auto& prefixQuery = *s.prefixes[f];
@@ -267,6 +282,7 @@ public:
   const TypoQuery& getQuery() const { return query; }
   const TypedWords::Factors& getFactors() const { return query.getTyped().rules.factors; }
   std::span<const Edge> getEdges() const { return edges; }
+  size_t getCompletions() const { return completions; }
   const ProximityPlan* getProximity() const { return proximity; }
 
   bool benefitsFromCandidatePrices(IndexReader::Segment& segment) const {
@@ -379,6 +395,8 @@ public:
 #include "TypoProximityPrices.inc"
 
 #include "TypoOutlook.inc"
+
+#include "TypoCounts.inc"
 
 struct PricingFloors {
   ScoreFloorProvider* provider = nullptr;
@@ -1106,6 +1124,13 @@ TypoQuery::TypoQuery(const TypedWords& typed, float tie, int32_t minMatch, int32
 }
 
 #include "TypoSteps.inc"
+
+const MatchCounts& MatchCounts::make(Query::Context& context, const TypedPart& typed, bool matched) {
+  size_t leaf = 0;
+  auto* counts = context.pool.make<match_counts::Part>(context, typed, matched, leaf);
+  if (!matched) counts->mayLackAll();
+  return *counts;
+}
 
 const Spellings& TypoQuery::spellings(Context& context) const {
   struct Chosen {

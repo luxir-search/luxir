@@ -176,7 +176,8 @@ struct Spelling {
   int32_t group = 0;
   Kind kind = Kind::TYPED;
   Reading from = Reading::TYPED;  // The strongest reading that allows it.
-  int32_t edits = 0;
+  int32_t edits = 0;    // of letters
+  int32_t spacing = 0;  // spaces and marks that differ: 1 for a split, a mark, or two words written together
   bool atCaret = false;
   float discount = 1.0f;  // for being further away than the closest replacement
   int64_t count = 0;      // for choosing: documents in the field that has it in most

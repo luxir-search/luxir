@@ -229,6 +229,16 @@ public:
     std::array<uint8_t, 3> completePaths = {};  // per reading, saturated at two
   };
 
+  // What a document lacks of the words and has changed: words that omissions leave out,
+  // letters, and splits, joins and marks.
+  struct Count {
+    int32_t missing = 0;
+    int32_t typos = 0;
+    int32_t spacing = 0;
+
+    auto operator<=>(const Count&) const = default;
+  };
+
 private:
   std::vector<Document> documents;
   Query query;
@@ -1236,6 +1246,33 @@ private:
     for (const auto& edge : wider[place]) take(edge);
   }
 
+  // Every choice of a spelling for each place from this one on.
+  void count(const Document& doc, size_t place, int32_t covered, Count so, std::optional<Count>& least) const {
+    if (place == query.places.size()) {
+      int32_t lacks = (int32_t)place - covered;
+      if (covered == 0 || (allRequired() ? lacks > query.omissions : covered < query.minMatch)) return;
+      if (allRequired()) so.missing = lacks;
+      if (!least || so < *least) least = so;
+      return;
+    }
+    if (!query.places[place].needed) count(doc, place + 1, covered, so, least);
+    auto take = [&](const Unit& unit) {
+      for (const Spelling& s : unit.spellings) {
+        bool has = false;
+        for (size_t f = 0; f < query.fields.size(); f++) {
+          has = has || (s.docFreq[f] != 0 && edgeInField(unit, query.fields[f]) && isIn(doc, query.fields[f], s));
+        }
+        bool spaced = s.join || s.kind == Kind::SPLIT || s.kind == Kind::MARK;
+        if (has) {
+          count(doc, place + (size_t)unit.places, covered + unit.places, {0, so.typos + s.edits, so.spacing + spaced}, least);
+        }
+      }
+    };
+    take(singles[place]);
+    if (joins[place]) take(*joins[place]);
+    for (const auto& edge : wider[place]) take(edge);
+  }
+
 public:
   TypoOracle(std::vector<Document> documents, Query query)
       : TypoOracle(std::move(documents), std::move(query), Rules()) {}
@@ -1319,6 +1356,14 @@ public:
     best->doc = doc;
     if (query.popularity) best->score = times(best->score, popularityFactor(*query.popularity, d.popularity));
     return best;
+  }
+
+  // The least of any way in which a document matches, whatever that one scores. Fewer
+  // missing words count more than fewer letters, and these more than fewer spaces.
+  std::optional<Count> counts(int32_t doc) const {
+    std::optional<Count> least;
+    count(documents[(size_t)doc], 0, 0, {}, least);
+    return least;
   }
 
   // In document order.

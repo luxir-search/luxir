@@ -783,7 +783,8 @@ class Chooser {
       if (begun && fuzzy_units::count(behind) < 2) continue;
       auto left = lookUp(group, before, false);
       if (left.count == 0 || (!multipleGroups && left.count < lower)) continue;
-      Split split{.spelling = {.term = before, .second = behind, .kind = Spelling::Kind::SPLIT, .from = splitFrom},
+      Split split{.spelling = {.term = before, .second = behind, .kind = Spelling::Kind::SPLIT, .from = splitFrom,
+                               .spacing = 1},
                   .counts = {}, .prefixes = {}, .uses = {}, .begun = begun};
       if (begun) {
         if (!canSplit()) return;
@@ -1020,6 +1021,7 @@ class Chooser {
       Spelling s = near != nullptr ? spell(group, *near) : lookUp(group, form, false);
       if (s.count == 0 || (hasDeletes && near && near->leastLive() == 0 && !hasLiveTerm(group, form))) continue;
       s.kind = Spelling::Kind::MARK;
+      s.spacing = 1;
       s.from = fromThousands || groupedThousands(form) ? std::max(from, Reading::SPACING) : from;
       if (s.from <= allowed) add(spellings, s);
     }
@@ -1258,6 +1260,7 @@ public:
       } else {
         Spelling written = completes ? beginnings.at({word.group, word.form}).spelling : literal[i];
         written.from = writtenReading;
+        written.spacing = word.kind == Kind::JOIN;
         add(spellings, written);
       }
       bool begun = allowBegun && word.unfinished;
