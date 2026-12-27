@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/query/ReadDeclarer.h"
+#include "luxir/query/TypoQuery.h"
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -343,6 +344,9 @@ int main(int argc, char **argv) {
 
   config.normalize();
   config.apply();
+
+  // Whatever typed text drops before it is priced must be below its floor, in any test.
+  luxir::TypoQuery::checkDropsForTests = !bench;
 
   LOG_INFO("Logging: compile-time={}, runtime={}, effort={}",
            spdlog::level::to_string_view((spdlog::level::level_enum)SPDLOG_ACTIVE_LEVEL),

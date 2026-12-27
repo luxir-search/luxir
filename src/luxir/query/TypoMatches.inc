@@ -89,9 +89,9 @@ public:
   };
 
 public:
-  // The terms of an edge that the same readings allow, and of those the ones that
-  // are priced alike or a single term, when the scorer needs their own masks.
-  enum class GroupBy { READINGS, PRICE, TERM };
+  // The terms of an edge that the same readings allow, or a single term if the scorer needs
+  // the masks of each. divide() tells those apart that are priced differently.
+  enum class GroupBy { READINGS, TERM };
   struct Group {
     uint8_t readings;
     size_t begin;
@@ -102,7 +102,7 @@ public:
     int64_t window = 0;  // the one of that run
     bool any = false;    // whether it may have a document in the window
     int32_t next = 0;    // no unread document is before it
-    std::span<const TypoWeight::Alternative* const> alternatives = {};  // by price
+    std::span<const TypoWeight::Alternative* const> alternatives;  // of its terms
   };
 
 private:
@@ -148,6 +148,11 @@ private:
   Wanted wanted;
   std::span<const Place> ordered;
   bool none = false;    // no document of it can match
+
+  static auto pricedLike(const TypoWeight::Alternative& a) { return std::pair(a.field, a.completion != nullptr); }
+  static auto pricedAlike(const Group& group) {
+    return group.alternatives | std::views::chunk_by([](const auto* a, const auto* b) { return pricedLike(*a) == pricedLike(*b); });
+  }
 
   void read(Group& group, int32_t from, int32_t to) {
     group.run = run;
@@ -290,7 +295,6 @@ public:
     size_t kept = 0;
     std::vector<const TypoWeight::Alternative*> alternatives;
     std::vector<Group> groups;
-    auto byPrice = [](const TypoWeight::Alternative* a) { return std::pair(a->priceOrder(), a->completion != nullptr); };
     for (const TypoWeight::Edge& from : weight.getEdges()) {
       alternatives.clear();
       groups.clear();
@@ -299,25 +303,17 @@ public:
       }
       if (alternatives.empty()) continue;
       if (by == GroupBy::TERM) std::ranges::stable_sort(alternatives, {}, &TypoWeight::Alternative::priceOrder);
-      else if (by == GroupBy::PRICE) std::ranges::stable_sort(alternatives, {}, byPrice);
-      else std::ranges::stable_sort(alternatives, {}, &TypoWeight::Alternative::from);
-      std::span<const TypoWeight::Alternative* const> priced;
-      if (by != GroupBy::READINGS) priced = pool.copy_span(std::span<const TypoWeight::Alternative* const>(alternatives));
-      for (size_t i = 0; i < alternatives.size(); i++) {
-        const auto* a = alternatives[i];
-        bool begins = groups.empty() || by == GroupBy::TERM
-            || (by == GroupBy::PRICE ? byPrice(a) != byPrice(alternatives[i - 1]) : groups.back().readings != allowedFrom(a->from));
-        if (begins) {
-          groups.push_back({.readings = allowedFrom(a->from), .begin = present.size(),
-                            .end = 0, .docs = 0, .bits = pool.make<Bits>()});
+      else std::ranges::stable_sort(alternatives, {}, [](const auto* a) { return std::pair(a->from, pricedLike(*a)); });
+      std::span<const TypoWeight::Alternative* const> sorted = pool.copy_span(std::span<const TypoWeight::Alternative* const>(alternatives));
+      auto together = [by](const auto* a, const auto* b) { return by == GroupBy::READINGS && a->from == b->from; };
+      for (auto alike : sorted | std::views::chunk_by(together)) {
+        Group& group = groups.emplace_back(Group{.readings = allowedFrom(alike[0]->from), .begin = present.size(), .end = 0,
+                                                 .docs = 0, .bits = pool.make<Bits>(), .alternatives = alike});
+        for (const auto* a : alike) {
+          present.emplace_back(*a, segment, expansions);
+          group.docs += a->docFreq(segment);
         }
-        present.emplace_back(*a, segment, expansions);
-        groups.back().end = present.size();
-        groups.back().docs += a->docFreq(segment);
-        if (!priced.empty()) {
-          size_t begin = i - (groups.back().end - groups.back().begin - 1);
-          groups.back().alternatives = priced.subspan(begin, i - begin + 1);
-        }
+        group.end = present.size();
       }
       edges[kept++] = {from.first, from.places, pool.copy_span(std::span(groups)), (size_t)(&from - weight.getEdges().data())};
       paths.reachBack(from.places);
@@ -329,6 +325,36 @@ public:
     std::ranges::transform(terms, next.begin(), &SpellingDocs::firstUnread);
     if (paths.joins() || !states.byOmitted) cells = pool.make_span<Bits>(paths.rows * states.count);
     lacking = pool.make_span<Bits>(states.byOmitted ? states.count : 1);
+  }
+
+  // How many groups there are if divided.
+  size_t countPricedAlike() const {
+    size_t count = 0;
+    for (const Edge& edge : edges) {
+      for (const Group& group : edge.groups) count += (size_t)std::ranges::distance(pricedAlike(group));
+    }
+    return count;
+  }
+
+  // From the next window on, a group has only terms that are priced alike.
+  void divide() {
+    for (Edge& edge : edges) {
+      std::vector<Group> parts;
+      for (const Group& group : edge.groups) {
+        Group part = group;
+        for (auto alike : pricedAlike(group)) {
+          part.end = part.begin + alike.size();
+          part.alternatives = alike;
+          part.docs = 0;
+          for (const auto* a : alike) part.docs += a->docFreq(segment);
+          part.next = 0;
+          parts.push_back(part);
+          part.begin = part.end;
+          part.bits = pool.make<Bits>();
+        }
+      }
+      if (parts.size() > edge.groups.size()) edge.groups = pool.copy_span(std::span(parts));
+    }
   }
 
   // What a document may have at most.

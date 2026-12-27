@@ -61,7 +61,7 @@ public:
   // Look for windows to pass over whatever that costs.
   static inline bool lookAheadForTests = false;
   static inline bool exhaustiveProximityForTests = false;
-  // Price every document in full that is dropped for its factor, and throw if it could be a hit.
+  // Price every document in full that is dropped for a floor, and throw if it could be a hit.
   static inline bool checkDropsForTests = false;
   static inline bool disableCandidateConjunctionsForTests = false;
 

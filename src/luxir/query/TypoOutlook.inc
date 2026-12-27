@@ -28,7 +28,12 @@ class Outlook {
   static constexpr double NORM_WORD = 0.125;
   static constexpr double SHARE = 1.0 / 32;
   static constexpr double READ = 1.0 / 16;  // a match that is read and not scored
-  static constexpr double CODES = 0.25;     // to ask 64 documents for the most that they can have
+  static constexpr double CODES = 0.25;     // to ask 64 documents for the most by their factors
+  static constexpr double TEXTS = 1.0;      // and by their texts
+  // A match whose closeness is not asked, as it lacks a place: if it has words, or only the
+  // beginning of one.
+  static constexpr double WORDS = 0.1;
+  static constexpr double BEGUN = 0.025;
 
   using Limits = Prices::Limits;
 
@@ -41,11 +46,12 @@ class Outlook {
   Pricing& prices;
   int32_t maxDoc;
   double scoredShare;  // of the matches, by the clauses beside the text
+  double lackingPrice;
   bool singlePlace;
   size_t many = FIRST;
   Account far;
   std::array<Account, 2> close;  // coarse parts, or word masks for one place
-  Account codes;
+  Account ceilings;
   Windows windows;
   bool looked = false;  // at these windows
   int32_t passed = 0;   // the documents before this one cannot have floor
@@ -53,6 +59,7 @@ class Outlook {
   std::array<Prices::Floats, std::tuple_size_v<Limits>> narrow;  // and of the parts of one
   int64_t docsRead = 0;
   int64_t matchesRead = 0;
+  double toPrice = 0;  // what they would cost, in those that have their closeness asked
 
   std::span<Prices::Floats> byLimit(std::array<Prices::Floats, std::tuple_size_v<Limits>>& limits) const {
     return std::span(limits).first(prices.limits());
@@ -65,9 +72,9 @@ class Outlook {
     return out;
   }
 
-  // What a match costs on average. Most have no price if the codes of a factor drop them.
+  // What a match costs on average. Most have no price if the ceilings drop them.
   double worth() const {
-    double left = matchesRead > 0 ? 1.0 - codes.saved / (double)matchesRead : 1.0;
+    double left = toPrice > 0 ? 1.0 - ceilings.saved / toPrice : 1.0;
     return READ + (1.0 - READ) * scoredShare * left;
   }
 
@@ -124,28 +131,33 @@ public:
 
   Outlook(Pricing& prices, int32_t maxDoc, double scoredShare, bool singlePlace)
       : prices(prices), maxDoc(maxDoc), scoredShare(scoredShare),
-        singlePlace(singlePlace) {}
+        lackingPrice(std::lerp(BEGUN, WORDS, prices.frequencyShare())), singlePlace(singlePlace) {}
 
   // How many matches so many documents have, going by those that were read.
   double expect(int64_t docs) const {
     return docsRead == 0 ? 0.0 : (double)docs * (double)matchesRead / (double)docsRead;
   }
 
-  void addRead(int64_t docs, int64_t matches) {
+  // What so many matches cost, and what those of so many documents will.
+  double price(int64_t matches, int64_t lacking) const { return (double)(matches - lacking) + lackingPrice * (double)lacking; }
+  double expectPrice(int64_t docs) const { return docsRead == 0 ? 0.0 : (double)docs * toPrice / (double)docsRead; }
+
+  void addRead(int64_t docs, int64_t matches, double price) {
     docsRead += docs;
     matchesRead += matches;
+    toPrice += price;
   }
 
-  // Whether to ask the codes of a window's documents which of its matches cannot reach
-  // floors of their own. All of them are read by then, so only prices can be saved.
-  bool affordsCodes(size_t words, int64_t matches) {
-    double cost = (double)std::min((int64_t)words, matches) * CODES;
-    bool pays = scoredShare * (codes.saved + (double)matchesRead * SHARE) > codes.spent;
-    if ((!pays || cost > scoredShare * (double)matches) && !TypoQuery::lookAheadForTests) return false;
-    codes.spent += cost;
+  // Whether to ask which matches of a window cannot reach the floor, by their factors
+  // first if there are some. All of them are read by then, so only prices can be saved.
+  bool affordsCeilings(size_t words, int64_t matches, double price, bool factors) {
+    double cost = (double)std::min((int64_t)words, matches) * (factors ? CODES : TEXTS);
+    bool pays = scoredShare * (ceilings.saved + toPrice * SHARE) > ceilings.spent;
+    if ((!pays || cost > scoredShare * price) && !TypoQuery::lookAheadForTests) return false;
+    ceilings.spent += cost;
     return true;
   }
-  void savedByCodes(int64_t matches) { codes.saved += (double)matches; }
+  void savedByCeilings(double price) { ceilings.saved += price; }
 
   // The first window that can have floor, or what is left of it from this document
   // on. It is empty if there is none, and longer if nothing was looked at. Who reads

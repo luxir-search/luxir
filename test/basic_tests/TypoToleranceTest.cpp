@@ -1678,11 +1678,13 @@ void TypoToleranceTest::checkFactors(Query::Weight& weight, IndexReader::Segment
     float floor() const override { return to; }
   };
   if (docs.empty()) return;
+  SearchOverridesGuard checks(TypoQuery::checkDropsForTests);
   int32_t maxDoc = segment.maxDoc();
   for (int n = 0; n < 8; n++) {
     MemPool pool;
     Factors by;
-    by.exact = n % 2 == 0;
+    // Without floors for single documents only what is given can be checked.
+    TypoQuery::checkDropsForTests = by.exact = n % 2 == 0;
     // With factors that are much alike and a high floor the texts alone rule out parts
     // of a window, and without a count these are passed over before it is read.
     const bool alike = n >= 4;

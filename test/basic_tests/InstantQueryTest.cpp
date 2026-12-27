@@ -1971,6 +1971,78 @@ TEST_F(InstantQueryTest, initialsAreHighlighted) {
 
 } // namespace
 
+// What has none but frequent words is mostly not priced, and the page, the counts and what
+// else is asked for are as if it were.
+TEST_F(InstantQueryTest, frequentWordsAreRarelyPriced) {
+  helper.clear();
+  auto& rng = LuxirTest::rng;
+  const std::array words{"the", "of", "and", "a", "was", "were", "love", "history", "war", "peace", "modern", "chess",
+                         "theory", "w", "s", "limeliters", "limelight", "ashe"};
+  int id = 0;
+  for (int size : {9000, 5000, 300}) {
+    std::vector<Doc> docs;
+    auto text = [&](int most) {
+      std::string out;
+      // Each word is in half as many documents as the one before.
+      for (int n = 1 + (int)(rng() % (uint32_t)most); n > 0; n--) {
+        auto word = std::min((size_t)std::countr_zero((uint32_t)rng() | 1u << 31), words.size() - 1);
+        out.append(words[word]).append(" ");
+      }
+      return out;
+    };
+    for (int i = 0; i < size; i++) {
+      docs.push_back(flatdoc("id", std::to_string(id++), "title_un", text(rng() % 8 ? 6 : 40), "tag_s", rng() % 3 ? "no" : "yes",
+                             "views_i", (int64_t)(rng() % 50)));
+      if (rng() % 4) docs.back().push_back({"body_un", text(60)});
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  for (int i = 0; i < 100; i++) ASSERT_TRUE(helper.deleteById(std::to_string(rng() % (uint32_t)id)).success);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "last", "title_un", "the")}, UpdateMessage::COMMIT).success);
+
+  const std::array factors{"", R"(,"factors":{"typos":0.9,"missing":0.7,"spacing":1})", R"(,"factors":{"typos":0.001,"missing":0.9,"whole_word":50})"};
+  const std::array<std::string_view, 9> asks{
+      "", R"(,"count_limit":-1)", R"(,"count_limit":300)", R"(,"filter":["tag_s:yes"],"count_limit":-1)",
+      R"(,"count_limit":-1,"ops":{"tag":{"field_facet":{"field":"tag_s"}}})", R"(,"min_score":0.5,"count_limit":-1)",
+      R"(,"collapse":"views_i","count_limit":-1)", R"(,"sort":["_typos_","score desc","id"],"count_limit":-1)",
+      R"(,"sort":["views_i desc","id"],"count_limit":-1)"};
+  int64_t most = 0, scored = 0;  // of the list alone
+  for (std::string_view q : {"the history of love", "the limeliters", "w a s ", "the war and peace of chess", "limelihgt of th", "ashe theory"}) {
+    for (int form = 0; form < 6; form++) {
+      const char* fields = R"("fields":["title_un","body_un^0.5"])";
+      std::string query = form == 0
+          ? std::format(R"("simple_query":{{"q":"{}",{},"typos":true}})", q, fields)
+          : std::format(R"("instant_query":{{"q":"{}",{}{}{}}})", q, fields, factors[(size_t)form % 3],
+                        std::array{"", R"(,"proximity":false,"tie":0.3)", "", R"(,"proximity":false)", R"(,"operator":"or","tie":1)",
+                                   R"(,"relax":{"typos_below":100000,"missing_below":100000})"}[(size_t)form]);
+      for (std::string_view ask : asks) {
+        if (!ask.empty() && rng() % 3 == 0) continue;
+        SCOPED_TRACE(std::format("{} {}", query, ask));
+        auto body = std::format(R"({{"query":{{{}}},"limit":10,"get_scores":true,"fields":["id"]{}}})", query, ask);
+        SearchOverridesGuard guard(TypoQuery::exhaustiveProximityForTests, TypoQuery::lookAheadForTests);
+        SkipStatsScope stats;
+        TypoQuery::exhaustiveProximityForTests = true;
+        auto want = runSelectionList(helper, body, 1);
+        ASSERT_OK(want);
+        TypoQuery::exhaustiveProximityForTests = false;
+        int64_t all = SkipStats::typoDocsScored;
+        for (int parallel : {1, -1, -1}) {
+          TypoQuery::lookAheadForTests = parallel == 1;
+          SkipStats::typoDocsScored = 0;
+          auto got = runSelectionList(helper, body, parallel);
+          ASSERT_OK(got);
+          expectSameRows(*want->docList(), *got->docList(), "tag");
+          if (ask.contains("count_limit\":-1")) expectSameCounts(*want->docList(), *got->docList());
+          if (parallel != 1 || form > 0 || !ask.empty() || q != "the history of love") continue;
+          most = all;
+          scored = SkipStats::typoDocsScored;
+        }
+      }
+    }
+  }
+  EXPECT_LE(scored, most / 4);
+}
+
 TEST_F(InstantQueryTest, borrowedBonusAndRelaxThreshold) {
   std::pmr::monotonic_buffer_resource arena;
   api::SchemaDef def;

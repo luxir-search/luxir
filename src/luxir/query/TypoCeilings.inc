@@ -3,11 +3,12 @@
 
 // The most that the documents of a window can score, from what is in memory:
 // the masks of its terms, the lengths of its fields, and the codes that bound
-// the factor of a parent. No posting is opened for its price, and no column.
+// the factor of a parent, if it has one. No posting is opened for its price, and
+// no column.
 //
 // The text of a document is at most the sum over the places of the best that
-// one of its terms gives there at that length. A join counts at its first
-// place, and the edges of a path begin at different ones, so no path has more.
+// one of its terms gives there at that length in each field. A join counts at its
+// first place, and the edges of a path begin at different ones, so no path has more.
 // Closeness is at most a share of the sum over the places of what one
 // occurrence gives in the same field. All in bytes, rounded up. What a document
 // needs with its factor to reach the floor is a byte for each code, rounded down.
@@ -17,7 +18,7 @@ class TextCeilings {
   // Factors can be so small that scores are next to zero, where floats are this far apart
   // and each product is rounded by up to that much.
   static constexpr double STEP = std::numeric_limits<float>::denorm_min();
-  struct alignas(64) Table : std::array<uint8_t, CODES> {};
+  using Table = ByteTable;
   struct alignas(64) Bytes : std::array<uint8_t, 64> {};
   using Prices256 = std::array<float, CODES>;
 
@@ -31,6 +32,7 @@ class TextCeilings {
     bool wholeLiteral = false;            // those with the whole word do
     DocsOnlyEnum* whole = nullptr;        // the documents with the whole word among completions
     Matches::Bits* wholeDocs = nullptr;
+    const Matches::Bits* bits = nullptr;  // of the window
     Table text;
     Table wholeText;
     Table unit;
@@ -39,8 +41,7 @@ class TextCeilings {
   struct Field {
     const uint8_t* flat = nullptr;
     const NormsReader* packed = nullptr;
-    Bytes unpacked;
-    int32_t unpackedAt = -1;
+    int32_t lengthsAt = -1;  // the word that they were gathered for
     // Closeness by the sum of what one occurrence gives at each place.
     Table start;
     Table whole;
@@ -49,18 +50,35 @@ class TextCeilings {
     bool used = false;
   };
 
+  // What is known of 64 documents, whichever they are.
+  struct Word {
+    uint64_t docs;                                          // that are asked for
+    ByteBlock factor;                                       // codes of `highest`, if there are factors
+    std::span<ByteBlock> lengths;                           // by field, if it has one of the classes
+    std::span<uint64_t> here, whole;                        // by class of the window: who has it, and who has the word whole
+    std::array<uint64_t, TypoQuery::MAX_OMISSIONS> lacking;  // so many places
+  };
+
   MemPool& pool;
   int32_t maxDoc;
   size_t places;
   std::span<Class> classes;  // by place, and there by field
+  std::span<const Class*> found;  // those that the window has
+  size_t count = 0;               // of them
   std::span<Field> fields;
-  std::span<uint64_t> present;  // by place and field, of 64 documents
+  Word word = {};
+  std::span<uint64_t> present;  // by place and field, of the word
   std::span<uint64_t> literal;
-  std::span<Bytes> units;       // by field, of the same documents
+  std::span<ByteBlock> units;   // by field
+  // Of the fields of a place the best one counts, and the others by the tie.
+  float tie;
+  Table best;
+  Table others;
   double scale = 0.0;
   std::span<const float> omissions;  // the factors of documents that lack places
-  ScoreFloorProvider& factors;
+  ScoreFloorProvider* factors;  // of the parent, or null if the floor is one of the text
   std::span<const ScoreFloorProvider::Coded> coded;
+  const bool close;             // whether closeness can give something
   std::span<Table> deficits;    // of several factors, to add up
   std::array<double, CODES> highest;  // of the factor by its code, or by the sum of the deficits
   float floor = 0.0f;
@@ -74,59 +92,83 @@ class TextCeilings {
   }
 
   void makeClass(Class& to, Prices256& text, Prices256& wholeText, Prices256& unit,
-                 const ProximityPrices& prices, const TypoWeight& weight, IndexReader::Segment& segment, size_t edge) {
+                 const Prices& prices, const ProximityPrices* positions, const TypoWeight& weight,
+                 IndexReader::Segment& segment, size_t edge) {
     const auto& from = weight.getEdges()[edge];
-    const auto& planned = prices.plan.edges[edge];
     text.fill(0.0f);
     wholeText.fill(0.0f);
     unit.fill(0.0f);
     Field& field = fields[(size_t)to.field];
-    double closeness = (double)prices.plan.weight * prices.fields[(size_t)to.field].factor;
+    double closeness = positions ? (double)positions->plan.weight * positions->fields[(size_t)to.field].factor : 0.0;
+    double lane = 0.0;  // they all have the same
+    for (const auto& l : prices.lanes) if (to.group->alternatives[0]->from <= l.reading) lane = std::max(lane, (double)l.factor);
     bool severalWhole = false;
+    // Terms of the same weight differ by how often a document of some length has them at most.
+    struct Alike {
+      const TypoWeight::Alternative* a;
+      const Similarity::BM25Scorer* bm25;
+      std::array<int32_t, CODES> tf;
+    };
+    std::vector<Alike> alike;
     for (const auto* a : to.group->alternatives) {
-      double lane = 0.0;
-      for (const auto& l : prices.lanes) if (a->from <= l.reading) lane = std::max(lane, (double)l.factor);
       auto [norms, bm25] = a->bm25.at(pool, segment, weight.getField(a->field));
       if (norms && !field.used) {
         if (norms->isFlat()) field.flat = norms->flatBase();
         else if (norms->isByDoc() || norms->isConstant()) field.packed = norms;
       }
       field.used = true;
-      const auto& label = planned.alternatives[(size_t)(a - from.alternatives.data())].label;
-      const bool pair = a->completion && !a->completion->pairUpper.empty();
-      to.literal |= label.literal && (!a->completion || pair);
-      to.wholeLiteral |= label.literal;
-      float highest = Prices::CandidatePrice{a}.highest(segment, weight, from.minNorm);
-      std::array<JointTerm*, 2> frontiers = {};
-      if (!a->completion && norms) {
-        auto open = [&](const CachedTermInfo& term) {
-          return pool.make<JointTerm>(*term.docsState((size_t)segment.ord), *norms, maxDoc);
-        };
-        if (!a->phrase) frontiers[0] = open(*a->info);
-        else for (size_t i = 0; i < 2; i++) frontiers[i] = open(*a->halves[i]);
+      if (positions) {
+        const auto& label = positions->plan.edges[edge].alternatives[(size_t)(a - from.alternatives.data())].label;
+        const bool pair = a->completion && !a->completion->pairUpper.empty();
+        to.literal |= label.literal && (!a->completion || pair);
+        to.wholeLiteral |= label.literal;
       }
-      for (size_t n = 0; n < CODES; n++) {
-        float one = completionPrice(a->weight, *bm25, (int32_t)n);
-        float price = one;
-        if (!a->completion) {
-          price = highest;
-          int32_t tf = INT32_MAX;
-          for (auto* frontier : frontiers) if (frontier) tf = std::min(tf, frontier->at(true, 0).tf[n]);
-          if (tf != INT32_MAX) {
-            price = std::min(price, a->textPrice(roundedClauseScore(a->weight * bm25->score((float)std::max(tf, 1), (int32_t)n))));
-          }
-        }
-        text[n] = std::max(text[n], normal(lane * price));
-        wholeText[n] = std::max(wholeText[n], normal(lane * (a->completion ? a->textPrice(one, true) : price)));
-        unit[n] = std::max(unit[n], (float)(lane * closeness * one));
+      auto same = std::ranges::find_if(alike, [&](const Alike& other) {
+        return other.bm25 == bm25 && other.a->weight == a->weight && other.a->wholeBoost == a->wholeBoost
+            && !other.a->completion == !a->completion;
+      });
+      if (same == alike.end()) {
+        same = alike.insert(same, {a, bm25, {}});
+        same->tf.fill(a->completion ? 1 : 0);
       }
-      if (a->completion && a->wholeCount(segment.ord) > 0) {
-        if (to.whole) {
-          severalWhole = true;
-          continue;
-        }
+      if (a->completion) {
+        if (a->wholeCount(segment.ord) == 0) continue;
+        severalWhole |= to.whole != nullptr;
+        if (to.whole) continue;
         to.whole = pool.make<DocsOnlyEnum>(*a->info->docsState((size_t)segment.ord));
         to.wholeDocs = pool.make<Matches::Bits>();
+        continue;
+      }
+      auto state = [&](const CachedTermInfo& term) -> const TermsEnum::PostingsState& { return *term.docsState((size_t)segment.ord); };
+      if (!norms) {
+        same->tf[0] = INT32_MAX;
+      } else if (!a->phrase) {
+        JointTerm(state(*a->info), *norms, maxDoc).visitSegment([&](int32_t tf, int32_t norm) {
+          same->tf[(size_t)norm] = std::max(same->tf[(size_t)norm], tf);
+        });
+      } else {
+        JointTerm first(state(*a->halves[0]), *norms, maxDoc), second(state(*a->halves[1]), *norms, maxDoc);
+        const auto& one = first.at(true, 0).tf;
+        const auto& other = second.at(true, 0).tf;
+        for (size_t n = 0; n < CODES; n++) same->tf[n] = std::max(same->tf[n], std::min(one[n], other[n]));
+      }
+    }
+    std::array<uint8_t, CODES> codes;
+    std::iota(codes.begin(), codes.end(), (uint8_t)0);
+    std::array<int32_t, CODES> once;
+    once.fill(1);
+    for (auto& [a, bm25, tf] : alike) {
+      Prices256 price, one;
+      std::partial_sum(tf.begin(), tf.end(), tf.begin(), [](int32_t a, int32_t b) { return std::max(a, b); });
+      for (size_t at = 0; at < CODES; at += Postings::DOCS_BLOCK_SIZE) {
+        bm25->scoreBlock(tf.data() + at, codes.data() + at, 1.0f, price.data() + at, Postings::DOCS_BLOCK_SIZE);
+        bm25->scoreBlock(once.data() + at, codes.data() + at, 1.0f, one.data() + at, Postings::DOCS_BLOCK_SIZE);
+      }
+      for (size_t n = 0; n < CODES; n++) {
+        float score = roundedClauseScore(a->weight * price[n]);
+        text[n] = std::max(text[n], normal(lane * a->textPrice(score)));
+        wholeText[n] = std::max(wholeText[n], normal(lane * a->textPrice(score, true)));
+        unit[n] = std::max(unit[n], (float)(lane * closeness * roundedClauseScore(a->weight * one[n])));
       }
     }
     // Of one word it is known who has it whole. With several, anyone may.
@@ -141,63 +183,67 @@ class TextCeilings {
   }
 
 public:
-  TextCeilings(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, const ProximityPrices& prices,
-               const Matches& matches, ScoreFloorProvider& factors)
-      : pool(pool), maxDoc(segment.maxDoc()), places(prices.paths.places()), fields(pool.make_span<Field>(prices.fields.size())),
-        omissions(weight.getFactors().omissions), factors(factors), coded(factors.ceilings()) {
-    std::vector<std::pair<size_t, Class>> found;  // with its edge
+  // Positions are given if closeness counts.
+  TextCeilings(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, const Prices& prices,
+               const ProximityPrices* positions, const Matches& matches, ScoreFloorProvider* factors)
+      : pool(pool), maxDoc(segment.maxDoc()), places(prices.paths.places()),
+        fields(pool.make_span<Field>(weight.getQuery().getTyped().fields.size())), tie(prices.tie),
+        omissions(weight.getFactors().omissions), factors(factors),
+        coded(factors ? factors->ceilings() : std::span<const ScoreFloorProvider::Coded>{}), close(positions != nullptr) {
+    std::vector<std::pair<size_t, Class>> from;  // with its edge
     matches.forGroups([&](size_t edge, int32_t first, int32_t count, const Matches::Group& group) {
       Class to{};
       to.group = &group;
       to.place = first;
       to.places = count;
       to.field = group.alternatives[0]->field;
-      found.push_back({edge, to});
+      from.push_back({edge, to});
     });
-    std::ranges::stable_sort(found, {}, [](const auto& f) { return std::pair(f.second.place, f.second.field); });
-    classes = pool.make_span<Class>(found.size());
+    std::ranges::stable_sort(from, {}, [](const auto& f) { return std::pair(f.second.place, f.second.field); });
+    classes = pool.make_span<Class>(from.size());
+    found = pool.make_span<const Class*>(classes.size());
     present = pool.make_span<uint64_t>(places * fields.size());
     literal = pool.make_span<uint64_t>(places * fields.size());
-    units = pool.make_span<Bytes>(fields.size());
+    units = pool.make_span<ByteBlock>(fields.size());
+    word.lengths = pool.make_span<ByteBlock>(fields.size());
+    word.here = pool.make_span<uint64_t>(classes.size());
+    word.whole = pool.make_span<uint64_t>(classes.size());
 
     struct Made { Prices256 text, wholeText, unit; };
-    std::vector<Made> made(found.size());
-    std::vector<float> texts(places), once(places * fields.size());
-    float tie = prices.tie;
-    for (size_t c = 0; c < found.size(); c++) {
-      classes[c] = found[c].second;
+    std::vector<Made> made(from.size());
+    std::vector<float> texts(places * fields.size()), once(places * fields.size());
+    for (size_t c = 0; c < from.size(); c++) {
+      classes[c] = from[c].second;
       auto& to = made[c];
-      makeClass(classes[c], to.text, to.wholeText, to.unit, prices, weight, segment, found[c].first);
-      float textMost = 0.0f, unitMost = 0.0f;
-      for (size_t n = 0; n < CODES; n++) {
-        if (tie > 0.0f) {
-          float all = 1.0f + tie * (float)(fields.size() - 1);
-          to.text[n] *= all;
-          to.wholeText[n] *= all;
-        }
-        textMost = std::max({textMost, to.text[n], to.wholeText[n]});
-        unitMost = std::max(unitMost, to.unit[n]);
-      }
-      size_t place = (size_t)classes[c].place;
-      texts[place] = std::max(texts[place], textMost);
-      auto& unit = once[place * fields.size() + (size_t)classes[c].field];
-      unit = std::max(unit, unitMost);
+      makeClass(classes[c], to.text, to.wholeText, to.unit, prices, positions, weight, segment, from[c].first);
+      size_t at = (size_t)classes[c].place * fields.size() + (size_t)classes[c].field;
+      texts[at] = std::max({texts[at], *std::ranges::max_element(to.text), *std::ranges::max_element(to.wholeText)});
+      once[at] = std::max(once[at], *std::ranges::max_element(to.unit));
     }
 
+    double total = 0.0;
+    for (size_t p = 0; p < places; p++) {
+      double most = 0.0, sum = 0.0;
+      for (size_t f = 0; f < fields.size(); f++) {
+        double text = texts[p * fields.size() + f];
+        most = std::max(most, text);
+        sum += text;
+      }
+      total += (1.0 - tie) * most + tie * sum;
+    }
     const bool many = places > 1;
-    double total = 0.0, closest = 0.0;
-    for (float text : texts) total += text;
+    double closest = 0.0;
     std::vector<double> unitTotals(fields.size());
     auto share = [&](size_t f, bool whole) {
-      const auto& shares = prices.fields[f].shares.forRun(many);
+      const auto& shares = positions->fields[f].shares.forRun(many);
       float share = whole ? std::max(shares.start, shares.whole) : shares.start;
       return (double)(many ? std::max(1.0f, share) : share);
     };
-    for (size_t f = 0; f < fields.size(); f++) {
+    for (size_t f = 0; close && f < fields.size(); f++) {
       for (size_t p = 0; p < places; p++) unitTotals[f] += once[p * fields.size() + f];
       closest = std::max(closest, unitTotals[f] * share(f, true));
     }
-    const double margin = 1.0 + 1e-5 + 1e-7 * (double)places;
+    const double margin = 1.0 + 1e-5 + 1e-7 * (double)(places * fields.size());
     total = (total + closest) * margin;
     scale = total > 0.0 ? (IMPOSSIBLE - 1) / total : 0.0;
     for (size_t c = 0; c < classes.size(); c++) {
@@ -208,9 +254,14 @@ public:
         classes[c].unit[n] = up((double)made[c].unit[n] * unitScale);
       }
     }
-    for (size_t f = 0; f < fields.size(); f++) {
-      int32_t run = prices.plan.edges.empty() ? -1 : prices.plan.edges.front().geometry[f].run;
-      fields[f].together = many && run >= 0 && std::ranges::all_of(prices.plan.edges, [&](const ProximityPlan::Edge& edge) {
+    for (size_t s = 0; s < CODES; s++) {
+      best[s] = up((1.0 - tie) * (double)s);
+      others[s] = up((double)tie * (double)s);
+    }
+    for (size_t f = 0; close && f < fields.size(); f++) {
+      const auto& plan = positions->plan;
+      int32_t run = plan.edges.empty() ? -1 : plan.edges.front().geometry[f].run;
+      fields[f].together = many && run >= 0 && std::ranges::all_of(plan.edges, [&](const ProximityPlan::Edge& edge) {
         return edge.geometry[f].run == run;
       });
       for (size_t s = 0; s < CODES; s++) {
@@ -229,6 +280,8 @@ private:
   // One factor is looked up by its code. For several, how far each is below its
   // highest is added up in steps, and the sum is the code.
   void prepareFactors() {
+    highest.fill(1.0);
+    if (coded.empty()) return;
     if (coded.size() == 1) {
       std::ranges::copy(coded[0].highest, highest.begin());
       return;
@@ -260,117 +313,32 @@ private:
     if (to == floor) return;
     floor = to;
     for (size_t k = 0; k < needs.size(); k++) {
-      for (size_t c = 0; c < CODES; c++) {
+      for (size_t c = 0; c < (coded.empty() ? 1 : CODES); c++) {
         double text = (((double)floor - STEP) / highest[c] - STEP) / omissions[k];
         needs[k][c] = (uint8_t)std::min(255.0, std::max(0.0, text * scale));
       }
     }
   }
 
-  // The lengths of 64 documents, or null where they are not known: then 0 stands
-  // for all.
-  const uint8_t* lengths(Field& field, int32_t first) {
-    if (field.flat) return field.flat + first;
-    if (!field.packed) return nullptr;
-    if (field.unpackedAt != first) {
-      field.unpackedAt = first;
-      std::array<int32_t, 64> docs;
-      int32_t count = std::min(64, maxDoc - first);
-      std::iota(docs.begin(), docs.begin() + count, first);
-      field.packed->byDocValues(docs.data(), count, field.unpacked.data());
-    }
-    return field.unpacked.data();
+  // Of 64 documents from this one on, what a column has for them.
+  ByteBlock codes(const uint8_t* byDoc, int32_t first) const {
+    if (first + 64 <= maxDoc) return ByteBlock::load(byDoc + first);
+    Bytes last{};
+    std::copy(byDoc + first, byDoc + maxDoc, last.begin());
+    return ByteBlock::load(last.data());
   }
 
-#if defined(__AVX512VBMI__)
-  struct Codes {
-    __m512i at;
-    __mmask64 high;
-    explicit Codes(__m512i at) : at(at), high(_mm512_movepi8_mask(at)) {}
-  };
-  static LUXIR_INLINE __m512i look(const Table& table, Codes codes) {
-    const uint8_t* t = table.data();
-    auto low = _mm512_permutex2var_epi8(_mm512_load_si512(t), codes.at, _mm512_load_si512(t + 64));
-    auto high = _mm512_permutex2var_epi8(_mm512_load_si512(t + 128), codes.at, _mm512_load_si512(t + 192));
-    return _mm512_mask_blend_epi8(codes.high, low, high);
+  // Their lengths, or 0, which stands for all, where those are not known.
+  ByteBlock lengths(const Field& field, int32_t first) const {
+    if (field.flat) return codes(field.flat, first);
+    if (!field.packed) return ByteBlock::fill(0);
+    std::array<int32_t, 64> docs;
+    Bytes unpacked;
+    int32_t count = std::min(64, maxDoc - first);
+    std::iota(docs.begin(), docs.begin() + count, first);
+    field.packed->byDocValues(docs.data(), count, unpacked.data());
+    return ByteBlock::load(unpacked.data());
   }
-
-  uint64_t keepWord(size_t w, uint64_t docs, int32_t first, const Matches& matches,
-                    std::span<const Matches::Bits> lacking, uint64_t& byFactor) {
-    auto codeOf = [&](size_t i) { return Codes(_mm512_maskz_loadu_epi8(docs, coded[i].byDoc + first)); };
-    Codes factor = codeOf(0);
-    if (coded.size() > 1) {
-      auto sum = look(deficits[0], factor);
-      for (size_t i = 1; i < coded.size(); i++) sum = _mm512_adds_epu8(sum, look(deficits[i], codeOf(i)));
-      factor = Codes(sum);
-    }
-    auto need = look(needs[0], factor);
-    uint64_t left = docs & _mm512_cmplt_epu8_mask(need, _mm512_set1_epi8((char)IMPOSSIBLE));
-    byFactor += (uint64_t)std::popcount(docs & ~left);
-    if (left == 0) return 0;
-    std::ranges::fill(present, 0);
-    std::ranges::fill(literal, 0);
-    for (Bytes& unit : units) _mm512_store_si512(unit.data(), _mm512_setzero_si512());
-    auto sum = _mm512_setzero_si512();
-    for (size_t c = 0; c < classes.size();) {
-      int32_t place = classes[c].place;
-      auto text = _mm512_setzero_si512();
-      for (; c < classes.size() && classes[c].place == place;) {
-        int32_t f = classes[c].field;
-        Field& field = fields[(size_t)f];
-        auto unit = _mm512_setzero_si512();
-        const uint8_t* norms = lengths(field, first);
-        Codes length(norms ? _mm512_maskz_loadu_epi8(left, norms) : _mm512_setzero_si512());
-        for (; c < classes.size() && classes[c].place == place && classes[c].field == f; c++) {
-          const Class& from = classes[c];
-          const auto* bits = matches.bitsOf(*from.group);
-          uint64_t here = bits ? (*bits)[w] & left : 0;
-          if (here == 0) continue;
-          auto price = look(from.text, length);
-          uint64_t whole = from.whole ? here & (*from.wholeDocs)[w] : 0;
-          if (whole) price = _mm512_mask_mov_epi8(price, whole, look(from.wholeText, length));
-          text = _mm512_mask_max_epu8(text, here, text, price);
-          unit = _mm512_mask_max_epu8(unit, here, unit, look(from.unit, length));
-          uint64_t typed = from.literal ? here : from.wholeLiteral ? whole : 0;
-          for (int32_t p = place; p < place + from.places; p++) {
-            present[(size_t)p * fields.size() + (size_t)f] |= here;
-            literal[(size_t)p * fields.size() + (size_t)f] |= typed;
-          }
-        }
-        auto* sums = units[(size_t)f].data();
-        _mm512_store_si512(sums, _mm512_adds_epu8(_mm512_load_si512(sums), unit));
-      }
-      sum = _mm512_adds_epu8(sum, text);
-    }
-    auto close = _mm512_setzero_si512();
-    for (size_t f = 0; f < fields.size(); f++) {
-      auto [any, whole] = together(f);
-      if (any == 0) continue;
-      Codes unit(_mm512_load_si512(units[f].data()));
-      close = _mm512_mask_max_epu8(close, any, close, look(fields[f].start, unit));
-      if (whole) close = _mm512_mask_max_epu8(close, whole, close, look(fields[f].whole, unit));
-    }
-    sum = _mm512_adds_epu8(sum, close);
-    uint64_t kept = _mm512_mask_cmpge_epu8_mask(left, sum, need);
-    for (size_t k = 0; k < lacking.size(); k++) {
-      uint64_t lacks = lacking[k][w] & kept;
-      if (lacks) kept &= ~lacks | _mm512_cmpge_epu8_mask(sum, look(needs[k + 1], factor));
-    }
-    assert(kept == keepDocs(w, left, first, matches, lacking));
-    return kept;
-  }
-#else
-  uint64_t keepWord(size_t w, uint64_t docs, int32_t first, const Matches& matches,
-                    std::span<const Matches::Bits> lacking, uint64_t& byFactor) {
-    uint64_t left = 0;
-    for (uint64_t rest = docs; rest; rest &= rest - 1) {
-      int bit = std::countr_zero(rest);
-      left |= (uint64_t)(needs[0][factorAt(first + bit)] < IMPOSSIBLE) << bit;
-    }
-    byFactor += (uint64_t)std::popcount(docs & ~left);
-    return left ? keepDocs(w, left, first, matches, lacking) : 0;
-  }
-#endif
 
   // Where closeness is possible at all in a field, and where all has been typed.
   std::pair<uint64_t, uint64_t> together(size_t f) const {
@@ -385,89 +353,117 @@ private:
     return {any, any & whole};
   }
 
-  size_t factorAt(int32_t doc) const {
-    if (coded.size() == 1) return coded[0].byDoc[doc];
-    size_t sum = 0;
-    for (size_t i = 0; i < coded.size(); i++) sum += deficits[i][coded[i].byDoc[doc]];
-    return std::min(sum, CODES - 1);
+  // Those that can reach the floor by their factors, whose codes of `highest` it gives.
+  uint64_t keepByFactor(uint64_t docs, int32_t first, ByteBlock& to) const {
+    to = codes(coded[0].byDoc, first);
+    if (coded.size() > 1) {
+      to = ByteBlock::look(deficits[0], to, docs);
+      for (size_t i = 1; i < coded.size(); i++) {
+        to = add(to, ByteBlock::look(deficits[i], codes(coded[i].byDoc, first), docs));
+      }
+    }
+    return docs & ~atLeast(ByteBlock::look(needs[0], to, docs), ByteBlock::fill(IMPOSSIBLE));
   }
 
-  // As the above, a document at a time.
-  uint64_t keepDocs(size_t w, uint64_t docs, int32_t first, const Matches& matches, std::span<const Matches::Bits> lacking) {
-    std::ranges::fill(present, 0);
-    std::ranges::fill(literal, 0);
-    Bytes sums{};
-    std::ranges::fill(units, Bytes{});
-    auto raise = [](uint8_t& to, uint8_t value) { to = std::max(to, value); };
-    auto addTo = [](uint8_t& to, uint8_t value) { to = (uint8_t)std::min(255, to + value); };
-    for (size_t c = 0; c < classes.size();) {
-      int32_t place = classes[c].place;
-      Bytes text{};
-      while (c < classes.size() && classes[c].place == place) {
-        int32_t f = classes[c].field;
-        const uint8_t* norms = lengths(fields[(size_t)f], first);
-        Bytes unit{};
-        for (; c < classes.size() && classes[c].place == place && classes[c].field == f; c++) {
-          const Class& from = classes[c];
-          const auto* bits = matches.bitsOf(*from.group);
-          uint64_t here = bits ? (*bits)[w] & docs : 0;
-          uint64_t whole = from.whole ? here & (*from.wholeDocs)[w] : 0;
-          for (uint64_t rest = here; rest; rest &= rest - 1) {
-            auto i = (size_t)std::countr_zero(rest);
-            size_t n = norms ? norms[i] : 0;
-            raise(text[i], (whole >> i & 1 ? from.wholeText : from.text)[n]);
-            raise(unit[i], from.unit[n]);
-          }
+  // Of a word of the window.
+  void gather(size_t w, int32_t first, std::span<const Matches::Bits> lacking) {
+    for (size_t c = 0; c < count; c++) {
+      const Class& from = *found[c];
+      uint64_t here = word.here[c] = (*from.bits)[w] & word.docs;
+      word.whole[c] = here && from.whole ? here & (*from.wholeDocs)[w] : 0;
+      Field& field = fields[(size_t)from.field];
+      if (here == 0 || field.lengthsAt == first) continue;
+      word.lengths[(size_t)from.field] = lengths(field, first);
+      field.lengthsAt = first;
+    }
+    for (size_t k = 0; k < lacking.size(); k++) word.lacking[k] = lacking[k][w] & word.docs;
+  }
+
+  // Those that can reach the floor by what they have of the text, and their factors.
+  uint64_t keepWord(const Word& word, size_t omitted) {
+    if (close) {
+      std::ranges::fill(present, 0);
+      std::ranges::fill(literal, 0);
+      std::ranges::fill(units, ByteBlock::fill(0));
+    }
+    auto sum = ByteBlock::fill(0);
+    for (size_t c = 0; c < count;) {
+      int32_t place = found[c]->place;
+      auto highest = ByteBlock::fill(0), all = ByteBlock::fill(0);
+      while (c < count && found[c]->place == place) {
+        auto f = (size_t)found[c]->field;
+        auto text = ByteBlock::fill(0), unit = ByteBlock::fill(0);
+        bool any = false;
+        for (; c < count && found[c]->place == place && (size_t)found[c]->field == f; c++) {
+          const Class& from = *found[c];
+          uint64_t here = word.here[c], whole = word.whole[c];
+          if (here == 0) continue;
+          any = true;
+          text = most(text, ByteBlock::look(from.text, word.lengths[f], here));
+          if (whole) text = most(text, ByteBlock::look(from.wholeText, word.lengths[f], whole));
+          if (!close) continue;
+          unit = most(unit, ByteBlock::look(from.unit, word.lengths[f], here));
           uint64_t typed = from.literal ? here : from.wholeLiteral ? whole : 0;
           for (int32_t p = place; p < place + from.places; p++) {
-            present[(size_t)p * fields.size() + (size_t)f] |= here;
-            literal[(size_t)p * fields.size() + (size_t)f] |= typed;
+            present[(size_t)p * fields.size() + f] |= here;
+            literal[(size_t)p * fields.size() + f] |= typed;
           }
         }
-        for (size_t i = 0; i < 64; i++) addTo(units[(size_t)f][i], unit[i]);
+        if (!any) continue;
+        highest = most(highest, text);
+        if (tie > 0.0f) all = add(all, tie < 1.0f ? ByteBlock::look(others, text, word.docs) : text);
+        if (close) units[f] = add(units[f], unit);
       }
-      for (size_t i = 0; i < 64; i++) addTo(sums[i], text[i]);
+      if (tie == 0.0f) sum = add(sum, highest);
+      else sum = add(sum, tie < 1.0f ? add(all, ByteBlock::look(best, highest, word.docs)) : all);
     }
-    Bytes close{};
-    for (size_t f = 0; f < fields.size(); f++) {
-      auto [any, whole] = together(f);
-      for (uint64_t rest = any & docs; rest; rest &= rest - 1) {
-        auto i = (size_t)std::countr_zero(rest);
-        raise(close[i], fields[f].start[units[f][i]]);
-        if (whole >> i & 1) raise(close[i], fields[f].whole[units[f][i]]);
+    if (close) {
+      auto extra = ByteBlock::fill(0);
+      for (size_t f = 0; f < fields.size(); f++) {
+        auto [any, whole] = together(f);
+        if (any == 0) continue;
+        extra = most(extra, ByteBlock::look(fields[f].start, units[f], any));
+        if (whole) extra = most(extra, ByteBlock::look(fields[f].whole, units[f], whole));
       }
+      sum = add(sum, extra);
     }
-    uint64_t kept = 0;
-    for (uint64_t rest = docs; rest; rest &= rest - 1) {
-      auto i = (size_t)std::countr_zero(rest);
-      addTo(sums[i], close[i]);
-      size_t factor = factorAt(first + (int32_t)i);
-      bool keeps = sums[i] >= needs[0][factor];
-      for (size_t k = 0; k < lacking.size(); k++) {
-        if (lacking[k][w] >> i & 1) keeps &= sums[i] >= needs[k + 1][factor];
-      }
-      kept |= (uint64_t)keeps << i;
+    // What lacks some places needs more of the others.
+    uint64_t kept = word.docs;
+    for (size_t k = 0; k <= omitted; k++) {
+      uint64_t of = k == 0 ? kept : word.lacking[k - 1] & kept;
+      if (of == 0) continue;
+      auto need = coded.empty() ? ByteBlock::fill(needs[k][0]) : ByteBlock::look(needs[k], word.factor, of);
+      kept &= ~of | atLeast(sum, need);
     }
     return kept;
   }
 
 public:
-  // Drops the documents of a window that cannot reach the floor of the parent.
-  // lacking tells which ones lack so many places.
+  // Drops the documents of a window that cannot reach the floor: that of the parent, or
+  // this one. lacking tells which ones lack so many places.
   void keep(std::span<uint64_t> bits, int32_t start, int32_t end, const Matches& matches,
-            std::span<const Matches::Bits> lacking) {
-    float to = factors.floor();
+            std::span<const Matches::Bits> lacking, float own) {
+    float to = factors ? factors->floor() : own;
     if (!(to > 0.0f)) return;
     setFloor(to);
+    count = 0;
     for (Class& from : classes) {
-      if (!from.whole || !matches.bitsOf(*from.group)) continue;
+      from.bits = matches.bitsOf(*from.group);
+      if (!from.bits) continue;
+      found[count++] = &from;
+      if (!from.whole) continue;
       std::fill_n(from.wholeDocs->begin(), bits.size(), 0);
       if (from.whole->docId() < start) from.whole->advance(start);
       if (from.whole->docId() < end) from.whole->intoBitSet(*from.wholeDocs, start, end);
     }
     uint64_t byFactor = 0;
     for (size_t w = 0; w < bits.size(); w++) {
-      if (bits[w]) bits[w] = keepWord(w, bits[w], start + (int32_t)(w * 64), matches, lacking, byFactor);
+      if (bits[w] == 0) continue;
+      int32_t first = start + (int32_t)(w * 64);
+      word.docs = coded.empty() ? bits[w] : keepByFactor(bits[w], first, word.factor);
+      byFactor += (uint64_t)std::popcount(bits[w] & ~word.docs);
+      if (word.docs != 0) gather(w, first, lacking);
+      bits[w] = word.docs == 0 ? 0 : keepWord(word, lacking.size());
     }
     if (SkipStats::enabled) SkipStats::typoFactorCuts += (int64_t)byFactor;
   }
