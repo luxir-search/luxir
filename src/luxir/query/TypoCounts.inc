@@ -363,7 +363,8 @@ class Part final : public MatchCounts {
   }
 
 public:
-  Part(Query::Context& context, const TypedPart& typed, bool matched, size_t& leaf) : kind(typed.kind), matched(matched) {
+  Part(Query::Context& context, const TypedPart& typed, bool matched, size_t& leaf)
+      : MatchCounts(context.planningContext().topReader), kind(typed.kind), matched(matched) {
     MemPool& pool = context.pool;
     using Kind = TypedPart::Kind;
     switch (kind) {

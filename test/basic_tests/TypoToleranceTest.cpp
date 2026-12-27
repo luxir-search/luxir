@@ -3818,6 +3818,9 @@ TEST_F(TypoToleranceTest, requests) {
       std::string typo = std::format(R"({{"numbered_typo":{{"n":{}}}}})", numbered.size() - 1);
 
       auto inX = [](size_t doc) { return doc % 3 == 0; };  // see indexDocs
+      auto countsOf = [&](size_t doc) {
+        return oracle.counts((int32_t)doc).value_or(Oracle::Count{.missing = query.requiredPlaces()});
+      };
       using Score = std::function<std::optional<float>(size_t, const std::optional<Oracle::Match>&)>;
       auto matched = [](const auto& m) { return m ? std::optional(m->score) : std::nullopt; };
       // A required *:* does not score.
@@ -3873,8 +3876,23 @@ TEST_F(TypoToleranceTest, requests) {
             EXPECT_EQ(-score, scores[h]) << h << " " << (m ? describe(*m) : "");
             ASSERT_EQ(std::to_string(doc), ids[h]) << h << " " << (m ? describe(*m) : "");
             if (counted) {
-              EXPECT_EQ(oracle.counts((int32_t)doc).value_or(Oracle::Count{.missing = query.requiredPlaces()}), countOf(hits, h)) << h;
+              EXPECT_EQ(countsOf(doc), countOf(hits, h)) << h;
             }
+          }
+        }
+        if (!counted) continue;
+        std::ranges::sort(expected, {}, [&](const auto& e) { return std::tuple(countsOf(e.second), inX(e.second), e.second); });
+        for (int repeat = 0; repeat < 3; repeat++) {
+          SCOPED_TRACE(std::format("round {} query {} repeat {} by its keys: {}", round, i, repeat, json));
+          auto req = localReq(helper.getSearchEngine());
+          parseQueryRequest(std::format(R"({{"query":{},"limit":20,"fields":["id"],"sort":["_typos_","_spacing_","cat_s desc"]}})", json),
+                            req->rawRequest(), req->mr);
+          req->collection("main").execute(repeat % 2 == 0);
+          ASSERT_OK(req);
+          auto rows = req->getDocs();
+          ASSERT_EQ(std::min<size_t>(expected.size(), 20), rows.size());
+          for (size_t h = 0; h < rows.size(); h++) {
+            ASSERT_EQ(std::to_string(expected[h].second), std::get<std::string>(*find(rows[h], "id"))) << h;
           }
         }
       }
@@ -3893,16 +3911,18 @@ struct Hit {
   Oracle::Count count = {};
 };
 
-// Those that have all words first: by the field all of them, by score as far as the last
-// guarded one.
-void rank(std::vector<Hit>& hits, const std::function<int64_t(size_t)>& field) {
-  auto less = [&](const Hit& a, const Hit& b) {
-    if (field) return std::pair(field(a.doc), a.doc) < std::pair(field(b.doc), b.doc);
-    return a.score > b.score || (a.score == b.score && a.doc < b.doc);
-  };
+// What a list is sorted by, less first.
+using SortKeys = std::function<std::array<double, 3>(const Hit&)>;
+
+// By score those that have all words come first, as far as the last guarded one.
+void rank(std::vector<Hit>& hits, const SortKeys& keys) {
+  if (keys) {
+    std::ranges::sort(hits, {}, [&](const Hit& hit) { return std::pair(keys(hit), hit.doc); });
+    return;
+  }
+  auto less = [](const Hit& a, const Hit& b) { return a.score > b.score || (a.score == b.score && a.doc < b.doc); };
   std::ranges::sort(hits, less);
   auto others = std::ranges::stable_partition(hits, [](const Hit& hit) { return hit.lacks == 0; });
-  if (field) return;
   auto line = std::ranges::find_last(hits.begin(), others.begin(), true, &Hit::guarded).begin();
   std::sort(line == others.begin() ? hits.begin() : line + 1, hits.end(), less);
 }
@@ -3993,7 +4013,16 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
     int64_t countLimit;
     std::optional<int64_t> completeCounted;
     std::map<std::string, int64_t> categories;
-    bool omits, asksRows, enters, facet;
+    bool omits, asksRows, enters, facet, scored;
+  };
+  // The lists that are not by score.
+  auto factor = [](const Hit& hit) { return -(double)factorOf(hit.doc); };
+  const std::pair<const char*, SortKeys> sorts[] = {
+    {R"("factor_i desc")", [&](const Hit& hit) { return std::array{(double)(hit.lacks > 0), factor(hit), 0.0}; }},
+    {R"(["_typos_","factor_i desc"])", [&](const Hit& hit) { return std::array{(double)hit.lacks, (double)hit.count.typos, factor(hit)}; }},
+    {R"(["_missing_","_spacing_ desc"])", [](const Hit& hit) { return std::array{(double)hit.lacks, -(double)hit.count.spacing, -(double)hit.score}; }},
+    {R"(["_typos_ + 2 * _spacing_","factor_i desc"])",
+     [&](const Hit& hit) { return std::array{(double)hit.lacks, (double)hit.count.typos + 2 * hit.count.spacing, factor(hit)}; }},
   };
   auto inX = [](size_t doc) { return doc % 3 == 0; };  // see indexDocs
   for (int round = 0; round < 7; round++) {
@@ -4094,7 +4123,9 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
         const bool goesOn[] = {q.loosest == Oracle::Reading::CORRECTED || mayLack > 0
                                    || (isBox && beside.loosest == Oracle::Reading::CORRECTED), mayLack > 1, false};
         Listed list;
-        bool byField = rng() % 4 == 0, filtered = rng() % 4 == 0;
+        const auto* sort = rng() % 3 == 0 ? &sorts[rng() % std::size(sorts)] : nullptr;
+        bool filtered = rng() % 4 == 0;
+        list.scored = !sort || rng() % 2;
         list.facet = rng() % 3 == 0;
         bool facetOfAll = filtered && list.facet && rng() % 2;
         list.countLimit = std::array<int64_t, 5>{0, -1, -1, -2, 1 + (int64_t)(rng() % 40)}[rng() % 5];
@@ -4128,7 +4159,7 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
             hits.push_back(hit);
           }
           ranked = hits;
-          rank(hits, byField ? [](size_t doc) { return -factorOf(doc); } : std::function<int64_t(size_t)>());
+          rank(hits, sort ? sort->second : nullptr);
           list.complete = (size_t)std::ranges::count(hits, 0, &Hit::lacks);
           if (groups != NONE) {
             std::map<std::pair<int64_t, size_t>, size_t> perKey, completePerKey;
@@ -4154,7 +4185,7 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
         }
         list.omits = list.step > 0 && mayLack > 0;
         settled[(size_t)list.step]++;
-        moved += !byField && !std::ranges::is_sorted(list.hits, std::greater<>(), &Hit::score);
+        moved += !sort && !std::ranges::is_sorted(list.hits, std::greater<>(), &Hit::score);
 
         auto byScore = ranked;
         std::ranges::sort(byScore, [](const Hit& a, const Hit& b) { return a.score == b.score ? a.doc < b.doc : a.score > b.score; });
@@ -4164,7 +4195,7 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
         auto behind = std::span(byScore).subspan(kept.size());
         list.enters = std::ranges::contains(behind, true, &Hit::guarded)
             && std::ranges::any_of(kept, [](const Hit& hit) { return hit.lacks > 0; });
-        list.asksRows = list.omits && groups == NONE && !byField && !TopDocsReq::forgetFirstDocsForTests && list.limit > 0;
+        list.asksRows = list.omits && groups == NONE && !sort && !TopDocsReq::forgetFirstDocsForTests && list.limit > 0;
         // Of a large page it may not be asked whether the rows have all words.
         if (!list.enters && rows > 100) list.asksRows = false;
 
@@ -4183,7 +4214,7 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
 
         std::string settings;
         settings += std::format(R"("count_limit":{},)", list.countLimit);
-        if (byField) settings += R"("sort":"factor_i desc",)";
+        if (sort) settings += std::format(R"("sort":{},)", sort->first);
         if (facetOfAll) settings += R"("filter":[{"query":"cat_s:y","except_ops":["cats"]}],)";
         else if (filtered) settings += R"("filter":["cat_s:y"],)";
         if (minScore) settings += std::format(R"("min_score":{},)", *minScore);
@@ -4196,8 +4227,8 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
         if (list.facet) settings += R"("ops":{"cats":{"field_facet":{"field":"cat_s"}}},)";
         std::string withSteps = json;
         withSteps.replace(withSteps.find("BELOW"), 5, std::to_string(below));
-        list.body = std::format(R"({{"query":{},{}"limit":{},"offset":{},"get_scores":true,"fields":["id","_missing_","_typos_","_spacing_"]}})",
-                                withSteps, settings, list.limit, list.offset);
+        list.body = std::format(R"({{"query":{},{}"limit":{},"offset":{},"get_scores":{},"fields":["id","_missing_","_typos_","_spacing_"]}})",
+                                withSteps, settings, list.limit, list.offset, list.scored);
         return list;
       };
       auto check = [&](const Listed& expected, const LocalReq& req, std::string_view name) {
@@ -4244,11 +4275,14 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
           ASSERT_LE(h + (size_t)batch->row_count, rows);
           if (batch->row_count == 0) continue;
           auto ids = std::get<api::ColStr>(batch->columns.at("id").kind).v;
-          auto scores = std::get<api::ColFloat>(batch->columns.at("_score_").kind).v;
+          std::span<const float> scores;
+          if (expected.scored) scores = std::get<api::ColFloat>(batch->columns.at("_score_").kind).v;
           for (size_t i = 0; i < ids.size(); i++, h++) {
             const Hit& hit = hits[expected.offset + h];
             ASSERT_EQ(std::to_string(hit.doc), ids[i]) << h << " lacks " << hit.lacks;
-            EXPECT_EQ(hit.score, scores[i]) << h;
+            if (expected.scored) {
+              EXPECT_EQ(hit.score, scores[i]) << h;
+            }
             EXPECT_EQ(hit.count, countOf(*batch, i)) << h;
           }
         }

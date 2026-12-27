@@ -767,7 +767,7 @@ function call. `missing`, `mode` and the direction stay the sort's options.
 Lookups try the built-in functions first; a plugin name must be lowercase
 `[a-z0-9_]`, not start with a digit, and not name a built-in function, an
 aggregate or a reserved word (`col`, `let`, `ln`, `score`, `_score`, `_score_`,
-`_docid_`). Registration closes when the registries freeze.
+`_docid_`, `_missing_`, `_typos_`, `_spacing_`). Registration closes when the registries freeze.
 
 - `PluginValueFunction::make(ValueCallContext&)` runs once per call when the request
   parses. The context checks the arity (`arity`) and reads arguments: `field(i)`

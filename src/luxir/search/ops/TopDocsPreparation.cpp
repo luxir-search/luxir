@@ -375,6 +375,7 @@ void TopDocsReq::declareReads(ReadDeclarer& reads) const {
 }
 
 void TopDocsReq::materialize() {
+  matchKeys->simplify(sortPlan);
   selectSources(SourceSelectionTiming::ORDERED);
   const auto& selected = *sourceSelection;
   auto* cache = selected.cache;

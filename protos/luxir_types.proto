@@ -217,6 +217,7 @@ message TopDocs {
   // fields included. _missing_, _typos_ and _spacing_ return how a document has
   // the text of the list's InstantQuery or SimpleQuery.
   repeated string fields = 7;
+  // Empty sorts by score.
   repeated SortSpec sort = 8;
 
   // Maximum documents per streaming batch. Nonpositive = default (100);
@@ -482,6 +483,9 @@ message SourceNormalization {
 }
 
 message SortSpec {
+  // A field, score, _docid_, or how a document has the text of the list's
+  // InstantQuery or SimpleQuery (_missing_, _typos_, _spacing_), or a numeric
+  // value expression of them.
   string expr = 1;
   map<string, Val> vars = 2;
 

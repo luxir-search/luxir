@@ -1825,13 +1825,24 @@ public:
   // edge or sorts them as a literal; `mode` picks the value of a multi-valued
   // field (min/max stay on the column path; sum/avg/median reduce through
   // the value-expression path, a bare field becoming e.g. sum(field)).
-  SortPlan parseSorts(std::span<const luxir::api::SortSpec> sorts) {
+  //
+  // `keys` are those of the list, where a sort may name them. What they leave
+  // tied is up to the score.
+  SortPlan parseSorts(std::span<const luxir::api::SortSpec> sorts, MatchKeys* keys = nullptr) {
     using Mode = api::SortSpec_::SortMode;
     SortPlan out;
     if (sorts.empty()) return out;
     out.useFieldSort = true;
     out.rankNeedsScores = false;
     CoerceContext literalContext = coerceContext(*req.timeZone);
+    std::vector<std::string> texts;  // by clause
+    bool missingNamed = false;
+    std::optional<size_t> firstKey;  // the clause that reads the first one
+    auto keyValue = [&](MatchKey key) -> const PluginValueCall& {
+      missingNamed |= key == MatchKey::MISSING;
+      if (!firstKey) firstKey = out.clauses.size();
+      return keys->valueOf(key);
+    };
     for (const auto& sortSpec : sorts) {
       ValueExprOptions options{req.schema.get(), sortSpec.vars};
       options.fieldResolver = &parseView.fields;
@@ -1843,6 +1854,7 @@ public:
       // column.
       if (sortSpec.mode == Mode::MIN) options.pluginMode = ValueCallMode::MIN;
       if (sortSpec.mode == Mode::MAX) options.pluginMode = ValueCallMode::MAX;
+      if (keys) options.matchKey = keyValue;
       ValueProgram* program = ValueExprParser(options, req.arena).parse(sortSpec.expr);
       const ValueNode* root = &program->root();
       bool scoreRoot = root->kind == ValueNodeKind::SCORE;
@@ -1851,6 +1863,7 @@ public:
       SortField::SortOrder order =
         sortSpec.dir == luxir::api::SortSpec_::SortDir::DESC || defaultDesc
           ? SortField::DESC : SortField::ASC;
+      texts.push_back(std::format("{} {}", sortSpec.expr, order == SortField::DESC ? "desc" : "asc"));
 
       if (root->source && (valueArray(root->type) || root->type == ValueType::COLUMN_ONLY)) {
         throw std::runtime_error(fmt::format(
@@ -1861,7 +1874,8 @@ public:
       Mode mode = sortSpec.mode;
       std::string_view modeName = sortModeName(mode);
       bool reducing = mode == Mode::SUM || mode == Mode::AVG || mode == Mode::MEDIAN;
-      if (reducing && root->plugin != nullptr) {
+      bool matchKey = root->function == &engineValueFunction();
+      if (reducing && root->plugin != nullptr && !matchKey) {
         throw std::runtime_error(fmt::format(
             "sort '{}': mode '{}' cannot reduce plugin function {}(), which picks one value; "
             "use mode min or max", sortSpec.expr, modeName, root->text));
@@ -1871,7 +1885,7 @@ public:
           missing != nullptr ? missingEdge(*missing) : FieldComparator::MISSING_LAST;
       bool literal = missing != nullptr && !edge.has_value();
 
-      if (root->kind == ValueNodeKind::SCORE || root->kind == ValueNodeKind::DOCID) {
+      if (root->kind == ValueNodeKind::SCORE || root->kind == ValueNodeKind::DOCID || matchKey) {
         if (mode != Mode::MODE_UNSET || missing != nullptr) {
           throw std::runtime_error(fmt::format(
               "sort '{}': mode and missing apply to field values; '{}' has exactly one "
@@ -1924,6 +1938,8 @@ public:
         out.rankNeedsScores = true;
       } else if (root->kind == ValueNodeKind::DOCID) {
         out.clauses.emplace_back(SortClause::DOC, order);
+      } else if (matchKey) {
+        out.clauses.emplace_back(keys->orderBy(*matchKeyNamed(root->text)), order);
       } else if (root->kind == ValueNodeKind::CONSTANT) {
         throw std::runtime_error(fmt::format(
             "sort expression '{}' reads as the numeric constant {}; to sort a numeric-looking "
@@ -1971,6 +1987,23 @@ public:
         out.clauses.emplace_back(*program, order, exprMissing);
         out.rankNeedsScores |= program->needsScore;
       }
+    }
+
+    // One that lacks a word and has the others as typed is not better than one that
+    // has all with a correction.
+    if (firstKey && !missingNamed && keys->hasMissing()) {
+      out.clauses.emplace(out.clauses.begin() + (ptrdiff_t)*firstKey, keys->orderBy(MatchKey::MISSING), SortField::ASC);
+      texts.insert(texts.begin() + (ptrdiff_t)*firstKey, std::string(nameOf(MatchKey::MISSING)) + " asc");
+    }
+    if (out.clauses.back().getKind() == SortClause::MATCH) {
+      out.clauses.emplace_back(SortClause::SCORE, SortField::DESC);
+      texts.push_back("score desc");
+      out.rankNeedsScores = true;
+    }
+    if (texts.size() > sorts.size()) {
+      std::string all = "sort";
+      for (const auto& text : texts) all += (&text == &texts.front() ? " " : ", ") + text;
+      keys->note(all);
     }
 
     bool scoreDesc = out.clauses[0].getKind() == SortClause::SCORE
@@ -2708,7 +2741,7 @@ public:
       query = parser.parse(*topDocsReq.query, {.fixed = "the list requires more than one query with steps", .required = true});
     }
     parseContext.boxes = nullptr;
-    auto* matchKeys = luxir::arenaCreate<MatchKeys>(req.arena, req, boxes);
+    auto* matchKeys = luxir::arenaCreate<MatchKeys>(req.arena, req, name, boxes);
     if (placement == TopDocsPlacement::ROW_OP) refuseMatchKeys(topDocsReq.fields, "row_ops lists");
     else if (placement != TopDocsPlacement::FUSION_SOURCE) matchKeys->useIn(topDocsReq.fields);
     Query* resultQuery = topDocsReq.query || selectedRows ? query : nullptr;
@@ -2834,7 +2867,9 @@ public:
       domainQuery = req.requestPool.make<ForcePrepareQuery>(domainQuery);
     }
 
-    auto parsedSorts = parseSorts(topDocsReq.sort);
+    // The keys are read by the documents of the list, and rows are lists of others.
+    auto parsedSorts = parseSorts(topDocsReq.sort,
+        placement == TopDocsPlacement::ROW_OP || placement == TopDocsPlacement::FUSION_SOURCE ? nullptr : matchKeys);
     std::optional<SortPlan> headSort;
     if (topDocsReq.collapse && !topDocsReq.collapse->head_sort.empty()) {
       headSort = parseSorts(topDocsReq.collapse->head_sort);

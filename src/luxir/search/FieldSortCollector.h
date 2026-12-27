@@ -5,6 +5,7 @@
 
 #include "luxir/query/PostingsUnion.h"
 #include "luxir/search/Collector.h"
+#include "luxir/search/MatchKeyComparator.h"
 #include "luxir/search/SortField.h"
 #include "luxir/util/heap.h"
 #include "luxir/util/luxir_util.h"
@@ -103,6 +104,8 @@ public:
       : descriptor(descriptor) {
       if (descriptor.getKind() == SortClause::COLUMN) {
         comparator = descriptor.getSortField().createComparator(*reader);
+      } else if (descriptor.getKind() == SortClause::MATCH) {
+        comparator = std::make_unique<MatchKeyComparator>(descriptor.getMatchOrder(), descriptor.getOrder() == SortField::DESC);
       } else if (descriptor.getKind() == SortClause::EXPR) {
         expr = std::make_unique<ExprState>();
         expr->fields.resize(descriptor.getValueProgram().nodes.size());
@@ -667,7 +670,7 @@ public:
                                                 Query::ExecutionUse::MATCH_WINDOWS);
   }
 
-  // COLUMN comparators bake direction into their stored values (sortMultiplier).
+  // COLUMN and MATCH comparators bake direction into their stored values.
   // SCORE, DOC, and EXPR apply direction in this clause walk.
   template <bool Member = false>
   int compareRank(const SortDoc& docA, const SortDoc& docB,
@@ -678,6 +681,7 @@ public:
       int cmp = 0;
       switch (clause.descriptor.getKind()) {
         case SortClause::COLUMN:
+        case SortClause::MATCH:
           if (source == CompareSource::CURRENT_DOC) {
             if constexpr (Member) {
               cmp = clause.comparator->compareCurrent(docA.slot, docA.doc, docB.doc);

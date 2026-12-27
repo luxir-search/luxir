@@ -241,7 +241,9 @@ POST /collections/authors/_search?explain=resolved
 
 Replay the `request` member. Its field spellings stay as authored;
 `resolved_fields` contains contextual mappings to physical names where they
-differ, with repeated identical notes removed. These strings are diagnostics,
+differ, with repeated identical notes removed. If a list is sorted by more than was
+written, or by less since a [match key](searching.md#match-keys) is the same for all
+results, it says so too. These strings are diagnostics,
 not a serialized execution plan.
 
 Resolved explain runs ordinary search preparation: it acquires readers,

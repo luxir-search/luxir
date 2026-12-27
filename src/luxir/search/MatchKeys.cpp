@@ -8,6 +8,9 @@
 
 #include "luxir/search/EmitDocs.h"
 #include "luxir/search/SearchRequest.h"
+#include "luxir/search/SortField.h"
+#include "luxir/value/PluginValueFunction.h"
+#include "luxir/value/ValueExpr.h"
 
 namespace luxir {
 
@@ -25,10 +28,59 @@ const TypedBox* choose(std::span<const TypedBox> boxes) {
   return instant ? only(&TypedBox::instant) : only([](const TypedBox&) { return true; });
 }
 
+class KeyBinding final : public PluginValueBinding {
+  static constexpr size_t BATCH = 128;
+
+  MatchCursor& cursor;
+  MatchKey key;
+
+public:
+  KeyBinding(MatchCursor& cursor, MatchKey key) : cursor(cursor), key(key) {}
+
+  ValueResult evalPoint(int32_t doc) override {
+    int64_t cost;
+    cursor.read({&doc, 1}, {&cost, 1});
+    return ValueResult::integer(MatchCost::get(cost, key));
+  }
+
+  void evalBatch(std::span<const int32_t> docs, std::span<ValueResult> out) override {
+    std::array<int64_t, BATCH> costs;
+    for (size_t from = 0; from < docs.size(); from += BATCH) {
+      auto batch = docs.subspan(from, std::min(BATCH, docs.size() - from));
+      cursor.read(batch, costs);
+      for (size_t i = 0; i < batch.size(); i++) out[from + i] = ValueResult::integer(MatchCost::get(costs[i], key));
+    }
+  }
+
+  std::optional<ValueBounds> bounds() const override {
+    auto range = cursor.getCounts().ranges()[(size_t)key];
+    return ValueBounds::integerRange(range.least, range.most);
+  }
+};
+
+class KeyValue final : public PluginValueCall {
+  const MatchKeys& keys;
+  MatchKey key;
+
+public:
+  KeyValue(const MatchKeys& keys, MatchKey key) : keys(keys), key(key) {}
+
+  ValueType resolve() const override { return ValueType::INT64; }
+  PluginValueBinding* bind(IndexReader::Segment& segment, MemPool& pool) const override {
+    auto* cursor = pool.make_scoped<MatchCursor>(keys.getCounts(), key);
+    cursor->setSegment(segment.ord);
+    return pool.make<KeyBinding>(*cursor, key);
+  }
+};
+
 } // namespace
 
-MatchKeys::MatchKeys(SearchRequest& req, std::span<TypedBox> boxes)
-    : req(req), boxes(req.requestPool.copy_span(boxes)), box(choose(this->boxes)) {}
+MatchKeys::MatchKeys(SearchRequest& req, std::string_view list, std::span<TypedBox> boxes)
+    : req(req), list(list), boxes(req.requestPool.copy_span(boxes)), box(choose(this->boxes)) {}
+
+void MatchKeys::note(std::string_view text) const {
+  if (req.resolvedFields) req.resolvedFields->push_back(std::format("op {}: {}", list, text));
+}
 
 void MatchKeys::use(MatchKey key, std::string_view where) {
   if (!box) {
@@ -45,6 +97,40 @@ void MatchKeys::use(MatchKey key, std::string_view where) {
 
 void MatchKeys::useIn(std::span<const std::string_view> fields) {
   for (auto field : fields) if (auto key = matchKeyNamed(field)) use(*key, "fields");
+}
+
+MatchOrder MatchKeys::orderBy(MatchKey key) {
+  use(key, "sort");
+  return {this, MatchCost::mask(key), key};
+}
+
+const PluginValueCall& MatchKeys::valueOf(MatchKey key) {
+  use(key, "sort");
+  return *arenaCreate<KeyValue>(req.arena, *this, key);
+}
+
+void MatchKeys::simplify(SortPlan& sort) const {
+  if (std::ranges::none_of(sort.clauses, [](const auto& clause) { return clause.getKind() == SortClause::MATCH; })) return;
+  std::vector<SortClause> compared;
+  for (const auto& clause : sort.clauses) {
+    if (clause.getKind() != SortClause::MATCH) {
+      compared.push_back(clause);
+      continue;
+    }
+    auto order = clause.getMatchOrder();
+    if (auto range = getCounts().ranges()[(size_t)order.finest]; range.constant()) {
+      note(std::format("{} is {} for every result and not compared", nameOf(order.finest), range.least));
+      continue;
+    }
+    if (!compared.empty() && compared.back().getKind() == SortClause::MATCH && compared.back().getOrder() == clause.getOrder()
+        && compared.back().getMatchOrder().finest < order.finest) {
+      order.mask |= compared.back().getMatchOrder().mask;
+      compared.pop_back();
+    }
+    compared.emplace_back(order, clause.getOrder());
+  }
+  sort.written = std::move(sort.clauses);
+  sort.clauses = std::move(compared);
 }
 
 void MatchKeys::plan(Query::PlanningContext& planning) {

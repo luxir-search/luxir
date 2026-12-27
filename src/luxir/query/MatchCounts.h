@@ -35,6 +35,7 @@ struct MatchCost {
 
   static constexpr int shift(MatchKey key) { return BITS * (2 - (int)key); }
   static constexpr int64_t of(MatchKey key, int64_t count) { return count << shift(key); }
+  static constexpr int64_t mask(MatchKey key) { return (key == MatchKey::MISSING ? -1 : (1LL << BITS) - 1) << shift(key); }
   static constexpr int64_t get(int64_t cost, MatchKey key) { return cost >> shift(key) & ((1 << BITS) - 1); }
 };
 
@@ -66,6 +67,8 @@ struct TypedPart {
 // on scores, nor on what is asked for. Its weights and cursors are its own.
 class MatchCounts {
 public:
+  IndexReader& view;
+
   struct Range {
     int64_t least = 0;
     int64_t most = 0;
@@ -83,6 +86,7 @@ public:
 
   // `matched`: only documents that match the typed query are asked for. Others lack all of
   // its words, and have nothing changed.
+  explicit MatchCounts(IndexReader& view) : view(view) {}
   static const MatchCounts& make(Query::Context& context, const TypedPart& typed, bool matched);
   static void declareReads(ReadDeclarer& reads, Query::PlanningContext& planning, const TypedPart& typed, bool matched);
 
@@ -91,6 +95,27 @@ public:
   // Counts behind `finest` stay 0, which can save reading.
   virtual Reader& reader(MemPool& pool, IndexReader::Segment& segment, MatchKey finest,
                          const Query::Demand& demand = {}) const = 0;
+};
+
+// Reads the counts of documents that may be before those of the call before. That opens the
+// segment again, so it should be rare.
+class MatchCursor {
+  const MatchCounts& counts;
+  MatchKey finest;
+  MemPool pool;
+  MemPool::save_point empty = pool.getSavePoint();
+  int32_t segment = -1;
+  int32_t last = -1;
+  MatchCounts::Reader* reader = nullptr;
+
+public:
+  MatchCursor(const MatchCounts& counts, MatchKey finest) : counts(counts), finest(finest) {}
+
+  const MatchCounts& getCounts() const { return counts; }
+
+  void setSegment(int32_t segment);
+  // The documents of one call ascend.
+  void read(std::span<const int32_t> docs, std::span<int64_t> costs);
 };
 
 } // namespace luxir

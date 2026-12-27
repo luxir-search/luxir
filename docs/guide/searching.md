@@ -792,7 +792,9 @@ expression is a bare field name or a numeric value expression:
 An omitted direction is descending for `score` (also spelled `_score_`) and
 ascending for everything else. `_docid_` sorts by reader-local
 `(segment, docid)` order, and after all explicit keys tie, that order is the
-final deterministic tiebreak. Documents missing the sort value sort last under
+final deterministic tiebreak. `_missing_`, `_typos_` and `_spacing_` say
+[how closely](#match-keys) a document has the text of an `instant_query` or
+`simple_query`. Documents missing the sort value sort last under
 both directions unless the clause sets `missing`. Responses and
 `?explain=request` show the canonical list-of-objects form.
 
@@ -820,8 +822,8 @@ count is the mean of the two middle values, and `avg` and `median` sort as
 doubles. A missing or empty array is missing for every mode. A mode applies to
 a single-valued field as a no-op, and an array-valued expression such as
 `sizes_is * 2` takes a mode the way a bare field does; a scalar expression
-ignores it. `score` and `_docid_` have one value per document and reject both
-options. A `min` or `max` mode keeps the direct column sort; `sum`, `avg`, and
+ignores it. `score`, `_docid_` and the [match keys](#match-keys) have one value
+per document and reject both options. A `min` or `max` mode keeps the direct column sort; `sum`, `avg`, and
 `median` over a multi-valued field sort through the expression path, exactly
 as `sum(sizes_is)` would. A STRING literal is compared as written, without the
 field's normalizer. Facet bucket sorts and `collapse.sort` metric orders reject
@@ -1033,7 +1035,7 @@ and matched by a pattern is returned once, so `"fields": ["id", "*"]` returns
 and is a column except under `rows`. `_sort_`, returned only when named in
 `fields`, is each document's values under the list's `sort`: an array with
 one value per clause (the score alone for a list ranked by score, a fused
-list included), so a client can inspect or page by the keys. A document
+list included) and per [match key](#match-keys) that was put in front, so a client can inspect or page by the keys. A document
 without a value for a clause has `null` there, even when the clause sets a
 `missing` literal (the literal only places the document in the order). A
 multi-valued field gives the value the document ranked by: the clause's
@@ -1121,6 +1123,25 @@ way, for example in a field with more weight.
   or else the only `simple_query`. Without such a query they are an error.
 - A document that only another clause of the query matches lacks all the words.
 - They are not available in a fusion and in `row_ops`, and `*` does not match them.
+
+`sort` takes them too, alone or in a [value expression](value-expressions.md):
+
+```json
+"sort": ["_missing_", "_typos_", "price_i"]
+```
+
+This puts the closest results first, and the cheapest first among those that are equally
+close.
+
+- A sort by `_typos_` or `_spacing_` that does not name `_missing_` gets it directly before
+  them, if a document can lack words. Otherwise such a document could come first
+  because its other words are as typed.
+- What is still equal after a last match key is sorted by score, and `_sort_` returns that
+  score too.
+- A number that is the same for all results is not compared. If this leaves only a field,
+  the list is sorted as fast as by that field alone.
+- [`?explain=resolved`](http-api.md#explain-modes) shows the sort that the list gets and what
+  was not compared, and [`_sort_`](#field-retrieval-and-result-shape) returns the values of all its keys.
 
 ## Highlighting matches
 

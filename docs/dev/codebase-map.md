@@ -140,6 +140,9 @@ locations, browse `src/luxir/<area>/`.
      (`query/TypoQuery.h`) finds and scores the documents that have them.
      Where some may lack a word (`ListStep::words`), `ListFront` (`search/ops/ListFront.h`)
      keeps them behind those that were in the list in its first step.
+     `MatchCounts` (`query/MatchCounts.h`) tells for a document how many words are missing and
+     how much was changed, and `MatchKeys` (`search/MatchKeys.h`) gives a list's `sort` and
+     `fields` these numbers.
    - `TermHeads` is that table: how a dictionary's terms begin, as columns of bytes that
      `TermHeadsKernel` compares a vector register at a time (`TermHeadsKernelBody.inl` is
      the scan, included once per instruction set). Its builder takes the terms in order.

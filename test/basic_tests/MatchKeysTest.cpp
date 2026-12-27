@@ -5,10 +5,14 @@
 // texts are in TypoToleranceTest.
 
 #include <format>
+#include <ranges>
 #include <string>
 #include <vector>
 
+#include <glaze/glaze.hpp>
+
 #include "luxir/server/JsonRequest.h"
+#include "luxir/server/JsonResponse.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
@@ -56,13 +60,13 @@ protected:
 };
 
 TEST_F(MatchKeysTest, countsOfHits) {
-  constexpr std::string_view byId = R"("sort":"id")";
+  constexpr std::string_view byId = R"("sort":["id","_typos_"])";
   EXPECT_EQ("1:000 2:010", rows(box("martian"), byId));
   EXPECT_EQ("3:001", rows(box("wi-fi"), byId));
   EXPECT_EQ("4:001", rows(box("bladerunner"), byId));
   EXPECT_EQ("4:010", rows(box("blade runer"), byId));
   EXPECT_EQ("7:001", rows(box("amazon.com"), byId));
-  EXPECT_EQ("2:010 1:110", rows(box("martin chronicels"), byId));
+  EXPECT_EQ("2:010 1:110", rows(box("martin chronicels"), R"("sort":["_missing_","id"])"));
   EXPECT_EQ("1:100 2:110 5:100 6:100", rows(box("red martian"), byId));
   // The operator does not need the other word, so nothing is missing or changed.
   EXPECT_EQ("1:000 2:000", rows(box("the martian", R"("operator":"or")"), byId));
@@ -72,8 +76,52 @@ TEST_F(MatchKeysTest, countsOfHits) {
   EXPECT_EQ("1:000 2:010", rows(box("\\\"the\\\" martian"), byId));
 }
 
+TEST_F(MatchKeysTest, sorts) {
+  auto sorted = [&](std::string_view q, std::string_view sort) {
+    std::string ids;
+    for (auto row : std::views::split(rows(box(q), std::format(R"("sort":{})", sort)), ' ')) ids += *row.begin();
+    return ids;
+  };
+  EXPECT_EQ("1562", sorted("red martian", R"("_typos_")"));  // then by score
+  EXPECT_EQ("5162", sorted("red martian", R"(["_typos_","price_i"])"));
+  EXPECT_EQ("2516", sorted("red martian", R"(["_typos_ desc","price_i"])"));
+  EXPECT_EQ("5216", sorted("red martian", R"(["price_i","_typos_"])"));
+  EXPECT_EQ("5126", sorted("red martian", R"(["_typos_ * 3 + price_i"])"));
+  EXPECT_EQ("2516", sorted("red martian", R"(["let(t, _typos_, t * 10 + _missing_) desc","price_i"])"));
+  EXPECT_EQ("12", sorted("martian", R"("_typos_")"));
+  EXPECT_EQ("21", sorted("martian", R"(["price_i","_typos_"])"));
+}
+
+// The sort that a list has got, what of it was not compared, and the values of its results.
+TEST_F(MatchKeysTest, resolvedSort) {
+  auto resolved = [&](std::string_view q, std::string_view sort) {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(std::format(R"({{"query":{},"fields":["_sort_"],"sort":{},"document_format":"rows"}})", box(q), sort), req->rawRequest(), req->mr);
+    req->rawRequest().collection = "main";
+    std::string out;
+    for (const auto& note : helper.getSearchEngine().explain(req->rawRequest(), {})) {
+      if (note.starts_with("op ") && note.find("step") == note.npos) out += note + "\n";
+    }
+    req->execute();
+    if (!req->ok()) return req->errorMsg();
+    glz::generic_i64 body;
+    EXPECT_FALSE(glz::read_json(body, renderSearchResponseBody(req->responses.back()->proto)));
+    for (auto& row : body["ops"]["q"]["docs"].get_array()) out += glz::write_json(row["_sort_"]).value();
+    return out;
+  };
+  EXPECT_EQ("op q: sort _missing_ asc, _typos_ asc, price_i asc\nop q: _missing_ is 0 for every result and not compared\n[0,0,5][0,1,3]",
+            resolved("martian", R"(["_typos_","price_i"])"));
+  EXPECT_EQ("op q: sort price_i asc, _missing_ asc, _spacing_ desc, id asc\n"
+            "op q: _missing_ is 0 for every result and not compared\nop q: _spacing_ is 1 for every result and not compared\n[2,0,1,\"3\"]",
+            resolved("wi-fi", R"(["price_i","_spacing_ desc","id"])"));
+  EXPECT_TRUE(resolved("martian", R"(["_missing_","_typos_"])").starts_with("op q: sort _missing_ asc, _typos_ asc, score desc\n"));
+  EXPECT_EQ("[0,5][1,3]", resolved("martian", R"(["_missing_ + _typos_","price_i"])"));
+  EXPECT_EQ("sort '_typos_': mode and missing apply to field values; '_typos_' has exactly one value per document",
+            rows(box("martian"), R"("sort":{"expr":"_typos_","missing":"_first"})"));
+}
+
 TEST_F(MatchKeysTest, whichQueryTheyAreAbout) {
-  constexpr std::string_view byId = R"("sort":"id")";
+  constexpr std::string_view byId = R"("sort":["id","_typos_"])";
   auto simple = R"({"simple_query":{"q":"martian","fields":["title_un"],"typos":true}})";
   auto of = [&](std::string_view field, std::string_view query) {
     auto req = localReq(helper.getSearchEngine());
@@ -101,8 +149,26 @@ TEST_F(MatchKeysTest, whichQueryTheyAreAbout) {
   // A hit of another clause has none of the words.
   EXPECT_EQ("1:000 2:010 5:100", both("optional", box("martian", ""), R"("title_un:shoes")"));
   EXPECT_EQ("1:000 5:200", both("optional", box("the martian", R"("relax":false)"), R"("title_un:shoes")"));
-  EXPECT_EQ("1:010 2:010 5:100", both("optional", R"({"simple_query":{"q":"martain","fields":["title_un"],"typos":true}})",
-                                      R"("title_un:shoes")"));
+  // So they come last where the keys are named, also with a simple_query, for which nothing comes in front.
+  auto beside = R"({"boolean":{"optional":[{"simple_query":{"q":"martain","fields":["title_un"],"typos":true}},"title_un:shoes"]}})";
+  EXPECT_EQ("1:010 2:010 5:100", rows(beside, R"("sort":["_typos_","id"])"));
+  EXPECT_EQ("5:100 2:010 1:010", rows(beside, R"("sort":"price_i")"));
+}
+
+// The sort of a list also finds the best document of each group, when no rows are asked for.
+TEST_F(MatchKeysTest, groupsByMetric) {
+  for (auto sort : {R"("_typos_")", R"(["_typos_ + 1","price_i"])", R"("price_i")"}) {
+    for (int limit : {0, 5}) {
+      SCOPED_TRACE(std::format("{} {}", sort, limit));
+      auto req = localReq(helper.getSearchEngine());
+      parseQueryRequest(std::format(R"-({{"query":{},"limit":{},"count_limit":-1,"fields":["id","_typos_"],"sort":{},
+          "collapse":{{"field":"id","sort":["m"],"ops":{{"m":"sum(price_i)"}}}}}})-", box("martian"), limit, sort), req->rawRequest(), req->mr);
+      req->collection("main").execute();
+      ASSERT_OK(req);
+      EXPECT_EQ(2, req->getMatchCount());
+      EXPECT_EQ(limit ? 2u : 0u, req->getDocs().size());
+    }
+  }
 }
 
 TEST_F(MatchKeysTest, nestedRows) {
@@ -124,6 +190,7 @@ TEST_F(MatchKeysTest, nestedRows) {
   };
   // Each word is in the row that has it best.
   EXPECT_EQ("a:000 b:010", rows(typed("green door"), "", "nested"));
+  EXPECT_EQ("b:010 a:000", rows(typed("green door"), R"("sort":"_typos_ desc")", "nested"));
 }
 
 // Where a list has no such numbers, asking for them is an error.
@@ -136,6 +203,11 @@ TEST_F(MatchKeysTest, onlyInLists) {
   };
   EXPECT_EQ("fields '_typos_' is not available in a fusion. Use it in the sort or fields of a list.",
             error(std::format(R"({{"ops":{{"f":{{"fusion":{{"rrf":{{}},"sources":{{"a":{{"query":{}}}}},"fields":["_typos_"]}}}}}}}})", box("martian"))));
+  for (auto body : {R"-({"query":{"rescore":{"query":"title_un:red","expr":"score / (1 + _typos_)"}}})-",
+                    R"-({"query":"title_un:red","ops":{"m":"sum(_typos_)"}})-"}) {
+    EXPECT_NE(std::string::npos, error(body).find(
+        "'_typos_' is not available here. Use it in the sort or fields of a list.")) << error(body);
+  }
 }
 
 } // namespace

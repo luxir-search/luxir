@@ -13,6 +13,21 @@
 
 namespace luxir {
 
+void MatchCursor::setSegment(int32_t segment) {
+  this->segment = segment;
+  reader = nullptr;
+}
+
+void MatchCursor::read(std::span<const int32_t> docs, std::span<int64_t> costs) {
+  if (docs.empty()) return;
+  if (!reader || docs.front() < last) {
+    pool.rewind(empty);
+    reader = &counts.reader(pool, counts.view.segments()[(size_t)segment], finest);
+  }
+  reader->read(docs, costs);
+  last = docs.back();
+}
+
 bool TypedPart::hasWords() const {
   return kind == Kind::WORDS || std::ranges::any_of(parts, &TypedPart::hasWords);
 }
