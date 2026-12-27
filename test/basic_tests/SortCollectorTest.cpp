@@ -19,6 +19,7 @@
 #include "luxir/reader/SkipStats.h"
 #include "luxir/reader/TestOverlayAuxReader.h"
 #include "luxir/schema/FieldType.h"
+#include "luxir/server/JsonRequest.h"
 #include "luxir/util/NumericUtils.h"
 #include "luxir/util/random.h"
 #include <algorithm>
@@ -31,6 +32,7 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <ranges>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -3693,6 +3695,87 @@ TEST_F(SortCollectorTest, multiClauseSortMatchesExhaustiveAcrossRoutes) {
           << "seed=" << seed << " primary=" << primary << " dir=" << (int)dir
           << " tailFirst=" << tail[0].first << " filter=" << (int)filter
           << " limit=" << limit << " pivot=" << pivot << " route=" << (int)route;
+    }
+  }
+}
+
+// Documents that tie in the first clause, against sorting all of them by hand: a second
+// clause that is multi-valued, floating point with NaN, one with a value for documents
+// that have none, or a match key.
+TEST_F(SortCollectorTest, tiedDocumentsMatchSortingByHand) {
+  struct Row {
+    int32_t id;
+    int64_t ties, typos;
+    std::vector<int64_t> many = {};
+    std::optional<int64_t> few = {};
+    std::optional<size_t> number = {};  // in `numbers`
+  };
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  constexpr double numbers[] = {-inf, -1.5, 0, 2.5, inf, std::numeric_limits<double>::quiet_NaN()};
+  const std::string titles[] = {"chronicles", "chronicls", "chroncls"};  // by typos
+  constexpr int64_t LAST = std::numeric_limits<int64_t>::max(), FIRST = std::numeric_limits<int64_t>::min();
+  auto seed = rng();
+  Rng r(seed);
+  CollectionHelper helper("tied");
+  std::vector<Row> rows;
+  for (int segment = 0; segment < 3; segment++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 1500; i++) {
+      Row row{.id = (int32_t)rows.size(), .ties = r.rint(0, 3), .typos = r.rint(0, 2)};
+      Doc doc = flatdoc("id_s", std::format("{:04}", row.id), "ties_i", row.ties, "title_un", titles[row.typos]);
+      if (r.rint(0, 3) > 0) {
+        row.many = {r.rint(0, 9), r.rint(10, 19)};
+        doc.push_back(NameVal{"many_is", vec_i(row.many[0], row.many[1])});
+      }
+      if (r.rint(0, 3) > 0) doc.push_back(NameVal{"few_i", *(row.few = r.rint(0, 9))});
+      if (r.rint(0, 3) > 0) doc.push_back(NameVal{"number_d", numbers[*(row.number = (size_t)r.rint(0, 5))]});
+      docs.push_back(std::move(doc));
+      rows.push_back(row);
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+
+  using Key = std::function<int64_t(const Row&)>;
+  struct Clause { std::string_view json; Key key; };
+  const Clause ties[] = {{R"("ties_i")", [](const Row& row) { return row.ties; }},
+                         {R"("ties_i desc")", [](const Row& row) { return -row.ties; }},
+                         {R"("_typos_")", [](const Row& row) { return row.typos; }}};
+  const Clause seconds[] = {
+      {R"("many_is")", [&](const Row& row) { return row.many.empty() ? LAST : row.many[0]; }},
+      {R"("many_is desc")", [&](const Row& row) { return row.many.empty() ? LAST : -row.many[1]; }},
+      {R"("number_d")", [&](const Row& row) { return row.number ? (int64_t)*row.number : LAST; }},
+      {R"("number_d desc")", [&](const Row& row) { return row.number ? -(int64_t)*row.number : LAST; }},
+      {R"({"field":"few_i","missing":4})", [](const Row& row) { return row.few.value_or(4); }},
+      {R"({"field":"few_i","dir":"desc","missing":4})", [](const Row& row) { return -row.few.value_or(4); }},
+      {R"({"field":"few_i","dir":"desc","missing":"_first"})", [&](const Row& row) { return row.few ? -*row.few : FIRST; }},
+      {R"("_typos_")", [](const Row& row) { return row.typos; }},
+      {R"("_typos_ desc")", [](const Row& row) { return -row.typos; }}};
+  for (const auto& first : ties) {
+    for (const auto& second : seconds) {
+      bool typed = first.json.contains("_typos_"), alsoTyped = second.json.contains("_typos_");
+      if (typed && alsoTyped) continue;
+      std::vector<std::tuple<int64_t, int64_t, int32_t>> all;
+      for (const Row& row : rows) all.emplace_back(first.key(row), second.key(row), -row.id);
+      std::ranges::sort(all);
+      std::string_view query = typed || alsoTyped
+          ? R"({"instant_query":{"q":"chronicles","fields":["title_un"],"prefix":false,"relax":{"typos_below":"always"}}})" : R"({"all":true})";
+      for (size_t limit : {1, 10, 700, 5000}) {
+        SCOPED_TRACE(std::format("seed={} {} {} limit={}", seed, first.json, second.json, limit));
+        auto req = localReq(helper.getSearchEngine());
+        parseQueryRequest(std::format(R"({{"query":{},"sort":[{},{},"id_s desc"],"fields":["id_s"],"limit":{}}})",
+                                      query, first.json, second.json, limit), req->rawRequest(), req->mr);
+        req->collection("tied").execute(false);
+        ASSERT_OK(req);
+        std::vector<std::string> expected, got;
+        for (const auto& key : all | std::views::take(limit)) expected.push_back(std::format("{:04}", -std::get<2>(key)));
+        for (const auto* response : req->responses) {
+          const auto* list = response->proto.ops.at("q")->docList();
+          const auto* column = list == nullptr ? nullptr : list->columns.find("id_s");
+          if (column == nullptr) continue;
+          for (auto id : std::get<api::ColStr>(column->kind).v) got.emplace_back(id);
+        }
+        EXPECT_EQ(expected, got);
+      }
     }
   }
 }
