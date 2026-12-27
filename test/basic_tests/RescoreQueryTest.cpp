@@ -838,7 +838,8 @@ TEST_F(RescoreQueryTest, arrayFieldWindowsMatchExhaustiveResults) {
              "max(f_fs)", "min(f_fs) * -2", "1 / (abs(min(n_is)) + 1)", "min(n_is) * v_i",
              "def(min(sp_is), 0)", "def(max(sp_is), 1000)", "-def(min(sp_is), -3)", "count(sp_is)",
              "def(max(sp_is + v_i), 0)", "def(max(nan_ds), 0)", "-def(min(nan_ds), 100)",
-             "gauss_decay(n_is, 0, 50, 10, 0.3)", "score * exp_decay(sp_is, 0, 20)"}) {
+             "gauss_decay(n_is, 0, 50, 10, 0.3)", "score * exp_decay(sp_is, 0, 20)",
+             "exp_decay(sp_is, 0, 20, 0, 0.5, 0.4)"}) {
       RescoreQuery query(&all, parseValue(arena, *schema, expression));
       for (int64_t count : {3, 25}) {
         expectSameTopK(*reader, query, fmt::format("{}: {}", label, expression), count);

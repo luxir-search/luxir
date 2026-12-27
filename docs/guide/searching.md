@@ -947,12 +947,13 @@ and `ts.year`.
 
 `gauss_decay`, `exp_decay`, and `linear_decay` follow Elasticsearch's
 `function_score` decay functions. Each takes a value, an `origin`, a `scale`,
-and optionally an `offset` (default 0) and a `decay` (default 0.5):
+and optionally an `offset` (default 0), a `decay` (default 0.5), and the score of
+a `missing` value (default 1):
 
 ```
-gauss_decay(value, origin, scale, offset, decay)
-exp_decay(value, origin, scale, offset, decay)
-linear_decay(value, origin, scale, offset, decay)
+gauss_decay(value, origin, scale, offset, decay, missing)
+exp_decay(value, origin, scale, offset, decay, missing)
+linear_decay(value, origin, scale, offset, decay, missing)
 ```
 
 With `d = max(0, |value - origin| - offset)`, the score is `decay` at
@@ -971,10 +972,11 @@ operands uses ns. Geo distances use meters.
 
 Only closest-value reduction is supported (Elasticsearch's default
 `multi_value_mode` of `min`). Missing inputs, empty arrays, and arrays with
-only missing values score 1. NaN is missing; an infinite distance scores 0.
-Origin, scale, offset, and decay must be finite constant expressions, including
-literals and `$name` values. Scale is positive, offset non-negative, and decay
-strictly between 0 and 1. `exp(x)` is the mathematical exponential function.
+only missing values score `missing`: 1 as in Elasticsearch, or 0 where a document
+without a value should get no boost. NaN is missing; an infinite distance scores 0.
+The parameters must be finite constant expressions, including literals and `$name`
+values. Scale is positive, offset non-negative, decay strictly between 0 and 1, and
+`missing` from 0 to 1. `exp(x)` is the mathematical exponential function.
 
 Combine decays with the query score in a [rescore](query-reference.md#rescore)
 expression. This is the Elasticsearch request

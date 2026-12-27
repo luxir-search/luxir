@@ -365,7 +365,8 @@ TEST_F(ValueExprKernelTest, scalarBatchesMatchPointBitsAcrossDensities) {
   MemPool pool;
   for (const char* text : {"v_d", "1 + log1p(def(v_d, 0.1))",
                            "linear_decay(v_d, 0.137, 0.081, 0.005, 0.31)",
-                           "exp_decay(v_d, 0.137, 0.081, 0.005, 0.31)"}) {
+                           "exp_decay(v_d, 0.137, 0.081, 0.005, 0.31)",
+                           "exp_decay(v_d, 0.137, 0.081, 0, 0.5, 0)"}) {
     SCOPED_TRACE(text);
     auto* program = parseValue(memory, *schema, text);
     auto* bound = program->bind(pool, segment, program->resolveFields(pool, *reader));
