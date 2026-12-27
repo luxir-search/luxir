@@ -1049,7 +1049,9 @@ changes letter corrections at the caret. For `bladr`, `true` can find
 both out. It holds for the word at the caret in every field, also in one with
 `"prefix": false`. Exact completions, splits and marks follow their usual settings.
 Marks are matched exactly, as in
-`dont` finding `Don't`. A split can complete its second half when that half
+`dont` finding `Don't`. If a single word is all that was typed so far, such a form
+counts as no rarer than the beginning itself: `th` does not put *T.H. Kelly* before
+*The Hobbit* because initials are rare. A split can complete its second half when that half
 has at least two typed letters, as in `bladeru` finding `Blade Runner`. When the
 unfinished word already matches, `relax.typos_below` decides whether to offer
 such a split, even with letter corrections off.

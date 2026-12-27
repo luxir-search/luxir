@@ -586,7 +586,16 @@ private:
       if (marked > query.loosest) continue;
       Spelling s{.kind = Kind::MARK, .word = form, .from = marked};
       countDocuments(s);
-      if (s.count > 0) unit.spellings.push_back(s);
+      if (s.count == 0) continue;
+      // Of a single word whose end is still to come the form is one more way to go on.
+      // It must not win for being the rarest of them.
+      if (unit.unfinished && query.places.size() == 1) {
+        for (size_t f = 0; f < query.fields.size(); f++) {
+          if (s.docFreq[f] == 0 || !query.fields[f].complete) continue;
+          s.docFreq[f] = std::max(s.docFreq[f], beginningFrequency(query.fields[f], unit.word));
+        }
+      }
+      unit.spellings.push_back(s);
     }
   }
 

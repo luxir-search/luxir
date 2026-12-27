@@ -1009,8 +1009,9 @@ class Chooser {
     return true;
   }
 
+  // Each form scores as at least as frequent as `least` in the fields that have it.
   void addMarks(const Repairs& repairs, const Word& word, const std::vector<std::string>& forms, Reading from,
-                std::vector<Spelling>& spellings) {
+                std::span<const int64_t> least, std::vector<Spelling>& spellings) {
     auto group = (size_t)word.group;
     bool fromThousands = groupedThousands(word.form);
     for (const std::string& form : forms) {
@@ -1023,7 +1024,15 @@ class Chooser {
       s.kind = Spelling::Kind::MARK;
       s.spacing = 1;
       s.from = fromThousands || groupedThousands(form) ? std::max(from, Reading::SPACING) : from;
-      if (s.from <= allowed) add(spellings, s);
+      if (s.from > allowed) continue;
+      if (!least.empty()) {
+        auto raised = scratch.make_span<int64_t>(least.size());
+        std::ranges::transform(s.docFreq, least, raised.begin(), [](int64_t own, int64_t other) {
+          return own == 0 ? 0 : std::max(own, other);
+        });
+        s.docFreq = raised;
+      }
+      add(spellings, s);
     }
   }
 
@@ -1275,7 +1284,11 @@ public:
       }
       if (earlier) spellings.append_range(marks);
       else if (!typed.corrections(group).spacingOff) {
-        addMarks(repairs, word, forms, word.kind == Kind::JOIN ? writtenReading : spaced, spellings);
+        // While nothing else is typed, th is likely the beginning of a word. A rare t.h
+        // would come before all of them.
+        bool lone = completes && typed.places.size() == 1;
+        addMarks(repairs, word, forms, word.kind == Kind::JOIN ? writtenReading : spaced,
+                 lone ? spellings[writtenAt].docFreq : std::span<const int64_t>{}, spellings);
       }
 
       screen(repairs, word, forms, fits, upperBound);

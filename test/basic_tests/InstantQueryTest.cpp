@@ -1072,6 +1072,28 @@ TEST_F(InstantQueryTest, everyWordIsNeeded) {
   EXPECT_EQ("1", ids("wi-fi", R"(,"typos":false)"));
 }
 
+// Initials are rare, and that alone must not put them before what most people mean.
+TEST_F(InstantQueryTest, rareInitialsDoNotWinABeginning) {
+  helper.clear();
+  std::vector<Doc> docs{flatdoc("id", "initials", "title_un", "T.H. Kelly", "views_i", 3),
+                        flatdoc("id", "hobbit", "title_un", "The Hobbit", "views_i", 90000)};
+  for (int i = 0; i < 60; i++) docs.push_back(flatdoc("id", std::to_string(i), "title_un", "the other", "views_i", 1));
+  helper.indexAll(docs, UpdateMessage::COMMIT);
+  auto priced = [&](std::string_view q) {
+    return scores(type(q, R"(,"popularity":{"field":"views_i","reference":1000})", true));
+  };
+  for (auto q : {"t", "th"}) {
+    auto hits = priced(q);
+    EXPECT_GT(hits.at("hobbit"), hits.at("initials")) << q;
+  }
+  // They are found as before. A finished word is no beginning.
+  for (auto q : {"th k", "th "}) {
+    auto hits = priced(q);
+    EXPECT_EQ(1u, hits.size()) << q;
+    EXPECT_TRUE(hits.contains("initials")) << q;
+  }
+}
+
 TEST_F(InstantQueryTest, thousandsAreSpacing) {
   ASSERT_TRUE(helper.indexAll({
       flatdoc("id", "a", "title_un", "20,000 leagues"),

@@ -3139,6 +3139,39 @@ TEST_F(TypoToleranceTest, completionScorers) {
   EXPECT_GT(matched, 100u);
 }
 
+// Rare forms with a mark among the words that begin as typed.
+TEST_F(TypoToleranceTest, marksOfALoneBeginning) {
+  constexpr auto common = std::to_array({"the", "then", "that", "were", "west", "we", "red"});
+  constexpr auto rare = std::to_array({"t.h", "t-h", "w.e", "we're", "th", "10,00", "1,000", "10001"});
+  docs.resize(3 * 200);
+  for (auto& doc : docs) {
+    doc.deleted = rng() % 11 == 0;
+    for (auto field : {"body_w", "title_w"}) {
+      if (rng() % 5 == 0) continue;
+      auto& tokens = doc.fields[field].emplace_back();
+      for (size_t n = 1 + rng() % 4; n != 0; n--) {
+        auto word = rng() % 12 == 0 ? rare[rng() % rare.size()] : common[rng() % common.size()];
+        tokens.push_back({word, (int32_t)tokens.size()});
+      }
+    }
+  }
+  indexDocs(200);
+  auto& readers = helper.getIndexWriter()->snapshots.readers;
+  readers.testSetFilterCache(std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0}));
+  reader = readers.getReader();
+  for (auto text : {"th", "we", "were", "1000"}) {
+    for (bool lone : {true, false}) {
+      Oracle::Query q{.places = {{.word = text, .unfinished = true}},
+                      .fields = {{.name = "body_w"}, {.name = "title_w", .weight = 1.4f}}, .tie = 0.1f};
+      q.fields[1].complete = rng() % 2;
+      if (!lone) q.places.insert(q.places.begin(), {.word = "red", .position = -1});
+      SCOPED_TRACE(describe(q));
+      checkScorers(q);
+      ASSERT_FALSE(HasFailure());
+    }
+  }
+}
+
 TEST_F(TypoToleranceTest, caretCorrectionDistanceAndCounts) {
   auto add = [&](std::initializer_list<const char*> words) {
     auto& tokens = docs.emplace_back().fields["body_w"].emplace_back();

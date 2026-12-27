@@ -181,8 +181,9 @@ struct Spelling {
   bool atCaret = false;
   float discount = 1.0f;  // for being further away than the closest replacement
   int64_t count = 0;      // for choosing: documents in the field that has it in most
-  // By field, 0 for those of other groups. A split's estimate can be raised
-  // to the scoring floor without changing which fields were seen.
+  // By field, 0 for those of other groups. Where it is not 0, what the score takes as
+  // the frequency can be raised: that of a split, and of the forms of a lone beginning
+  // with a mark.
   std::span<const int64_t> docFreq = {};
   std::span<const bool> unseen = {};  // SPLIT: by field
   std::span<MultiTermQuery* const> prefixes = {};  // COMPLETION: admitted unions by field
