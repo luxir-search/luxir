@@ -191,7 +191,13 @@ class PairCount {
   MemPool* pool;
   Query::Weight* phrase = nullptr;
   std::vector<Half> halves;
-  std::vector<int64_t> sample;  // the blocks read
+  struct Block {
+    int64_t place;
+    int64_t docs;
+    int64_t found = 0;
+  };
+  std::vector<Block> known;     // that were read, in their order
+  std::vector<int64_t> sample;  // those of them that count
   int64_t blocks = 0;
   int64_t docs;  // that have the rarest word
   int64_t read = 0;
@@ -296,6 +302,7 @@ class PairCount {
   // Forward only.
   void readBlocks(std::span<const int64_t> places, const Spelling& split) {
     size_t h = 0;
+    const size_t before = known.size();
     BlockRanges boundaries;
     std::vector<PrefixPair::Range> ranges;
     auto readHalf = [&] {
@@ -304,7 +311,12 @@ class PairCount {
       auto docs = readRanges(half, split, ranges);
       // The count chooses the spelling. The set supplies raw membership once all blocks were read.
       auto* live = half.segment->liveDocSet();
-      found += live ? DocSet::intersectionCard(docs.get(), live) : docs->card();
+      auto range = ranges.begin();
+      auto* block = &known.back() - (ranges.size() - 1);
+      docs->forEach([&](int32_t doc) LUXIR_INLINE {
+        for (; doc >= range->to; ++range) block++;
+        block->found += !live || live->get(doc);
+      });
       half.blocksRead += (int64_t)ranges.size();
       ranges.clear();
       if (half.having) {
@@ -322,9 +334,26 @@ class PairCount {
       h = at;
       int32_t block = (int32_t)(place - half.firstBlock);
       ranges.push_back(boundaries.at(*pool, half, block));
-      read += std::min<int64_t>(half.state->docFreq - block * BLOCK, BLOCK);
+      known.push_back({place, std::min<int64_t>(half.state->docFreq - block * BLOCK, BLOCK)});
     }
     readHalf();
+    std::ranges::inplace_merge(known, known.begin() + (ptrdiff_t)before, {}, &Block::place);
+  }
+
+  // The blocks of a sample with so many parts.
+  std::vector<int64_t> placesOf(int64_t parts) const {
+    if (fits(parts)) parts = blocks;
+    std::vector<int64_t> places((size_t)parts);
+    for (int64_t i = 0; i < parts; i++) places[(size_t)i] = (3 * i + 1) * blocks / (3 * parts);
+    return places;
+  }
+
+  // The lists of a great many words take longer to open than a sample to read: then they are
+  // opened once, for the largest one.
+  bool readsAhead() const {
+    int64_t lists = 0;
+    for (const Half& half : halves) lists += half.size.ends.terms;
+    return 3 * lists > std::min(docs, lastParts * BLOCK);
   }
 
   bool fits(int64_t parts) const { return docs <= parts * BLOCK; }
@@ -433,15 +462,23 @@ public:
       if (prefix) openPrefix(context, split, field, *prefix);
       else open(context, split, field);
     }
-    if (blocks == 0) return;
+    if (blocks == 0 || docs == 0) return;
     bool largest = parts == lastParts || fits(parts);
-    if (fits(parts)) parts = blocks;
-    std::vector<int64_t> larger((size_t)parts);
-    for (int64_t i = 0; i < parts; i++) larger[(size_t)i] = (3 * i + 1) * blocks / (3 * parts);
-    std::vector<int64_t> more;
-    std::ranges::set_difference(larger, sample, std::back_inserter(more));
+    std::vector<int64_t> larger = placesOf(parts);
     bool firstPair = found == 0;
-    readBlocks(more, split);
+    if (!std::ranges::includes(known, larger, {}, &Block::place)) {
+      std::vector<int64_t> more;
+      auto places = known | std::views::transform(&Block::place);
+      std::ranges::set_difference(readsAhead() ? placesOf(lastParts) : larger, places, std::back_inserter(more));
+      readBlocks(more, split);
+    }
+    read = found = 0;
+    auto block = known.begin();
+    for (int64_t place : larger) {
+      while (block->place != place) ++block;
+      read += block->docs;
+      found += block->found;
+    }
     if (prefix && split.from == Reading::TYPED && firstPair && found > 0) boundPrefixChance(context, split, field, *prefix);
     sample.swap(larger);
     if (judged || docs == 0) return;
