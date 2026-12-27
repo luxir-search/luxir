@@ -396,6 +396,13 @@ public:
     return found == 0 ? 0 : std::clamp((int64_t)((double)found * (double)docs / (double)read), least(), most());
   }
 
+  // By chance, of two whole words.
+  double expected() const { return byChance.first; }
+  // Whether it can be in so many documents, for all that is known and by what the sample has.
+  bool canReach(double documents) const {
+    return (double)most() >= documents && !tooFew(found, expectedIn(documents, read));
+  }
+
   struct Evidence {
     int64_t count = 0;  // zero when the pair fails the chance test
     bool tenfold = false;
@@ -1328,13 +1335,21 @@ class Chooser {
         std::erase_if(pairs, [&](const Pair& pair) {
           return pair.count.most() < enough(least) || !pair.count.upperEvidence().tenfold;
         });
-        std::ranges::sort(pairs, std::ranges::greater(), [](const Pair& pair) { return pair.count.most(); });
+        // The rare neighbors say the most and take the least time. Beside a frequent one ten times
+        // chance is a large part of the documents, and a few blocks show that it is out of reach.
+        std::ranges::stable_sort(pairs, {}, [](const Pair& pair) { return pair.count.expected(); });
         bool estimated = false;
         for (auto& pair : pairs) {
-          readSample(pair, parts);
-          if (pair.count.least() >= enough(most) && pair.count.lowerEvidence().tenfold) return proven.insert(term).second;
-          estimated |= pair.count.estimate() >= enough(estimate) && pair.count.sampleEvidence().tenfold
-              && (parts == first || pair.count.least() >= MANY);
+          const double needed = std::max((double)enough(least), (double)MANY * pair.count.expected());
+          int64_t part = parts;
+          for (int i = 0; i < 2 && part % 4 == 0; i++) part /= 4;
+          for (;; part *= 4) {
+            readSample(pair, part);
+            if (pair.count.least() >= enough(most) && pair.count.lowerEvidence().tenfold) return proven.insert(term).second;
+            if (part == parts || !pair.count.canReach(needed)) break;
+          }
+          estimated |= pair.count.canReach(needed) && pair.count.estimate() >= enough(estimate)
+              && pair.count.sampleEvidence().tenfold && (parts == first || pair.count.least() >= MANY);
         }
         return estimated;
       };

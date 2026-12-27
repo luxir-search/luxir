@@ -273,8 +273,9 @@ struct Spelling {
 // one, and in at least ten times as many as chance predicts. If both words are in more than a
 // sixteenth of splitSample documents, a sample of so many comes first and rules out what it does
 // not speak for. Where the largest sample does not have all documents either, ten of it must have
-// the correction. Alone its frequency says less: many right words are ten times as rare as one
-// that is a letter away.
+// the correction. A pair that has too few by the test above for what it needs is not read on: beside
+// "the" ten times chance is every second document. Alone its frequency says less: many right words
+// are ten times as rare as one that is a letter away.
 //
 // Initials are often typed together. A word of two or three letters is also read as a row
 // of single letters, "cs lewis" as "c s lewis", where the row stands directly beside a

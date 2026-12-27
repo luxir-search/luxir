@@ -1156,7 +1156,8 @@ chance would explain. Here that is *Potter*, right behind *Harry*. One document 
 has the corrected word there can be enough if none has the typed one there. If both words
 are in more than 2,048 documents, a sample of that many comes first. What that speaks for
 is counted in up to 32,768 documents, and at least ten of them must have it if there are more.
-All other corrections keep their price. With `"typos_below": "always"` or 0 this never applies.
+Counting ends earlier if far too few of the documents so far have it, which is soon clear
+beside a word like *the*. All other corrections keep their price. With `"typos_below": "always"` or 0 this never applies.
 
 Such a correction is only free as long as the list has nothing with the words as they
 were typed. So a filter, or a new document, can move a result with it up or down.
