@@ -41,11 +41,15 @@ struct GeoPointSource {
   static constexpr int64_t& bkdArms = SkipStats::geoBKDArms;
   static constexpr int64_t& scanArms = SkipStats::geoScanArms;
 
-  static IntColReader* openColumn(MemPool& pool, PostingsReader& postingsReader,
-                                  const DecodedFieldRecord& info, std::string_view queryName) {
+  static void checkField(const DecodedFieldRecord& info, std::string_view queryName) {
     if (info.type != FieldType::GEO_POINT) {
       throw std::runtime_error(std::string(queryName) + " requires a GEO_POINT field");
     }
+  }
+
+  static IntColReader* openColumn(MemPool& pool, PostingsReader& postingsReader,
+                                  const DecodedFieldRecord& info, std::string_view queryName) {
+    checkField(info, queryName);
     return pool.make<IntColReader>(postingsReader, info);
   }
 

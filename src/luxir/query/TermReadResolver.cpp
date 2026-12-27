@@ -461,12 +461,13 @@ public:
     auto& core = field.reader->core();
     const auto* points = column ? info->points() : nullptr;
     bool sparse = info->docsWithField != field.reader->maxDoc();
+    bool choosesLeaves = info->type == FieldType::GEO_POINT || info->type == FieldType::INTERVAL;
     const std::array<std::tuple<Slice, PartKind, uint8_t>, 6> parts{{
         {sparse ? info->docsBitmap() : Slice{}, PartKind::DOCS_BITMAP, PART_BITMAP},
         {column ? column->blocks() : Slice{}, PartKind::COLUMN, PART_BLOCKS},
         {column ? column->index() : Slice{}, PartKind::COLUMN_INDEX, PART_INDEX},
         {column ? info->endValueRanks() : Slice{}, PartKind::COLUMN_INDEX, PART_RANKS},
-        {points ? points->leaves() : Slice{}, PartKind::POINTS, PART_LEAVES},
+        {points && !choosesLeaves ? points->leaves() : Slice{}, PartKind::POINTS, PART_LEAVES},
         {points ? info->pointsDirectory() : Slice{}, PartKind::POINTS_INDEX, PART_POINTS_INDEX}}};
     for (const auto& [part, kind, component] : parts) {
       if (!(needed & component)) continue;
