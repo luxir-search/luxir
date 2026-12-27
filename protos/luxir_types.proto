@@ -214,7 +214,8 @@ message TopDocs {
   // A name containing '*' is a pattern expanded the same way: the matching
   // retrievable fields; matching nothing is not an error.  Explicitly
   // named fields win on collision and may name anything, vectors and engine
-  // fields included.
+  // fields included. _missing_, _typos_ and _spacing_ return how a document has
+  // the text of the list's InstantQuery or SimpleQuery.
   repeated string fields = 7;
   repeated SortSpec sort = 8;
 

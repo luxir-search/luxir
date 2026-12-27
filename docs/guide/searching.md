@@ -1048,6 +1048,8 @@ selectors (`../_sort_`, `items._sort_`) are rejected.
 requested with `matched_queries`: a list of clause names (with
 `"scores": true`, a name-to-score map), placed like any other
 field and without a value for a document matching no named clause.
+`_missing_`, `_typos_` and `_spacing_`, returned only when named, say how the
+document has the [text that was typed](#match-keys).
 
 With [field variants](schema.md#field-variants): bare names return the
 primary's stored source or its own column, independently of the search and
@@ -1072,6 +1074,53 @@ or geo point, is a `col_val` column. BOOLEAN collapse components carry a boolean
 value in the `b` arm of `GroupComponent`. DECIMAL components use the `d`
 arm for doubles, or the `i` arm under `decimal_scaled`. IP components carry
 canonical address text in the `s` arm.
+
+### Match keys
+
+Three numbers say how a result has the text of an
+[`instant_query`](query-reference.md#instant-query) or a
+[`simple_query`](query-reference.md#simple-query):
+
+| Name | What it counts |
+|---|---|
+| `_missing_` | Words that the document lacks, where a list with [few results](query-reference.md#few-results) went on to documents without them. A `simple_query` leaves out none, so it has the number only where a document need not match it, as under `optional`. |
+| `_typos_` | Letters that were changed, also in words that no document has as they were typed. |
+| `_spacing_` | Spaces and marks that were changed, as in `bladerunner` for *Blade Runner* or `wi-fi` for *wifi*. |
+
+Name them in `fields` to return them:
+
+```json
+{
+  "query": {"instant_query": {"q": "martian chronicels", "fields": ["title_t"]}},
+  "fields": ["title_t", "_missing_", "_typos_", "_spacing_"]
+}
+```
+
+```json
+{
+  "docs": [
+    {"title_t": "The Martian Chronicles", "_missing_": 0, "_typos_": 1, "_spacing_": 0}
+  ]
+}
+```
+
+They are whole numbers, and fewer is closer. All three describe one way to find the
+text in the document: the one with the fewest missing words, then with the fewest
+changed letters, then with the fewest changes of spacing. The score can come from another
+way, for example in a field with more weight.
+
+- The rest of an unfinished word counts nothing. Neither do parts that match exactly
+  or not at all, such as quotes, `mess*` and qualifiers.
+- Where the text leaves a choice, only the closest way to satisfy it counts. With
+  `"operator": "or"`, `the martian` gives *The Martin Chronicles* 0 letters, as `the`
+  satisfies it. The words after that are not missing either: with `or` and `min_match` a
+  document only lacks words if it has fewer than are required.
+- The query can stand anywhere in the `query` of the list except in filters, exclusions and
+  [nested paths](nested.md). If there are several, the numbers are about the one that
+  [relaxes](query-reference.md#few-results), or else the only `instant_query`,
+  or else the only `simple_query`. Without such a query they are an error.
+- A document that only another clause of the query matches lacks all the words.
+- They are not available in a fusion and in `row_ops`, and `*` does not match them.
 
 ## Highlighting matches
 

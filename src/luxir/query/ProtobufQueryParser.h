@@ -83,7 +83,7 @@ class ProtobufQueryParser {
   template <class Clauses> Query* parseBoolean(const Clauses& booleanQuery, StepSlot steps);
   // Request is a SimpleQuery or an InstantQuery.
   template <class Request> SimpleQueryOptions typedOptions(const Request& request, std::string_view query);
-  Query* parseSimpleQuery(const luxir::api::SimpleQuery& sq);
+  Query* parseSimpleQuery(const luxir::api::SimpleQuery& sq, StepSlot steps);
   Query* parseInstantQuery(const luxir::api::InstantQuery& iq, StepSlot steps);
   Query* parseTyped(std::string_view q, const SimpleQueryOptions& options);
   Query* parse(const SimpleQueryNode& node, StepSlot = {});

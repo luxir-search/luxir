@@ -1347,6 +1347,12 @@ const ListStep& stepOf(const LocalReq& req, std::string_view list = "q") {
   return *static_cast<TopDocsReq&>(*root->getOp().subOps.at(list)).step;
 }
 
+// The match keys of a list are about this query, as they are about an instant_query.
+Query* asBox(PluginQueryContext& ctx, Query* query) {
+  if (ctx.parse.boxes) ctx.parse.boxes->push_back({.query = query, .instant = true, .required = ctx.steps.required});
+  return query;
+}
+
 // The query has no form in requests yet, so a test names one by its number. With `below` it
 // relaxes.
 std::vector<const TypoQuery*> numbered;
@@ -1362,16 +1368,16 @@ std::vector<const TypoQuery*> numbered;
     relax.maxMissing = (int32_t)ctx.params.getInt("max_missing", relax.maxMissing);
     ctx.params.rejectUnknown();
     if (below) {
-      return TypoSteps::build(ctx.parse, ctx.steps, ctx.name, relax, [&](TypoSteps& steps) {
+      return asBox(ctx, TypoSteps::build(ctx.parse, ctx.steps, ctx.name, relax, [&](TypoSteps& steps) {
         int32_t needed = (int32_t)std::ranges::count_if(query.getTyped().places, [](const auto& place) { return place.needed; });
         return steps.add(query.getTyped(), query.getTie(), 0, std::max(needed, 1), query.getLayout(),
                          query.getProximity());
-      });
+      }));
     }
     int32_t required = query.requiredPlaces();
     int32_t minMatch = required < (int32_t)query.getTyped().places.size() ? required : 0;
-    return ctx.parse.pool.make<TypoQuery>(query.getTyped(), query.getTie(), minMatch, 0, nullptr,
-                                             query.getLayout(), query.getProximity());
+    return asBox(ctx, ctx.parse.pool.make<TypoQuery>(query.getTyped(), query.getTie(), minMatch, 0, nullptr,
+                                                     query.getLayout(), query.getProximity()));
   });
   // A query around all of them, as `box` has them by numbered_part. In its steps the first
   // one relaxes, and the others allow any correction.
@@ -1382,7 +1388,7 @@ std::vector<const TypoQuery*> numbered;
   QueryRegistry::global().add("numbered_box", [](PluginQueryContext& ctx) -> Query* {
     int64_t below = ctx.params.requireInt("threshold");
     int32_t missing = (int32_t)ctx.params.getInt("max_missing", TypoQuery::MAX_OMISSIONS);
-    return ctx.steps.build(ctx.parse, ctx.name, "the last step", [&](ListStep* list) -> StepSlot::Form {
+    return asBox(ctx, ctx.steps.build(ctx.parse, ctx.name, "the last step", [&](ListStep* list) -> StepSlot::Form {
       auto make = [&](size_t n, int32_t step) {
         TypedWords typed = numbered[n]->getTyped();
         if (step == 0) typed.rules.loosest = std::min(typed.rules.loosest, Reading::SPACING);
@@ -1398,7 +1404,7 @@ std::vector<const TypoQuery*> numbered;
       auto& words = static_cast<const TypoQuery&>(*parts[0]);
       if (list && words.getOmissions() > 0) list->words = &words;
       return {ctx.requireQuery("box"), {last ? 0 : below}};
-    });
+    }));
   });
   return true;
 }();
@@ -1408,6 +1414,13 @@ std::map<std::string, int64_t> counts(const api::FacetResult& facet) {
   auto labels = std::get<api::ColStr>(facet.bucket_ids->kind).v;
   for (size_t i = 0; i < labels.size(); i++) result[std::string(labels[i])] = facet.counts[i];
   return result;
+}
+
+Oracle::Count countOf(const api::DocList& list, size_t row) {
+  auto get = [&](std::string_view key) {
+    return (int32_t)std::get<int64_t>(std::get<api::ColVal>(list.columns.at(key).kind).v[row].kind);
+  };
+  return {.missing = get("_missing_"), .typos = get("_typos_"), .spacing = get("_spacing_")};
 }
 
 std::string describe(const Oracle::Query& q) {
@@ -3812,16 +3825,17 @@ TEST_F(TypoToleranceTest, requests) {
         {typo, [&](size_t, const auto& m) { return matched(m); }},
         {std::format(R"({{"boolean":{{"required":[{}],"filter":["cat_s:x"]}}}})", typo),
          [&](size_t doc, const auto& m) { return inX(doc) ? matched(m) : std::nullopt; }},
-        {std::format(R"({{"boolean":{{"required":["*:*"],"prohibited":[{}]}}}})", typo),
-         [&](size_t, const auto& m) { return m ? std::nullopt : std::optional(0.0f); }},
-        {std::format(R"({{"boolean":{{"required":["*:*"],"filter":[{},"cat_s:x"]}}}})", typo),
-         [&](size_t doc, const auto& m) { return m && inX(doc) ? std::optional(0.0f) : std::nullopt; }},
         {std::format(R"({{"boolean":{{"optional":[{},{{"constant_score":{{"query":"cat_s:x","score":1.5}}}}]}}}})", typo),
          [&](size_t doc, const auto& m) {
            return m || inX(doc) ? std::optional((m ? m->score : 0.0f) + (inX(doc) ? 1.5f : 0.0f)) : std::nullopt;
          }},
+        {std::format(R"({{"boolean":{{"required":["*:*"],"prohibited":[{}]}}}})", typo),
+         [&](size_t, const auto& m) { return m ? std::nullopt : std::optional(0.0f); }},
+        {std::format(R"({{"boolean":{{"required":["*:*"],"filter":[{},"cat_s:x"]}}}})", typo),
+         [&](size_t doc, const auto& m) { return m && inX(doc) ? std::optional(0.0f) : std::nullopt; }},
       };
       for (const auto& [json, score] : forms) {
+        bool counted = &json <= &forms[2].first;  // the query is in a place that says something about the hits
         std::vector<std::pair<float, size_t>> expected;  // by score, then document
         std::map<std::string, int64_t> categories;
         for (size_t doc = 0; doc < docs.size(); doc++) {
@@ -3839,9 +3853,9 @@ TEST_F(TypoToleranceTest, requests) {
           int limit = repeat ? 10 : 100;  // one response
           auto req = localReq(helper.getSearchEngine());
           parseQueryRequest(std::format(
-              R"({{"query":{},"limit":{},{}"count_limit":-1,"get_scores":true,"fields":["id"],
+              R"({{"query":{},"limit":{},{}"count_limit":-1,"get_scores":true,"fields":["id"{}],
                   "ops":{{"cats":{{"field_facet":{{"field":"cat_s"}}}}}}}})", json, limit,
-              byField ? R"("sort":"cat_s desc",)" : ""), req->rawRequest(), req->mr);
+              byField ? R"("sort":"cat_s desc",)" : "", counted ? R"(,"_missing_","_typos_","_spacing_")" : ""), req->rawRequest(), req->mr);
           req->collection("main").execute(repeat % 2 == 0);
           ASSERT_OK(req);
           EXPECT_EQ((int64_t)expected.size(), req->getMatchCount());
@@ -3858,6 +3872,9 @@ TEST_F(TypoToleranceTest, requests) {
             const auto& m = matches[doc];
             EXPECT_EQ(-score, scores[h]) << h << " " << (m ? describe(*m) : "");
             ASSERT_EQ(std::to_string(doc), ids[h]) << h << " " << (m ? describe(*m) : "");
+            if (counted) {
+              EXPECT_EQ(oracle.counts((int32_t)doc).value_or(Oracle::Count{.missing = query.requiredPlaces()}), countOf(hits, h)) << h;
+            }
           }
         }
       }
@@ -3873,6 +3890,7 @@ struct Hit {
   float score;
   int32_t lacks;
   bool guarded = false;  // was in the list in its first step
+  Oracle::Count count = {};
 };
 
 // Those that have all words first: by the field all of them, by score as far as the last
@@ -3994,28 +4012,36 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
       auto beside = randomQuery(1 + rng() % 2);
       beside.minMatch = beside.omissions = 0;
       std::vector<Hit> matches[3];
-      std::map<size_t, float> others[3];
+      std::map<size_t, Hit> others[3];
       for (int32_t step = 0; step < 3; step++) {
-        auto matchesOf = [&](Oracle::Query ofStep) {
+        auto matchesOf = [&](Oracle::Query ofStep, auto&& add) {
           if (step == 0) ofStep.loosest = std::min(ofStep.loosest, Oracle::Reading::SPACING);
-          return Oracle(docs, ofStep, rules()).matches();
+          Oracle oracle(docs, ofStep, rules());
+          for (const auto& m : oracle.matches()) {
+            add(Hit{.doc = (size_t)m.doc, .score = m.score, .lacks = m.lacks, .count = *oracle.counts(m.doc)});
+          }
         };
         auto ofStep = q;
         ofStep.omissions = std::min(step, mayLack);
         // Only the first step reads the words more strictly than the others.
         if (step == 2 && mayLack < 2) matches[2] = matches[1];
-        else for (const auto& m : matchesOf(ofStep)) matches[step].push_back({(size_t)m.doc, m.score, m.lacks});
+        else matchesOf(ofStep, [&](const Hit& hit) { matches[step].push_back(hit); });
         if (step == 2) others[2] = others[1];
-        else for (const auto& m : matchesOf(beside)) others[step][(size_t)m.doc] = m.score;
+        else matchesOf(beside, [&](const Hit& hit) { others[step][hit.doc] = hit; });
       }
       Typed typed(q, rules()), typedBeside(beside, rules());
       TypoQuery query(typed.words, q.tie, q.minMatch), besideQuery(typedBeside.words, beside.tie, 0);
       numbered = {&query, &besideQuery};
       const std::string typo = std::format(R"({{"numbered_typo":{{"n":0,"threshold":BELOW,"max_missing":{}}}}})", missing);
-      // The score of the other one in the step, if it matches.
+      // The other one in the step, if it matches.
       auto other = [&](const Hit& hit, int32_t step) {
         auto found = others[step].find(hit.doc);
         return found == others[step].end() ? std::nullopt : std::optional(found->second);
+      };
+      auto add = [](Hit& hit, const Hit& more) {
+        hit.score += more.score;
+        hit.count.typos += more.count.typos;
+        hit.count.spacing += more.count.spacing;
       };
       auto hasPhrase = [&](const Hit& hit) {
         auto field = docs[hit.doc].fields.find("body_w");
@@ -4042,15 +4068,20 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
         {std::format(R"({{"boolean":{{"required":[{}],"optional":[{{"constant_score":{{"query":"cat_s:x","score":1.5}}}}]}}}})", typo),
          [&](Hit& hit, int32_t) { if (inX(hit.doc)) hit.score += 1.5f; return true; }},
         {box(std::format(R"("required":[{},{}],"prohibited":["cat_s:x"])", second, first)), [&](Hit& hit, int32_t step) {
-          auto score = other(hit, step);
-          hit.score += score.value_or(0);
-          return score && !inX(hit.doc);
+          auto more = other(hit, step);
+          if (more) add(hit, *more);
+          return more && !inX(hit.doc);
         }, true},
         {box(std::format(R"("required":[{},{{"boolean":{{"optional":[{},{}]}}}}])", first, second, phrase)), [&](Hit& hit, int32_t step) {
-          auto score = other(hit, step);
+          auto more = other(hit, step);
           bool has = hasPhrase(hit);
-          hit.score += score.value_or(0) + (has ? 1.5f : 0.0f);
-          return score || has;
+          if (more && has) {
+            more->count = {};  // the phrase is enough
+            more->score += 1.5f;
+          }
+          if (more) add(hit, *more);
+          else if (has) hit.score += 1.5f;
+          return more || has;
         }, true},
         // Here a step can lose documents.
         {box(std::format(R"("required":[{},{}],"prohibited":[{}])", first, phrase, second)), [&](Hit& hit, int32_t step) {
@@ -4165,7 +4196,7 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
         if (list.facet) settings += R"("ops":{"cats":{"field_facet":{"field":"cat_s"}}},)";
         std::string withSteps = json;
         withSteps.replace(withSteps.find("BELOW"), 5, std::to_string(below));
-        list.body = std::format(R"({{"query":{},{}"limit":{},"offset":{},"get_scores":true,"fields":["id"]}})",
+        list.body = std::format(R"({{"query":{},{}"limit":{},"offset":{},"get_scores":true,"fields":["id","_missing_","_typos_","_spacing_"]}})",
                                 withSteps, settings, list.limit, list.offset);
         return list;
       };
@@ -4218,6 +4249,7 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
             const Hit& hit = hits[expected.offset + h];
             ASSERT_EQ(std::to_string(hit.doc), ids[i]) << h << " lacks " << hit.lacks;
             EXPECT_EQ(hit.score, scores[i]) << h;
+            EXPECT_EQ(hit.count, countOf(*batch, i)) << h;
           }
         }
         ASSERT_EQ(rows, h);

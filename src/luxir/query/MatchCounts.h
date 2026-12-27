@@ -5,7 +5,9 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <string_view>
 
 #include "Query.h"
 
@@ -17,6 +19,14 @@ class ReadDeclarer;
 // typed: words that relaxing left out, changed letters, and splits, joins and marks.
 // Fewer are better, in this order.
 enum class MatchKey : uint8_t { MISSING, TYPOS, SPACING };
+
+// As a sort, an expression or a list of fields calls them.
+constexpr std::array<std::string_view, 3> MATCH_KEY_NAMES{"_missing_", "_typos_", "_spacing_"};
+constexpr std::string_view nameOf(MatchKey key) { return MATCH_KEY_NAMES[(size_t)key]; }
+constexpr std::optional<MatchKey> matchKeyNamed(std::string_view name) {
+  for (size_t k = 0; k < MATCH_KEY_NAMES.size(); k++) if (name == MATCH_KEY_NAMES[k]) return (MatchKey)k;
+  return std::nullopt;
+}
 
 // The three counts in one number, which compares and adds up like them.
 struct MatchCost {

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/search/ProtobufSearchParser.h"
+#include "luxir/search/MatchKeys.h"
 #include "luxir/search/NamedQueries.h"
 #include "luxir/search/Highlighter.h"
 
@@ -2684,9 +2685,11 @@ public:
     // filters carve out (browse / filter-only search). Boolean normalization
     // eliminates the match-all when filters fold in beside it.
     if (list) list->startParse();
-    StepSlot steps = list ? StepSlot{.list = list}
+    std::vector<TypedBox> boxes;
+    parseContext.boxes = &boxes;
+    StepSlot steps = list ? StepSlot{.list = list, .required = true}
         : StepSlot{.fixed = placement == TopDocsPlacement::FUSION_SOURCE
-              ? "the list is a source of a fusion" : "the list is not at the root of the request"};
+              ? "the list is a source of a fusion" : "the list is not at the root of the request", .required = true};
     auto& warnings = req.record->warnings;
     size_t warned = warnings.size(), noted = req.resolvedFields ? req.resolvedFields->size() : 0;
     Query* query = topDocsReq.query.has_value()
@@ -2699,10 +2702,15 @@ public:
       assert(list->step == 0);
       list->startParse();
       names->clear();
+      boxes.clear();
       warnings.resize(warned);
       if (req.resolvedFields) req.resolvedFields->resize(noted);
-      query = parser.parse(*topDocsReq.query, {.fixed = "the list requires more than one query with steps"});
+      query = parser.parse(*topDocsReq.query, {.fixed = "the list requires more than one query with steps", .required = true});
     }
+    parseContext.boxes = nullptr;
+    auto* matchKeys = luxir::arenaCreate<MatchKeys>(req.arena, req, boxes);
+    if (placement == TopDocsPlacement::ROW_OP) refuseMatchKeys(topDocsReq.fields, "row_ops lists");
+    else if (placement != TopDocsPlacement::FUSION_SOURCE) matchKeys->useIn(topDocsReq.fields);
     Query* resultQuery = topDocsReq.query || selectedRows ? query : nullptr;
     // A minimum score turns the query's score into part of its membership,
     // so the cut-off wraps the query before filters fold in beside it: every
@@ -2939,6 +2947,8 @@ public:
             .pureCountShape = pureCountShape,
             .estimateCount = estimateCount,
         });
+    matchKeys->plan(*planningContext);
+    qr->matchKeys = matchKeys;
     req.addMaterializationStep(*qr);
     if (list && list->any()) {
       qr->stepRun = list->record->addQueryProfile(name);
@@ -2975,6 +2985,14 @@ public:
       firstQuery = qr;
     }
     return qr;
+  }
+
+  static void refuseMatchKeys(std::span<const std::string_view> fields, std::string_view where) {
+    for (auto field : fields) {
+      if (matchKeyNamed(field)) {
+        throw RequestError(std::format("fields '{}' is not available in {}. Use it in the sort or fields of a list.", field, where));
+      }
+    }
   }
 
   std::span<ParsedFilter> parseFilters(
@@ -3132,6 +3150,7 @@ public:
     if (offset < 0) {
       throw std::runtime_error(fusionPrefix(name) + "offset must be >= 0");
     }
+    refuseMatchKeys(fusionProto.fields, "a fusion");
     if (fusionProto.sources.empty()) {
       throw std::runtime_error(fusionPrefix(name) + "requires at least one source");
     }

@@ -94,6 +94,7 @@ struct ListStep {
 struct StepSlot {
   ListStep* list = nullptr;
   std::string_view fixed = "steps need a path of required clauses, without min_match";
+  bool required = false;  // every result of the list matches this query
 
   static constexpr int32_t MAX_STEPS = 16;
 

@@ -29,6 +29,7 @@
 #include "luxir/search/DomainVariantPlan.h"
 #include "luxir/search/EmitDocs.h"
 #include "luxir/search/FieldSortCollector.h"
+#include "luxir/search/MatchKeys.h"
 #include "luxir/search/MergeableCollector.h"
 #include "luxir/search/SortField.h"
 #include "luxir/search/SearchRequest.h"
@@ -192,6 +193,7 @@ public:
   std::optional<SortPlan> headSort;
   Query::ScoreProfile scoreProfile;
   bool requestNeedsScores;
+  MatchKeys* matchKeys = nullptr;
 
   // Contexts, weights and routes bound during materialization.
   Query::Context* weightContext = nullptr;
@@ -263,6 +265,9 @@ public:
   void declareReads(ReadDeclarer& reads) const override;
   // Runs once after construction to build the contexts, weights, filter uses and execution routes.
   void materialize() override;
+
+  // What the rows return beside their fields.
+  std::vector<ExtraColumn> extraColumns();
 
   // Bind the decorators against this source's materialized query.
   void bindDecorators();

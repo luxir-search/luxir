@@ -303,7 +303,8 @@ resolved normally. A selection made only of extras does not project default
 fields; an empty selection still does. If default or wildcard discovery finds
 a field whose output name matches an extra, the request fails: use an explicit
 field list to omit that physical field or select the extra by name. `_score_`
-and `_version_` are reserved output names and cannot be extras. Duplicate extra
+and `_version_` are reserved output names and cannot be extras. A decorator cannot be
+called `_missing_`, `_typos_` or `_spacing_` either. Duplicate extra
 names are a plugin error (`std::logic_error`); field clashes are `RequestError`s.
 All checks run during resolution, before any column or loader is created.
 A plugin can also return a scalar or a `Map`. Nested op

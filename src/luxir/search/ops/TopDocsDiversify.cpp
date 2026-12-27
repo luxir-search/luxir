@@ -47,7 +47,7 @@ SearchOp::Calculator* TopDocsReq::createDiversifyCalculator(
 }
 
 void TopDocsReq::fillDiversifyResponse(CalcBase& calc, MergeableCollector& data) {
-  auto extra = rowColumns();
+  auto extra = extraColumns();
   auto emit = [&](auto& collector) {
     auto docs = pageRows(collector.sort(), pageEnd);
     auto target = [&](SearchResponse* response) -> api::DocList& {

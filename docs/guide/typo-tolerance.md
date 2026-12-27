@@ -192,6 +192,8 @@ POST /collections/library/_search
 `found_complete` counts the results that have every word. Zero tells a page to say
 "No results for all the words. Similar:" above the list.
 It is left out if counting stopped early (`count_limit`) before it came to such a document.
+For each result, `_missing_`, `_typos_` and `_spacing_` in `fields` tell
+[how it has the text](searching.md#match-keys).
 
 It also corrects in two rounds: first only words that no document has, and the
 others only if the list stays short. So a good list is not diluted by guesses.

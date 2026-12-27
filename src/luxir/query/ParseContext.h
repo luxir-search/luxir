@@ -39,6 +39,14 @@ struct NamedClause {
 };
 using NamedClauses = std::unordered_map<std::string_view, NamedClause>;
 
+// A simple_query or an instant_query of a list, as its match keys see it (see MatchKeys).
+struct TypedBox {
+  Query* query = nullptr;  // null if what was typed says nothing
+  bool instant = false;
+  bool relaxes = false;    // the steps of the list are its own
+  bool required = false;   // every result of the list matches it
+};
+
 // Request-scoped context threaded through query parsing and building: the
 // pool the query tree is built into, the schema, the warnings sink (declared
 // degradations, surfaced as SearchResponse.warnings), and the shared nesting
@@ -51,6 +59,9 @@ struct ParseContext {
   bool fusionFilter = false;  // parsing a Fusion's own filters
   bool inFilter = false;      // parsing a list's filters
   bool prohibited = false;
+  // Gets the boxes that say something about the results of a list: those in its query, but
+  // not in a filter, an exclusion or another path.
+  std::vector<TypedBox>* boxes = nullptr;
   const CollapsePlan* collapse = nullptr;
   // Null for offline parsing; request parsers pass their engine's node.
   LuxirNode* node = nullptr;

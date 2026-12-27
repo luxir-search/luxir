@@ -491,6 +491,8 @@ luxir::Query* ProtobufQueryParser::parseBoolean(const Clauses& booleanQuery, Ste
     }
   }
   auto previousProhibited = context.prohibited;
+  auto* boxes = std::exchange(context.boxes, nullptr);
+  auto restoreBoxes = scope_guard([&]() noexcept { context.boxes = boxes; });
   auto prohibited = [&] {
     context.prohibited = true;
     auto restore = scope_guard([&]() noexcept { context.prohibited = previousProhibited; });
@@ -622,7 +624,7 @@ SimpleQueryOptions ProtobufQueryParser::typedOptions(const Request& request, std
   return options;
 }
 
-luxir::Query* ProtobufQueryParser::parseSimpleQuery(const luxir::api::SimpleQuery& sq) {
+luxir::Query* ProtobufQueryParser::parseSimpleQuery(const luxir::api::SimpleQuery& sq, StepSlot steps) {
   SimpleQueryOptions options = typedOptions(sq, "simple_query");
   if (sq.min_match < 0) {
     throw std::runtime_error("simple_query 'min_match' must not be negative");
@@ -639,7 +641,9 @@ luxir::Query* ProtobufQueryParser::parseSimpleQuery(const luxir::api::SimpleQuer
     options.words->corrections.spacingOff = true;
   }
 
-  if (Query* typed = parseTyped(sq.q, options)) return typed;
+  Query* typed = parseTyped(sq.q, options);
+  if (context.boxes) context.boxes->push_back({.query = typed, .required = steps.required});
+  if (typed) return typed;
   // nothing parsed (e.g. all-whitespace q)
   QueryBuilder builder(
       pool, schema, context.coerceContext, context.opName, context.warnings, &context.fields);
@@ -755,6 +759,8 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
   ValueProgram* rescore = factors.empty() ? nullptr
       : parseScore(api::build::arenaStr(pool, std::format("score * ({})", factors)), {});
 
+  Query* typed = nullptr;
+  int32_t takers = steps.list ? steps.list->takers : 0;
   Query* query = TypoSteps::build(context, steps, options.query, relax, [&](TypoSteps& queries) -> Query* {
     // Who types has not asked for a syntax, so nothing here adds a warning, now or
     // when the query is planned.
@@ -764,7 +770,7 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
       context.warnings = warnings;
       relaxing = nullptr;
     });
-    Query* typed = parseTyped(iq.q, options);
+    typed = parseTyped(iq.q, options);
     if (!typed) return pool.make<luxir::AllQuery>();
     typed->planQuietly();
     // Filters and exclusions alone score 0, so multiplying could not order them.
@@ -772,6 +778,10 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
     bool scoresNothing = profile.kind != Query::ScoreProfile::Kind::VARIABLE && profile.value == 0.0f;
     return scoresNothing ? pool.make<luxir::ConstantScoreQuery>(typed, 1.0f) : typed;
   });
+  if (context.boxes) {
+    context.boxes->push_back({.query = typed, .instant = true, .relaxes = steps.list && steps.list->takers > takers,
+                              .required = steps.required});
+  }
   return rescore ? rescored(query, rescore) : query;
 }
 
@@ -820,9 +830,12 @@ Query* ProtobufQueryParser::inPath(std::string_view path, RowReduction reduction
   auto& source = context.view.reader();
   auto& relation = req->ownershipRelation(*source, *destination);
   auto* planning = req->createPlanningContext(*source);
-  auto* collapse = context.collapse;
-  auto restore = scope_guard([&]() noexcept { context.collapse = collapse; });
-  context.collapse = nullptr;
+  auto* collapse = std::exchange(context.collapse, nullptr);
+  auto* boxes = std::exchange(context.boxes, nullptr);
+  auto restore = scope_guard([&]() noexcept {
+    context.collapse = collapse;
+    context.boxes = boxes;
+  });
   auto* child = lower();
   return child ? pool.make<ToParentQuery>(child, *planning, relation, reduction) : nullptr;
 }
@@ -1265,7 +1278,7 @@ luxir::Query* ProtobufQueryParser::parse(const luxir::api::Query& pquery, StepSl
       return parseLeaf(g, [&](const auto& target) { return parseGeoPolygon(g, target); });
     },
     [&](const luxir::api::FuzzyQuery& f) -> luxir::Query* { return parseLeaf(f, [&](const auto& target) { return parseFuzzy(f, target); }); },
-    [&](const luxir::api::SimpleQuery& s) -> luxir::Query* { return parseSimpleQuery(s); },
+    [&](const luxir::api::SimpleQuery& s) -> luxir::Query* { return parseSimpleQuery(s, steps); },
     [&](const luxir::api::InstantQuery& i) -> luxir::Query* { return parseInstantQuery(i, steps); },
     [&](const luxir::api::ExprQuery& e) -> luxir::Query* { return parseExpr(e, pquery, steps); },
     [&](bool) -> luxir::Query* { return pool.make<luxir::AllQuery>(); },  // the `all` arm

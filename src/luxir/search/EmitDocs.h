@@ -4,6 +4,7 @@
 #pragma once
 
 #include "luxir/query/FieldResolver.h"
+#include "luxir/query/MatchCounts.h"
 #include "luxir/reader/SegmentCore.h"
 #include "luxir/search/AncestorRows.h"
 #include "luxir/search/HitDecorator.h"
@@ -2207,6 +2208,10 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
   };
   for (const auto& extra : extraColumns) addExtraName(extra.name);
   for (const auto& decorator : decorators) addExtraName(decorator.decorator->columnName());
+  for (const auto& decorator : decorators) {
+    auto name = decorator.decorator->columnName();
+    if (matchKeyNamed(name)) throw RequestError("Decorator column '" + std::string(name) + "' conflicts with a reserved output name");
+  }
   // The emitter synthesizes scores; retrieval also exposes virtual versions.
   for (std::string_view reserved : {"_score_", "_version_", "_source_", "_source"}) {
     if (extraNames.contains(reserved)) {
@@ -2257,6 +2262,11 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
     // The emitter returns _sort_ as an extra column (sortValuesColumn); a
     // resolution without one, such as a parse-time check, skips it.
     if (f == "_sort_") return;
+    // The match keys as well (MatchKeys), where a list has them.
+    if (matchKeyNamed(f)) {
+      if (discover) throw RequestError("Field '" + std::string(f) + "' is not available here. Use it in the sort or fields of a list.");
+      return;
+    }
     if (Postings::isSourceField(f)) {
       if (std::ranges::any_of(picked, [](const ReturnField& field) { return field.kind == ReturnField::Kind::SOURCE; })) return;
       // Segments written while the store was on keep serving it after it is turned off.

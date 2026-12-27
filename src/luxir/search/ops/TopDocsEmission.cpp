@@ -305,7 +305,7 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
     };
     DocEmission emission = calc.onlyInFinalResponse()
         ? DocEmission::FINAL_RESPONSE : DocEmission::STREAM;
-    auto extra = qr.rowColumns();
+    auto extra = qr.extraColumns();
     auto emitDocs = [&](std::ranges::range auto rows, int64_t found, bool foundGte, bool foundEstimated) {
       emitDocsResponse(qr.req, *qr.view, qr.flags, getDocList,
         (int64_t)rows.size(),
@@ -362,8 +362,12 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
 
 void TopDocsReq::fillMetricGroupResponse(CalcBase& calc) {
   auto* data = calc.metricGroups->merger.getData();
-  if (data) emitPage(pageSettings(*this, calc), calc, *data);
-  else {
+  if (data) {
+    auto extra = extraColumns();
+    auto settings = pageSettings(*this, calc);
+    settings.rowColumns = extra;
+    emitPage(settings, calc, *data);
+  } else {
     auto& list = *calc.slotArm<api::DocList>(nullptr);
     list.offset = topDocsProto.offset;
     if (reportCount) { list.found = 0; list.found_docs = 0; }

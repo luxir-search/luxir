@@ -1,0 +1,92 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "MatchKeys.h"
+
+#include <algorithm>
+#include <format>
+
+#include "luxir/search/EmitDocs.h"
+#include "luxir/search/SearchRequest.h"
+
+namespace luxir {
+
+namespace {
+
+// A query that relaxes decides how the hits of its list can match. Without one, the words of an
+// instant_query say more than those of a simple_query.
+const TypedBox* choose(std::span<const TypedBox> boxes) {
+  auto only = [&](auto what) -> const TypedBox* {
+    auto found = std::ranges::find_if(boxes, what);
+    return std::ranges::count_if(boxes, what) == 1 ? &*found : nullptr;
+  };
+  if (const auto* box = only(&TypedBox::relaxes)) return box;
+  bool instant = std::ranges::any_of(boxes, &TypedBox::instant);
+  return instant ? only(&TypedBox::instant) : only([](const TypedBox&) { return true; });
+}
+
+} // namespace
+
+MatchKeys::MatchKeys(SearchRequest& req, std::span<TypedBox> boxes)
+    : req(req), boxes(req.requestPool.copy_span(boxes)), box(choose(this->boxes)) {}
+
+void MatchKeys::use(MatchKey key, std::string_view where) {
+  if (!box) {
+    std::string has = boxes.empty() ? std::string("none") : std::format("{}. Put the text into one of them", boxes.size());
+    throw RequestError(std::format("{} '{}' needs one instant_query or simple_query in the list's query, and this list has {}.",
+                                   where, nameOf(key), has));
+  }
+  if (key == MatchKey::MISSING && !hasMissing()) {
+    throw RequestError(std::format("{} '{}' would be 0 for every result: a simple_query leaves out no words, and all have to match it. "
+                                   "Use '{}' or '{}'.", where, nameOf(key), nameOf(MatchKey::TYPOS), nameOf(MatchKey::SPACING)));
+  }
+  used = true;
+}
+
+void MatchKeys::useIn(std::span<const std::string_view> fields) {
+  for (auto field : fields) if (auto key = matchKeyNamed(field)) use(*key, "fields");
+}
+
+void MatchKeys::plan(Query::PlanningContext& planning) {
+  if (!used) return;
+  this->planning = &planning;
+  typed = box->query ? TypedPart::of(req.requestPool, *box->query) : TypedPart{.kind = TypedPart::Kind::ALL};
+  req.addMaterializationStep<&MatchKeys::bind, &MatchKeys::declareReads>(*this);
+}
+
+void MatchKeys::declareReads(ReadDeclarer& reads) const {
+  MatchCounts::declareReads(reads, *planning, typed, box->required);
+}
+
+void MatchKeys::bind() {
+  counts = &MatchCounts::make(*Query::Context::create(&req.arena, *planning), typed, box->required || !box->query);
+}
+
+void MatchKeys::read(MatchKey key, IndexReader::Segment& segment, std::span<const int32_t> docs,
+                     std::span<int64_t> numbers) const {
+  if (auto range = getCounts().ranges()[(size_t)key]; range.constant()) {
+    std::ranges::fill(numbers, range.least);
+    return;
+  }
+  MemPool pool;
+  counts->reader(pool, segment, key, Query::Demand::fromLeadCost((int64_t)docs.size())).read(docs, numbers);
+  for (auto& number : numbers) number = MatchCost::get(number, key);
+}
+
+void MatchKeys::addColumns(std::span<const std::string_view> fields, std::vector<ExtraColumn>& columns) const {
+  for (size_t k = 0; k < MATCH_KEY_NAMES.size(); k++) {
+    if (std::ranges::find(fields, MATCH_KEY_NAMES[k]) == fields.end()) continue;
+    auto key = (MatchKey)k;
+    columns.push_back({MATCH_KEY_NAMES[k], {}, [this, key](SearchResponse&, std::span<const segdoc> docs, std::span<const uint32_t> rows,
+                                                 std::span<const float>, std::span<api::Val> values, RequestMemResource&) {
+      if (rows.empty()) return;
+      std::vector<int32_t> asked(rows.size());
+      std::vector<int64_t> numbers(rows.size());
+      std::ranges::transform(rows, asked.begin(), [&](uint32_t row) { return docs[row].docId(); });
+      read(key, planning->topReader.segments()[(size_t)docs[rows[0]].segment()], asked, numbers);
+      for (size_t i = 0; i < rows.size(); i++) values[rows[i]].kind = numbers[i];
+    }});
+  }
+}
+
+} // namespace luxir
