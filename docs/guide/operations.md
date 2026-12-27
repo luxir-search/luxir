@@ -1561,6 +1561,7 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_word_rows`, `luxir_word_rows_bytes`, `luxir_word_rows_max_bytes` | Positional row tables, charged memory including builds, and the budget. |
 | `luxir_word_rows_ready_bytes`, `luxir_word_rows_peak_bytes` | Memory in completed row tables and peak charged memory. |
 | `luxir_word_rows_refusals_total`, `luxir_word_rows_evictions_total`, `luxir_word_rows_lookups_total` | Build refusals, evictions, and lookups by table availability. |
+| `luxir_column_codes`, `luxir_column_codes_*` | The same for the codes of numeric columns that rank typed text by popularity or recency. `luxir_background_*` has the builds, as `column_codes_build`. |
 | `luxir_allocator_bytes`, `luxir_allocator_arena_*_bytes` | Jemalloc allocated, active, resident, mapped, retained, dirty, and metadata memory, plus indexing/big-buffer arenas. Resident is an allocator estimate, not process RSS. Absent without jemalloc; check `luxir_allocator_stats_available`. |
 | `luxir_scrub_*_total`, `luxir_scrub_last_pass_end_timestamp_seconds` | Checksum scrub passes, files, read bytes, mismatches, and other check errors, and when the last pass ended. Present only while scrubbing is enabled; the timestamp is absent before the first pass. |
 | `luxir_multiterm_expansion_refills_total` | Process-wide multi-term expansion refills. |
@@ -2190,6 +2191,18 @@ Search has its own limits:
   builds and tables pinned by older readers. It defaults to a sixteenth of
   `--max-ram-mb`, or 256 MiB when the node has no RAM limit. Set it to `0`
   to disable builds. Scoring can read positions from postings on a cache miss.
+- `search.column-codes-max-bytes` bounds memory for the codes of numeric
+  columns: a byte for each document of a segment that says which values its
+  column can have. An `instant_query` or `simple_query` whose score is
+  multiplied by `popularity`, `recency` or another factor over a column passes
+  over most matches with them. Codes are built in the background once searches
+  ask for a column. The limit defaults to a sixteenth of `--max-ram-mb`, and is
+  unlimited when that is; `0` builds none. A segment whose codes do not fit is
+  searched without them, which gives the same hits but takes many times as long
+  for the first letters of a word. The log names a segment that needs more than
+  the whole limit, and `luxir_column_codes_refusals_total` counts every refusal.
+  The codes of a column that searches no longer ask for stay until others need
+  their room or a merge replaces the segment.
 - `search.max-op-depth` bounds how deeply operations may nest in one request.
 - Multi-term expansion limits are operator opt-ins, all off by default (`0`).
   With limits off, broad patterns on high-cardinality fields simply run. Operators

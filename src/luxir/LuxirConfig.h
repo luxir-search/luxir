@@ -401,6 +401,10 @@ struct SearchConfig {
   // Includes builds and readers pinning retired tables. Auto uses a sixteenth
   // of the node budget, or 256 MiB with no node limit. Zero builds none.
   int64_t word_rows_max_bytes = -1;
+  // One byte per document and numeric column that factors on typed text read
+  // (ColumnCodes), builds included. -1 = auto: a sixteenth of max_ram_mb, or
+  // unlimited when that is; 0 builds none.
+  int64_t column_codes_max_bytes = -1;
   // Term-dictionary expansion guards for prefix, wildcard, regex, string
   // range, and fuzzy queries (see MultiTermLimits). Zero is unlimited; a
   // request can never raise or disable them.

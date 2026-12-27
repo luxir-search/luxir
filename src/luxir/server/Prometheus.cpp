@@ -126,7 +126,7 @@ void service(Renderer& r, const api::ServiceStats& s) {
   for (auto [kind, activity] : {std::pair{"flush", &s.flush}, {"commit", &s.commit}, {"merge_publish", &s.merge_publish},
                                 {"delete_pass", &s.delete_pass}, {"merge", &s.merge}, {"vector_build", &s.vector_build},
                                 {"fuzzy_table_build", &s.fuzzy_table_build},
-                                {"word_rows_build", &s.word_rows_build},
+                                {"word_rows_build", &s.word_rows_build}, {"column_codes_build", &s.column_codes_build},
                                 {"reader_refresh", &s.reader_refresh},
                                 {"reader_wait", &s.reader_wait}})
     r.activity("luxir_background", "luxir_background_duration_seconds", *activity, s.background_duration_bounds,
@@ -227,17 +227,22 @@ void memory(Renderer& r, const api::MemoryStats& m) {
   constexpr std::string_view lookups = "Searches of a segment's terms for similar ones, by whether a table was there; fields with few terms, which need none, are not counted.";
   for (auto [table, count] : {std::pair{"yes", t.lookups_with_table}, {"no", t.lookups_without_table}})
     r.counter("luxir_fuzzy_tables_lookups_total", lookups, (double)count, PrometheusText::label("table", table));
-  const auto& rows = m.word_rows;
-  r.gauge("luxir_word_rows", "Positional word-row tables in memory.", (double)rows.tables);
-  r.gauge("luxir_word_rows_bytes", "Charged bytes for word rows and their builds.", (double)rows.bytes);
-  r.gauge("luxir_word_rows_max_bytes", "Limit on charged positional word-row bytes.", (double)rows.max_bytes);
-  r.gauge("luxir_word_rows_ready_bytes", "Bytes of completed word-row tables.", (double)rows.ready_bytes);
-  r.gauge("luxir_word_rows_peak_bytes", "Peak charged positional word-row bytes.", (double)rows.peak_bytes);
-  r.counter("luxir_word_rows_refusals_total", "Word-row builds refused for lack of room.", (double)rows.refused);
-  r.counter("luxir_word_rows_evictions_total", "Word-row tables evicted.", (double)rows.evicted);
-  for (auto [table, count] : {std::pair{"yes", rows.lookups_with_table}, {"no", rows.lookups_without_table}}) {
-    r.counter("luxir_word_rows_lookups_total", "Scored proximity demands by table availability.",
-              (double)count, PrometheusText::label("table", table));
+  for (auto [name, what, demand, stats] : {
+           std::tuple{"luxir_word_rows", "positional word-row", "Scored proximity demands", &m.word_rows},
+           {"luxir_column_codes", "column-code", "Segments of typed searches ranked by a column", &m.column_codes}}) {
+    auto named = [&](std::string_view suffix) { return std::string(name).append(suffix); };
+    auto told = [&](std::string_view text) { return fmt::format(fmt::runtime(text), what); };
+    r.gauge(name, told("Number of {} tables in memory."), (double)stats->tables);
+    r.gauge(named("_bytes"), told("Charged bytes for {} tables and their builds."), (double)stats->bytes);
+    r.gauge(named("_max_bytes"), told("Limit on charged bytes for {} tables."), (double)stats->max_bytes);
+    r.gauge(named("_ready_bytes"), told("Bytes of completed {} tables."), (double)stats->ready_bytes);
+    r.gauge(named("_peak_bytes"), told("Peak charged bytes for {} tables."), (double)stats->peak_bytes);
+    r.counter(named("_refusals_total"), told("Builds of {} tables refused for lack of room."), (double)stats->refused);
+    r.counter(named("_evictions_total"), told("Evicted {} tables."), (double)stats->evicted);
+    for (auto [table, count] : {std::pair{"yes", stats->lookups_with_table}, {"no", stats->lookups_without_table}}) {
+      r.counter(named("_lookups_total"), std::string(demand).append(" by table availability."),
+                (double)count, PrometheusText::label("table", table));
+    }
   }
   r.gauge("luxir_allocator_stats_available", "Whether jemalloc statistics are available.", m.jemalloc.has_value());
   if (!m.jemalloc) return;

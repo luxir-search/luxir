@@ -71,6 +71,7 @@ struct WordRowsPolicy {
   using Data = WordRows;
   struct BuildInfo {};
   static constexpr MetricStage stage = MetricStage::WORD_ROWS_BUILD;
+  static constexpr std::string_view limitOption = "search.word-rows-max-bytes";
 
   static double work(const DecodedFieldRecord& field) { return field.docsWithField; }
   static double buildCost(const DecodedFieldRecord& field) { return (double)field.indexedTotals().sumTotalTermFreq; }

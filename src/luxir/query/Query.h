@@ -54,6 +54,7 @@ class QueryPruning;
 class ReadDeclarer;
 class TermHeadsSearch;
 class WordRowsSearch;
+class ColumnCodesSearch;
 
 class FanoutScope;
 class DocSet;
@@ -1478,6 +1479,8 @@ public:
     std::shared_ptr<TermHeadsSearch>* requestTermHeads = nullptr;
     std::shared_ptr<WordRowsSearch> ownWordRows;
     std::shared_ptr<WordRowsSearch>* requestWordRows = nullptr;
+    std::shared_ptr<ColumnCodesSearch> ownColumnCodes;
+    std::shared_ptr<ColumnCodesSearch>* requestColumnCodes = nullptr;
     std::string_view opName;
     std::vector<std::string>* proofNotes = nullptr;
     ExecutionProfileSink* profiles = nullptr;
@@ -1536,6 +1539,7 @@ public:
     // The searches for similar terms of the request.
     TermHeadsSearch& termHeads();
     WordRowsSearch& wordRows();
+    ColumnCodesSearch& columnCodes();
 
     ~PlanningContext() {
       if (ownsFilterUses) filterUses->settle(std::uncaught_exceptions() == uncaught);
@@ -1895,6 +1899,7 @@ public:
     }
 
     TermHeadsSearch& termHeads() { return planning.termHeads(); }
+    ColumnCodesSearch& columnCodes() { return planning.columnCodes(); }
 
     google::protobuf::Arena& arena() const noexcept {
       return allocationArena;

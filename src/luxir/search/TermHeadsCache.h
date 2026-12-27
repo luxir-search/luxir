@@ -29,6 +29,7 @@ struct TermHeadsPolicy {
   using BuildInfo = TermHeads::Counter;
   static constexpr double twoEdits = 10;
   static constexpr MetricStage stage = MetricStage::FUZZY_TABLE_BUILD;
+  static constexpr std::string_view limitOption = "search.fuzzy-tables-max-bytes";
 
   // The original fuzzy break-even in units of dictionary work. A full
   // two-edit lookup costs about ten single-edit lookups.

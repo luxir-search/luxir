@@ -588,6 +588,12 @@ void LuxirConfig::addOptions(CLI::App& app) {
       ->transform(CLI::AsSizeValue(false))
       ->check(CLI::NonNegativeNumber)
       ->default_str("a sixteenth of --max-ram-mb, or 256MiB");
+  app.add_option("--search.column-codes-max-bytes",
+                 search.column_codes_max_bytes,
+                 "Node-wide memory for the codes that rank typed text by a column without reading it (0 = none are built)")
+      ->transform(CLI::AsSizeValue(false))
+      ->check(CLI::NonNegativeNumber)
+      ->default_str("a sixteenth of --max-ram-mb");
   app.add_option("--search.multiterm-max-expansions",
                  search.multiterm_max_expansions,
                  "Operator opt-in term cap per segment for prefix/wildcard/regex/range; "
@@ -669,6 +675,12 @@ void LuxirConfig::resolveRamBudgets() {
 
   if (search.word_rows_max_bytes < 0) {
     search.word_rows_max_bytes = max_ram_mb > 0 ? max_ram_mb * 1024 * 1024 / 16 : 256LL << 20;
+  }
+
+  if (search.column_codes_max_bytes < 0) {
+    // A byte for each document and column that ranks typed text, seldom more
+    // than a few columns.
+    search.column_codes_max_bytes = max_ram_mb > 0 ? max_ram_mb * 1024 * 1024 / 16 : INT64_MAX;
   }
 
   if (index.max_inverter_ram_mb < 0) {

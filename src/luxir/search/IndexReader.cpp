@@ -417,6 +417,7 @@ ReaderCaches inherited(ReaderCaches caches, const ReaderCaches& previous) {
   if (!caches.filters) caches.filters = previous.filters;
   if (!caches.termHeads) caches.termHeads = previous.termHeads;
   if (!caches.wordRows) caches.wordRows = previous.wordRows;
+  if (!caches.columnCodes) caches.columnCodes = previous.columnCodes;
   return caches;
 }
 

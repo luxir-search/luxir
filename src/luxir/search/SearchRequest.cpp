@@ -75,6 +75,7 @@ Query::PlanningContext* SearchRequest::createPlanningContext(IndexReader& view) 
   planning->pruning = pruning;
   planning->requestTermHeads = &similarTerms;
   planning->requestWordRows = &wordRows;
+  planning->requestColumnCodes = &columnCodes;
   planning->proofNotes = resolvedFields;
   planning->sharedTermFacts = scoped ? &scoped->termFacts : &termFacts;
   planning->termReadCheckpoint = {this, checkTermRead};

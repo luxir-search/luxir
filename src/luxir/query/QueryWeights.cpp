@@ -41,6 +41,7 @@
 #include "luxir/query/TermRangeQuery.h"
 #include "luxir/search/TermHeadsCache.h"
 #include "luxir/search/WordRows.h"
+#include "luxir/search/ColumnCodes.h"
 
 namespace luxir {
 
@@ -61,6 +62,12 @@ WordRowsSearch& Query::PlanningContext::wordRows() {
   auto& rows = requestWordRows ? *requestWordRows : ownWordRows;
   if (!rows) rows = std::make_shared<WordRowsSearch>();
   return *rows;
+}
+
+ColumnCodesSearch& Query::PlanningContext::columnCodes() {
+  auto& codes = requestColumnCodes ? *requestColumnCodes : ownColumnCodes;
+  if (!codes) codes = std::make_shared<ColumnCodesSearch>();
+  return *codes;
 }
 
 AllQuery::Weight* AllQuery::createWeight(Context& context, int32_t flags,

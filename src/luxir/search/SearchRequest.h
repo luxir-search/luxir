@@ -159,6 +159,7 @@ public:
   std::shared_ptr<QueryPruning> pruning;
   std::shared_ptr<TermHeadsSearch> similarTerms;  // The same for all query trees.
   std::shared_ptr<WordRowsSearch> wordRows;
+  std::shared_ptr<ColumnCodesSearch> columnCodes;
   const ReqProto& proto;            // borrowed non-owning view over the request bytes
   google::protobuf::Arena& arena;   // engine object allocator (NOT proto storage)
   std::shared_ptr<IndexReader> reader;

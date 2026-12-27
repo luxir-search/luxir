@@ -238,6 +238,7 @@ defaults and constraints are described in the comments and guides.
 - [`SearchResponse`](#message-luxir.searchresponse)
 - [`SegmentOverlayDef`](#message-luxir.segmentoverlaydef)
 - [`SegmentStats`](#message-luxir.segmentstats)
+- [`SegmentTableStats`](#message-luxir.segmenttablestats)
 - [`ServiceStats`](#message-luxir.servicestats)
 - [`ShardCacheControl`](#message-luxir.shardcachecontrol)
 - [`ShardStats`](#message-luxir.shardstats)
@@ -278,7 +279,6 @@ defaults and constraints are described in the comments and guides.
 - [`Warning`](#message-luxir.warning)
 - [`WeightedField`](#message-luxir.weightedfield)
 - [`WildcardQuery`](#message-luxir.wildcardquery)
-- [`WordRowsStats`](#message-luxir.wordrowsstats)
 
 <a id="message-luxir.activitystats"></a>
 
@@ -2223,7 +2223,8 @@ Node memory: Luxir's own budgets and usage, and the process allocator's statisti
 | <a id="field-luxir.memorystats.search_node_request_limit_bytes"></a>[`search_node_request_limit_bytes`](#field-luxir.memorystats.search_node_request_limit_bytes) | 42 | `uint64` | singular |  |
 | <a id="field-luxir.memorystats.search_node_request_rejected"></a>[`search_node_request_rejected`](#field-luxir.memorystats.search_node_request_rejected) | 43 | `uint64` | singular |  |
 | <a id="field-luxir.memorystats.fuzzy_tables"></a>[`fuzzy_tables`](#field-luxir.memorystats.fuzzy_tables) | 44 | [`FuzzyTablesStats`](#message-luxir.fuzzytablesstats) | singular |  |
-| <a id="field-luxir.memorystats.word_rows"></a>[`word_rows`](#field-luxir.memorystats.word_rows) | 45 | [`WordRowsStats`](#message-luxir.wordrowsstats) | singular |  |
+| <a id="field-luxir.memorystats.word_rows"></a>[`word_rows`](#field-luxir.memorystats.word_rows) | 45 | [`SegmentTableStats`](#message-luxir.segmenttablestats) | singular | Positional rows for scoring proximity involving a completion. search.word-rows-max-bytes limits them. |
+| <a id="field-luxir.memorystats.column_codes"></a>[`column_codes`](#field-luxir.memorystats.column_codes) | 46 | [`SegmentTableStats`](#message-luxir.segmenttablestats) | singular | A byte for each document that bounds what a numeric column adds to the score of typed text. search.column-codes-max-bytes limits them. |
 
 <a id="message-luxir.mergepolicydef"></a>
 
@@ -3271,6 +3272,26 @@ Ids and generations that appear in filenames are reported in their filesystem sp
 | <a id="field-luxir.segmentstats.index_sort"></a>[`index_sort`](#field-luxir.segmentstats.index_sort) | 17 | `string` | singular | The index sort the segment's documents are in, as "field\[:desc\|:hilbert\] \[:missing\_first\]" per key joined by commas; empty when they are in no recorded order (a flushed segment not yet merged or sorted). |
 | <a id="field-luxir.segmentstats.columns"></a>[`columns`](#field-luxir.segmentstats.columns) | 18 | [`ColumnZoneStats`](#message-luxir.columnzonestats) | repeated | Set by StatsRequest.columns, for segments of the current search snapshot. |
 
+<a id="message-luxir.segmenttablestats"></a>
+
+### luxir.SegmentTableStats
+
+Tables of one kind that are held in memory, one for a segment and field.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.segmenttablestats.tables"></a>[`tables`](#field-luxir.segmenttablestats.tables) | 1 | `uint64` | singular |  |
+| <a id="field-luxir.segmenttablestats.bytes"></a>[`bytes`](#field-luxir.segmenttablestats.bytes) | 2 | `uint64` | singular | Charged tables and builds, including pinned old tables. |
+| <a id="field-luxir.segmenttablestats.max_bytes"></a>[`max_bytes`](#field-luxir.segmenttablestats.max_bytes) | 3 | `uint64` | singular | Zero disables builds. |
+| <a id="field-luxir.segmenttablestats.ready_bytes"></a>[`ready_bytes`](#field-luxir.segmenttablestats.ready_bytes) | 4 | `uint64` | singular |  |
+| <a id="field-luxir.segmenttablestats.peak_bytes"></a>[`peak_bytes`](#field-luxir.segmenttablestats.peak_bytes) | 5 | `uint64` | singular |  |
+| <a id="field-luxir.segmenttablestats.refused"></a>[`refused`](#field-luxir.segmenttablestats.refused) | 6 | `uint64` | singular |  |
+| <a id="field-luxir.segmenttablestats.evicted"></a>[`evicted`](#field-luxir.segmenttablestats.evicted) | 7 | `uint64` | singular |  |
+| <a id="field-luxir.segmenttablestats.lookups_with_table"></a>[`lookups_with_table`](#field-luxir.segmenttablestats.lookups_with_table) | 8 | `uint64` | singular |  |
+| <a id="field-luxir.segmenttablestats.lookups_without_table"></a>[`lookups_without_table`](#field-luxir.segmenttablestats.lookups_without_table) | 9 | `uint64` | singular |  |
+
 <a id="message-luxir.servicestats"></a>
 
 ### luxir.ServiceStats
@@ -3316,6 +3337,7 @@ Process-wide service counters since start. Counters reset on restart and cache-c
 | <a id="field-luxir.servicestats.vector_build"></a>[`vector_build`](#field-luxir.servicestats.vector_build) | 17 | [`ActivityStats`](#message-luxir.activitystats) | singular |  |
 | <a id="field-luxir.servicestats.fuzzy_table_build"></a>[`fuzzy_table_build`](#field-luxir.servicestats.fuzzy_table_build) | 91 | [`ActivityStats`](#message-luxir.activitystats) | singular | Tables for fuzzy queries. Refused and stopped builds count as cancelled. |
 | <a id="field-luxir.servicestats.word_rows_build"></a>[`word_rows_build`](#field-luxir.servicestats.word_rows_build) | 92 | [`ActivityStats`](#message-luxir.activitystats) | singular |  |
+| <a id="field-luxir.servicestats.column_codes_build"></a>[`column_codes_build`](#field-luxir.servicestats.column_codes_build) | 93 | [`ActivityStats`](#message-luxir.activitystats) | singular |  |
 | <a id="field-luxir.servicestats.reader_refresh"></a>[`reader_refresh`](#field-luxir.servicestats.reader_refresh) | 18 | [`ActivityStats`](#message-luxir.activitystats) | singular | Reader opens: on publication (commits, schema updates, replicated snapshots) and, when that open was skipped or failed, by a search. |
 | <a id="field-luxir.servicestats.reader_wait"></a>[`reader_wait`](#field-luxir.servicestats.reader_wait) | 90 | [`ActivityStats`](#message-luxir.activitystats) | singular | Searches that waited for another thread's reader open because the published reader did not satisfy their freshness\_ms or min\_commit. |
 | <a id="field-luxir.servicestats.control_threads"></a>[`control_threads`](#field-luxir.servicestats.control_threads) | 60 | `uint64` | singular | The control executor (server.control\_threads): administration, schema changes, collection lifecycle, replication transfers and timers, and detailed stats. |
@@ -3987,26 +4009,6 @@ Matches an entire indexed term. \`\*\` matches any bytes, \`?\` matches one code
 | <a id="field-luxir.wildcardquery.field"></a>[`field`](#field-luxir.wildcardquery.field) | 1 | `string` | singular |  |
 | <a id="field-luxir.wildcardquery.pattern"></a>[`pattern`](#field-luxir.wildcardquery.pattern) | 2 | `string` | singular |  |
 | <a id="field-luxir.wildcardquery.case_insensitive"></a>[`case_insensitive`](#field-luxir.wildcardquery.case_insensitive) | 3 | `bool` | singular | Literal characters, after field folding, also match their simple Unicode case alternates (lower, upper and title forms). |
-
-<a id="message-luxir.wordrowsstats"></a>
-
-### luxir.WordRowsStats
-
-Cached positional rows used for scoring proximity involving a completion.
-
-[Source](../../protos/luxir_types.proto)
-
-| Field | Number | Type | Cardinality / group | Description |
-|---|---|---|---|---|
-| <a id="field-luxir.wordrowsstats.tables"></a>[`tables`](#field-luxir.wordrowsstats.tables) | 1 | `uint64` | singular |  |
-| <a id="field-luxir.wordrowsstats.bytes"></a>[`bytes`](#field-luxir.wordrowsstats.bytes) | 2 | `uint64` | singular | Charged tables and builds, including pinned old tables. |
-| <a id="field-luxir.wordrowsstats.max_bytes"></a>[`max_bytes`](#field-luxir.wordrowsstats.max_bytes) | 3 | `uint64` | singular | search.word-rows-max-bytes. Zero disables builds. |
-| <a id="field-luxir.wordrowsstats.ready_bytes"></a>[`ready_bytes`](#field-luxir.wordrowsstats.ready_bytes) | 4 | `uint64` | singular |  |
-| <a id="field-luxir.wordrowsstats.peak_bytes"></a>[`peak_bytes`](#field-luxir.wordrowsstats.peak_bytes) | 5 | `uint64` | singular |  |
-| <a id="field-luxir.wordrowsstats.refused"></a>[`refused`](#field-luxir.wordrowsstats.refused) | 6 | `uint64` | singular |  |
-| <a id="field-luxir.wordrowsstats.evicted"></a>[`evicted`](#field-luxir.wordrowsstats.evicted) | 7 | `uint64` | singular |  |
-| <a id="field-luxir.wordrowsstats.lookups_with_table"></a>[`lookups_with_table`](#field-luxir.wordrowsstats.lookups_with_table) | 8 | `uint64` | singular |  |
-| <a id="field-luxir.wordrowsstats.lookups_without_table"></a>[`lookups_without_table`](#field-luxir.wordrowsstats.lookups_without_table) | 9 | `uint64` | singular |  |
 
 ## Enums
 

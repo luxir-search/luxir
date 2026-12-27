@@ -2781,6 +2781,7 @@ message ServiceStats {
   // Tables for fuzzy queries. Refused and stopped builds count as cancelled.
   ActivityStats fuzzy_table_build = 91;
   ActivityStats word_rows_build = 92;
+  ActivityStats column_codes_build = 93;
   // Reader opens: on publication (commits, schema updates, replicated
   // snapshots) and, when that open was skipped or failed, by a search.
   ActivityStats reader_refresh = 18;
@@ -3160,11 +3161,11 @@ message FuzzyTablesStats {
   uint64 lookups_without_table = 7;
 }
 
-// Cached positional rows used for scoring proximity involving a completion.
-message WordRowsStats {
+// Tables of one kind that are held in memory, one for a segment and field.
+message SegmentTableStats {
   uint64 tables = 1;
   uint64 bytes = 2; // Charged tables and builds, including pinned old tables.
-  uint64 max_bytes = 3; // search.word-rows-max-bytes. Zero disables builds.
+  uint64 max_bytes = 3; // Zero disables builds.
   uint64 ready_bytes = 4;
   uint64 peak_bytes = 5;
   uint64 refused = 6;
@@ -3202,7 +3203,12 @@ message MemoryStats {
   uint64 search_node_request_limit_bytes = 42;
   uint64 search_node_request_rejected = 43;
   FuzzyTablesStats fuzzy_tables = 44;
-  WordRowsStats word_rows = 45;
+  // Positional rows for scoring proximity involving a completion.
+  // search.word-rows-max-bytes limits them.
+  SegmentTableStats word_rows = 45;
+  // A byte for each document that bounds what a numeric column adds to the score
+  // of typed text. search.column-codes-max-bytes limits them.
+  SegmentTableStats column_codes = 46;
 }
 
 // Node-wide memory pressure admission. used_bytes excludes reclaimable page

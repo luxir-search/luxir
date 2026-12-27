@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/search/ColumnCodes.h"
 #include "luxir/search/WordRows.h"
 #include "luxir/store/object/ObjectDirectory.h"
 #include "luxir/store/object/ObjectUpload.h"
@@ -149,18 +150,21 @@ void fillMemoryStats(LuxirNode& node, api::MemoryStats& memory) {
       .lookups_with_table = tables.lookupsWith,
       .lookups_without_table = tables.lookupsWithout,
   };
-  const auto rows = node.getWordRows().stats();
-  memory.word_rows = {
-      .tables = rows.tables,
-      .bytes = rows.bytes,
-      .max_bytes = rows.maxBytes,
-      .ready_bytes = rows.readyBytes,
-      .peak_bytes = rows.peakBytes,
-      .refused = rows.refused,
-      .evicted = rows.evicted,
-      .lookups_with_table = rows.lookupsWith,
-      .lookups_without_table = rows.lookupsWithout,
+  auto segmentTables = [](const auto& stats) {
+    return api::SegmentTableStats{
+        .tables = stats.tables,
+        .bytes = stats.bytes,
+        .max_bytes = stats.maxBytes,
+        .ready_bytes = stats.readyBytes,
+        .peak_bytes = stats.peakBytes,
+        .refused = stats.refused,
+        .evicted = stats.evicted,
+        .lookups_with_table = stats.lookupsWith,
+        .lookups_without_table = stats.lookupsWithout,
+    };
   };
+  memory.word_rows = segmentTables(node.getWordRows().stats());
+  memory.column_codes = segmentTables(node.getColumnCodes().stats());
   auto& fields = memory.field_metadata;
   // Keep the exported API names for the field-cache page-pointer arrays.
   fields.directories = fieldMetadataMemory.pagePointerArrays.load(std::memory_order_relaxed);
@@ -320,6 +324,7 @@ void fillServiceStats(LuxirNode& node, api::ServiceStats& dst, std::pmr::memory_
   fillActivity(dst.vector_build, counts, metricActivity(MetricStage::VECTOR_BUILD), resource);
   fillActivity(dst.fuzzy_table_build, counts, metricActivity(MetricStage::FUZZY_TABLE_BUILD), resource);
   fillActivity(dst.word_rows_build, counts, metricActivity(MetricStage::WORD_ROWS_BUILD), resource);
+  fillActivity(dst.column_codes_build, counts, metricActivity(MetricStage::COLUMN_CODES_BUILD), resource);
   fillActivity(dst.reader_refresh, counts, metricActivity(MetricStage::READER_REFRESH), resource);
   fillActivity(dst.reader_wait, counts, metricActivity(MetricStage::READER_WAIT), resource);
   auto control = node.getControlExecutor().stats();

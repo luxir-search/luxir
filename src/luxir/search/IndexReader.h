@@ -42,6 +42,7 @@ class ReadRound;
 class Schema;
 class TermHeadsFields;
 class WordRowsFields;
+class ColumnCodesFields;
 struct CommitSnapshot;
 
 // The caches that a snapshot's readers use. Without one of them the work it
@@ -50,6 +51,7 @@ struct ReaderCaches {
   std::shared_ptr<FilterCache> filters = {};
   std::shared_ptr<TermHeadsFields> termHeads = {};
   std::shared_ptr<WordRowsFields> wordRows = {};
+  std::shared_ptr<ColumnCodesFields> columnCodes = {};
 };
 
 /// LiveDocs holds the live document bitmap for a segment
@@ -882,6 +884,7 @@ public:
 
   TermHeadsFields* termHeads() const noexcept { return snapshot->caches.termHeads.get(); }
   WordRowsFields* wordRows() const noexcept { return snapshot->caches.wordRows.get(); }
+  ColumnCodesFields* columnCodes() const noexcept { return snapshot->caches.columnCodes.get(); }
 
   // Fields some segment of this reader can project into a
   // DocList: column-backed fields (COLUMN_STORED, any non-BIN type) and the

@@ -104,6 +104,10 @@ void SegmentTableCache<Policy>::build(const Build& next, int64_t width) noexcept
   std::lock_guard lock(field->mutex);
   auto* slot = field->find(next.segment);
   if (!slot) return;
+  if (core && !table && slot->refused && slot->size.peak > limit() && limit() > 0) {
+    LOG_WARN("field {} in segment {} is searched without a table that takes {} bytes: {} is {}", field->name,
+             core->segmentName(), slot->size.peak, Policy::limitOption, limit());
+  }
   if (failed) slot->retryAt = Field::Clock::now() + retryAfter;
   if (table) {
     slot->refused.reset();
