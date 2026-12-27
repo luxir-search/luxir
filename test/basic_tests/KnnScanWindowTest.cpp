@@ -184,12 +184,12 @@ const bool loggedSourceLayerRegistered = [] {
 
 // A file-backed node whose segment files are cached images over logged sources.
 // Request pins are recorded, so a request's pinned peak shows what it held.
-LuxirConfig cachedConfig(const std::filesystem::path& path) {
+LuxirConfig cachedConfig(const std::filesystem::path& path, const std::string& chunkBytes = "64KiB") {
   LuxirConfig config;
   config.store.backend = "fs";
   config.store.data_dir = path.string();
   config.store.layers = {"knn_logged_source", "cache"};
-  config.store.options = {{"cache", {{"bytes", "256MiB"}, {"headroom", "false"}}}};
+  config.store.options = {{"cache", {{"bytes", "256MiB"}, {"headroom", "false"}, {"chunk-bytes", chunkBytes}}}};
   return config;
 }
 
@@ -237,8 +237,10 @@ struct Hits {
 };
 
 Hits exactKnn(LuxirNode& node, std::string_view field, std::string_view filterField = {},
-              std::string_view filterValue = {}, bool ok = true, uint64_t* pinnedPeak = nullptr) {
+              std::string_view filterValue = {}, bool ok = true, uint64_t* pinnedPeak = nullptr,
+              uint64_t pinLimit = 0) {
   auto req = localReq(node.getSearchEngine());
+  req->setReadPinLimit(pinLimit);
   auto& cur = req->collection("main").topDocs("q");
   cur.getScores().countLimit().fields({"id"});
   cur.rawQuery() = qb::knn(cur.mr(), field, vectorOf(5), 12, 0, true, 0, 0.0f);
@@ -406,6 +408,69 @@ TEST(KnnScanWindowTest, cachedFlatScansReadBoundedWindows) {
     sourceLog().clear();
     EXPECT_EQ(expected, exactKnn(node, c.field, c.filterField, c.filterValue));
     for (const auto& column : cols) EXPECT_TRUE(readsOf(column).empty());
+  }
+}
+
+// A selective walk pins all vectors of a chunk at once. It reads the chunks of
+// its own vectors and no others, whatever their size, and does without when the
+// request's pin limit refuses them.
+TEST(KnnScanWindowTest, selectiveWalksReadOnlyTheirChunks) {
+  LuxirNode memory;
+  indexCorpus(memory);
+  auto path = std::filesystem::temp_directory_path() / ("luxir-knnwin-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  {
+    LuxirNode node(cachedConfig(path));
+    indexCorpus(node);
+  }
+  struct Case { const char *field, *filterField, *filterValue; };
+  for (uint64_t chunk : {4u << 10, 16u << 10, 64u << 10}) {
+    auto config = cachedConfig(path, std::to_string(chunk));
+    for (auto c : {Case{"dense_v", "r_s", "y"}, Case{"dense_v", "c_s", "c3"}, Case{"sparse_v", "r_s", "y"},
+                   Case{"sparse_v", "c_s", "c3"}, Case{"multi_vs", "c_s", "c3"}}) {
+      SCOPED_TRACE(std::format("{} {}:{} chunk {}", c.field, c.filterField, c.filterValue, chunk));
+      auto expected = exactKnn(memory, c.field, c.filterField, c.filterValue);
+      ASSERT_FALSE(expected.ids.empty());
+      {
+        LuxirNode node(config);  // reopened: nothing is resident
+        auto cols = columns(node, c.field);
+        ASSERT_EQ(1u, cols.size());
+        const auto& column = cols[0];
+        // The chunks of the vectors the filter keeps, with a view's slack.
+        std::set<uint64_t> wanted;
+        std::string_view filter = c.filterField, field = c.field;
+        for (int64_t i = 0, rank = 0; i < kDocs; i++) {
+          int64_t vectors = field == "dense_v" ? 1 : field == "sparse_v" ? i % 3 != 0 : i % 5 == 0 ? 0 : i % 3 + 1;
+          bool kept = filter == "r_s" ? i % 500 == 1 : i % 7 == 3;
+          if (kept && vectors > 0) {
+            uint64_t begin = column.offset + (uint64_t)(rank * kVectorBytes);
+            uint64_t last = std::min(begin + (uint64_t)(vectors * kVectorBytes) + kReadViewSlack, column.file->size()) - 1;
+            for (uint64_t at = begin / chunk; at <= last / chunk; at++) wanted.insert(at);
+          }
+          rank += vectors;
+        }
+        sourceLog().clear();
+        int64_t blocks = KnnQuery::scanBlocksForTests.load();
+        EXPECT_EQ(expected, exactKnn(node, c.field, c.filterField, c.filterValue));
+        // The cache may read through a short gap to reach the next chunk, never past the last one.
+        // Ops on the file outside the column belong to other parts of it.
+        for (const auto& op : readsOf(column)) {
+          for (uint64_t at : {op.offset / chunk, (op.offset + op.length - 1) / chunk}) {
+            bool edge = at == column.offset / chunk || at == (column.offset + column.length - 1) / chunk;
+            EXPECT_TRUE(edge || wanted.contains(at)) << "chunk " << at;
+          }
+        }
+        EXPECT_GT(KnnQuery::scanBlocksForTests.load(), blocks);
+        // Refused: the blocks give way to single vectors. Smaller limits refuse other parts of the request.
+        if (uint64_t limit = 5 * chunk; limit > 128 << 10) {
+          uint64_t pinned = 0;
+          int64_t refused = KnnQuery::scanBlocksRefusedForTests.load();
+          EXPECT_EQ(expected, exactKnn(node, c.field, c.filterField, c.filterValue, true, &pinned, limit));
+          EXPECT_LE(pinned, limit);
+          EXPECT_GT(KnnQuery::scanBlocksRefusedForTests.load(), refused);
+        }
+      }
+    }
   }
 }
 

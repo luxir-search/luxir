@@ -12,6 +12,7 @@
 #include <span>
 #include <stdexcept>
 #include "StrColReader.h"
+#include "luxir/store/ReadScopeAccess.h"
 #include "luxir/store/ShortReadScope.h"
 #include "luxir/util/ApiError.h"
 #include "luxir/codec/VectorCodec.h"
@@ -157,6 +158,20 @@ public:
   ReadRange rowRange(int64_t from, int64_t to) const {
     auto stride = (uint64_t)valueBytes();
     return column.valuesPart().subrange((uint64_t)from * stride, (uint64_t)(to - from) * stride);
+  }
+
+  /// Deferred columns: the vectors [from, to) a pin of valueRank's row holds
+  /// whole in the cache's chunks, slack included: pinning them all fills and
+  /// charges no more. Only valueRank when the chunks are not known.
+  std::pair<int64_t, int64_t> rowsPinnedWith(int64_t valueRank) const {
+    auto held = ReadScopeAccess::protectedRange(rowRange(valueRank, valueRank + 1));
+    if (!held || held->chunks == 0) return {valueRank, valueRank + 1};
+    auto stride = (uint64_t)valueBytes(), start = (uint64_t)column.valuesOffset();
+    uint64_t past = held->past - kReadViewSlack;
+    int64_t from = held->first <= start ? 0 : (int64_t)((held->first - start + stride - 1) / stride);
+    int64_t to = past <= start ? 0 : (int64_t)((past - start) / stride);
+    // The slack ends with the file, so the file's last row can lack it.
+    return {std::min(from, valueRank), std::max(std::min(to, numVectors()), valueRank + 1)};
   }
 
   /// The values part a DEFERRED reader of this field leaves unpinned (its
