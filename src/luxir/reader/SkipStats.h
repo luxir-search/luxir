@@ -447,6 +447,7 @@ struct SkipStats {
   static inline int64_t numericPredicateProofIndexes = 0;
   static inline int64_t numericPartRounds = 0;
   static inline int64_t existsPartRounds = 0;
+  static inline int64_t pointPartRounds = 0;  // Rounds of geo and range field queries.
   static inline int64_t rangeFacetPointsArms = 0;
   static inline int64_t rangeExtremePointsArms = 0;
   // Range facet zones (blocks or leaves) counted whole, without a decode.
@@ -831,6 +832,7 @@ struct SkipStats {
     numericPredicateProofIndexes = 0;
     numericPartRounds = 0;
     existsPartRounds = 0;
+    pointPartRounds = 0;
     rangeFacetPointsArms = 0;
     rangeExtremePointsArms = 0;
     rangeFacetZoneRuns = 0;
