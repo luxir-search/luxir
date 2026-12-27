@@ -294,9 +294,10 @@ public:
     auto endOf = [&](size_t w) { return (int32_t)std::min<int64_t>(windows.end, windows.base + ((int64_t)(w + 1) << windows.shift)); };
     if (docs.type == DocSet::BITSET) {
       const auto& bits = ((const BitDocSet&)docs).bits();
-      for (int32_t from = windows.base; from < windows.end;) {
-        int32_t doc = bits.nextSetBit(from);
-        if (doc >= windows.end) break;
+      const int32_t limit = std::min(windows.end, bits.size());
+      for (int32_t from = windows.base; from < limit;) {
+        int32_t doc = bits.nextSetBit(from, limit);
+        if (doc >= limit) break;
         found.set(windows.of(doc));
         from = endOf(windows.of(doc));
       }

@@ -39,12 +39,17 @@ struct SpellingDocs {
       int32_t doc = known->docId();
       if (doc < from) doc = known->advance(from);
       if (within && pairs == nullptr && doc < to) pairs = (PhraseQuery::AnyScorer*)phrase->createScorer(pool, segment);
-      for (; doc < to; doc = known->next()) {
+      while (doc < to) {
         if (within) {
-          if (pairs->approximationDocId() < doc) pairs->approximationAdvance(doc);
-          if (pairs->approximationDocId() != doc || !pairs->matches()) continue;
+          int32_t pair = pairs->approximationDocId();
+          if (pair < doc) pair = pairs->approximationAdvance(doc);
+          if (pair > doc) {
+            doc = known->advance(pair);
+            continue;
+          }
         }
-        bits[(size_t)(doc - base) >> 6] |= 1ULL << ((doc - base) & 63);
+        if (!within || pairs->matches()) bits[(size_t)(doc - base) >> 6] |= 1ULL << ((doc - base) & 63);
+        doc = known->next();
       }
       return doc;
     }

@@ -1441,9 +1441,37 @@ class Chooser {
       const auto& written = *std::ranges::find(edge.spellings, row.group, &Spelling::group);
       std::vector<Spelling> spellings(edge.spellings.begin(), last + 1);
       auto anywhere = [&](size_t f) { return open && rarest[f] <= limit; };
+      // A neighbor by its forms of one reading, and the documents of all of them.
+      struct Beside {
+        const InText& neighbor;
+        bool before;
+        Reading from;
+        std::vector<std::string_view> forms;
+        std::vector<int64_t> docs;
+      };
+      std::vector<Beside> besides;
+      auto findForms = [&](const InText& neighbor, bool before) {
+        for (Reading from : {Reading::SPACING, Reading::CORRECTED}) {
+          Beside beside{neighbor, before, from, {}, std::vector<int64_t>(rarest.size())};
+          auto take = [&](std::string_view form, std::span<const int64_t> docFreq) {
+            if (most(docFreq) == 0) return;
+            beside.forms.push_back(form);
+            for (size_t f = 0; f < docFreq.size(); f++) beside.docs[f] += docFreq[f];
+          };
+          for (const Spelling& s : edges[neighbor.edge].spellings) {
+            if (s.group != row.group || std::max(s.from, Reading::SPACING) != from) continue;
+            if (s.kind == Spelling::Kind::COMPLETION) {
+              if (s.edits == 0) take(copy(neighbor.word->form), neighbor.docFreq);
+            } else if (s.kind != Spelling::Kind::SPLIT) take(s.term, s.docFreq);
+          }
+          if (!beside.forms.empty()) besides.push_back(std::move(beside));
+        }
+      };
+      for (const InText* neighbor : at.before) findForms(*neighbor, true);
+      for (const InText* neighbor : at.behind) findForms(*neighbor, false);
       for (size_t f = 0; f < rarest.size(); f++) {
-        auto frequent = [&](const InText* neighbor) { return neighbor->docFreq[f] >= LETTERS_LEAD * rarest[f]; };
-        countRow(initials, f, anywhere(f) || std::ranges::any_of(at.before, frequent) || std::ranges::any_of(at.behind, frequent));
+        auto frequent = [&](const Beside& beside) { return beside.docs[f] >= LETTERS_LEAD * rarest[f]; };
+        countRow(initials, f, anywhere(f) || std::ranges::any_of(besides, frequent));
       }
       // A later step may count more, so this one has its own copy.
       auto counted = pool.copy_span(initials.counted);
@@ -1461,36 +1489,18 @@ class Chooser {
              at.word->form, typed.fields[f].name, limit);
         return 0;
       });
-      auto addBeside = [&](const InText& neighbor, bool before) {
-        for (Reading from : {Reading::SPACING, Reading::CORRECTED}) {
-          std::vector<std::string_view> forms;
-          std::vector<int64_t> docs(row.docFreq.size());
-          auto take = [&](std::string_view form, std::span<const int64_t> docFreq) {
-            if (most(docFreq) == 0) return;
-            forms.push_back(form);
-            for (size_t f = 0; f < docs.size(); f++) docs[f] += docFreq[f];
-          };
-          for (const Spelling& s : edges[neighbor.edge].spellings) {
-            if (s.group != row.group || std::max(s.from, Reading::SPACING) != from) continue;
-            if (s.kind == Spelling::Kind::COMPLETION) {
-              if (s.edits == 0) take(copy(neighbor.word->form), neighbor.docFreq);
-            } else if (s.kind != Spelling::Kind::SPLIT) take(s.term, s.docFreq);
-          }
-          if (forms.empty()) continue;
-          Spelling s = row;
-          s.from = from;
-          s.beside = {pool.copy_span(std::span(forms)), before};
-          add(s, [&](size_t f) -> int64_t {
-            if (docs[f] == 0 || anywhere(f)) return 0;
-            if (std::min(rarest[f], docs[f]) <= limit) return row.docFreq[f];
-            note("'{}': not read as initials beside '{}' in '{}', more than {} documents have each of them",
-                 at.word->form, neighbor.word->form, typed.fields[f].name, limit);
-            return 0;
-          });
-        }
-      };
-      for (const InText* neighbor : at.before) addBeside(*neighbor, true);
-      for (const InText* neighbor : at.behind) addBeside(*neighbor, false);
+      for (const Beside& beside : besides) {
+        Spelling s = row;
+        s.from = beside.from;
+        s.beside = {pool.copy_span(std::span<const std::string_view>(beside.forms)), beside.before};
+        add(s, [&](size_t f) -> int64_t {
+          if (beside.docs[f] == 0 || anywhere(f)) return 0;
+          if (std::min(rarest[f], beside.docs[f]) <= limit) return row.docFreq[f];
+          note("'{}': not read as initials beside '{}' in '{}', more than {} documents have each of them",
+               at.word->form, beside.neighbor.word->form, typed.fields[f].name, limit);
+          return 0;
+        });
+      }
       spellings.append_range(std::ranges::subrange(last + 1, edge.spellings.end()));
       edge.spellings = pool.copy_span(std::span(spellings));
     }

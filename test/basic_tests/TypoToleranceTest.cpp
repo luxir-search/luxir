@@ -3697,6 +3697,24 @@ TEST_F(TypoToleranceTest, rowsThatAreNowhere) {
     const auto& cs = Spellings::choose(context, typed.words).edges.front().spellings;
     EXPECT_EQ(sample == 2048, std::ranges::contains(cs, Spelling::Kind::SPLIT, &Spelling::kind)) << sample;
   }
+  // So is one beside a neighbor of many more, as it is typed or corrected.
+  docs.assign(12000, {});
+  for (size_t every : {4, 6}) {
+    for (size_t i = 0; i < docs.size(); i++) {
+      docs[i].fields["title_w"] = {{{"lewis", 3}}};
+      if (i % every == 0) docs[i].fields["title_w"] = {{{"c", 0}, {"other", 1}, {"s", 2}, {"lewis", 3}}};
+    }
+    indexUncached(docs.size() / 2);
+    for (const char* neighbor : {"lewis", "lewiss"}) {
+      Oracle::Query beside{.places = {{"cs", 0}, {neighbor, 1}}, .fields = {{.name = "title_w"}}};
+      Typed typed(beside, rules());
+      typed.words.rules.splitSample = 2048;
+      MemPool pool;
+      Query::Context context(pool, *reader);
+      const auto& cs = Spellings::choose(context, typed.words).edges.front().spellings;
+      EXPECT_EQ(every == 4, std::ranges::contains(cs, Spelling::Kind::SPLIT, &Spelling::kind)) << every << " " << neighbor;
+    }
+  }
 }
 
 // A row is not looked up by letters or a neighbor of very many documents. And a word of
