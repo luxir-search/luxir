@@ -173,11 +173,8 @@ private:
         if (end > runStart) ReadAdvice::direct(part.subrange(runStart, end - runStart));
       }
       else if (advisory) {
-        // Physical page rounding must not turn a column ask into a whole-file ask.
         auto part = ReadPart(*file, base, (uint64_t)rows * stride, kind);
-        auto start = std::max(runStart, base);
-        auto end = std::min(runEnd, base + (size_t)rows * stride);
-        if (end > start) advisory->advise(part.subrange(start - base, end - start));
+        advisory->advise(part.subrange(runStart - base, runEnd - runStart));
       }
     }
     runStart = runEnd = 0;
@@ -219,7 +216,9 @@ public:
     first = std::max<int64_t>(first, 0);
     end = std::min(end, rows);
     if (first >= end) return;
-    size_t mask = pageSize() - 1;
+    // A cached image reads whole chunks: rounded up to a page, a row that ends in a chunk's last page
+    // would bring in the next chunk with its view slack.
+    size_t mask = cached ? 0 : pageSize() - 1;
     size_t start = (base + (size_t)first * stride) & ~mask;
     size_t stop = (base + (size_t)end * stride + mask) & ~mask;
     if (runEnd != 0 && start <= runEnd + mergeGap && stop >= runStart) {
