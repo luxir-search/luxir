@@ -75,7 +75,7 @@ public:
     } else {
       words.push_back({spelling.term, e, spelling.kind == Spelling::Kind::COMPLETION});
       if (!spelling.middle.empty()) words.push_back({spelling.middle, e, false});
-      if (!spelling.second.empty()) words.push_back({spelling.second, e, !spelling.begun.empty()});
+      if (!spelling.second.empty()) words.push_back({spelling.second, e, spelling.begun});
     }
     joined |= edge.places > 1;
   }
@@ -149,9 +149,10 @@ struct PathStates {
 //   ops.join(to, from)    the paths of both
 //   ops.open(edge)        false if no document has it
 //   ops.take(to, from)    also those that take the open edge
+// Some callers do it for each document, with a number of states that is known there.
 template <class Cell, class Edge, class Ops>
-std::span<Cell> followPaths(const Paths& paths, const PathStates& states, std::span<Cell> cells,
-                            std::span<const Edge> edges, Ops&& ops) {
+LUXIR_INLINE inline std::span<Cell> followPaths(const Paths& paths, const PathStates& states, std::span<Cell> cells,
+                                                std::span<const Edge> edges, Ops&& ops) {
   assert(cells.size() >= paths.rows * states.count);
   auto row = [&](size_t end) { return cells.subspan(end % paths.rows * states.count, states.count); };
   size_t at = 0;

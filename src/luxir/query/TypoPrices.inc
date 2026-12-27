@@ -284,6 +284,36 @@ int32_t leastNorm(const NormsReader* norms, const NormMask& candidates, const No
   return least;
 }
 
+// Tells the windows that have one of some documents. They ascend for each distance.
+class KnownDocs {
+  std::array<size_t, 2> at = {};  // in an array, the first document that is not behind the last windows
+
+public:
+  std::bitset<PRICE_BATCH> in(const DocSet& docs, const Windows& windows, TermOutline::Distance distance) {
+    std::bitset<PRICE_BATCH> found;
+    auto endOf = [&](size_t w) { return (int32_t)std::min<int64_t>(windows.end, windows.base + ((int64_t)(w + 1) << windows.shift)); };
+    if (docs.type == DocSet::BITSET) {
+      const auto& bits = ((const BitDocSet&)docs).bits();
+      for (int32_t from = windows.base; from < windows.end;) {
+        int32_t doc = bits.nextSetBit(from);
+        if (doc >= windows.end) break;
+        found.set(windows.of(doc));
+        from = endOf(windows.of(doc));
+      }
+      return found;
+    }
+    auto all = ((const ArrDocSet&)docs).docs();
+    const int32_t* end = all.data() + all.size();
+    const int32_t* next = screaming::gallopLowerBound(all.data() + at[distance], end, windows.base);
+    at[distance] = (size_t)(next - all.data());
+    while (next != end && *next < windows.end) {
+      found.set(windows.of(*next));
+      next = screaming::gallopLowerBound(next + 1, end, endOf(windows.of(*next)));
+    }
+    return found;
+  }
+};
+
 // An alternative's bound from its term or from both halves of its phrase.
 class Outline {
   std::array<TermOutline*, 2> lists = {};
@@ -293,6 +323,7 @@ class Outline {
     float base;
   };
   Lengths* lengths = nullptr;
+  KnownDocs counted;  // of a split
 
 public:
   using Distance = TermOutline::Distance;
@@ -308,6 +339,9 @@ public:
       return;
     }
     bool split = a.phrase != nullptr;
+    std::bitset<PRICE_BATCH> known;
+    auto* docs = a.docs(segment.ord);
+    if (docs != nullptr && (known = counted.in(*docs, windows, distance)).none()) return;
     if (lists[0] == nullptr) {
       const auto& bm25 = *a.bm25.at(pool, segment, weight.getField(a.field)).second;
       openTerms(a, pool, segment.ord, bm25, split, minNorm);
@@ -320,7 +354,9 @@ public:
       std::fill_n(halves[i].begin(), size, NO_MATCH);
       lists[i]->raise(windows, distance, mostBlocks, halves[i].data());
     }
-    for (size_t w = 0; w < size; w++) to[w] = std::max(to[w], std::min(halves[0][w], halves[1][w]));
+    for (size_t w = 0; w < size; w++) {
+      if (docs == nullptr || known[w]) to[w] = std::max(to[w], std::min(halves[0][w], halves[1][w]));
+    }
   }
 
   // Keep the text impact and tf-1 price separate for proximity offers.
@@ -392,12 +428,15 @@ private:
     std::fill_n(whole, size, NO_MATCH);
     if (lists[0]) lists[0]->raise(windows, distance, mostBlocks, whole);
     bool begunPair = !a.completion->pairUpper.empty();
+    const auto* docs = begunPair ? asArray(a.docs(segment.ord)) : nullptr;
+    auto known = docs ? counted.in(*docs, windows, distance) : std::bitset<PRICE_BATCH>();
     int32_t maxDoc = segment.maxDoc();
     NormMask set{};
     const auto* bitSet = expansion.bitSet();
     const auto* snapshot = expansion.window();
     if (bitSet) set = {{bitSet->bits().words, (size_t)(maxDoc + 63LL) / 64}, 0, maxDoc};
     for (size_t w = 0; w < size; w++) {
+      if (docs && !known[w]) continue;
       float base = lengths->base;
       if (candidates || (distance == FAR && bitSet)) {
         int32_t from = windows.base + ((int32_t)w << windows.shift);
@@ -660,10 +699,22 @@ private:
     }
 
     template<class Offer>
+    [[gnu::noinline]] int32_t pricePhrase(const Prices& prices, const Wanted& wanted, const Offer& offer) {
+      auto* docs = alternative->docs(prices.segment.ord);
+      if (docs == nullptr) return lookUp(openPairs(prices.pool, prices.weight, prices.segment), wanted, offer);
+      Wanted known;
+      DocSetProbe(docs).intersect(std::span(wanted.docs).first((size_t)wanted.count), [&](int32_t doc, int32_t i) LUXIR_INLINE {
+        known.add(doc, wanted.at[(size_t)i]);
+      });
+      if (known.count > 0) lookUp(openPairs(prices.pool, prices.weight, prices.segment), known, offer);
+      return wanted.docs[(size_t)wanted.count - 1];
+    }
+
+    template<class Offer>
     int32_t price(const Prices& prices, const Wanted& wanted, const Offer& offer) {
       if (alternative->completion) return priceCompletion(prices, wanted, offer);
-      return alternative->phrase != nullptr ? lookUp(openPairs(prices.pool, prices.weight, prices.segment), wanted, offer)
-          : lookUp(open(prices.pool, prices.weight, prices.segment), wanted, offer);
+      if (alternative->phrase) return pricePhrase(prices, wanted, offer);
+      return lookUp(open(prices.pool, prices.weight, prices.segment), wanted, offer);
     }
 
   private:

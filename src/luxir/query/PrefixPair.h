@@ -13,9 +13,9 @@
 
 namespace luxir {
 
-// The documents of a segment that have a begun split, once somebody has read them all: the
-// count for which it was chosen, or the first reader who was to see most of them. The
-// readers of a list share them, and so do its steps.
+// The documents of a segment that have a split or a row of letters, once somebody has read
+// them all: the count for which it was chosen, or of a begun split the first reader who was to
+// see most of them. The readers of a list share them, and so do its steps.
 class PairDocs {
   std::mutex making;
   std::unique_ptr<DocSet> docs;
@@ -42,15 +42,17 @@ struct PairSize {
   int64_t leftPositions = 0;
 };
 
-// A split with an unfinished second half, in one field.
-struct BegunSplit {
+// What a split or a row was found to have in one field, by segment.
+struct CountedSplit {
   struct Segment {
-    PairSize size;
+    PairSize size;  // of a begun split
     PairDocs docs;
   };
 
-  std::span<const int32_t> upper;  // documents, by segment
+  std::span<const int32_t> upper;  // documents
   std::span<Segment> segments = {};
+
+  DocSet* docs(int32_t ord) const { return segments.empty() ? nullptr : segments[(size_t)ord].docs.get(); }
 };
 
 // The exact positional prefix reader for a split or an open quote. The
@@ -73,7 +75,7 @@ public:
   static std::unique_ptr<DocSet> read(IndexReader::Segment& segment, const DecodedFieldRecord& field,
       std::string_view left, std::string_view right, std::span<const Range> ranges, const PairSize& size);
   static Query::Weight* weight(Query::Context& context, const Query& owner, CachedFieldInfo& field,
-      std::string_view left, std::string_view right, const BegunSplit& plan);
+      std::string_view left, std::string_view right, const CountedSplit& plan);
   static Query::Weight* phraseWeight(Query::Context& context, const Query& owner, CachedFieldInfo& field,
       std::span<const std::string_view> terms, std::span<const int32_t> positions, std::string_view prefix,
       std::span<const PrefixUseStats::Segment> frequencies, int64_t prefixDocFreq, int32_t flags, float multiplier);

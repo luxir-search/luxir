@@ -7,14 +7,18 @@ struct SpellingDocs {
 
   const TermsEnum::PostingsState* state;
   Query::Weight* phrase;
+  DocSet* counted;  // of the phrase, or some more
+  bool within;
   DocsOnlyEnum* docs = nullptr;
   PhraseQuery::AnyScorer* pairs = nullptr;
+  QueryPrep::DocSetScorer* known = nullptr;
   CompletionState* expansion;
 
   SpellingDocs() = default;
   SpellingDocs(const TypoWeight::Alternative& a, IndexReader::Segment& segment, CompletionStates states)
       : state(a.phrase == nullptr && !a.completion ? a.info->docsState((size_t)segment.ord) : nullptr),
-        phrase(a.phrase), expansion(a.completion ? &states[a.completion->slot] : nullptr) {
+        phrase(a.phrase), counted(a.phrase ? a.docs(segment.ord) : nullptr), within(a.within),
+        expansion(a.completion ? &states[a.completion->slot] : nullptr) {
     if (expansion) expansion->setAlternative(*a.completion);
   }
 
@@ -30,6 +34,20 @@ struct SpellingDocs {
   int32_t read(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, const Query::Demand& demand,
                Query::SupplierExecutionMode mode, Bits& bits, int32_t base, int32_t from, int32_t to) {
     if (expansion) return expansion->read(pool, weight, segment, demand, mode, bits, base, from, to);
+    if (counted != nullptr) {
+      if (known == nullptr) known = pool.make<QueryPrep::DocSetScorer>(counted, segment.maxDoc());
+      int32_t doc = known->docId();
+      if (doc < from) doc = known->advance(from);
+      if (within && pairs == nullptr && doc < to) pairs = (PhraseQuery::AnyScorer*)phrase->createScorer(pool, segment);
+      for (; doc < to; doc = known->next()) {
+        if (within) {
+          if (pairs->approximationDocId() < doc) pairs->approximationAdvance(doc);
+          if (pairs->approximationDocId() != doc || !pairs->matches()) continue;
+        }
+        bits[(size_t)(doc - base) >> 6] |= 1ULL << ((doc - base) & 63);
+      }
+      return doc;
+    }
     if (phrase != nullptr) {
       if (pairs == nullptr) pairs = (PhraseQuery::AnyScorer*)phrase->createScorer(pool, segment);
       return pairs->membershipScan(from, to, bits.data(), base);

@@ -278,53 +278,53 @@ class PairCount {
     }
   };
 
+  std::unique_ptr<DocSet> readRanges(const Half& half, const Spelling& split, std::span<const PrefixPair::Range> ranges) {
+    if (phrase) {
+      DocSetBuilder docs(half.segment->maxDoc());
+      auto* scorer = phrase->createScorer(*pool, *half.segment);
+      for (auto [from, to] : ranges) {
+        for (int32_t doc = from; (doc = scorer->advanceWindow(doc, to)) < to; doc++) docs.add(doc);
+      }
+      return docs.build();
+    }
+    auto size = half.size;
+    size.leftDocs = (int32_t)std::min<int64_t>(size.leftDocs, (int64_t)ranges.size() * BLOCK);
+    size.leftPositions = (int64_t)((double)size.leftPositions * size.leftDocs / half.size.leftDocs);
+    return PrefixPair::read(*half.segment, *half.field, split.term, split.second, ranges, size);
+  }
+
   // Forward only.
   void readBlocks(std::span<const int64_t> places, const Spelling& split) {
     size_t h = 0;
-    Query::Scorer* scorer = nullptr;
     BlockRanges boundaries;
     std::vector<PrefixPair::Range> ranges;
-    auto readPrefix = [&] {
+    auto readHalf = [&] {
       if (ranges.empty()) return;
       Half& half = halves[h];
-      auto size = half.size;
-      size.leftDocs = (int32_t)std::min<int64_t>(size.leftDocs, (int64_t)ranges.size() * BLOCK);
-      size.leftPositions = (int64_t)((double)size.leftPositions * size.leftDocs / half.size.leftDocs);
-      auto docs = PrefixPair::read(*half.segment, *half.field, split.term, split.second, ranges, size);
+      auto docs = readRanges(half, split, ranges);
       // The count chooses the spelling. The set supplies raw membership once all blocks were read.
       auto* live = half.segment->liveDocSet();
       found += live ? DocSet::intersectionCard(docs.get(), live) : docs->card();
       half.blocksRead += (int64_t)ranges.size();
+      ranges.clear();
       if (half.having) {
         std::array both{half.having.get(), docs.get()};
         half.having = DocSet::union_(both);
       } else {
         half.having = std::move(docs);
       }
-      ranges.clear();
     };
-    const DocSet* live = nullptr;
     for (int64_t place : places) {
       size_t at = h;
       while (at + 1 < halves.size() && halves[at + 1].firstBlock <= place) at++;
       const Half& half = halves[at];
-      if (at != h) readPrefix();
-      if (phrase && (scorer == nullptr || at != h)) {
-        scorer = phrase->createScorer(*pool, *half.segment);
-        live = half.segment->liveDocSet();
-      }
+      if (at != h) readHalf();
       h = at;
       int32_t block = (int32_t)(place - half.firstBlock);
-      auto [from, to] = boundaries.at(*pool, half, block);
+      ranges.push_back(boundaries.at(*pool, half, block));
       read += std::min<int64_t>(half.state->docFreq - block * BLOCK, BLOCK);
-      if (!phrase) ranges.push_back({from, to});
-      else if (live) {
-        for (int32_t doc = from; (doc = scorer->advanceWindow(doc, to)) < to; doc++) found += live->get(doc);
-      } else {
-        for (int32_t doc = from; (doc = scorer->advanceWindow(doc, to)) < to; doc++) found++;
-      }
     }
-    readPrefix();
+    readHalf();
   }
 
   bool fits(int64_t parts) const { return docs <= parts * BLOCK; }
@@ -338,17 +338,17 @@ public:
   PairCount(MemPool& pool, int64_t docs, int64_t lastParts, bool proven)
       : pool(&pool), docs(docs), lastParts(lastParts), judged(!proven) {}
 
-  // Of the split as it was counted. The documents go with it where all were read.
-  BegunSplit begun(Query::Context& context, const PrefixFrequency& prefix) {
+  // The split as it was counted. The documents go with it where all were read. Of one with an
+  // unfinished half the prefix is given.
+  CountedSplit counted(Query::Context& context, const PrefixFrequency* prefix) {
     size_t n = context.numSegments();
     auto upper = context.pool.make_span_zeroed<int32_t>(n);
-    std::span segments(arenaCreate<std::unique_ptr<BegunSplit::Segment[]>>(
-        context.arena(), std::make_unique<BegunSplit::Segment[]>(n))->get(), n);
-    auto frequencies = prefix.segments();
+    std::span segments(arenaCreate<std::unique_ptr<CountedSplit::Segment[]>>(
+        context.arena(), std::make_unique<CountedSplit::Segment[]>(n))->get(), n);
     for (Half& half : halves) {
       auto ord = (size_t)half.segment->ord;
       auto& pair = segments[ord];
-      upper[ord] = std::min(half.state->docFreq, frequencies[ord].upper());
+      upper[ord] = prefix ? std::min(half.state->docFreq, prefix->segments()[ord].upper()) : half.state->docFreq;
       pair.size = half.size;
       if (half.blocksRead == half.blocks() && PrefixPair::docsForTests == PrefixPair::Docs::AUTO) {
         auto* docs = pair.docs.keep(context.planningContext().memoryTracker, std::move(half.having));
@@ -421,6 +421,7 @@ public:
     }
   }
 
+  bool readsAll() const { return read == docs; }
   // Whether the largest sample can have all documents.
   bool countsAll() const { return fits(lastParts); }
 
@@ -977,13 +978,13 @@ class Chooser {
         auto& site = splits.sites[use.site];
         auto docFreq = pool.make_span_zeroed<int64_t>(typed.fields.size());
         auto unseen = pool.make_span_zeroed<bool>(typed.fields.size());
-        auto begun = split.begun ? pool.make_span_zeroed<BegunSplit>(typed.fields.size()) : std::span<BegunSplit>();
+        auto counted = pool.make_span_zeroed<CountedSplit>(typed.fields.size());
         for (size_t i = use.first; i < use.end; i++) {
           auto& [f, count] = split.counts[i];
           docFreq[f] = count.estimate();
           unseen[f] = docFreq[f] == 0 && count.most() > 0;
-          if (split.begun && (docFreq[f] > 0 || unseen[f])) {
-            begun[f] = count.begun(context, split.prefixes[i]);
+          if (docFreq[f] > 0 || unseen[f]) {
+            counted[f] = count.counted(context, split.begun ? &split.prefixes[i] : nullptr);
           }
         }
         Spelling spelling = split.spelling;
@@ -992,7 +993,8 @@ class Chooser {
         spelling.docFreq = docFreq;
         spelling.unseen = unseen;
         spelling.count = n;
-        spelling.begun = begun;
+        spelling.begun = split.begun;
+        spelling.counted = counted;
         site.chosen = spelling;
       }
     }
@@ -1354,6 +1356,9 @@ class Chooser {
   // not in more than so many: "a a" is in too many places, "a a milne" is not.
   static constexpr int64_t INITIALS = 10;
   static constexpr int64_t ROW_LEADS = 25;
+  // Beside a neighbor in fewer than so many times the documents of the rarest letter, a row is
+  // looked for faster by the neighbor. Measured.
+  static constexpr int64_t LETTERS_LEAD = 4;
 
   bool rareForInitials(const Word& word, std::function_ref<bool(int64_t)> atMost) const {
     if (atMost(INITIALS * splittable)) return true;
@@ -1367,9 +1372,7 @@ class Chooser {
     return letters == 2 || letters == 3;
   }
 
-  // The words of one place as rows of single letters (see Spellings). Only the price needs
-  // their frequency, so the first sample is enough. A row that it has not seen is taken to be
-  // in as many documents as could be missed so.
+  // The words of one place as rows of single letters (see Spellings).
   std::span<const Spellings::Initials> initials(std::span<const Word* const> words, std::span<const Spelling> spellings,
                                                 std::function_ref<bool(int64_t)> atMost) {
     std::vector<Spellings::Initials> all;
@@ -1378,31 +1381,50 @@ class Chooser {
       if (!rareForInitials(*word, atMost)) break;
       const auto letters = TypedWords::casedLetters(copy(word->form));
       if (letters.size() == 2 && std::ranges::any_of(spellings, [&](const Spelling& s) {
-            return s.group == word->group && s.kind == Spelling::Kind::SPLIT && s.begun.empty() && s.term == letters[0];
+            return s.group == word->group && s.kind == Spelling::Kind::SPLIT && !s.begun && s.term == letters[0];
           })) continue;  // that finds the same without a neighbor
 
       auto guard = scratch.rewindScopeGuard();
+      std::vector<Spelling> of;
+      for (const auto& letter : letters) of.push_back(lookUp((size_t)word->group, letter, false, false));
+      auto rarest = pool.make_span_zeroed<int64_t>(typed.fields.size());
+      for (size_t f = 0; f < rarest.size(); f++) {
+        rarest[f] = std::ranges::min(of | std::views::transform([&](const auto& letter) { return letter.docFreq[f]; }));
+      }
+      if (most(rarest) == 0) continue;
+      auto docFreq = pool.make_span<int64_t>(rarest.size());
+      std::ranges::transform(rarest, docFreq.begin(), [](int64_t docs) { return docs == 0 ? 0 : Spellings::Initials::UNCOUNTED; });
+      auto counted = pool.make_span_zeroed<CountedSplit>(rarest.size());
       Spelling row{.term = letters.front(), .second = letters.back(), .group = word->group,
                    .kind = Spelling::Kind::SPLIT, .from = Reading::SPACING, .spacing = 1};
       if (letters.size() == 3) row.middle = letters[1];
       row.atCaret = word->unfinished && !completionLimited;
-      std::vector<Spelling> of;
-      for (const auto& letter : letters) of.push_back(lookUp((size_t)word->group, letter, false, false));
-      auto rarest = pool.make_span_zeroed<int64_t>(typed.fields.size());
-      auto frequency = pool.make_span_zeroed<int64_t>(typed.fields.size());
-      for (size_t f = 0; f < rarest.size(); f++) {
-        rarest[f] = std::ranges::min(of | std::views::transform([&](const auto& letter) { return letter.docFreq[f]; }));
-        if (rarest[f] == 0) continue;
-        const auto parts = splitParts();
-        PairCount count(scratch, rarest[f], parts, false);
-        count.readSample(context, row, typed.fields[f].name, parts, nullptr);
-        if (count.most() > 0) frequency[f] = std::max({int64_t{1}, count.estimate(), rarest[f] / (parts * PairCount::BLOCK)});
-      }
-      row.docFreq = frequency;
-      row.count = most(frequency);
-      if (row.count > 0) all.push_back({row, rarest});
+      row.docFreq = docFreq;
+      all.push_back({row, rarest, docFreq, counted});
     }
     return pool.copy_span(std::span(all));
+  }
+
+  // Counts a row in a field, once for all steps. Only the price needs its frequency, so the
+  // first sample is enough for that. A row that it has not seen is taken to be in as many
+  // documents as could be missed so. If all of its documents are wanted, and those that have its
+  // letters are not too many, they are read to the end: a row that is nowhere would raise the
+  // highest score of each of them.
+  void countRow(const Spellings::Initials& of, size_t f, bool all) {
+    auto guard = scratch.rewindScopeGuard();
+    auto& docFreq = of.docFreq[f];
+    const bool fresh = docFreq == Spellings::Initials::UNCOUNTED;
+    const auto parts = splitParts();
+    PairCount count(scratch, of.rarest[f], 16 * parts, false);
+    all &= count.countsAll();
+    if (docFreq == 0 || !(fresh || (all && of.counted[f].upper.empty()))) return;
+    if (fresh) {
+      count.readSample(context, of.row, typed.fields[f].name, parts, nullptr);
+      docFreq = std::max({int64_t{1}, count.estimate(), of.rarest[f] / (parts * PairCount::BLOCK)});
+    }
+    if (all) count.readSample(context, of.row, typed.fields[f].name, 16 * parts, nullptr);
+    if (count.most() == 0) docFreq = 0;
+    else if (count.readsAll()) of.counted[f] = count.counted(context, nullptr);
   }
 
   // Puts the rows of a place behind the marks of their group, beside what `edges` has for the
@@ -1411,14 +1433,22 @@ class Chooser {
   void addRows(std::span<const InText> words, std::span<const Edge> edges, Edge& edge) {
     const bool lone = typed.places.size() == 1;
     const int64_t limit = ROW_LEADS * splittable;
-    for (const auto& [row, rarest] : edge.initials) {
+    for (const auto& initials : edge.initials) {
+      const auto& [row, rarest, _, _] = initials;
       const InText& at = *std::ranges::find_if(words, [&](const InText& at) { return at.word->group == row.group; });
       const bool open = lone || std::ranges::any_of(at.behind, [](const InText* next) { return next->word->unfinished; });
       const auto last = std::ranges::find_last(edge.spellings, row.group, &Spelling::group).begin();
       const auto& written = *std::ranges::find(edge.spellings, row.group, &Spelling::group);
       std::vector<Spelling> spellings(edge.spellings.begin(), last + 1);
       auto anywhere = [&](size_t f) { return open && rarest[f] <= limit; };
+      for (size_t f = 0; f < rarest.size(); f++) {
+        auto frequent = [&](const InText* neighbor) { return neighbor->docFreq[f] >= LETTERS_LEAD * rarest[f]; };
+        countRow(initials, f, anywhere(f) || std::ranges::any_of(at.before, frequent) || std::ranges::any_of(at.behind, frequent));
+      }
+      // A later step may count more, so this one has its own copy.
+      auto counted = pool.copy_span(initials.counted);
       auto add = [&](Spelling s, auto&& frequency) {
+        s.counted = counted;
         auto docFreq = pool.make_span_zeroed<int64_t>(row.docFreq.size());
         for (size_t f = 0; f < docFreq.size(); f++) if (row.docFreq[f] > 0) docFreq[f] = frequency(f);
         s.docFreq = docFreq;

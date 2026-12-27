@@ -481,7 +481,7 @@ class PairWeight final : public Query::Weight {
   std::span<const std::string_view> terms;
   std::span<const int32_t> positions;
   std::string_view prefix;
-  BegunSplit plan;
+  CountedSplit plan;
   std::span<CachedTermInfo*> literals;
   RequestMemTracker& memory;
   const Similarity::BM25Scorer* sim = nullptr;
@@ -497,8 +497,8 @@ class PairWeight final : public Query::Weight {
   // which this reader is expected to look. Null if it does not pay.
   DocSet* whole(IndexReader::Segment& segment, const Query::Demand& demand) const {
     if (plan.segments.empty()) return nullptr;
+    if (auto* docs = plan.docs(segment.ord)) return docs;
     auto& pair = plan.segments[(size_t)segment.ord];
-    if (auto* docs = pair.docs.get()) return docs;
     using Docs = PrefixPair::Docs;
     if (PrefixPair::docsForTests == Docs::AUTO ? !wholePays(pair.size, segment.maxDoc(), demand)
         : PrefixPair::docsForTests == Docs::WINDOWS) return nullptr;
@@ -559,7 +559,7 @@ class PairWeight final : public Query::Weight {
 public:
   PairWeight(Query::Context& context, const Query& owner, CachedFieldInfo& field,
       std::span<const std::string_view> terms, std::span<const int32_t> positions,
-      std::string_view prefix, BegunSplit plan, bool quote, int32_t flags = 0, float multiplier = 1.0f,
+      std::string_view prefix, CountedSplit plan, bool quote, int32_t flags = 0, float multiplier = 1.0f,
       int64_t prefixDocFreq = 0)
     : Query::Weight(context, owner, flags),
       field(field), terms(terms), positions(positions), prefix(prefix), plan(plan),
@@ -580,12 +580,8 @@ public:
     normFree = context.pool.make<Similarity::BM25Scorer>(similarity.getNormFreeScorer(multiplier, (float)idf));
   }
 
-  DocSet* exact(IndexReader::Segment& segment) const {
-    return plan.segments.empty() ? nullptr : plan.segments[(size_t)segment.ord].docs.get();
-  }
-
   Query::Scorer* createScorerImpl(MemPool& pool, IndexReader::Segment& segment) override {
-    if (auto* set = exact(segment)) return QueryPrep::createDocSetScorer(pool, set, segment);
+    if (auto* set = plan.docs(segment.ord)) return QueryPrep::createDocSetScorer(pool, set, segment);
     if (cost(segment) == 0) return nullptr;
     const auto* record = field.segInfos.at(segment);
     if (!record || !FieldType::hasPositions(record->flags)) return nullptr;
@@ -619,7 +615,7 @@ public:
 
   Query::ScorerSupplier* scorerSupplierImpl(MemPool& pool, IndexReader::Segment& segment,
                                            Query::SupplierExecutionMode) override {
-    if (auto* set = exact(segment)) return pool.make<QueryPrep::DocSetSupplier>(set, segment);
+    if (auto* set = plan.docs(segment.ord)) return pool.make<QueryPrep::DocSetSupplier>(set, segment);
     if (cost(segment) == 0) return nullptr;
     return pool.make<Supplier>(*this, segment);
   }
@@ -717,7 +713,7 @@ std::unique_ptr<DocSet> PrefixPair::read(IndexReader::Segment& segment, const De
 }
 
 Query::Weight* PrefixPair::weight(Query::Context& context, const Query& owner, CachedFieldInfo& field,
-    std::string_view left, std::string_view right, const BegunSplit& plan) {
+    std::string_view left, std::string_view right, const CountedSplit& plan) {
   static constexpr std::array<int32_t, 2> positions{0, 1};
   auto terms = context.pool.make_span<std::string_view>(1);
   terms.front() = left;
@@ -729,7 +725,7 @@ Query::Weight* PrefixPair::phraseWeight(Query::Context& context, const Query& ow
     std::span<const PrefixUseStats::Segment> frequencies, int64_t prefixDocFreq, int32_t flags, float multiplier) {
   auto upper = context.pool.make_span<int32_t>(frequencies.size());
   std::ranges::transform(frequencies, upper.begin(), [](const auto& stats) { return stats.upper(); });
-  return context.pool.make<PairWeight>(context, owner, field, terms, positions, prefix, BegunSplit{upper},
+  return context.pool.make<PairWeight>(context, owner, field, terms, positions, prefix, CountedSplit{upper},
                                         true, flags, multiplier, prefixDocFreq);
 }
 

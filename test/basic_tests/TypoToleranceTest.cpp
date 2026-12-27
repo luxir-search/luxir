@@ -476,7 +476,7 @@ void expectSame(const Oracle::Unit& expected, const Spellings::Edge& actual, Rea
     auto at = std::ranges::find_if(actual.spellings, [&](const Spelling& s) {
       return s.term == e.word && s.second == e.second && s.kind == kind && s.middle.empty() == (e.letters.size() < 3)
           && std::ranges::is_permutation(s.beside.forms, e.neighbors) && s.beside.before == e.neighborFirst
-          && s.begun.empty() == !e.beginning && (e.neighbors.empty() || (int)s.from == (int)e.from);
+          && s.begun == e.beginning && (e.neighbors.empty() || (int)s.from == (int)e.from);
     });
     ASSERT_NE(at, actual.spellings.end());
     const Spelling& a = *at;
@@ -3382,7 +3382,8 @@ TEST_F(TypoToleranceTest, marksOfALoneBeginning) {
 
 // Initials beside names and elsewhere, in one word, with points, and one by one.
 TEST_F(TypoToleranceTest, rowsOfLetters) {
-  SearchOverridesGuard route(ClosenessSource::routeForTests);
+  using Docs = PrefixPair::Docs;
+  SearchOverridesGuard overrides(ClosenessSource::routeForTests, PrefixPair::docsForTests);
   constexpr ClosenessSource::Route ROUTES[] = {ClosenessSource::Route::AUTO, ClosenessSource::Route::CURSORS,
                                                ClosenessSource::Route::MASKED, ClosenessSource::Route::ROWS};
   // The words are in more documents than the letters, or a split would find those anywhere.
@@ -3412,6 +3413,7 @@ TEST_F(TypoToleranceTest, rowsOfLetters) {
     ASSERT_NO_FATAL_FAILURE(indexProximityScorers(docs.size() / (1 + rng() % 3) + 1));
     for (int i = 0; i < 24; i++) {
       ClosenessSource::routeForTests = ROUTES[rng() % std::size(ROUTES)];
+      PrefixPair::docsForTests = rng() % 4 ? Docs::AUTO : Docs::WINDOWS;
       Oracle::Query q{.fields = {{.name = "title_w"}, {.name = "body_w", .weight = 0.7f}}, .tie = rng() % 2 ? 0.0f : 0.3f,
                       .foundNone = rng() % 4 == 0};
       if (rng() % 3 == 0) q.fields.pop_back();
@@ -3495,6 +3497,22 @@ TEST_F(TypoToleranceTest, rowsFromSamples) {
     auto row = std::ranges::find(cs, Spelling::Kind::SPLIT, &Spelling::kind);
     ASSERT_NE(cs.end(), row);
     EXPECT_NEAR(4000, row->docFreq[0], sample < 1 << 20 ? 400 : 0) << sample;
+  }
+}
+
+// A row that no document has is left out if all that have its letters can be read.
+TEST_F(TypoToleranceTest, rowsThatAreNowhere) {
+  docs.assign(6000, {});
+  for (auto& doc : docs) doc.fields["title_w"] = {{{"c", 0}, {"other", 1}, {"s", 2}}};
+  indexUncached(docs.size() / 2);
+  Oracle::Query q{.places = {{"cs", 0}}, .fields = {{.name = "title_w"}}};
+  for (int64_t sample : {2048, 32768}) {
+    Typed typed(q, rules());
+    typed.words.rules.splitSample = sample;
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    const auto& cs = Spellings::choose(context, typed.words).edges.front().spellings;
+    EXPECT_EQ(sample == 2048, std::ranges::contains(cs, Spelling::Kind::SPLIT, &Spelling::kind)) << sample;
   }
 }
 

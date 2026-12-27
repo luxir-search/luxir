@@ -84,6 +84,11 @@ public:
     std::array<CachedTermInfo*, 2> halves = {};  // the two rarest terms of a phrase, for its scores
     FieldBm25 bm25 = {};  // one for all corrections in a field
     Completion* completion = nullptr;
+    const CountedSplit* counted = nullptr;  // of a split
+    bool within = false;  // only some of the documents counted have the row, those with its neighbor
+
+    // The documents of a split if they are known, or some more.
+    DocSet* docs(int32_t segmentOrd) const { return counted ? counted->docs(segmentOrd) : nullptr; }
 
     auto priceOrder() const { return std::pair(field, from); }
 
@@ -102,10 +107,14 @@ public:
       return info ? info->docFreq(segmentOrd) : 0;
     }
 
-    // The most it may have in a segment.
+    // The most it may have in a segment. That stays the same, while the documents of a begun
+    // split can become known at any time.
     int64_t docFreq(IndexReader::Segment& segment) const {
       if (completion) return completion->upper(segment.ord);
-      return phrase != nullptr ? phrase->countShortcut(segment, nullptr).maxMatches : info->docFreq(segment.ord);
+      if (!phrase) return info->docFreq(segment.ord);
+      int64_t most = phrase->countShortcut(segment, nullptr).maxMatches;
+      auto* known = docs(segment.ord);
+      return known ? std::min<int64_t>(most, known->card()) : most;
     }
   };
 
@@ -183,12 +192,11 @@ public:
         for (const Spelling& s : edge.spellings) {
           if (s.in(f) == Spelling::Presence::ABSENT) continue;
           if (lengths.enabled()) lengths.add(s, edge, f);
-          bool begun = !s.begun.empty();
-          bool split = s.kind == Spelling::Kind::SPLIT && !begun;
+          bool split = s.kind == Spelling::Kind::SPLIT && !s.begun;
           bool completes = s.kind == Spelling::Kind::COMPLETION;
           bool correctedBeginning = completes && s.edits > 0;
-          if ((split || completes || begun) && scored) context.bindDeferredFieldNorms(query, *fields[f]);
-          bool term = !split && !begun && !correctedBeginning;
+          if ((split || completes || s.begun) && scored) context.bindDeferredFieldNorms(query, *fields[f]);
+          bool term = !split && !s.begun && !correctedBeginning;
           auto* info = term ? context.getDeferredTermInfo(query, *fields[f], s.term,
               TERM_STATS | TERM_DOCS | (scored ? FIELD_NORMS : 0) | (positions ? TERM_POSITIONS : 0)) : nullptr;
           // The dictionary has the word, but an overlay of every segment rules it out.
@@ -199,6 +207,10 @@ public:
               .field = (int32_t)f, .from = s.from, .typos = (uint8_t)s.edits,
               .spacing = (uint8_t)(s.spacing + dividesPoint), .weight = typedFields[f].weight * s.discount,
               .wholeBoost = s.atCaret ? getFactors().wholeWord : 0.0f});
+          if (!s.counted.empty()) {
+            a.counted = &s.counted[f];
+            a.within = !s.beside.forms.empty();
+          }
           if (completes) {
             auto& prefixQuery = *s.prefixes[f];
 #ifndef NDEBUG
@@ -209,14 +221,14 @@ public:
             // arms if scoring will only ask for a small part of the segment.
             auto* source = prefix.createWeight(scored ? Query::NEED_SCORES | Query::ALLOW_PRUNING : 0);
             a.completion = pool.make<Completion>(Completion{*source, prefix.segments(), edge.first, edge.end(), completions++});
-          } else if (begun) {
-            auto upper = s.begun[f].upper;
-            auto* source = PrefixPair::weight(context, query, *fields[f], s.term, s.second, s.begun[f]);
+          } else if (s.begun) {
+            auto upper = a.counted->upper;
+            auto* source = PrefixPair::weight(context, query, *fields[f], s.term, s.second, *a.counted);
             a.completion = pool.make<Completion>(Completion{*source, {}, edge.first, edge.end(), completions++, upper});
           }
           if (!scored) continue;
           std::array<CachedTermInfo*, 2> ends = {};  // the terms of a pair, or of a row's first and last letter
-          if (begun) {
+          if (s.begun) {
             a.halves[0] = ends[0] = context.getDeferredTermInfo(query, *fields[f], s.term,
                                                                TERM_STATS | TERM_DOCS | (positions ? TERM_POSITIONS : 0));
           } else if (split) {
@@ -233,9 +245,9 @@ public:
             std::ranges::partial_sort_copy(std::span(all).first(count), a.halves, {}, documents, documents);
           }
           if (proximity) {
-            proximity->fields[f].hasBegun |= completes || begun;
+            proximity->fields[f].hasBegun |= completes || s.begun;
             using Shape = ClosenessLabel::Shape;
-            Shape shape = begun ? Shape::BEGUN_SPLIT : split ? Shape::SPLIT :
+            Shape shape = s.begun ? Shape::BEGUN_SPLIT : split ? Shape::SPLIT :
                 correctedBeginning ? Shape::TERMS : completes ? Shape::PREFIX : Shape::TERM;
             std::span<const std::string_view> terms;
             if (shape == Shape::TERMS) terms = static_cast<TermInSetQuery&>(*s.prefixes[f]).getTerms();
@@ -618,8 +630,13 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
     }
     if (!looks || many == 0 || narrowed) return;
     GatheredMatches gathered{windowBits.first(words()), windowStart, windowEnd, *matches};
-    if (outlook->narrowDown(window, (double)many, (double)many, floor, &gathered)) {
-      limits = window.limits;
+    if (!outlook->narrowDown(window, (double)many, (double)many, floor, &gathered)) return;
+    limits = window.limits;
+    if (!all || omissions == 0) return;
+    // Of those that lack more places than can still give the floor, none is wanted.
+    size_t most = wantedBy(prices->lanesFrom(limits, floor)).omissible;
+    for (size_t k = most; k < wanted.omissible; k++) {
+      for (size_t w = 0; w < words(); w++) windowBits[w] &= ~found->lacking[k][w];
     }
   }
 
@@ -1332,7 +1349,7 @@ void TypoQuery::visitImpl(QueryVisitor& visitor, Context& context, float boost) 
           visitor.term(typed.fields[f].name, s.term, weight);
           continue;
         }
-        if (!s.begun.empty()) {
+        if (s.begun) {
           visitor.term(typed.fields[f].name, s.term, weight);
           auto* prefix = context.pool.make<PrefixQuery>(typed.fields[f].name, s.second);
 #ifndef NDEBUG

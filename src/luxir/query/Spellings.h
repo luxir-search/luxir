@@ -19,7 +19,7 @@ namespace luxir {
 
 struct SpellingChoice;
 class MultiTermQuery;
-struct BegunSplit;
+struct CountedSplit;
 
 // How freely a document's words are read, and what that costs its score. A
 // document takes the reading that gives it the best score.
@@ -211,7 +211,9 @@ struct Spelling {
   std::span<const bool> unseen = {};  // SPLIT: by field
   std::span<MultiTermQuery* const> prefixes = {};  // COMPLETION: admitted unions by field
 
-  std::span<const BegunSplit> begun = {};  // SPLIT with an unfinished second half, by field
+  bool begun = false;  // SPLIT: the second half is unfinished
+  // SPLIT: what was counted, by field, for a row wherever it stands.
+  std::span<const CountedSplit> counted = {};
 
   Presence in(size_t field) const {
     return !unseen.empty() && unseen[field] ? Presence::UNSEEN
@@ -280,7 +282,9 @@ struct Spelling {
 // times the documents of one that can be split is not read so: "of" and "us" are in too many
 // texts. Nor is a row if all that has to stand there, letters and neighbor, is in more than 25
 // times as many. What is too frequent to be looked for anywhere can still be found beside a
-// neighbor.
+// neighbor. A row that is looked for by its letters is counted to the end if at most splitSample
+// documents have those, and left out if it is nowhere. Like those of a split, the documents so
+// found are kept, for all readers and steps of a list.
 //
 // Rows and likely corrections depend on the text around a word. The rest depends on
 // the word alone, so a word that is repeated, and the next step of a list, take it over.
@@ -312,6 +316,10 @@ struct Spellings {
   struct Initials {
     Spelling row;
     std::span<const int64_t> rarest;  // documents that have its rarest letter, by field
+    // Of the row, for all steps, once the first one has counted it.
+    static constexpr int64_t UNCOUNTED = -1;
+    std::span<int64_t> docFreq;
+    std::span<CountedSplit> counted;
   };
 
   // What covers the same neighboring places, in all groups.

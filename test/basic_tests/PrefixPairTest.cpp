@@ -120,7 +120,7 @@ TEST_F(PrefixPairTest, windowsAndWhole) {
         PrefixQuery owner("body_w", "ri");
         std::vector<int32_t> upper;
         for (auto& segment : reader->segments()) upper.push_back(segment.maxDoc());
-        auto pairs = std::make_unique<BegunSplit::Segment[]>(upper.size());
+        auto pairs = std::make_unique<CountedSplit::Segment[]>(upper.size());
         for (size_t s = 0; s < upper.size(); s++) pairs[s].size.leftPositions = suffixFirst ? 1LL << 40 : 0;
         auto* weight = PrefixPair::weight(context, owner, *context.getCachedFieldInfo("body_w"), "left", "ri",
                                           {upper, {pairs.get(), upper.size()}});
@@ -207,7 +207,7 @@ TEST_F(PrefixPairTest, price) {
   Query::Context context(pool, *reader);
   PrefixQuery owner("body_w", "ri");
   std::array upper{segment.maxDoc()};
-  auto pairs = std::make_unique<BegunSplit::Segment[]>(1);
+  auto pairs = std::make_unique<CountedSplit::Segment[]>(1);
   pairs[0].size = {.ends = {.sum = 13333, .largest = 13333, .terms = 1}, .leftDocs = 20000, .leftPositions = 20000};
   auto* weight = PrefixPair::weight(context, owner, *context.getCachedFieldInfo("body_w"), "left", "ri", {upper, {pairs.get(), 1}});
   auto read = [&](Query::Demand demand) {

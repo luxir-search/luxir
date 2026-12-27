@@ -465,16 +465,17 @@ class ProximityPrices : public Prices {
     };
     auto visit = [&](const Edge& edge, auto&& term) {
       for (size_t r = edge.begin; r < edge.end; ++r) {
-        for (size_t t = rows[r].begin; t < rows[r].end; ++t) term(anchor(*terms[t].alternative), terms[t].alternative->phrase);
+        for (size_t t = rows[r].begin; t < rows[r].end; ++t) term(anchor(*terms[t].alternative), *terms[t].alternative);
       }
     };
     ReadRequestPoll poll;
     for (const auto& edge : edges) {
       poll();
       int64_t count = 0;
-      visit(edge, [&](const CachedTermInfo* info, Query::Weight*) {
+      visit(edge, [&](const CachedTermInfo* info, const TypoWeight::Alternative& a) {
+        auto* docs = a.docs(segment.ord);
         if (!info) count = ceiling;
-        else count = std::min(ceiling, count + info->docFreq(segment.ord));
+        else count = std::min(ceiling, count + (docs ? docs->card() : info->docFreq(segment.ord)));
       });
       for (int32_t place = edge.first; place < edge.first + edge.places; ++place) {
         auto& cost = costs[(size_t)place];
@@ -485,23 +486,23 @@ class ProximityPrices : public Prices {
     if (*at == ceiling || *at == 0) return {};
     auto place = (int32_t)(at - costs.begin());
     std::vector<const TermsEnum::PostingsState*> postings;
-    std::vector<Query::Weight*> phrases;
+    std::vector<const TypoWeight::Alternative*> splits;
     auto collect = [&](int32_t place, bool anchors) {
       postings.clear();
       bool finite = true;
       for (const auto& edge : edges) {
         poll();
         if (edge.first > place || edge.first + edge.places <= place) continue;
-        visit(edge, [&](const CachedTermInfo* info, Query::Weight* phrase) {
+        visit(edge, [&](const CachedTermInfo* info, const TypoWeight::Alternative& a) {
           if (!info) finite = false;
-          else if (anchors && phrase) phrases.push_back(phrase);
+          else if (anchors && (a.phrase || a.docs(segment.ord))) splits.push_back(&a);
           else if (const auto* state = info->docsState((size_t)segment.ord)) postings.push_back(state);
         });
       }
       return finite;
     };
     if (!collect(place, true)) return {};
-    auto docs = gatherPositionMask(postings, phrases);
+    auto docs = gatherPositionMask(postings, splits);
 
     // The other places can reject most of this set. Probe only these
     // candidates, using postings that are independent of the text cursors.
@@ -530,7 +531,7 @@ class ProximityPrices : public Prices {
   }
 
   std::span<int32_t> gatherPositionMask(std::span<const TermsEnum::PostingsState* const> postings,
-                                        std::span<Query::Weight* const> phrases) {
+                                        std::span<const TypoWeight::Alternative* const> splits) {
     ReadRequestPoll check;
     MemPool scratch(pool.upstream_resource());
     auto bits = scratch.make_span_zeroed<uint64_t>(((size_t)segment.maxDoc() + 63) / 64);
@@ -538,9 +539,13 @@ class ProximityPrices : public Prices {
       check();
       gatherUnionPostings(*state, bits, segment.maxDoc());
     }
-    for (auto* phrase : phrases) {
+    for (const auto* split : splits) {
       check();
-      auto* pairs = (PhraseQuery::AnyScorer*)phrase->createScorer(scratch, segment);
+      if (auto* docs = split->docs(segment.ord)) {
+        docs->forEach([&](int32_t doc) LUXIR_INLINE { bits[(size_t)doc >> 6] |= 1ULL << (doc & 63); });
+        continue;
+      }
+      auto* pairs = (PhraseQuery::AnyScorer*)split->phrase->createScorer(scratch, segment);
       if (pairs) pairs->membershipScan(0, segment.maxDoc(), bits.data(), 0);
     }
     size_t count = 0;
@@ -557,12 +562,11 @@ class ProximityPrices : public Prices {
     return mask.first(at);
   }
 
-  // The documents with a begun split, if they are few and known.
-  std::span<const int32_t> pairMask(const ClosenessLabel& label, int64_t candidateBudget) const {
-    if (label.shape != ClosenessLabel::Shape::BEGUN_SPLIT) return {};
+  // The documents with a split, if they are few and known.
+  std::span<const int32_t> splitMask(const ClosenessLabel& label, int64_t candidateBudget) const {
     auto at = std::ranges::find(labels, &label, [](const auto* offered) { return &offered->label; });
     assert(at != labels.end());
-    const auto* set = expansions[terms[(size_t)(at - labels.begin())].alternative->completion->slot].exactSet();
+    const auto* set = terms[(size_t)(at - labels.begin())].alternative->docs(segment.ord);
     if (!set || set->type != DocSet::ARRAY) return {};
     auto docs = ((const ArrDocSet*)set)->docs();
     return (int64_t)docs.size() <= candidateBudget ? docs : std::span<const int32_t>{};
@@ -652,7 +656,7 @@ class ProximityPrices : public Prices {
                                           planned.begun, planned.hasBegun, planned.frequent, demand.candidates,
                                           plan.wordRows, planned.hasBegun ? positionPostings(f) : 0, plan.memory,
                                           [this](const ClosenessLabel& label, int64_t budget) {
-                                            auto pairs = pairMask(label, budget);
+                                            auto pairs = splitMask(label, budget);
                                             auto docs = sparsePathMask(pairs.empty() ? budget : (int64_t)pairs.size());
                                             return docs.empty() ? pairs : docs;
                                           },
