@@ -18,6 +18,7 @@
 #include "luxir/query/QueryPrep.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/reader/PostingsReader.h"
+#include "luxir/reader/SkipStats.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/schema/Schema.h"
 #include "test/CollectionHelper.h"
@@ -448,6 +449,19 @@ TEST_F(ExistsQueryTest, PartlyPresentFieldsServeWindows) {
         EXPECT_EQ(expected, actual);
       }
     }
+  }
+
+  // A field that every document has, as when a range covers all of its values.
+  for (DocSet* restricted : {(DocSet*)nullptr, domain.get()}) {
+    MemPool pool;
+    Query::Context context(pool, reader);
+    ExistsQuery exists("id");
+    SkipStatsScope stats;
+    auto matches = QueryPrep::materialize(exists.createWeight(context, 0)->scorerSupplier(pool, segment), pool, segment, restricted);
+    EXPECT_GT(SkipStats::bulkDomainWindowsFed, 0);
+    EXPECT_EQ(restricted ? domain->card() : SIZE, matches->card());
+    DocSetProbe probe(matches.get());
+    for (int32_t doc = 0; doc < SIZE; doc++) ASSERT_EQ(restricted == nullptr || doc % 11 != 0, probe.get(doc)) << doc;
   }
 
   std::vector<std::string> deleted;

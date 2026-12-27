@@ -14,6 +14,7 @@
 #include <vector>
 #include "Query.h"
 #include "DocSetBulkScorer.h"
+#include "WindowFillBulkScorer.h"
 #include "luxir/search/DocSet.h"
 
 namespace luxir::QueryPrep {
@@ -588,6 +589,19 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
                                            DocSet* domain,
                                            MaterializeMode materializeMode = MaterializeMode::ORDINARY) {
   DocSetBuilder builder(segment.maxDoc());
+  auto drain = [&](BulkScorer& bulk) {
+    int64_t count = 0;
+    for (int32_t cursor = 0;
+         cursor != PostingsReader::END && cursor < segment.maxDoc(); ) {
+      int32_t next = bulk.countNextWindow(
+          count, &builder, domain, cursor, segment.maxDoc());
+      if (next == PostingsReader::END) break;
+      assert(next > cursor);
+      cursor = next;
+    }
+    assert(count == builder.card());
+    return builder.build();
+  };
   if (supplier != nullptr) {
     if (materializeMode == MaterializeMode::ORDINARY) {
       Query::ScorerSupplier::BulkScorerContext bulkContext;
@@ -607,17 +621,7 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
             && bulk->appendDocs(builder)) {
           return builder.build();
         }
-        int64_t count = 0;
-        for (int32_t cursor = 0;
-             cursor != PostingsReader::END && cursor < segment.maxDoc(); ) {
-          int32_t next = bulk->countNextWindow(
-              count, &builder, domain, cursor, segment.maxDoc());
-          if (next == PostingsReader::END) break;
-          assert(next > cursor);
-          cursor = next;
-        }
-        assert(count == builder.card());
-        return builder.build();
+        return drain(*bulk);
       }
     }
 
@@ -631,6 +635,11 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
     auto* scorer = scorerPlan->build(scratch);
     if (scorer == nullptr) {
       return builder.build();
+    }
+    // Without a bulk plan, such as a range that all values are in.
+    if (materializeMode == MaterializeMode::ORDINARY && scorerPlan->shape().windowFillClause == Query::ClauseShape::DIRECT
+        && (domain == nullptr || domain->type == DocSet::Type::BITSET)) {
+      return drain(*scratch.make<WindowFillBulkScorer>(scratch, scorer, segment.maxDoc(), 0.0f));
     }
     if (domain == nullptr) {
       for (;;) {
