@@ -204,14 +204,16 @@ void TopDocsReq::CalcBase::followFirstStep(MergeableCollector& list) {
   }
 
   // From `begin` on, only those stay that the scorer matches and fn wants: a step that ran
-  // out of its allowance can have lost documents of the first one.
+  // out of its allowance can have lost documents of the first one. No more of them are asked for.
   auto visit = [&](size_t begin, auto&& open, auto&& fn) {
     auto matched = asked.begin() + (ptrdiff_t)begin;
     for (auto next = matched; next != asked.end();) {
       auto& segment = op.view->segments()[(size_t)next->doc.segment()];
       auto release = scope_guard([&]() noexcept { releaseOwnState(segment); });
       auto poolGuard = MemPool::threadLocalPoolGuard();
-      auto* scorer = open(poolGuard.pool(), segment);
+      auto others = std::find_if(next, asked.end(), [&](const Asked& one) { return one.doc.segment() != segment.ord; });
+      auto* supplier = open(poolGuard.pool(), segment);
+      auto* scorer = supplier ? buildPullScorer(poolGuard.pool(), *supplier, others - next) : nullptr;
       for (; next != asked.end() && next->doc.segment() == segment.ord; ++next) {
         if (matches(scorer, next->doc.docId()) && fn(*scorer, *next)) *matched++ = *next;
       }
@@ -221,16 +223,16 @@ void TopDocsReq::CalcBase::followFirstStep(MergeableCollector& list) {
   std::ranges::sort(asked, {}, &Asked::doc);
   size_t before = asked.size();
   bool anyLacks = false;
-  visit(0, [&](MemPool& pool, auto& segment) { return (TypoQuery::Scorer*)op.wordsWeight->createScorer(pool, segment); },
-        [&](TypoQuery::Scorer& words, Asked&) {
-    bool lacks = words.lacks() > 0;
+  visit(0, [&](MemPool& pool, auto& segment) { return op.wordsWeight->scorerSupplier(pool, segment); },
+        [&](Query::Scorer& words, Asked&) {
+    bool lacks = static_cast<TypoQuery::Scorer&>(words).lacks() > 0;
     anyLacks |= lacks;
     return !lacks;
   });
   if (asksRows && !anyLacks && (!op.step->words->omitEntirely() || asked.size() == before)) return;
 
   auto beside = std::ranges::stable_partition(asked, std::identity(), &Asked::isRow);
-  visit((size_t)(beside.begin() - asked.begin()), [&](MemPool& pool, auto& segment) { return createMainScorer(pool, segment); },
+  visit((size_t)(beside.begin() - asked.begin()), [&](MemPool& pool, auto& segment) { return mainScorerSupplier(pool, segment); },
         [](Query::Scorer& scorer, Asked& one) {
     if (SkipStats::enabled) SkipStats::typoFrontDocsScored++;
     one.score = scorer.score();

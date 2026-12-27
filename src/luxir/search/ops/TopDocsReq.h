@@ -1079,12 +1079,6 @@ public:
           pool, supplier, filter, expectedPrefixSpan(supplier, filter, topCount, maxDoc), false, candidates);
     }
 
-    Query::Scorer* createMainScorer(MemPool& pool, IndexReader::Segment& seg) {
-      auto* supplier = mainScorerSupplier(pool, seg);
-      if (supplier == nullptr) return nullptr;
-      return buildPullScorer(pool, *supplier);
-    }
-
     bool admitExactCountTopK(Query::ScorerSupplier& countSupplier,
                              DocSet* collectorFilter, int32_t maxDoc) {
       if (thisOp().topCount > TopDocsReq::kExactCountTopKMaxDepth) {
