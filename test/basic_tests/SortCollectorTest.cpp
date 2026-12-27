@@ -4512,24 +4512,28 @@ TEST_F(SortCollectorTest, rangeOnSortFieldReadsItsBestLeaves) {
     std::vector<std::string> ids;
     int64_t count = 0, domains = 0, leaves = 0;
   };
+  // The live rows with a value in the sort's order, kept for every range: sort
+  // value, secondary value, row, and the lowest and highest value of the row.
+  using Ordered = std::vector<std::tuple<int64_t, int64_t, int32_t, int64_t, int64_t>>;
+  std::map<std::tuple<std::string_view, qb::SortDir, bool>, Ordered> orders;
   auto want = [&](const Shape& shape) {
-    std::vector<std::tuple<int64_t, int64_t, int32_t>> keys;
-    for (int32_t id = 0; id < (int32_t)rows.size(); id++) {
-      const Row& row = rows[(size_t)id];
-      if (shape.field == "sparse_i" && row.time / 2 % 5 == 0) continue;
-      int64_t value = shape.field == "ties_i" ? row.ties : row.time;
-      bool inside = value >= shape.lo && value <= shape.hi;
-      if (shape.field == "many_is" && id >= kDocs) {
-        inside |= value + 1000 >= shape.lo && value + 1000 <= shape.hi;
-        if (shape.dir == qb::DESC) value += 1000;
+    auto [it, added] = orders.try_emplace({shape.field, shape.dir, shape.secondary});
+    auto& order = it->second;
+    if (added) {
+      for (int32_t id = 0; id < (int32_t)rows.size(); id++) {
+        const Row& row = rows[(size_t)id];
+        if (!row.live || (shape.field == "sparse_i" && row.time / 2 % 5 == 0)) continue;
+        int64_t low = shape.field == "ties_i" ? row.ties : row.time;
+        int64_t high = shape.field == "many_is" && id >= kDocs ? low + 1000 : low;
+        order.emplace_back(shape.dir == qb::DESC ? -high : low, shape.secondary ? row.time : 0, id, low, high);
       }
-      if (!row.live || !inside) continue;
-      keys.emplace_back(shape.dir == qb::DESC ? -value : value, shape.secondary ? row.time : 0, id);
+      std::sort(order.begin(), order.end());
     }
-    std::sort(keys.begin(), keys.end());
-    Result result{{}, (int64_t)keys.size()};
-    keys.resize(std::min(keys.size(), (size_t)shape.limit));
-    for (auto& key : keys) result.ids.push_back(std::to_string(std::get<2>(key)));
+    Result result;
+    for (const auto& [key, second, id, low, high] : order) {
+      if ((low < shape.lo || low > shape.hi) && (high < shape.lo || high > shape.hi)) continue;
+      if (result.count++ < shape.limit) result.ids.push_back(std::to_string(id));
+    }
     return result;
   };
   auto run = [&](const Shape& shape) {
@@ -4570,6 +4574,8 @@ TEST_F(SortCollectorTest, rangeOnSortFieldReadsItsBestLeaves) {
           if (hi != kMax) hi /= 1400;
         }
         for (qb::SortDir dir : {qb::ASC, qb::DESC}) {
+          // Without and with the secondary sort; a smaller limit takes the first of these.
+          const std::array<Result, 2> wanted{want({field, dir, lo, hi, 700}), want({field, dir, lo, hi, 700, true})};
           for (int32_t limit : {1, 10, 700}) {
             for (int variant = 0; variant < 4; variant++) {
               Shape shape{field, dir, lo, hi, limit, variant == 1, variant == 2, variant == 3};
@@ -4577,13 +4583,14 @@ TEST_F(SortCollectorTest, rangeOnSortFieldReadsItsBestLeaves) {
               if (shape.split && (field == "many_is" || lo == kMin || hi == kMax)) continue;
               SCOPED_TRACE(std::format("{} [{}, {}] dir={} limit={} variant={} force={}",
                                        field, lo, hi, (int)dir, limit, variant, force));
-              auto expected = want(shape);
+              const Result& expected = wanted[shape.secondary];
+              auto ids = std::span(expected.ids).first(std::min(expected.ids.size(), (size_t)limit));
               auto actual = run(shape);
-              auto [e, a] = std::ranges::mismatch(expected.ids, actual.ids);
-              ASSERT_TRUE(e == expected.ids.end() && a == actual.ids.end())
-                  << "first difference at " << e - expected.ids.begin() << " of "
-                  << expected.ids.size() << " and " << actual.ids.size() << ": "
-                  << (e == expected.ids.end() ? "none" : *e) << " vs "
+              auto [e, a] = std::ranges::mismatch(ids, actual.ids);
+              ASSERT_TRUE(e == ids.end() && a == actual.ids.end())
+                  << "first difference at " << e - ids.begin() << " of "
+                  << ids.size() << " and " << actual.ids.size() << ": "
+                  << (e == ids.end() ? "none" : *e) << " vs "
                   << (a == actual.ids.end() ? "none" : *a);
               if (shape.count) { ASSERT_EQ(expected.count, actual.count); }
             }
