@@ -358,6 +358,56 @@ TEST_F(MergeLimitsTest, idleMergeWaitsForTheCollectionToGoQuiet) {
   EXPECT_EQ(1u, starts.calls().size());
 }
 
+// Deletes and overwrites arrive before, during and between idle merges.
+TEST_F(MergeLimitsTest, idleMergesKeepDeletesAndOverwrites) {
+  CollectionHelper helper("idle_merge_deletes");
+  setMergePolicy(helper, R"({"params":{"merge_factor":10},"idle_merge_after_ms":20})");
+  std::atomic<int> merges = 0;
+  Signal::listen("mergeSwap", [&](void*, void*, void*) -> void* { ++merges; return nullptr; });
+  Signal::listen("mergeStart", [](void*, void*, void*) -> void* {
+    std::this_thread::sleep_for(20ms);  // so that some deletes find a merge running
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] {
+    Signal::unlisten("mergeSwap");
+    Signal::unlisten("mergeStart");
+  });
+  std::map<std::string, int64_t> expected;
+  for (int step = 0; step < 60; ++step) {
+    std::vector<Doc> docs;
+    for (int i = 0, n = 1 + (int)rng.rint(6); i < n; ++i) {
+      auto id = std::to_string(rng.rint(150));
+      if (std::ranges::any_of(docs, [&](const Doc& doc) { return std::get<std::string>(*find(doc, "id")) == id; })) continue;
+      docs.push_back(flatdoc("id", id, "n_i", (int64_t)step));
+      expected[id] = step;
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    std::vector<std::string> gone;
+    for (const auto& [id, n] : expected) if (rng.rint(20) == 0) gone.push_back(id);
+    if (!gone.empty()) {
+      ASSERT_TRUE(helper.deleteByIds(gone, UpdateMessage::COMMIT).success);
+    }
+    for (const auto& id : gone) expected.erase(id);
+    std::this_thread::sleep_for(std::chrono::milliseconds(rng.rint(60)));
+  }
+  auto check = [&] {
+    auto req = localReq(helper.getSearchEngine());
+    req->collection(helper.collection().getId().name).topDocs("q").allQuery().fields({"id", "n_i"}).limit(-1);
+    req->execute();
+    ASSERT_OK(req);
+    std::map<std::string, int64_t> found;
+    auto docs = req->getAllDocs();
+    for (const auto& doc : docs) found[std::get<std::string>(*find(doc, "id"))] = std::get<int64_t>(*find(doc, "n_i"));
+    EXPECT_EQ(expected.size(), docs.size());
+    EXPECT_EQ(expected, found);
+  };
+  check();
+  std::this_thread::sleep_for(600ms);  // long enough to settle
+  helper.getIndexWriter()->testDrain();
+  check();
+  EXPECT_GT(merges, 0);
+}
+
 // Two equal segments wait until the collection settles, ten quiet periods in.
 TEST_F(MergeLimitsTest, settledCollectionMergesWhatIdleMergesLeft) {
   CollectionHelper helper("idle_merge_settled");
