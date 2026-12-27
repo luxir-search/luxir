@@ -642,6 +642,9 @@ public:
     // clause's other approximations, or a filtered body's matches.
     // candidates stays the lead's opportunity count.
     double expectedCandidates = -1;
+    // The share of this clause's matches whose score is asked for: what the
+    // clauses beside it leave, and the exclusions.
+    double scoredShare = 1;
     // The consumer's own work, in point emissions, that producing this entry
     // would spare in proportion to the candidates it rejects: siblings it
     // would align or advance and lead emissions it would skip. A verifier
@@ -768,6 +771,8 @@ public:
     bool competitiveFloorPays = false;
     // Both candidate-pricing calls can score verified matches behind docId().
     bool scoresVisitedCandidates = false;
+    // A score costs much more than to find its match.
+    bool dearScores = false;
 
     bool hasUnknown() const noexcept {
       return matchState == MatchState::UNKNOWN
@@ -2482,6 +2487,9 @@ public:
     }
     /// A floor on this scorer's own output score. It may be ignored; honoring
     /// it must preserve competitive documents. Profitability belongs to plans.
+    /// A match whose score is below it can have any lower one instead, but not a
+    /// higher one: a lower limit, such as min_score, still has to leave it out.
+    /// It has to be finite, because parents go on to compute with it.
     virtual void setMinCompetitiveScore(float minScore) {
       unused(minScore);
     }

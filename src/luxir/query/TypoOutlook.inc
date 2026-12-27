@@ -6,11 +6,12 @@
 // them, and to pass over their blocks once.
 //
 // It is held against what there is to save, which is to read and score matches. How
-// many of them are ahead is told by the windows that were read. A look has to cost
-// less than the matches it is about, and all looks together no more than they saved
-// and a small share of the matches read: a query that nothing can be passed over
-// for loses only that share. Without a look windows are taken to have the most that
-// there is in the segment.
+// many of them are ahead is told by the windows that were read, and how many of them
+// are scored by the clauses beside the text, which may leave few. A look has to cost
+// less than the matches it is about, and is taken only if those before it cost no more
+// than they saved and a small share of the matches read: a query that nothing can be
+// passed over for loses only that share and one look. Without a look windows are taken
+// to have the most that there is in the segment.
 template<class Pricing>
 class Outlook {
   // From afar windows are as wide as those that are read. From close up they are as
@@ -26,6 +27,7 @@ class Outlook {
   static constexpr double BLOCK = 0.25;
   static constexpr double NORM_WORD = 0.125;
   static constexpr double SHARE = 1.0 / 32;
+  static constexpr double READ = 1.0 / 16;  // a match that is read and not scored
 
   using Limits = Prices::Limits;
 
@@ -37,6 +39,7 @@ class Outlook {
 
   Pricing& prices;
   int32_t maxDoc;
+  double worth;  // of a match, on average
   bool singlePlace;
   size_t many = FIRST;
   Account far;
@@ -64,8 +67,9 @@ class Outlook {
   // Then it is paid.
   bool affords(Account& account, uint32_t lanes, double toRead, int64_t docs, int64_t mostBlocks,
                size_t masks = 0) {
+    bool pays = worth * (account.saved + (double)matchesRead * SHARE) > account.spent;
+    double most = pays ? worth * toRead : 0.0;
     double cost = (double)prices.countTerms(lanes) * TERM;
-    double most = std::min(toRead, account.saved + (double)matchesRead * SHARE - account.spent);
     if (cost <= most) cost += (double)prices.countBlocks(lanes, mostBlocks) * BLOCK * (double)docs / maxDoc;
     if (masks) cost += (double)masks * (double)((docs + 63) / 64) * NORM_WORD;
     if (cost > most && !TypoQuery::lookAheadForTests) return false;
@@ -109,8 +113,10 @@ public:
     }
   };
 
-  Outlook(Pricing& prices, int32_t maxDoc, bool singlePlace)
-      : prices(prices), maxDoc(maxDoc), singlePlace(singlePlace) {}
+  Outlook(Pricing& prices, int32_t maxDoc, double scoredShare, bool singlePlace)
+      : prices(prices), maxDoc(maxDoc),
+        worth(READ + (1.0 - READ) * scoredShare),
+        singlePlace(singlePlace) {}
 
   // How many matches so many documents have, going by those that were read.
   double expect(int64_t docs) const {

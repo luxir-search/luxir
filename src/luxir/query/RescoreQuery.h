@@ -100,6 +100,12 @@ class RescoreQuery final : public Query {
 
   static float factorCeiling(const ValueBounds& bounds);
 
+  // The least score of the child that can reach a positive floor with a factor
+  // of at most `ceiling`.
+  static float childFloor(float floor, float multiplier, double ceiling) {
+    return Query::unscaleScoreFloor(Query::unscaleScoreFloor(floor, multiplier), ceiling);
+  }
+
   enum class ConversionError { MISSING, EXPRESSION_RANGE, OUTPUT_RANGE };
   [[noreturn, gnu::cold]] static void throwConversionError(ConversionError error, int32_t doc);
 
@@ -153,6 +159,7 @@ class RescoreQuery final : public Query {
     float multiplier;
     float minCompetitiveScore = -std::numeric_limits<float>::infinity();
     float* documentFloor;
+    float ceiling;  // of the factor, for a child that gains by a floor, or none
     ScoreBounds shallowBounds;
     int32_t doc = -1;
     int32_t shallowUpTo = -1;
@@ -238,8 +245,8 @@ class RescoreQuery final : public Query {
 
   public:
     Scorer(Query::Scorer* child, BoundValueProgram* expression,
-           float multiplier, bool needsChildScore, bool pruning, float* documentFloor)
-      : child(child), expression(expression), multiplier(multiplier), documentFloor(documentFloor),
+           float multiplier, bool needsChildScore, bool pruning, float* documentFloor, float ceiling)
+      : child(child), expression(expression), multiplier(multiplier), documentFloor(documentFloor), ceiling(ceiling),
         needsChildScore(needsChildScore), pruning(pruning),
         columnWindows(pruning && expression->hasColumnWindows()) {
       expression->boundsForScore(scoreEnvironment(child->getScoreBounds(PostingsReader::END)));
@@ -293,8 +300,12 @@ class RescoreQuery final : public Query {
     float score() override;
 
     void setMinCompetitiveScore(float minScore) override {
-      minCompetitiveScore = std::max(minCompetitiveScore, minScore);
+      if (!(minScore > minCompetitiveScore)) return;
+      minCompetitiveScore = minScore;
       if (documentFloor) *documentFloor = minCompetitiveScore;
+      if (ceiling > 0.0f && minCompetitiveScore > 0.0f) {
+        child->setMinCompetitiveScore(childFloor(minCompetitiveScore, multiplier, ceiling));
+      }
     }
 
     float getMaxScore(int32_t upTo) override {
@@ -343,7 +354,7 @@ class RescoreQuery final : public Query {
     bool needsChildScore;
     bool pruning;
     bool tallying;
-    uint32_t batchFactor;
+    uint32_t factor;  // that the score is multiplied with, if a floor can use it
 
     struct BulkState : BulkBuildState {
       BulkPlan childPlan;
@@ -370,7 +381,8 @@ class RescoreQuery final : public Query {
       float multiplier;
       bool needsChildScore;
       bool pruning;
-      uint32_t batchFactor;
+      uint32_t factor;
+      bool batches;
 
     protected:
       Query::Scorer* buildScorer(MemPool& targetPool) override;
@@ -381,12 +393,12 @@ class RescoreQuery final : public Query {
            const Query::ScorerShape& shape, int64_t cost,
            Query::ScorerPlan* childPlan, ValueProgram* program,
            IndexReader::Segment* segment, float multiplier,
-           bool needsChildScore, bool pruning, uint32_t batchFactor)
+           bool needsChildScore, bool pruning, uint32_t factor, bool batches)
         : Query::ScorerPlan(
               planContext, shape, cost),
           childPlan(childPlan), program(program), fieldInfos(supplier.fieldInfos), segment(segment),
           multiplier(multiplier), needsChildScore(needsChildScore),
-          pruning(pruning), batchFactor(batchFactor) {}
+          pruning(pruning), factor(factor), batches(batches) {}
     };
 
   public:
@@ -397,7 +409,7 @@ class RescoreQuery final : public Query {
       : pool(pool), childSupplier(childSupplier), program(program), fieldInfos(fieldInfos), segment(segment),
         multiplier(multiplier), needsChildScore(needsChildScore),
         pruning(pruning), tallying(tallying),
-        batchFactor(pruning && needsChildScore && multiplier > 0.0f ? factorNode(*program) : UINT32_MAX) {}
+        factor(pruning && needsChildScore && multiplier > 0.0f ? factorNode(*program) : UINT32_MAX) {}
 
     int64_t cost() override { return childSupplier->cost(); }
 
@@ -442,12 +454,11 @@ class RescoreQuery final : public Query {
           childSupplier->resolve(planPool, childContext);
       assert(childPlan != nullptr);
       // Batching ahead would price matches an enclosing sparse lead never sees.
-      auto factor = batchFactor != UINT32_MAX && planContext.demand.candidates >= childSupplier->cost()
-          ? batchFactor : UINT32_MAX;
+      bool batches = factor != UINT32_MAX && planContext.demand.candidates >= childSupplier->cost();
       return planPool.make<Plan>(
           *this, planContext, describeScorer(planContext),
           childPlan->cost(), childPlan, program, segment, multiplier,
-          needsChildScore, pruning, factor);
+          needsChildScore, pruning, factor, batches);
     }
 
     Query::PlanContext makePlanContext(

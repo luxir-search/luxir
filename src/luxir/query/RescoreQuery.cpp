@@ -88,21 +88,25 @@ public:
 Query::Scorer* RescoreQuery::Supplier::Plan::buildScorer(MemPool& pool) {
   BoundValueProgram* expression = nullptr;
   float* documentFloor = nullptr;
-  auto makeFloors = [&](Query::Scorer& child) -> ScoreFloorProvider* {
-    expression = bindExpression(pool, *program, *segment, fieldInfos);
+  // A child gets floors only if every match has a factor and a score, so a
+  // field that may be missing fails this gate.
+  auto ceilingFor = [&](Query::Scorer& child) {
+    if (expression == nullptr) expression = bindExpression(pool, *program, *segment, fieldInfos);
     ScoreBounds input = child.getScoreBounds(PostingsReader::END);
     ScoreBounds output = outputBounds(expression->boundsForScore(scoreEnvironment(input)), multiplier);
-    // The floor provider needs a factor for every match, so a field that may be missing fails this gate.
-    if (!std::isfinite(output.lo) || !std::isfinite(output.hi)
-        || factorCeiling(expression->bounds(batchFactor)) < 0.0f) return nullptr;
+    return std::isfinite(output.lo) && std::isfinite(output.hi) ? factorCeiling(expression->bounds(factor)) : -1.0f;
+  };
+  auto makeFloors = [&](Query::Scorer& child) -> ScoreFloorProvider* {
+    if (ceilingFor(child) < 0.0f) return nullptr;
     documentFloor = pool.make<float>(-std::numeric_limits<float>::infinity());
-    return pool.make<DocumentFloors>(*expression, batchFactor, *documentFloor, multiplier,
+    return pool.make<DocumentFloors>(*expression, factor, *documentFloor, multiplier,
         pool.make_span<ScalarValueResult>(BoundValueProgram::SCALAR_BLOCK_SIZE));
   };
-  auto* child = batchFactor == UINT32_MAX ? childPlan->build(pool) : childPlan->build(pool, makeFloors);
+  auto* child = batches ? childPlan->build(pool, makeFloors) : childPlan->build(pool);
   if (child == nullptr) return nullptr;
   if (expression == nullptr) expression = bindExpression(pool, *program, *segment, fieldInfos);
-  return pool.make<Scorer>(child, expression, multiplier, needsChildScore, pruning, documentFloor);
+  float ceiling = factor != UINT32_MAX && childPlan->shape().competitiveFloorPays ? ceilingFor(*child) : -1.0f;
+  return pool.make<Scorer>(child, expression, multiplier, needsChildScore, pruning, documentFloor, ceiling);
 }
 
 class RescoreQuery::BulkScorer final : public luxir::BulkScorer {
@@ -263,11 +267,8 @@ class RescoreQuery::BulkScorer final : public luxir::BulkScorer {
   float childFloor(float floor) {
     if (floor != previousFloor) {
       previousFloor = floor;
-      translatedFloor = std::numeric_limits<float>::lowest();
-      if (ceiling > 0.0f && floor > 0.0f) {
-        float unboostedFloor = Query::unscaleScoreFloor(floor, multiplier);
-        translatedFloor = Query::unscaleScoreFloor(unboostedFloor, constant.value_or(ceiling));
-      }
+      translatedFloor = ceiling > 0.0f && floor > 0.0f
+          ? RescoreQuery::childFloor(floor, multiplier, constant.value_or(ceiling)) : std::numeric_limits<float>::lowest();
     }
     return translatedFloor;
   }

@@ -2453,7 +2453,7 @@ static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool ra
   std::atomic<bool> floored = false;
   std::atomic<int64_t> pricedWithFloor = 0;
   std::atomic<int64_t> unfloored = 0;
-  Signal::listen("positionalCandidateBatch", [&](void* arg, void* bounded, void*) -> void* {
+  Signal::listen("typedCandidateBatch", [&](void* arg, void* bounded, void*) -> void* {
     if (*(int32_t*)arg > 1) batched.store(true);
     if (*(bool*)bounded) {
       floored.store(true);
@@ -2463,7 +2463,7 @@ static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool ra
     }
     return nullptr;
   });
-  auto unlisten = scope_guard([] { Signal::unlisten("positionalCandidateBatch"); });
+  auto unlisten = scope_guard([] { Signal::unlisten("typedCandidateBatch"); });
   constexpr auto body = R"({{"query":{{"instant_query":{{"q":"{}","fields":["title_name"],
       "qualifiers":{{"by":{{"fields":["author_name"]}},"kind":{{"fields":["tag_s"],"filter":true}}}},
       "proximity":true,"relax":false{}}}}},"limit":10,"get_scores":true,"fields":["id"],"max_parallel":-2{}}})";
@@ -2520,36 +2520,52 @@ static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool ra
   // The wide filter has matches only in the first segment. Competitive
   // pruning can shrink its batches before the child sees them.
   constexpr std::string_view popularity = R"(,"popularity":{"field":"views_i","reference":19})";
-  auto typed = [](std::string_view boost) {
-    return std::format(R"({{"instant_query":{{"q":"b","fields":["title_name"],"prefix":true,"proximity":true,"relax":false{}}}}})", boost);
+  auto typed = [](std::string_view boost, bool proximity = true) {
+    return std::format(R"({{"instant_query":{{"q":"b","fields":["title_name"],"prefix":true,"proximity":{},"relax":false{}}}}})",
+                       proximity, boost);
   };
   auto top = [&](const std::string& query, std::string_view filter) {
     return runSelectionList(helper, std::format(R"({{"query":{},"filter":[{}],"limit":10,"count_limit":0,"get_scores":true,
         "fields":["id"],"max_parallel":-2}})", query, filter));
   };
-  auto inBoolean = std::format(R"({{"boolean":{{"required":[{}],"filter":["wide_s:yes"]}}}})", typed(popularity));
-  for (auto [boost, query, filter] : std::initializer_list<std::tuple<std::string_view, std::string, std::string_view>>{
-           {"", typed(""), R"("wide_s:yes")"}, {popularity, typed(popularity), R"("wide_s:yes")"},
-           {popularity, typed(popularity), R"("*:*","wide_s:yes")"}, {popularity, inBoolean, ""}}) {
+  auto inBoolean = [&](std::string_view clause) {
+    return std::format(R"({{"boolean":{{"required":[{}],{}}}}})", typed(popularity), clause);
+  };
+  auto words = typed("", false), popularWords = typed(popularity, false);
+  auto close = typed(""), popularClose = typed(popularity);
+  // Filters and exclusions alike, whether they are below the factor of the
+  // popularity or there is none.
+  for (auto [reference, query, filter] : std::initializer_list<std::tuple<std::string, std::string, std::string_view>>{
+           {close, close, R"("wide_s:yes")"}, {close, close, R"("-wide_s:no")"},
+           {popularClose, popularClose, R"("wide_s:yes")"}, {popularClose, popularClose, R"("-wide_s:no")"},
+           {popularClose, popularClose, R"("*:*","wide_s:yes")"},
+           {popularClose, inBoolean(R"("filter":["wide_s:yes"])"), ""}, {popularClose, inBoolean(R"("prohibited":["wide_s:no"])"), ""},
+           {words, words, R"("wide_s:yes")"}, {words, words, R"("-wide_s:no")"},
+           {popularWords, popularWords, R"("wide_s:yes")"}, {popularWords, popularWords, R"("-wide_s:no")"}}) {
     SCOPED_TRACE(query);
     SCOPED_TRACE(filter);
     SearchOverridesGuard fold(disableTopDocsFilterFold);
     disableTopDocsFilterFold = true;
-    auto want = top(typed(boost), R"("wide_s:yes")");
+    auto want = top(reference, R"("wide_s:yes")");
     disableTopDocsFilterFold = false;
     batched.store(false);
     floored.store(false);
+    SkipStatsScope stats;
     auto got = top(query, filter);
     ASSERT_OK(want);
     ASSERT_OK(got);
     auto ids = std::get<api::ColStr>(want->docList()->columns.at("id").kind).v;
     ASSERT_FALSE(ids.empty());
-    if (boost.empty()) {
+    if (reference == close || reference == words) {
       EXPECT_EQ(ids.front(), std::to_string(lateTitle));
     }
     expectSameRows(*want->docList(), *got->docList(), "tag");
     EXPECT_TRUE(batched.load());
     EXPECT_TRUE(floored.load());
+    // The typed text has a floor of its own to look ahead with, also below a factor.
+    if (reference == popularClose) {
+      EXPECT_GT(SkipStats::typoDocsPassedOver, 0);
+    }
   }
   // A filter that everything passes leaves the query as it is without one.
   for (auto [filter, rules] : {std::pair(R"("wide_s:yes")", BooleanQuery::R6_FILTERS_BELOW),
@@ -2628,6 +2644,7 @@ static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool ra
     auto ranked = runSelectionList(helper, request);
     EXPECT_TRUE(exhaustive->ok());
     EXPECT_TRUE(ranked->ok());
+    if (!exhaustive->ok() || !ranked->ok()) return ranked;
     expectSameCounts(*exhaustive->docList(), *ranked->docList());
     expectSameRows(*exhaustive->docList(), *ranked->docList(), "tag");
     return ranked;
@@ -2664,6 +2681,41 @@ static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool ra
     const auto& top = static_cast<const TopDocsReq&>(*root->getOp().subOps.at("q"));
     EXPECT_EQ(sort.empty(), top.followsFirstStep());
     EXPECT_EQ(sort.empty(), SkipStats::typoFrontDocsScored > 0);
+  }
+  constexpr auto bare = R"({{"query":{},"limit":10,"count_limit":0,"get_scores":true,"fields":["id"],"max_parallel":-2}})";
+  // Under a factor whose floor reaches a typed text that is scored one document at a time.
+  auto factor = [](std::string_view query, std::string_view more = "") {
+    return std::format(R"({{"rescore":{{"query":{},"expr":"(1 + views_i) * score"{}}}}})", query, more);
+  };
+  std::string blade = close;
+  blade.replace(blade.find(R"("b")"), 3, R"("blade")");
+  for (const auto& query : {
+           factor(std::format(R"({{"dis_max":{{"queries":[{},{}]}}}})", close, blade)),
+           factor(std::format(R"({{"boolean":{{"optional":[{},"title_name:extra"]}}}})", close)),
+           std::format(R"({{"boolean":{{"required":[{}],"prohibited":["wide_s:no"]}}}})", factor(close, R"(,"min_score":2)")),
+           std::string(R"({"instant_query":{"q":"blade b","fields":["title_name"],"proximity":true,"typos":false,
+               "relax":{"typos_below":20000,"missing_below":20000,"max_missing":1},
+               "popularity":{"field":"front_i","reference":1,"strength":20}}})")}) {
+    SCOPED_TRACE(query);
+    auto ranked = compare(std::format(bare, query));
+    ASSERT_OK(ranked);
+    EXPECT_EQ(10, ranked->docList()->row_count);
+    EXPECT_EQ(query.contains(R"("relax":{)"), selectionStep(*ranked) > 0);
+  }
+  // Beside another scoring clause only dear scores wait for what all clauses match.
+  for (const auto& [query, dear, phrase] : {std::tuple(words, false, "the blade"), std::tuple(close, true, "of the")}) {
+    SCOPED_TRACE(query);
+    floored.store(false);
+    compare(std::format(bare, std::format(R"({{"boolean":{{"required":[{},"title_name:extra"]}}}})", query)));
+    EXPECT_EQ(dear, floored.load());
+    // The positions of an excluded phrase are read only for what reaches the
+    // floor. Later requests can find it in the filter cache.
+    auto excluded = std::format(bare, std::format(R"({{"boolean":{{"required":[{}],"filter":["wide_s:yes"],
+        "prohibited":["title_name:\"{}\""]}}}})", query, phrase));
+    SkipStatsScope stats;
+    ASSERT_OK(runSelectionList(helper, excluded));
+    EXPECT_LT(SkipStats::phraseVerifies, 2000);
+    compare(excluded);
   }
   compare(R"({"query":{"boolean":{"optional":[{"instant_query":{"q":"b","fields":["title_name"],
       "proximity":true,"relax":false}},{"boost":{"query":"title_name:extra","boost":0.301}},

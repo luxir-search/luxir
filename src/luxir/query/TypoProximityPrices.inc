@@ -550,7 +550,7 @@ class ProximityPrices : public Prices {
 
   double positionPostings(size_t field) const {
     double candidates = demand.expectedCandidates >= 0 ? demand.expectedCandidates : (double)demand.candidates;
-    candidates = std::min(candidates, (double)segment.maxDoc());
+    candidates = std::min(candidates, demand.scoredShare * segment.maxDoc());
     double windows = std::ceil((double)segment.maxDoc() / DocsEnumMeta::L1_DOCS);
     double covered = demand.expectedWindows >= 0 ? demand.expectedWindows : candidates;
     double fraction = std::min(covered, windows) / std::max(1.0, windows);

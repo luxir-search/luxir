@@ -152,7 +152,7 @@ protected:
   void checkLimits(Query::Weight& weight, IndexReader::Segment& segment, const std::vector<int32_t>& docs,
                    const std::vector<float>& scores);
 
-  void indexFormsInPlaces();
+  void indexFormsInPlaces(bool withHoles = false);
 
   // Indexes the reference's documents and deletes the ones it calls deleted.
   void indexDocs(size_t perSegment, bool withHoles = false) {
@@ -4568,7 +4568,7 @@ TEST_F(TypoToleranceTest, scoresAtTheLimit) {
 
 // Words that stand in few places of the index, so that for a few hits most of it
 // can be passed over. Some documents are deleted.
-void TypoToleranceTest::indexFormsInPlaces() {
+void TypoToleranceTest::indexFormsInPlaces(bool withHoles) {
   static constexpr std::string_view FORMS[] = {"summer", "sumer", "sum mer", "winter", "wintr", "summerwinter", "garden"};
   for (size_t i = 0; i < 3 * 9000; i++) {
     auto& doc = docs.emplace_back();
@@ -4584,7 +4584,7 @@ void TypoToleranceTest::indexFormsInPlaces() {
       }
     }
   }
-  indexDocs(9000);
+  indexDocs(9000, withHoles);
 }
 
 // Where only the word as typed can have the floor, the next of its documents may be
@@ -5334,35 +5334,56 @@ TEST_F(TypoToleranceTest, topHitsBesideOtherClauses) {
     R"({"boolean":{"optional":[A,B]}})", R"({"boolean":{"optional":[B,A]}})", R"({"boolean":{"required":[A],"optional":[B]}})",
     BESIDE_REQUIRED, R"({"boolean":{"required":[A,B]}})",
     R"({"boolean":{"required":[A],"filter":[B]}})", R"({"boolean":{"required":[A],"prohibited":[B]}})",
-    R"({"dis_max":{"queries":[A,B]}})", R"({"dis_max":{"queries":[B,A],"tie":0.3}})"};
+    R"({"dis_max":{"queries":[A,B]}})", R"({"dis_max":{"queries":[B,A],"tie":0.3}})",
+    R"({"rescore":{"query":A,"expr":"(1 + factor_i) * score"}})",
+    R"({"boolean":{"required":[{"rescore":{"query":A,"expr":"(1 + factor_i) * score","min_score":3}}],"prohibited":[B]}})"};
   static constexpr std::string_view OTHERS[] = {
-    R"({"match":{"title_w":"garden"}})", R"({"match":{"body_w":"summer"}})", R"({"match":{"title_w":"other"}})", R"({"match":{"cat_s":"x"}})"};
-  indexFormsInPlaces();
+    R"({"match":{"title_w":"garden"}})", R"({"match":{"body_w":"summer"}})", R"({"match":{"title_w":"other"}})", R"({"match":{"cat_s":"x"}})",
+    R"({"numbered_typo":{"n":0}})"};
+  indexFormsInPlaces(true);
+  const std::array settings{api::FieldProximity{.start = 0.25f, .whole = 0.25f, .completions = true}, api::FieldProximity{}};
   SearchOverridesGuard guard(TypoQuery::lookAheadForTests);
-  int64_t passedOver = 0;
-  for (int i = 0; i < 60; i++) {
-    std::string_view text = std::array{"summer winter", "sumer", "summerwinter"}[(size_t)i % 3];
+  struct Asked {
+    Oracle::Query q;
+    Typed typed;
+    Geometry geometry;
+    TypedProximity proximity;
+    TypoQuery query;
+
+    Asked(Oracle::Query asked, std::span<const api::FieldProximity> settings)
+        : q(std::move(asked)), typed(q, rules()), geometry(q, typed.written), proximity{.weight = q.closeness, .fields = settings},
+          query(typed.words, q.tie, 0, 0, nullptr, q.closeness > 0.0f ? &geometry.layout : nullptr,
+                q.closeness > 0.0f ? &proximity : nullptr) {}
+  };
+  auto ask = [&](std::string_view text, bool close) {
     Oracle::Query q{.fields = {{.name = "title_w", .weight = 3}, {.name = "body_w"}}, .tie = 0.3f};
     for (auto word : std::views::split(text, ' ')) q.places.push_back({std::string(std::string_view(word)), (int32_t)q.places.size()});
-    Typed typed(q, rules());
-    TypoQuery query(typed.words, q.tie, 0);
-    numbered.push_back(&query);
-    std::string json = std::format(R"({{"numbered_typo":{{"n":{}}}}})", numbered.size() - 1);
+    if (close) proximityFields(q);
+    return q;
+  };
+  Asked beside(ask("wintr", true), settings);
+  int64_t passedOver = 0;
+  for (int i = 0; i < 120; i++) {
+    std::string_view text = std::array{"summer winter", "sumer", "summerwinter"}[(size_t)i % 3];
+    Asked asked(ask(text, i / 3 % 2 == 0), settings);
+    numbered = {&beside.query, &asked.query};
+    std::string json = R"({"numbered_typo":{"n":1}})";
     for (size_t depth = 1 + rng() % 3; depth > 0; depth--) {
       std::string outer(FORMS[rng() % std::size(FORMS)]);
       // Optional clauses under an optional one, beside a required one: whatever they
       // are, the order in which their scores are added up depends on the limit.
       if (outer == BESIDE_REQUIRED && json.starts_with(FORMS[0].substr(0, FORMS[0].find('A')))) continue;
-      outer.replace(outer.find('B'), 1, OTHERS[rng() % std::size(OTHERS)]);
+      if (size_t at = outer.find('B'); at != outer.npos) outer.replace(at, 1, OTHERS[rng() % std::size(OTHERS)]);
       json = outer.replace(outer.find('A'), 1, json);
     }
-    auto ask = [&](int limit, bool counted, bool parallel) {
+    auto run = [&](int limit, bool counted, bool parallel) {
       auto req = localReq(helper.getSearchEngine());
       parseQueryRequest(std::format(R"({{"query":{},"limit":{},"count_limit":{},"get_scores":true,"fields":["id"]}})", json,
                                     limit, counted ? -1 : 0), req->rawRequest(), req->mr);
       req->collection("main").execute(parallel);
-      EXPECT_OK(req);
       std::vector<std::pair<std::string, float>> out;
+      EXPECT_OK(req);
+      if (!req->ok()) return std::pair(out, (int64_t)-2);
       for (const auto* response : req->responses) {
         const auto& hits = *(*response->proto.ops.find("q"))->docList();
         if (hits.row_count == 0) continue;
@@ -5373,7 +5394,7 @@ TEST_F(TypoToleranceTest, topHitsBesideOtherClauses) {
       return std::pair(out, counted ? req->getMatchCount() : -1);
     };
     TypoQuery::lookAheadForTests = false;
-    auto [all, count] = ask((int)docs.size(), true, false);
+    auto [all, count] = run((int)docs.size(), true, false);
     ASSERT_EQ((int64_t)all.size(), count);
     for (int n = 0; n < 12; n++) {
       TypoQuery::lookAheadForTests = n % 2;
@@ -5382,7 +5403,7 @@ TEST_F(TypoToleranceTest, topHitsBesideOtherClauses) {
       SCOPED_TRACE(std::format("{} in {}: look {} limit {} counted {} parallel {}", text, json, n % 2, limit, counted, parallel));
       std::optional<SkipStatsScope> stats;
       if (!parallel) stats.emplace();
-      auto [top, found] = ask((int)limit, counted, parallel);
+      auto [top, found] = run((int)limit, counted, parallel);
       if (stats) passedOver += SkipStats::typoDocsPassedOver;
       EXPECT_EQ(counted ? count : -1, found);
       ASSERT_EQ(std::min(all.size(), limit), top.size());

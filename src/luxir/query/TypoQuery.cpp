@@ -285,20 +285,6 @@ public:
   size_t getCompletions() const { return completions; }
   const ProximityPlan* getProximity() const { return proximity; }
 
-  bool benefitsFromCandidatePrices(IndexReader::Segment& segment) const {
-    if (!proximity) return false;
-    return std::ranges::any_of(edges, [&](const Edge& edge) {
-      return std::ranges::any_of(edge.alternatives, [&](const Alternative& alternative) {
-        const auto& field = proximity->fields[(size_t)alternative.field];
-        const auto* completion = alternative.completion;
-        return field.factor > 0.0f && field.begun && completion &&
-            (completion->segments.empty() ||
-             completion->segments[(size_t)segment.ord].terms.terms > (int32_t)PositionalUnion::cursorTermLimit);
-      });
-    });
-  }
-
-
   bool tallies() const noexcept override { return needsScores(); }
 
   // What reads them has no reset.
@@ -714,7 +700,7 @@ public:
       : Window(pool.make_span<uint64_t>((size_t)WINDOW_WORDS), segment.maxDoc()),
         pool(pool), weight(weight), segment(segment), demand(demand), mode(mode), expansions(expansions), all(Paths(weight.getQuery()).all()),
         omissions((size_t)weight.getQuery().getOmissions()), prices(prices),
-        outlook(prices != nullptr ? pool.make<Look>(*prices, segment.maxDoc(),
+        outlook(prices != nullptr ? pool.make<Look>(*prices, segment.maxDoc(), demand.scoredShare,
             weight.getQuery().getTyped().places.size() == 1) : nullptr) {
     if (omissions > 0) found = pool.make<Found>();
     if (prices == nullptr) return;
@@ -765,10 +751,11 @@ public:
     return seek(std::max(docid + 1, unvisited));
   }
 
+  // A match that was found to be below the floor has no price.
   float score() override {
     if (prices == nullptr) return 0.0f;
     scoreCurrent();
-    return currentScore;
+    return std::max(currentScore, 0.0f);
   }
 
   std::optional<Reading> reading() override {
@@ -787,7 +774,9 @@ public:
 
   int32_t fillScoreBlock(int32_t* docs, float* scores, int32_t count, int32_t upTo) override {
     int32_t from = std::max(unvisited, docid);
-    return fillBlock(docs, scores, count, from, std::min(upTo, maxDoc), false);
+    int32_t filled = fillBlock(docs, scores, count, from, std::min(upTo, maxDoc), false);
+    for (int32_t i = 0; i < filled; i++) scores[i] = std::max(scores[i], 0.0f);
+    return filled;
   }
 
   template<bool DocFloors>
@@ -796,7 +785,7 @@ public:
     if (size == 0) return 0;
     if (Signal::observed()) {
       bool bounded = DocFloors;
-      Signal::emit("positionalCandidateBatch", &size, &bounded);
+      Signal::emit("typedCandidateBatch", &size, &bounded);
     }
     int32_t past = docs[size - 1] + 1;
     bool useJoint = DocFloors && prices->hasJoint();
@@ -845,22 +834,35 @@ public:
       if (!TypoQuery::exhaustiveProximityForTests) {
         return applyPositionalCandidates<true>(docs, scores, (int32_t)floors.size(), true, floors);
       }
+    } else if (prices != nullptr) {
+      return applyWordCandidates(docs, scores, (int32_t)floors.size(), true, floors);
     }
     return applyToCandidates(docs, scores, (int32_t)floors.size(), true);
   }
 
   // The scores tell which candidates match, so no window is read for them.
-  LUXIR_NO_STACK_PROTECTOR
   int32_t applyToCandidates(int32_t* docs, float* scores, int32_t size, bool required) override {
     if (prices == nullptr) return Query::Scorer::applyToCandidates(docs, scores, size, required);
     if constexpr (positional) return applyPositionalCandidates<false>(docs, scores, size, required);
+    else return applyWordCandidates(docs, scores, size, required, {});
+  }
+
+  LUXIR_NO_STACK_PROTECTOR
+  int32_t applyWordCandidates(int32_t* docs, float* scores, int32_t size, bool required,
+                              std::span<const float> floors) requires(!positional) {
+    if (Signal::observed()) {
+      bool bounded = !floors.empty();
+      Signal::emit("typedCandidateBatch", &size, &bounded);
+    }
     float found[Prices::BATCH];
     int32_t kept = 0;
     for (int32_t i = 0; i < size; i += Prices::BATCH) {
       int32_t n = std::min(size - i, Prices::BATCH);
-      prices->score(docs + i, n, found, highest, required ? floor : NO_MATCH);
+      float least = required ? floor : NO_MATCH;
+      if (!floors.empty()) least = std::max(least, *std::min_element(&floors[(size_t)i], &floors[(size_t)i] + n));
+      prices->score(docs + i, n, found, highest, least);
       for (int32_t j = 0; j < n; j++) {
-        if (found[j] == NO_MATCH) continue;
+        if (found[j] == NO_MATCH || (!floors.empty() && found[j] < floors[(size_t)(i + j)])) continue;
         scores[i + j] += found[j];
         if (!required) continue;
         docs[kept] = docs[i + j];
@@ -1039,9 +1041,10 @@ public:
       .docsOnly = Query::DocsOnlyAccess::UNSUPPORTED,
       .directDocSet = Query::DirectDocSetAccess::UNSUPPORTED,
       .competitiveFloorPays = weight.needsScores(),
-      .scoresVisitedCandidates = !TypoQuery::disableCandidateConjunctionsForTests
-          && !TypoQuery::exhaustiveProximityForTests
-          && weight.benefitsFromCandidatePrices(segment),
+      .scoresVisitedCandidates = weight.needsScores()
+          && !TypoQuery::disableCandidateConjunctionsForTests
+          && !TypoQuery::exhaustiveProximityForTests,
+      .dearScores = weight.getProximity() != nullptr,
     };
   }
 
