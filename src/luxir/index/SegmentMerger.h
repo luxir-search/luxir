@@ -3540,7 +3540,8 @@ private:
         copyThrough(reader.numChunks());
       }
       sources[seg.ord].backed.reset();
-      Signal::emit("storedExtentChunksCopied", &copiedChunks);
+      int32_t chunks = reader.numChunks();
+      Signal::emit("storedExtentChunksCopied", &copiedChunks, &chunks);
     };
     if (!reorder) {
       for (auto& seg : space.segs) extent(seg);
@@ -4191,7 +4192,7 @@ private:
       emitDoc(*sortedFields[source], values, start, end, dest);
     }
 
-    Signal::emit("mergeNumericBlocksCopied", &copiedBlocks);
+    Signal::emit("mergeNumericBlocksCopied", &copiedBlocks, &endOut);
     auto written = valuesWriter.finish(postingsWriter, std::move(valuesOut));
     assert(endOut == written.numValues);
     assert(!rankedInputs || ranks.numValues() == written.numValues);
