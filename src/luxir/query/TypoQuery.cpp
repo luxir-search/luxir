@@ -1014,8 +1014,18 @@ class TypoWeight::Supplier final : public Query::ScorerSupplier {
     Supplier& supplier;
 
   protected:
+    // The span of a pull is the cost of its lead, whose documents can be anywhere in what the
+    // consumer is expected to reach.
+    Query::Demand reached() const {
+      auto demand = this->demand();
+      if (demand.horizon != Query::ExecutionUse::PULL) return demand;
+      int32_t maxDoc = supplier.segment.maxDoc();
+      demand.span = std::max<int64_t>(demand.span, maxDoc);
+      return demand.exposedTo(context().expectedSpan, maxDoc);
+    }
+
     Query::Scorer* buildScorer(MemPool& pool) override {
-      return supplier.weight.buildScorer(pool, supplier.segment, demand(), supplier.mode);
+      return supplier.weight.buildScorer(pool, supplier.segment, reached(), supplier.mode);
     }
 
   public:

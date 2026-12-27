@@ -9,6 +9,8 @@
 
 #include "luxir/query/PrefixPair.h"
 #include "luxir/query/PrefixQuery.h"
+#include "luxir/query/TypoQuery.h"
+#include "luxir/util/Signal.h"
 #include "test/CollectionHelper.h"
 #include "test/LuxirTest.h"
 #include "test/TestUtils.h"
@@ -220,4 +222,29 @@ TEST_F(PrefixPairTest, price) {
   ASSERT_NE(nullptr, all);
   EXPECT_EQ(13333, all->card());
   EXPECT_EQ(all, read({.candidates = 2}));
+}
+
+// A pull tells what its lead costs, and beside that how far its consumer expects to get.
+TEST_F(PrefixPairTest, readsWhatIsReached) {
+  ASSERT_NO_FATAL_FAILURE(indexDense());
+  auto& segment = reader->segments().front();
+  bool all = false;
+  Signal::listen("begunSplitDocs", [&](void*, void*, void*) -> void* { all = true; return nullptr; });
+  auto clear = scope_guard([] { Signal::unlisten("begunSplitDocs"); });
+  std::vector<TypedWords::Place> places(1);
+  std::vector<TypedWords::Field> fields{{"body_w"}};
+  std::vector<TypedWords::Word> words{{.form = "leftri", .unfinished = true}};
+  for (int64_t reach : {(int64_t)64, std::numeric_limits<int64_t>::max()}) {
+    TypoQuery query({places, fields, words, {.splitSample = 2048}}, 0.0f, 0);
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    query.validateLogical(context.planningContext());
+    auto* supplier = query.createWeight(context, 0)->scorerSupplier(pool, segment);
+    ASSERT_NE(nullptr, supplier);
+    auto plan = supplier->makePlanContext(Query::Demand::fromLeadCost(100));
+    plan.expectedSpan = reach;
+    all = false;
+    EXPECT_EQ(1, supplier->resolve(pool, plan)->build(pool)->next());
+    EXPECT_EQ(reach > segment.maxDoc(), all);
+  }
 }
