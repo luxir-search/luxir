@@ -4456,7 +4456,7 @@ TEST_F(SortCollectorTest, rangeOnSortFieldReadsItsBestLeaves) {
   points.type = luxir::api::FieldDef::FieldClass::INT;
   points.index = luxir::api::FieldDef::IndexMode::RANGE;
   schema.set(helper.collection());
-  helper.getIndexWriter()->setMergeFactor(100);
+  helper.getIndexWriter()->setAutomaticMerges(false);
   constexpr int32_t kDocs = 40 * 512 - 100;
   struct Row {
     bool live = true;
