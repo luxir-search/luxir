@@ -954,6 +954,68 @@ TEST_F(KnnQueryTest, multiValuedMultiSegment) {
   req->done();
 }
 
+// A multi field reads like a single-valued one in every segment where no
+// document holds several vectors, and only there.
+TEST_F(KnnQueryTest, multiFieldWithOneVectorPerDocReadsAsSingleValued) {
+  ForceIvfGuard forceIvf;
+  IvfTestGuard ivf(16);
+  SearchOverridesGuard saved(KnnQuery::statsForTests, KnnQuery::tuning.selector);
+  KnnQuery::tuning.selector = KnnPlanner::Selector::FOLD;
+  struct Result { std::vector<std::string> ids; std::vector<float> scores; int64_t folded; };
+  // several: one more segment, in which one document has two vectors.
+  auto run = [&](bool multi, bool sparse, bool deletes, bool several) {
+    CollectionHelper h("main");
+    h.clear();
+    h.getIndexWriter()->setAutomaticMerges(false);
+    if (multi) installMultiVecSchema(h.collection(), api::VectorMetric::L2, pqAnn(8, 2, 2), 4);
+    else installVecSchema(h.collection(), api::VectorMetric::L2, pqAnn(8, 2, 2), 4);
+    std::mt19937 rng(7);
+    std::normal_distribution<float> gauss;
+    std::vector<Doc> docs;
+    for (int i = 0; i < 512; i++) {
+      auto doc = flatdoc("id", std::to_string(i), "keep_s", i % 3 ? "yes" : "no");
+      std::vector<float> v{gauss(rng), gauss(rng), gauss(rng), gauss(rng)};
+      bool hasVector = !sparse || i % 5 != 0;
+      if (hasVector && multi) doc.emplace_back("emb_vs", std::vector<std::vector<float>>{v});
+      else if (hasVector) doc.emplace_back("emb_v", v);
+      docs.push_back(std::move(doc));
+    }
+    h.indexAll(docs, UpdateMessage::COMMIT);
+    if (several) {
+      docs.clear();
+      for (int i = 0; i < 512; i++) docs.push_back(flatdoc("id", "m" + std::to_string(i),
+          "keep_s", i % 3 ? "yes" : "no", "emb_vs", std::vector<std::vector<float>>(i == 0 ? 2 : 1,
+              std::vector<float>{100.0f + (float)i, 0, 0, 0})));
+      h.indexAll(docs, UpdateMessage::COMMIT);
+    }
+    h.commit({"*"});
+    if (deletes) h.deleteByIds({"1", "2", "4", "100"}, UpdateMessage::COMMIT);
+    KnnQuery::Stats stats;
+    KnnQuery::statsForTests = &stats;
+    auto req = localReq(luxirNode->getSearchEngine());
+    auto& cur = req->collection("main").topDocs();
+    configKnn(cur, multi ? "emb_vs" : "emb_v", {0, 0, 0, 0}, 10, 0, 50, false, 0);
+    addMatchFilter(cur, "keep_s", "yes");
+    req->execute();
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    KnnQuery::statsForTests = nullptr;
+    return Result{resultIds(*req), resultScores(*req), (int64_t)stats.work.foldDocs};
+  };
+  for (bool sparse : {false, true}) for (bool deletes : {false, true}) {
+    SCOPED_TRACE(std::format("sparse={} deletes={}", sparse, deletes));
+    auto single = run(false, sparse, deletes, false), multi = run(true, sparse, deletes, false);
+    ASSERT_EQ(10u, single.ids.size());
+    EXPECT_EQ(single.ids, multi.ids);
+    EXPECT_EQ(single.scores, multi.scores);
+    EXPECT_EQ(single.folded, multi.folded);
+    if (!sparse) { EXPECT_EQ(0, multi.folded); }
+    auto mixed = run(true, sparse, deletes, true);
+    ASSERT_EQ(10u, mixed.ids.size());
+    for (const auto& id : mixed.ids) EXPECT_NE('m', id[0]);
+    EXPECT_GT(mixed.folded, multi.folded);
+  }
+}
+
 // kNN still works after a segment merge: mergeStrCol must have regenerated the
 // valueRank->docId map against the merged (remapped) doc ids, and the rebuilt
 // FAISS aux + query resolve hits to the correct merged docs.

@@ -184,7 +184,12 @@ public:
 
   int64_t numVectors() const { return column.numValues(); }
 
-  bool multiValued() const { return column.multiValued(); }
+  /// Some document of this segment holds several vectors. A column declared
+  /// multi keeps its end-value ranks and its reverse map even when no document
+  /// does. Every document with the field has at least one vector, so equal
+  /// counts mean exactly one each: value rank equals doc rank, and the segment
+  /// reads as single-valued. Holds per segment, never for the field.
+  bool multiValued() const { return column.multiValued() && numVectors() != docsWithField(); }
 
   /// Stored value (in this segment's encoding) at a global value rank
   /// (0..numVectors()-1).
@@ -249,7 +254,8 @@ public:
   }
 
   /// Whether this segment carries the per-vector-rank -> docId reverse map.
-  /// Single-valued fields use the identity map or the docs bitmap.
+  /// Segments that are not multiValued() use the identity map or the docs
+  /// bitmap, whether or not their column carries one.
   bool hasOwners() { return column.ownerIndex() != nullptr; }
 
   /// Multi-valued: map a global vector rank (0..numVectors()-1) to the segment-local
