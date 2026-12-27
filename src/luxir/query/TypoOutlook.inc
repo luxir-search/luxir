@@ -72,17 +72,18 @@ class Outlook {
     return out;
   }
 
-  // What a match costs on average. Most have no price if the ceilings drop them.
-  double worth() const {
-    double left = toPrice > 0 ? 1.0 - ceilings.saved / toPrice : 1.0;
+  // What a match costs on average. Before it is gathered it may be one of those that the
+  // ceilings drop, which have no price.
+  double worth(bool gathered) const {
+    double left = gathered || toPrice == 0 ? 1.0 : 1.0 - ceilings.saved / toPrice;
     return READ + (1.0 - READ) * scoredShare * left;
   }
 
   // Whether to look at docs documents side by side, so many of which are to be read.
   // Then it is paid.
   bool affords(Account& account, uint32_t lanes, double toRead, int64_t docs, int64_t mostBlocks,
-               size_t masks = 0) {
-    double each = worth();
+               size_t masks = 0, bool gathered = false) {
+    double each = worth(gathered);
     bool pays = each * (account.saved + (double)matchesRead * SHARE) > account.spent;
     double most = pays ? each * toRead : 0.0;
     double cost = (double)prices.countTerms(lanes) * TERM;
@@ -194,8 +195,8 @@ public:
     size_t masks = gathered ? prices.closeMasks() : 0;
     bool fine = masks && prices.groupTerms();
     // A coarse look that saves nothing cannot spend the fine look's budget.
-    if (!affords(close[fine], lanes, docs, size, mostBlocks, masks)) {
-      if (!fine || !affords(close[0], lanes, docs, size, mostBlocks)) return false;
+    if (!affords(close[fine], lanes, docs, size, mostBlocks, masks, gathered != nullptr)) {
+      if (!fine || !affords(close[0], lanes, docs, size, mostBlocks, 0, gathered != nullptr)) return false;
       fine = false;
       masks = 0;
     }
