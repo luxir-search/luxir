@@ -1339,10 +1339,9 @@ inline Query::ScorerSupplier* filterSupplier(
     use = nullptr;
   }
   if (use != nullptr && use->scope() == FilterKeyScope::READER_STABLE) {
-    if (executionMode == Query::SupplierExecutionMode::RAW_MEMBERSHIP) {
-      throw std::logic_error(
-          "raw membership cannot consume reader-stable live membership");
-    }
+    // The scope is about the cached value, which is live and is only read by
+    // prepareFilterSources. A source can have raw membership all the same: the
+    // spellings of a text depend on the reader, their documents do not.
     return segmentSource.scorerSupplier(
         targetPool, segment, executionMode);
   }
