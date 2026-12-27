@@ -139,6 +139,33 @@ one. `reference` is a value that counts as popular. A document with that value g
 three times the score of one with none, and the effect grows slowly above it.
 `strength` changes how much it matters.
 
+**Add recency** if newer documents should come a little higher and you have a date,
+such as a release date:
+
+```json
+"recency": {"field": "released_dt", "half_life": "365d"}
+```
+
+A document of today gets half as much score again, one from a year ago a quarter, and
+one without a date nothing. The distance from now counts in both directions, so a film
+that comes out next month is treated like one of last month. `strength` is the most
+that it can add, `0.5` unless you set it.
+
+New documents are seldom popular yet, and popularity counts more by default. Where new
+ones should come before old favorites that match as well, as in news, make recency
+stronger and popularity weaker. With `2` and `0.5`, a document of today that nobody has
+seen comes before a popular one that is older than about one `half_life`.
+
+Two entries can give a slight preference for newer films and a stronger one for
+those just released:
+
+```json
+"recency": [
+  {"field": "released_dt", "half_life": "5y", "strength": 0.2},
+  {"field": "released_dt", "half_life": "30d", "strength": 0.5}
+]
+```
+
 ## The box in the browser
 
 Send one request per key. Waiting for a pause in the typing only makes the page feel
@@ -333,6 +360,7 @@ can contain names or other private things.
 | Every result has all the words | `"relax": false` |
 | Popularity matters less, or more | `"strength"` in `popularity`, default `2` |
 | Popularity decides alone | a [`sort`](searching.md#sorting) by that field |
+| Recent dates matter more, or for longer | `"strength"` or `"half_life"` in `recency` |
 | Matches in several fields count together | `"tie": 0.3` |
 | Where the words stand does not matter | `"proximity": false` |
 | Last names count as much as first names | `"proximity": {"start": 0}` |
@@ -349,7 +377,7 @@ trying another value needs no change to the index.
 | Algolia | Typesense | Meilisearch | Luxir |
 |---|---|---|---|
 | `searchableAttributes`, in order | `query_by`, `query_by_weights` | `searchableAttributes`, `attributesToSearchOn` | `fields`: their order, or weights |
-| `customRanking` | `sort_by` after `_text_match` | a rule such as `votes:desc` | `popularity`; or [`rescore`](query-reference.md#rescore) for a formula |
+| `customRanking` | `sort_by` after `_text_match` | a rule such as `votes:desc` | `popularity`, `recency`, or [`rescore`](query-reference.md#rescore) for a formula |
 | `typoTolerance` | `num_typos` | `typoTolerance.enabled` | `typos` |
 | `minWordSizefor1Typo`, `minWordSizefor2Typos` | `min_len_1typo`, `min_len_2typo` | `minWordSizeForTypos` | `"typos": [4,8]` |
 | `disableTypoToleranceOnAttributes` | `num_typos`, one for each field | `disableOnAttributes` | `"typos": false` in the field's entry |

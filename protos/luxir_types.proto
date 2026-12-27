@@ -1298,7 +1298,7 @@ message InstantQuery {
   // 0. Must be in [0, 1].
   optional float tie = 7;
 
-  // Raises popular documents. Empty = the text alone decides. More than one is
+  // Raises popular documents. Empty = no popularity boost. More than one is
   // an error for now.
   repeated Popularity popularity = 8;
 
@@ -1319,6 +1319,9 @@ message InstantQuery {
 
   // Extra credit for nearby typed words. Unset = on.
   Proximity proximity = 12;
+
+  // Raises documents with dates close to now. Each entry multiplies the score.
+  repeated Recency recency = 13;
 }
 
 message InstantField {
@@ -1351,6 +1354,22 @@ message Popularity {
   double reference = 2;
 
   // Unset = 2. Must be finite and >= 0.
+  optional double strength = 3;
+}
+
+// Multiplies the score of its InstantQuery by
+// 1 + strength * 0.5^(distance / half_life). Distance from the request's now
+// counts in either direction. Without a date the score stays the same.
+message Recency {
+  // Required: a date field with a column. The date nearest to now counts.
+  string field = 1;
+
+  // Required: a positive whole number followed by s, m, h, d, w or y.
+  // A day is 24 hours, a week 7 days and a year 365 days. The duration must fit
+  // in signed 64-bit milliseconds.
+  string half_life = 2;
+
+  // Unset = 0.5. Must be finite and >= 0.
   optional double strength = 3;
 }
 

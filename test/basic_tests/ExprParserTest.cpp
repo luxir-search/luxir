@@ -690,7 +690,7 @@ TEST_F(ExprParserTest, instantQuery) {
   bindVar("input", typed);
   const auto& query = std::get<api::InstantQuery>(parse(
       "instant_query($input, fields=[title^2, body], qualifiers=[title], typos=[4,8], tie=0.1, "
-      "popularity={field: count, reference: 100})")->kind);
+      "popularity={field: count, reference: 100}, recency={field: released_dt, half_life: 365d})")->kind);
   EXPECT_EQ("dune (mess", query.q);
   EXPECT_EQ(2u, query.fields.size());
   EXPECT_EQ(2u, query.typos->lengths.size());
@@ -702,11 +702,21 @@ TEST_F(ExprParserTest, instantQuery) {
   EXPECT_EQ("count", query.popularity[0].field);
   EXPECT_EQ(100, query.popularity[0].reference);
   EXPECT_FALSE(query.popularity[0].strength);
+  ASSERT_EQ(1u, query.recency.size());
+  EXPECT_EQ("released_dt", query.recency[0].field);
+  EXPECT_EQ("365d", query.recency[0].half_life);
+  EXPECT_FALSE(query.recency[0].strength);
   for (auto [list, entries] : std::initializer_list<std::pair<std::string_view, size_t>>{
       {"[]", 0}, {"[ ]", 0}, {"[{field: count, reference: 9}]", 1}, {"[{field: count, reference: 9}, {field: rating, reference: 5}]", 2}}) {
     auto text = fmt::format("instant_query(x, fields=[title], popularity={})", list);
     EXPECT_EQ(entries, std::get<api::InstantQuery>(parse(text)->kind).popularity.size()) << text;
   }
+  const auto& listed = std::get<api::InstantQuery>(parse("instant_query(x, fields=[title], "
+      "recency=[{field: released_dt, half_life: 365d}, {field: released_dt, half_life: 7d, strength: 1}])")->kind);
+  ASSERT_EQ(2u, listed.recency.size());
+  EXPECT_EQ("365d", listed.recency[0].half_life);
+  EXPECT_EQ("7d", listed.recency[1].half_life);
+  EXPECT_EQ(1.0, listed.recency[1].strength);
   auto relax = [&](std::string_view value) {
     return *std::get<api::InstantQuery>(parse(fmt::format("instant_query(x, fields=[title], relax={}, tie=0)", value))->kind).relax;
   };

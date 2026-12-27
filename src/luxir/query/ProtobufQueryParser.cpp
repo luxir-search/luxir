@@ -4,6 +4,7 @@
 #include "luxir/query/ProtobufQueryParser.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -669,7 +670,18 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
     }
   }
   if (iq.popularity.size() > 1) throw RequestError("instant_query takes only one 'popularity' for now");
-  ValueProgram* popularity = iq.popularity.empty() ? nullptr : parsePopularity(iq.popularity.front());
+  std::string factors = iq.popularity.empty() ? std::string{} : parsePopularity(iq.popularity.front());
+  if (!iq.recency.empty()) {
+    int64_t now = context.coerceContext.dateMathNowEpochMillis.value_or(currentEpochMillis());
+    for (const auto& recency : iq.recency) {
+      std::string factor = parseRecency(recency, now);
+      if (factor.empty()) continue;
+      if (!factors.empty()) factors += " * ";
+      factors += factor;
+    }
+  }
+  ValueProgram* rescore = factors.empty() ? nullptr
+      : parseScore(api::build::arenaStr(pool, std::format("score * ({})", factors)), {});
 
   Query* query = TypoSteps::build(context, steps, options.query, relax, [&](TypoSteps& queries) -> Query* {
     // Who types has not asked for a syntax, so nothing here adds a warning, now or
@@ -683,12 +695,12 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
     Query* typed = parseTyped(iq.q, options);
     if (!typed) return pool.make<luxir::AllQuery>();
     typed->planQuietly();
-    // Filters and exclusions alone score 0, and popularity could not order that.
+    // Filters and exclusions alone score 0, so multiplying could not order them.
     auto profile = luxir::scoreProfile(*typed);
     bool scoresNothing = profile.kind != Query::ScoreProfile::Kind::VARIABLE && profile.value == 0.0f;
     return scoresNothing ? pool.make<luxir::ConstantScoreQuery>(typed, 1.0f) : typed;
   });
-  return popularity ? rescored(query, popularity) : query;
+  return rescore ? rescored(query, rescore) : query;
 }
 
 // The query for typed text, or null if nothing in it says what to search for.
@@ -877,7 +889,49 @@ luxir::Query* ProtobufQueryParser::rescored(Query* child, ValueProgram* program)
   return pool.make<luxir::RescoreQuery>(child, program, constant);
 }
 
-ValueProgram* ProtobufQueryParser::parsePopularity(const luxir::api::Popularity& popularity) {
+namespace {
+
+// Round-trip a double through the value parser, which treats a literal
+// without a decimal point or exponent as an int64.
+constexpr int factorDigits = std::numeric_limits<double>::max_digits10 - 1;
+
+std::string factorColumn(std::string_view field) {
+  std::string column = "col(\"";
+  for (char c : field) {
+    if (c == '"' || c == '\\') column += '\\';
+    column += c;
+  }
+  column += "\")";
+  return column;
+}
+
+int64_t recencyHalfLifeMillis(std::string_view halfLife) {
+  if (halfLife.empty()) throw RequestError("instant_query recency requires a 'half_life'");
+  constexpr int64_t second = 1000, minute = 60 * second, hour = 60 * minute, day = 24 * hour;
+  int64_t unit = 0;
+  switch (halfLife.back()) {
+    case 's': unit = second; break;
+    case 'm': unit = minute; break;
+    case 'h': unit = hour; break;
+    case 'd': unit = day; break;
+    case 'w': unit = 7 * day; break;
+    case 'y': unit = 365 * day; break;
+    case 'M': throw RequestError("instant_query recency months have no fixed length. Use days.");
+  }
+  int64_t amount = 0;
+  const char* end = halfLife.data() + halfLife.size() - 1;
+  auto [ptr, ec] = std::from_chars(halfLife.data(), end, amount);
+  if (unit == 0 || ec != std::errc{} || ptr != end || amount <= 0
+      || amount > std::numeric_limits<int64_t>::max() / unit) {
+    throw RequestError(std::format("instant_query recency 'half_life' must be a positive whole number "
+                                   "followed by s, m, h, d, w or y and fit in milliseconds (got '{}')", halfLife));
+  }
+  return amount * unit;
+}
+
+} // namespace
+
+std::string ProtobufQueryParser::parsePopularity(const luxir::api::Popularity& popularity) {
   auto fail = [](std::string_view what) { throw RequestError(std::format("instant_query popularity {}", what)); };
   if (popularity.field.empty()) fail("requires a 'field'");
   if (!std::isfinite(popularity.reference) || popularity.reference <= 0.0) {
@@ -893,16 +947,37 @@ ValueProgram* ProtobufQueryParser::parsePopularity(const luxir::api::Popularity&
   if (!number || !target.fieldType->hasColumn()) {
     fail(std::format("field '{}' must be numeric and have a column", popularity.field));
   }
-  std::string name;
-  for (char c : popularity.field) {
-    if (c == '"' || c == '\\') name += '\\';
-    name += c;
-  }
+  if (strength == 0.0) return {};
+  std::string column = factorColumn(popularity.field);
   // Values of rows below the documents are an array too.
   bool many = target.fieldType->multiValued() || target.path != context.fields.path();
-  auto expr = std::format(R"x(score * (1 + {} * log1p(max(def({}(col("{}")), 0), 0))))x",
-                          strength / std::log1p(popularity.reference), many ? "max" : "", name);
-  return parseScore(api::build::arenaStr(pool, expr), {});
+  if (many) column = std::format("max({})", column);
+  return std::format("(1 + {:.{}e} * log1p(max(def({}, 0), 0)))",
+                     strength / std::log1p(popularity.reference), factorDigits, column);
+}
+
+std::string ProtobufQueryParser::parseRecency(const luxir::api::Recency& recency, int64_t now) {
+  if (recency.field.empty()) throw RequestError("instant_query recency requires a 'field'");
+  int64_t halfLife = recencyHalfLifeMillis(recency.half_life);
+  double strength = recency.strength.value_or(0.5);
+  if (!std::isfinite(strength) || strength < 0.0) {
+    throw RequestError("instant_query recency 'strength' must be finite and >= 0");
+  }
+  const auto& target = context.fields.resolve(recency.field, OpClass::VALUE, context.opName);
+  if (target.fieldType->type() != FieldType::DATE) {
+    throw RequestError(std::format("instant_query recency field '{}' must be a date (index it as a date field)",
+                                   recency.field));
+  }
+  if (!target.fieldType->hasColumn()) {
+    throw RequestError(std::format("instant_query recency field '{}' must have a column", recency.field));
+  }
+  if (strength == 0.0) return {};
+
+  int64_t ticksPerMillis = dateUnitNanos(DateUnit::MILLIS) / dateUnitNanos(DateFieldType::unitOf(*target.fieldType));
+  // The closest of several dates counts, and no date adds nothing.
+  return std::format("(1 + {:.{}e} * exp_decay({}, {}, {:.{}e}, 0, 0.5, 0))", strength, factorDigits,
+                     factorColumn(recency.field), now * ticksPerMillis,
+                     (double)halfLife * (double)ticksPerMillis, factorDigits);
 }
 
 namespace {

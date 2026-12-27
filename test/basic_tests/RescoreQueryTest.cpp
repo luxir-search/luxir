@@ -792,6 +792,37 @@ TEST_F(RescoreQueryTest, columnWindowsSkipWithoutChildBlocks) {
   EXPECT_LT(pruned.visited, exhaustive.visited / 2);
 }
 
+TEST_F(RescoreQueryTest, recencyWindowBoundsWithMissingDates) {
+  CollectionHelper helper;
+  std::vector<Doc> docs;
+  constexpr int64_t now = 1700000000000, day = 86400000;
+  for (int i = 0; i < 6000; ++i) {
+    auto& doc = docs.emplace_back(flatdoc("id", std::to_string(i)));
+    if (i % 3 != 0) doc.push_back({"when_dt", i < 4000 ? now - 7 * day : now});
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto schema = helper.collection().getSchema();
+  google::protobuf::Arena arena;
+  auto* program = parseValue(arena, *schema, fmt::format(
+      "score * (1 + 0.5 * exp_decay(when_dt, {}, {}, 0, 0.5, 0))", now, day));
+  MemPool pool;
+  auto* bound = program->bind(pool, reader->segments()[0], program->resolveFields(pool, *reader));
+  auto score = ValueBounds::floatingRange(1.0, 1.0);
+  EXPECT_DOUBLE_EQ(1.5, bound->boundsForScore(score).doubleMax);
+  ASSERT_TRUE(bound->hasColumnWindows());
+  EXPECT_GT(bound->columnWindowUpTo(0), 1);
+  const auto& old = bound->boundsForColumnWindow(score);
+  EXPECT_EQ(BoundsCertainty::BOUNDED, old.certainty);
+  EXPECT_FALSE(old.mayBeMissing);
+  EXPECT_DOUBLE_EQ(1.0, old.doubleMin);
+  EXPECT_NEAR(1 + 0.5 / 128, old.doubleMax, 1e-12);
+
+  AllQuery all;
+  RescoreQuery query(&all, program);
+  expectSameTopK(*reader, query, "recency");
+}
+
 // Whether a multi-valued field's column gets per-leaf bounds is decided per
 // segment, by whether any document there holds two values.
 TEST_F(RescoreQueryTest, arrayFieldWindowsMatchExhaustiveResults) {

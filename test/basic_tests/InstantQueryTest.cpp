@@ -6,6 +6,7 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <random>
 #include <set>
 
@@ -13,6 +14,7 @@
 #include "luxir/query/ClosenessSource.h"
 #include "luxir/query/KnnQuery.h"
 #include "luxir/query/QueryStats.h"
+#include "luxir/query/RescoreQuery.h"
 #include "luxir/query/TypoQuery.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/search/FilterCache.h"
@@ -1289,6 +1291,127 @@ TEST_F(InstantQueryTest, popularity) {
   EXPECT_FLOAT_EQ(1.0f, all["4"]);
 }
 
+TEST_F(InstantQueryTest, recency) {
+  helper.clear();
+  SchemaBuilder schema;
+  auto& nanos = schema.field("released_ns");
+  nanos.type = api::FieldDef::FieldClass::DATE;
+  nanos.unit = api::FieldDef::DateUnit::NS;
+  schema.set(helper.collection());
+  SearchOverridesGuard clock(forcedDateMathNowEpochMillis);
+  constexpr int64_t day = 86400000;
+  const int64_t now = *parseDateToEpochMillis("2026-01-01");
+  forcedDateMathNowEpochMillis = now;
+  const std::optional<int64_t> dates[] = {std::nullopt, now, now - 365 * day, now + 365 * day,
+      now - 730 * day, parseDateToEpochMillis("1950-01-01"), parseDateToEpochMillis("2099-01-01"),
+      parseDateToEpochMillis("1700-01-01")};
+  std::vector<Doc> docs;
+  for (size_t i = 0; i < std::size(dates); ++i) {
+    auto& doc = docs.emplace_back(flatdoc("id", std::to_string(i), "title_un", "story", "views_i", 10));
+    if (dates[i]) {
+      int64_t date = *dates[i];
+      // The other date is farther from now on the same side.
+      doc.insert(doc.end(), {{"released_dt", date}, {"released_ns", date * 1000000}, {"released_ld", date},
+          {"released_dts", vec_i(date, date < now ? date - day : date + day)}});
+    }
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  const auto plain = scores(type("story"));
+  ASSERT_EQ(std::size(dates), plain.size());
+
+  auto entry = [](std::string_view field, std::string_view halfLife) {
+    return std::format(R"({{"field":"{}","half_life":"{}"}})", field, halfLife);
+  };
+  std::string year = entry("released_ns", "1y"), week = entry("released_ns", "1w");
+  auto factor = [&](size_t i, int64_t halfLife) {
+    return dates[i] ? 1 + 0.5 * std::exp2(-std::abs((double)(now - *dates[i])) / (double)halfLife) : 1.0;
+  };
+  auto check = [&](std::string_view settings, int64_t halfLife, int64_t secondHalfLife = 0,
+                   double popularity = 1.0) {
+    const auto boosted = scores(type("story", settings));
+    ASSERT_EQ(plain.size(), boosted.size());
+    for (size_t i = 0; i < std::size(dates); ++i) {
+      std::string id = std::to_string(i);
+      double combined = factor(i, halfLife) * (secondHalfLife ? factor(i, secondHalfLife) : 1.0) * popularity;
+      EXPECT_FLOAT_EQ((float)(plain.at(id) * combined), boosted.at(id)) << settings << ' ' << id;
+    }
+    if (popularity == 1.0) {
+      EXPECT_EQ(std::bit_cast<uint32_t>(plain.at("0")), std::bit_cast<uint32_t>(boosted.at("0")));
+    }
+  };
+  for (auto field : {"released_dt", "released_ns", "released_ld", "released_dts"}) {
+    check(",\"recency\":" + entry(field, "365d"), 365 * day);
+  }
+  EXPECT_EQ(plain, scores(type("story", ",\"recency\":" + entry("absent_dt", "365d"))));
+  for (auto [literal, millis] : std::array<std::pair<std::string_view, int64_t>, 5>{{
+      {"31536000s", 365 * day}, {"525600m", 365 * day}, {"8760h", 365 * day},
+      {"1000y", 365000 * day}, {"7d", 7 * day}}}) {
+    check(",\"recency\":" + entry("released_ns", literal), millis);
+  }
+  check(std::format(R"(,"recency":[{},{}])", year, week), 365 * day, 7 * day);
+  check(std::format(R"(,"recency":[{},{}],"popularity":{{"field":"views_i","reference":10}})", year, week),
+        365 * day, 7 * day, 3.0);
+  const auto strong = scores(type("story", R"(,"recency":{"field":"released_ns","half_life":"1d",
+      "strength":9223372036854775808})"));
+  ASSERT_TRUE(strong.contains("1"));
+  EXPECT_FLOAT_EQ((float)(plain.at("1") * 0x1p63), strong.at("1"));
+
+  auto zero = type("story", R"(,"recency":[{"field":"released_dt","half_life":"1d","strength":0}])");
+  ASSERT_OK(zero);
+  auto* root = static_cast<RootOp::Calc*>(zero->rootCalc.get());
+  const auto& top = static_cast<const TopDocsReq&>(*root->getOp().subOps.at("q"));
+  EXPECT_EQ(nullptr, dynamic_cast<const RescoreQuery*>(top.query));
+  EXPECT_EQ(plain, scores(std::move(zero)));
+
+  // Dates equally far from now tie to the last bit, also where the age is a tiny part of the date.
+  docs = {flatdoc("id", "before", "title_un", "moments", "released_dt", now - 1),
+          flatdoc("id", "after", "title_un", "moments", "released_dt", now + 1)};
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  const auto close = scores(type("moments", R"(,"recency":{"field":"released_dt","half_life":"1s","strength":1000000})"));
+  ASSERT_EQ(2u, close.size());
+  EXPECT_EQ(close.at("before"), close.at("after"));
+}
+
+TEST_F(InstantQueryTest, invalidRecency) {
+  SchemaBuilder schema;
+  auto& date = schema.field("no_column_dt");
+  date.type = api::FieldDef::FieldClass::DATE;
+  date.column = false;
+  schema.set(helper.collection());
+  auto check = [&](std::string_view entry, std::string_view error) {
+    auto req = type("story", std::format(R"(,"recency":{})", entry));
+    EXPECT_FALSE(req->ok()) << entry;
+    EXPECT_NE(std::string::npos, req->errorMsg().find(error)) << entry << ": " << req->errorMsg();
+  };
+  check(R"({"half_life":"1d"})", "requires a 'field'");
+  check(R"({"field":"released_dt"})", "requires a 'half_life'");
+  check(R"({"field":"released_dt","half_life":""})", "requires a 'half_life'");
+  check(R"({"field":"views_i","half_life":"1d"})", "index it as a date field");
+  check(R"({"field":"no_column_dt","half_life":"1d"})", "must have a column");
+  check(R"({"field":"nosuch","half_life":"1d"})", "nosuch");
+  check(R"({"field":"released_dt","half_life":"1M"})", "months have no fixed length. Use days");
+  for (auto bad : {"0s", "+1h", "-1d", "1", "s", "1.5h", "1ms", "1H", "1 d", " 1d", "1d ",
+                   "9223372036854775808s", "9223372036854776s"}) {
+    check(std::format(R"({{"field":"released_dt","half_life":"{}"}})", bad),
+          "'half_life' must be a positive whole number");
+  }
+  check(R"({"field":"released_dt","half_life":"1d","strength":-1})", "'strength' must be finite and >= 0");
+  api::InstantField field;
+  field.field = "title_un";
+  // The JSON reader rejects these spellings before the query parser sees them.
+  for (double bad : {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+    api::Recency recency{"released_dt", "1d", bad};
+    auto req = localReq(helper.getSearchEngine());
+    auto& query = req->collection("main").topDocs("q").rawQuery().kind.emplace<api::InstantQuery>();
+    query.q = "story";
+    query.fields = {&field, 1};
+    query.recency = {&recency, 1};
+    req->execute();
+    EXPECT_FALSE(req->ok());
+    EXPECT_NE(std::string::npos, req->errorMsg().find("'strength' must be finite and >= 0")) << req->errorMsg();
+  }
+}
+
 TEST_F(InstantQueryTest, wrongSettingsAreRefused) {
   for (auto [settings, error] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
       {R"("typos":true)", "instant_query requires a non-empty 'fields' list"},
@@ -1734,6 +1857,9 @@ TEST_F(InstantQueryTest, listSurvivesLayoutChanges) {
       {"star", "wars"}, {"winter", "garden"}, {"planet", "signal"}, {"focus", "camera"},
   };
   constexpr int live = 36;
+  SearchOverridesGuard clock(forcedDateMathNowEpochMillis);
+  const int64_t now = *parseDateToEpochMillis("2026-01-01");
+  forcedDateMathNowEpochMillis = now;
   std::vector<Doc> docs;
   for (int i = 0; i < live; i++) {
     const auto& title = words[i % std::size(words)];
@@ -1741,6 +1867,7 @@ TEST_F(InstantQueryTest, listSurvivesLayoutChanges) {
     docs.push_back(flatdoc("id", std::to_string(i), "key_i", i, "views_i", (int)(rng() % 1000),
         "tag_s", i % 3 ? "movie" : "book", "title_name", std::format("{} {}", title[0], title[1]),
         "body_un", std::format("{} {} {}", body[0], body[0], body[1])));
+    if (i % 3 != 0) docs.back().push_back({"released_dt", now + (int64_t)(i - 18) * 86400000});
   }
   // This corpus fits in the split sample in every layout. Tombstones omit searched fields
   // because raw scoring statistics still include their postings until a merge drops them.
@@ -1782,10 +1909,11 @@ TEST_F(InstantQueryTest, listSurvivesLayoutChanges) {
   // Reader-local document IDs break score ties by default.
   auto request = [](std::string_view text, size_t caret, int options) {
     return std::format(R"({{"query":{{"instant_query":{{"q":"{}","caret":{},"fields":["title_name^2","body_un"],
-       "proximity":{},"relax":{}{}}}}},"limit":{},"count_limit":-1,"get_scores":true,"fields":["id"],
+       "proximity":{},"relax":{}{}{}}}}},"limit":{},"count_limit":-1,"get_scores":true,"fields":["id"],
        "sort":["score desc","key_i asc"],"ops":{{"kind":{{"field_facet":{{"field":"tag_s"}}}}}}}})",
        text, caret, (options & 1) != 0, options & 2 ? R"({"below":24,"missing":2})" : "false",
-       options & 4 ? R"(,"popularity":{"field":"views_i","reference":1000})" : "", options & 8 ? 10 : 100);
+       options & 4 ? R"(,"popularity":{"field":"views_i","reference":1000})" : "",
+       options & 16 ? R"(,"recency":{"field":"released_dt","half_life":"7d"})" : "", options & 8 ? 10 : 100);
   };
   std::vector<std::string> queries{request("bladerunner zzyzx", 17, 15)};
   for (int i = 0; i < 32; i++) {
@@ -1987,7 +2115,8 @@ TEST_F(InstantQueryTest, emptySingletonAndDeletedLists) {
   auto writer = helper.getIndexWriter();
   writer->setAutomaticMerges(false);
   constexpr auto query = R"({"query":{"instant_query":{"q":"blaed runn","fields":["title_name"],"typos":true,
-      "proximity":true,"popularity":{"field":"views_i","reference":1000},"relax":{"below":10,"missing":1}}},
+      "proximity":true,"popularity":{"field":"views_i","reference":1000},
+      "recency":{"field":"released_dt","half_life":"1y"},"relax":{"below":10,"missing":1}}},
       "count_limit":-1,"get_scores":true,"fields":["id"],"ops":{"kind":{"field_facet":{"field":"tag_s"}}}})";
   auto check = [&](int maxDoc, int live, int found) {
     auto reader = writer->snapshots.readers.getReader();
@@ -2010,7 +2139,8 @@ TEST_F(InstantQueryTest, emptySingletonAndDeletedLists) {
       EXPECT_TRUE((**op).facetResult()->counts.empty());
     }
   };
-  const auto film = flatdoc("id", "film", "title_name", "blade runner", "views_i", 30, "tag_s", "movie");
+  const auto film = flatdoc("id", "film", "title_name", "blade runner", "views_i", 30,
+                            "tag_s", "movie", "released_dt", "2026-01-01");
   ASSERT_NO_FATAL_FAILURE(check(0, 0, 0));
   ASSERT_TRUE(helper.index(film, UpdateMessage::COMMIT).success);
   ASSERT_NO_FATAL_FAILURE(check(1, 1, 1));
@@ -2024,8 +2154,11 @@ TEST_F(InstantQueryTest, emptySingletonAndDeletedLists) {
 static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool raw, int titleLengths) {
   SCOPED_TRACE(raw);
   SCOPED_TRACE(titleLengths);
-  SearchOverridesGuard normLayouts(NormsWriter::rawLayoutsForTests);
+  SearchOverridesGuard testSettings(NormsWriter::rawLayoutsForTests, forcedDateMathNowEpochMillis);
   NormsWriter::rawLayoutsForTests = raw;
+  const int64_t now = *parseDateToEpochMillis("2026-01-01");
+  forcedDateMathNowEpochMillis = now;
+  constexpr std::string_view recency = R"(,"recency":{"field":"released_dt","half_life":"7d"})";
   helper.clear();
   helper.collection().setSchema(Schema::createDefaultSchema(true));
   auto writer = helper.getIndexWriter();
@@ -2046,6 +2179,7 @@ static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool ra
           "wide_s", segment == 0 && i % 20 != 0 ? "yes" : "no", "views_i", i % 19,
           "front_i", highPopularity ? 5000 : 0));
       if (i % 5 != 0) docs.back().push_back({"factor_d", (i % 19) * 0.125});
+      if (i % 3 != 0) docs.back().push_back({"released_dt", now + (int64_t)(i / 600 % 31 - 15) * 86400000});
     }
     ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
   }
@@ -2080,8 +2214,8 @@ static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool ra
           R"(,"min_score":0.01,"count_limit":-1,"ops":{"tag":{"field_facet":{"field":"tag_s"}}})",
           R"(,"collapse":"views_i","count_limit":-1,"ops":{"tag":{"field_facet":{"field":"tag_s"}}})",
           R"(,"sort":"views_i desc","count_limit":-1,"ops":{"tag":{"field_facet":{"field":"tag_s"}}})"};
-      auto json = std::format(body, q,
-          execution == 3 ? R"(,"popularity":{"field":"views_i","reference":19})" : "", extra[execution]);
+      auto json = std::format(body, q, execution == 3
+          ? std::format(R"(,"popularity":{{"field":"views_i","reference":19}}{})", recency) : "", extra[execution]);
       TypoQuery::disableCandidateConjunctionsForTests = true;
       TypoQuery::exhaustiveProximityForTests = execution != 0;
       auto want = runSelectionList(helper, json);
@@ -2101,9 +2235,9 @@ static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool ra
   for (int limit : {0, 10}) {
     SCOPED_TRACE(limit);
     auto json = std::format(R"({{"query":{{"instant_query":{{"q":"blade blue moon ",
-        "fields":["title_name"],"typos":false,"proximity":true,"relax":{{"below":8000,"missing":1}}}}}},
+        "fields":["title_name"],"typos":false,"proximity":true,"relax":{{"below":8000,"missing":1}}{}}}}},
         "limit":{},"count_limit":-1,"get_scores":true,"fields":["id"],
-        "ops":{{"tag":{{"field_facet":{{"field":"tag_s","selected":["yes"]}}}}}}}})", limit);
+        "ops":{{"tag":{{"field_facet":{{"field":"tag_s","selected":["yes"]}}}}}}}})", recency, limit);
     TypoQuery::exhaustiveProximityForTests = true;
     auto exhaustive = runSelectionList(helper, json);
     TypoQuery::exhaustiveProximityForTests = false;

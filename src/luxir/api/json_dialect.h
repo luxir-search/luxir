@@ -73,7 +73,7 @@
 // - Relax reads a canonical object, true or false. Writes use true or false where
 //   the object would set nothing else.
 // - InstantPrefix reads a canonical object, true or false. Writes use a boolean.
-// - The popularity of InstantQuery reads one object or a list. Writes use the
+// - The popularity and recency of InstantQuery read one object or a list. Writes use the
 //   list.
 // - A Query or SearchOp arm key that names a registered plugin query type or
 //   operation (api/PluginArms.h) reads as the plugin arm: {"<name>": {...}} ==
@@ -887,9 +887,10 @@ struct from<JSON, ::hpp_proto::optional_ref<
   }
 };
 
-// ----- InstantQuery.popularity: one object or a list -----
-template <>
-struct from<JSON, ::hpp_proto::optional_ref<std::span<const luxir::api::Popularity>, std::monostate{}>> {
+// ----- InstantQuery popularity and recency: one object or a list -----
+template <class T>
+  requires (std::is_same_v<T, luxir::api::Popularity> || std::is_same_v<T, luxir::api::Recency>)
+struct from<JSON, ::hpp_proto::optional_ref<std::span<const T>, std::monostate{}>> {
   template <auto Opts>
   static void op(auto &&value, hpp_proto::concepts::is_non_owning_context auto &ctx, auto &it, auto &end) {
     if (util::parse_null<Opts>(value, ctx, it, end)) return;

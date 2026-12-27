@@ -206,6 +206,7 @@ defaults and constraints are described in the comments and guides.
 - [`RankFeatureQuery`](#message-luxir.rankfeaturequery)
 - [`RankFeatureSaturation`](#message-luxir.rankfeaturesaturation)
 - [`RankFeatureSigmoid`](#message-luxir.rankfeaturesigmoid)
+- [`Recency`](#message-luxir.recency)
 - [`RegexQuery`](#message-luxir.regexquery)
 - [`Relax`](#message-luxir.relax)
 - [`RenameCollectionRequest`](#message-luxir.renamecollectionrequest)
@@ -1991,11 +1992,12 @@ Input of a search box, with the syntax of SimpleQuery, for a page that shows res
 | <a id="field-luxir.instantquery.analyzer"></a>[`analyzer`](#field-luxir.instantquery.analyzer) | 5 | `string` | singular | As SimpleQuery.analyzer. |
 | <a id="field-luxir.instantquery.typos"></a>[`typos`](#field-luxir.instantquery.typos) | 6 | [`Typos`](#message-luxir.typos) | singular | As in SimpleQuery, but unset = true. With false no word is replaced, not even one that no document has; wi-fi still finds wifi and wi fi. Explicit lengths apply as given to the word at the caret too. |
 | <a id="field-luxir.instantquery.tie"></a>[`tie`](#field-luxir.instantquery.tie) | 7 | `float` | optional | A word or phrase scores best + tie \* (sum - best) over the fields. Unset = 0. Must be in \[0, 1\]. |
-| <a id="field-luxir.instantquery.popularity"></a>[`popularity`](#field-luxir.instantquery.popularity) | 8 | [`Popularity`](#message-luxir.popularity) | repeated | Raises popular documents. Empty = the text alone decides. More than one is an error for now. |
+| <a id="field-luxir.instantquery.popularity"></a>[`popularity`](#field-luxir.instantquery.popularity) | 8 | [`Popularity`](#message-luxir.popularity) | repeated | Raises popular documents. Empty = no popularity boost. More than one is an error for now. |
 | <a id="field-luxir.instantquery.relax"></a>[`relax`](#field-luxir.instantquery.relax) | 9 | [`Relax`](#message-luxir.relax) | singular | How a list finds more when it has few results. Unset = on for the query of a list at the root of the request, or one that it requires. Anywhere else, as in a filter or a subquery, or if the list requires another one that could relax, every correction is allowed at once and no word may be missing. There it is an error to turn it on; with false on all others, one of several can have it. |
 | <a id="field-luxir.instantquery.prefix"></a>[`prefix`](#field-luxir.instantquery.prefix) | 10 | [`InstantPrefix`](#message-luxir.instantprefix) | singular | Complete the word at the caret. Unset = true. |
 | <a id="field-luxir.instantquery.caret"></a>[`caret`](#field-luxir.instantquery.caret) | 11 | `int32` | optional | The caret in Unicode code points from the start of q. Unset or past the end = the end. Must be non-negative. Inside or directly after a word, that whole word can complete. Has no effect when prefix is false. |
 | <a id="field-luxir.instantquery.proximity"></a>[`proximity`](#field-luxir.instantquery.proximity) | 12 | [`Proximity`](#message-luxir.proximity) | singular | Extra credit for nearby typed words. Unset = on. |
+| <a id="field-luxir.instantquery.recency"></a>[`recency`](#field-luxir.instantquery.recency) | 13 | [`Recency`](#message-luxir.recency) | repeated | Raises documents with dates close to now. Each entry multiplies the score. |
 
 <a id="message-luxir.jemallocstats"></a>
 
@@ -2753,6 +2755,20 @@ weight^exponent / (weight^exponent + pivot^exponent), in \[0, 1).
 |---|---|---|---|---|
 | <a id="field-luxir.rankfeaturesigmoid.pivot"></a>[`pivot`](#field-luxir.rankfeaturesigmoid.pivot) | 1 | `float` | singular | Finite and &gt; 0. |
 | <a id="field-luxir.rankfeaturesigmoid.exponent"></a>[`exponent`](#field-luxir.rankfeaturesigmoid.exponent) | 2 | `float` | singular | Finite and &gt; 0; pivot^exponent must be finite and &gt; 0. |
+
+<a id="message-luxir.recency"></a>
+
+### luxir.Recency
+
+Multiplies the score of its InstantQuery by 1 + strength \* 0.5^(distance / half\_life). Distance from the request's now counts in either direction. Without a date the score stays the same.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.recency.field"></a>[`field`](#field-luxir.recency.field) | 1 | `string` | singular | Required: a date field with a column. The date nearest to now counts. |
+| <a id="field-luxir.recency.half_life"></a>[`half_life`](#field-luxir.recency.half_life) | 2 | `string` | singular | Required: a positive whole number followed by s, m, h, d, w or y. A day is 24 hours, a week 7 days and a year 365 days. The duration must fit in signed 64-bit milliseconds. |
+| <a id="field-luxir.recency.strength"></a>[`strength`](#field-luxir.recency.strength) | 3 | `double` | optional | Unset = 0.5. Must be finite and &gt;= 0. |
 
 <a id="message-luxir.regexquery"></a>
 

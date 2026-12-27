@@ -993,7 +993,7 @@ boxes as they are. [Instant search](instant-search.md) builds a page with it.
 | `"` that is not closed | is ignored | begins a phrase that goes to the end |
 | `-` before a digit, or at the very beginning | excludes | is part of the word: `-10an fitting` |
 | Nothing to search for, such as `""` or `&` | finds nothing | finds every document, with score `1` |
-| Only filters and exclusions | score `0` | score `1`, so `popularity` orders them |
+| Only filters and exclusions | score `0` | score `1`, so `popularity` and `recency` order them |
 | A name in `qualifiers` without a value at the end, such as `shoes brand:` | is text | is left out, as the value is still to come |
 | Syntax that cannot apply | is text, with a warning | is text |
 
@@ -1013,6 +1013,7 @@ group, a word with `*` or `~`, or `name:` with a name that `qualifiers` has.
 | `tie` | Adds this share of the scores of the other fields to the best one. In `[0, 1]`, default `0`. |
 | `proximity` | `true` (default), `false`, or [settings](#words-close-together) of the credit for words that stand together. |
 | `popularity` | Raises popular documents: `field` is a number with a column, `reference` a value that counts as popular, and `strength` (default `2`) how much that raises a score: a document with the reference value has `1 + strength` times the score of one with none. The effect grows with the logarithm of the value. It multiplies the score of this query only, not of what stands beside it. A list is accepted as well, but with only one entry for now. |
+| `recency` | Raises documents with a date close to the request's current time. Each entry multiplies this query's score by one plus `strength` (default `0.5`) times a decay that starts at one and halves for every `half_life` of distance. A future date counts the same as one equally far in the past. `field` must be a date with a column. The closest date counts if there are several, and without a date the score stays the same. `half_life` is a positive whole number followed by `s`, `m`, `h`, `d` (24 hours), `w` (7 days) or `y` (365 days). `strength` must be finite and at least zero. Accepts one object or a list, and all entries multiply together. |
 
 What is typed never adds a warning, and fails the request only where it does so
 in `simple_query`, by the operator's [expansion limits](#expansion-limits). Wrong

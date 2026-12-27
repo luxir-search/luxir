@@ -1003,11 +1003,14 @@ TEST(JsonDialect, InstantQueryForms) {
   };
   EXPECT_EQ(R"({"instant_query":{"fields":[{"field":"title_t"},{"field":"body_t","weight":0.5}],"popularity":[{"field":"views_i","reference":9}]}})",
             written(R"({"fields":["title_t","body_t^0.5"],"popularity":{"field":"views_i","reference":9}})"));
+  EXPECT_EQ(R"({"instant_query":{"recency":[{"field":"released_dt","half_life":"365d"}]}})",
+            written(R"({"recency":{"field":"released_dt","half_life":"365d"}})"));
   for (auto json : {R"({"fields":[{"field":"title_t","weight":2}],"popularity":[{"field":"a_i","reference":9},{"field":"b_i","reference":5}]})",
+                    R"({"recency":[{"field":"released_dt","half_life":"365d"},{"field":"released_dt","half_life":"7d","strength":1}]})",
                     R"({"q":"dune","typos":[4,8]})"}) {
     EXPECT_EQ(std::format(R"({{"instant_query":{}}})", json), written(json));
   }
-  EXPECT_EQ(R"({"instant_query":{"q":"dune"}})", written(R"({"q":"dune","popularity":[]})"));
+  EXPECT_EQ(R"({"instant_query":{"q":"dune"}})", written(R"({"q":"dune","popularity":[],"recency":[]})"));
   for (auto [relax, as] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
            {"true", "true"}, {"false", "false"}, {"{}", "true"}, {R"({"off":true})", "false"}, {R"({"below":5})", R"({"below":5})"},
            {R"( { "missing" : 0 } )", R"({"missing":0})"}, {R"({"missing":1,"below":0,"off":false})", R"({"below":0,"missing":1})"}}) {

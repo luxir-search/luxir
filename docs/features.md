@@ -305,7 +305,7 @@ Anywhere a query goes, it can be a structured object or an expression string.
   change and words to leave alone are configurable, for each field too.
 - [Instant search](guide/instant-search.md) with `instant_query`: the same syntax for
   results while someone types. Completes the word at the caret, tolerates typos in it
-  too, needs all words, each in its best field, multiplies in a popularity field, and
+  too, needs all words, each in its best field, boosts by popularity and recency, and
   goes on with documents that lack a word if a list has few results.
 - `expr`, the [query language](guide/query-language.md) for developers: a
   bare string anywhere the JSON API takes a query. Fielded terms and phrases,

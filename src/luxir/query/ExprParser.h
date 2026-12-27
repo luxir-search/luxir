@@ -1319,8 +1319,9 @@ private:
                          std::is_same_v<T, std::span<const api::SimpleField>> ||
                          std::is_same_v<T, std::span<const api::InstantField>>) {
       member = parseWeightedFieldList<typename T::value_type>(argName);
-    } else if constexpr (std::is_same_v<T, std::span<const api::Popularity>>) {
-      member = parseObjects<api::Popularity>(fn, argName);
+    } else if constexpr (std::is_same_v<T, std::span<const api::Popularity>> ||
+                         std::is_same_v<T, std::span<const api::Recency>>) {
+      member = parseObjects<typename T::value_type>(fn, argName);
     } else if constexpr (std::is_same_v<T, std::span<const api::Query>>) {
       member = parseQueryList(argName);
     } else if constexpr (std::is_same_v<T, std::span<const int32_t>>) {
