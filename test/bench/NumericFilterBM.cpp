@@ -12,6 +12,10 @@
 //   cents_d    two decimals                              (scaled decimals)
 //   amount_d   the same with 1 value in 256 irrational   (with exceptions)
 //   mixed_d    the same with 1 value in 5 irrational     (many exceptions)
+//   code_i     8 status codes                            (dictionary)
+//   tenant_i   uniform over 200                          (packed, 8 bits)
+//   shard_i    uniform over 50000                        (packed, 16 bits)
+//   account_i  uniform over a billion                    (packed, 30 bits)
 // term_s holds r10, r100 or r1000 in one doc of 10, 100 or 1000.
 
 #include <cmath>
@@ -58,6 +62,10 @@ struct NumericFilterFixture {
     auto& cents = inv.getIndexHandler("cents_d");
     auto& amount = inv.getIndexHandler("amount_d");
     auto& mixed = inv.getIndexHandler("mixed_d");
+    auto& code = inv.getIndexHandler("code_i");
+    auto& tenant = inv.getIndexHandler("tenant_i");
+    auto& shard = inv.getIndexHandler("shard_i");
+    auto& account = inv.getIndexHandler("account_i");
     for (int32_t doc = 0; doc < numDocs; doc++) {
       inv.startDoc();
       term.index(inv, std::string_view(one(1000) ? "r1000" : one(100) ? "r100" : one(10) ? "r10" : "rest"));
@@ -70,6 +78,11 @@ struct NumericFilterFixture {
       cents.index(inv, coerce::scalarVal(decimal(UINT64_MAX)));
       amount.index(inv, coerce::scalarVal(decimal(256)));
       mixed.index(inv, coerce::scalarVal(decimal(5)));
+      constexpr int64_t CODES[] = {200, 201, 204, 301, 304, 404, 500, 503};
+      code.index(inv, CODES[random() % 8]);
+      tenant.index(inv, (int64_t)(random() % 200));
+      shard.index(inv, (int64_t)(random() % 50'000));
+      account.index(inv, (int64_t)(random() % 1'000'000'000));
       inv.finishDoc();
     }
     writer->releaseInverter(inv, true);
@@ -119,5 +132,24 @@ NUMERIC_FILTER(latencies, "latency_is:[1000 TO 2499]");
 NUMERIC_FILTER(cents, "cents_d:[250 TO 600]");
 NUMERIC_FILTER(amount, "amount_d:[250 TO 600]");
 NUMERIC_FILTER(mixed, "mixed_d:[250 TO 600]");
+
+// `n` members spread over [0, span).
+std::string setQuery(std::string_view field, int64_t n, int64_t span) {
+  std::string query = std::string(field) + ":=(";
+  for (int64_t i = 0; i < n; i++) query += (i ? ", " : "") + std::to_string(span / n * i + 7 * i % 5);
+  return query + ")";
+}
+
+NUMERIC_FILTER(code_any2, "code_i:=(404, 500)");
+NUMERIC_FILTER(code_any4, "code_i:=(201, 301, 404, 503)");
+NUMERIC_FILTER(tenant_adjacent, "tenant_i:=(101, 102, 103)");
+NUMERIC_FILTER(tenant_any4, setQuery("tenant_i", 4, 200));
+NUMERIC_FILTER(tenant_any16, setQuery("tenant_i", 16, 200));
+NUMERIC_FILTER(tenant_any64, setQuery("tenant_i", 64, 200));
+NUMERIC_FILTER(shard_any4, setQuery("shard_i", 4, 50'000));
+NUMERIC_FILTER(shard_any64, setQuery("shard_i", 64, 50'000));
+NUMERIC_FILTER(shard_narrow, setQuery("shard_i", 16, 2'000));
+NUMERIC_FILTER(account_any4, setQuery("account_i", 4, 1'000'000'000));
+NUMERIC_FILTER(account_any64, setQuery("account_i", 64, 1'000'000'000));
 
 } // namespace

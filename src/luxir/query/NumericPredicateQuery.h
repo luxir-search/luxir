@@ -66,6 +66,9 @@ private:
   uint64_t envelopeWidth;
   std::span<const int64_t> exactValues;
   std::span<const PointsReader::ValueRange> exactIntervals;
+  // Bit v - envelope.lo tells whether v is in the set (makeMemberBits); empty
+  // for a set too wide for it, which searches its intervals.
+  std::span<const uint64_t> memberBits;
   // Normally SEGMENT_STABLE; REQUEST_STABLE when a bound came from the request
   // clock (unrounded NOW). Such keys never repeat across requests, so skip the
   // shared cache and admission history while still deduplicating in the request.
@@ -90,16 +93,32 @@ public:
 
   NumericPredicateQuery(std::string_view field,
                         std::span<const int64_t> exactValues,
-                        std::span<const PointsReader::ValueRange> intervals)
+                        std::span<const PointsReader::ValueRange> intervals,
+                        std::span<const uint64_t> memberBits = {})
     : Query(QueryKind::NUMERIC_PREDICATE), field(field),
       envelope{exactValues.front(), exactValues.back()},
       envelopeWidth((uint64_t)envelope.hi - (uint64_t)envelope.lo),
-      exactValues(exactValues), exactIntervals(intervals) {
+      exactValues(exactValues), exactIntervals(intervals), memberBits(memberBits) {
     assert(exactValues.size() > 1);
     assert(!intervals.empty());
     assert(std::is_sorted(exactValues.begin(), exactValues.end()));
     assert(std::adjacent_find(exactValues.begin(), exactValues.end())
            == exactValues.end());
+  }
+
+  // The memberBits of a set of ascending values, none when they span more than
+  // MAX_MEMBER_BITS: 8 KB, which stays in the first-level cache and costs
+  // little to clear beside a filter.
+  static constexpr uint64_t MAX_MEMBER_BITS = 1 << 16;
+  static std::span<const uint64_t> makeMemberBits(MemPool& pool, std::span<const int64_t> values) {
+    uint64_t width = (uint64_t)values.back() - (uint64_t)values.front();
+    if (width >= MAX_MEMBER_BITS) return {};
+    auto bits = pool.make_span_zeroed<uint64_t>((size_t)(width / 64 + 1));
+    for (int64_t value : values) {
+      uint64_t at = (uint64_t)value - (uint64_t)values.front();
+      bits[(size_t)(at / 64)] |= 1ULL << (at % 64);
+    }
+    return bits;
   }
 
   bool equalsSameKind(const Query& other) const override {
@@ -182,6 +201,11 @@ public:
   }
 
   LUXIR_NOINLINE bool matchesExact(int64_t value) const {
+    if (!memberBits.empty()) {
+      uint64_t at = (uint64_t)value - (uint64_t)envelope.lo;
+      bool inside = at <= envelopeWidth;
+      return inside & (memberBits[inside ? (size_t)(at / 64) : 0] >> (at % 64));
+    }
     // Most values miss a set that spans little of the column, which this branch
     // predicts.
     if ((uint64_t)value - (uint64_t)envelope.lo > envelopeWidth) return false;
@@ -1074,6 +1098,8 @@ public:
     bool slotsMatch = false;  // else only exceptions can
     uint32_t slotLower = 0;
     uint32_t slotWidth = 0;
+    // Bit s: whether slot s decodes to a member of a set.
+    uint64_t slotSet[(1 << 8) / 64];
 
     // Once per frame, out of line: the group loops carry no codec dispatch.
     LUXIR_NOINLINE void decodeResiduals(int64_t rank) {
@@ -1085,13 +1111,45 @@ public:
       rawStart = reader.decodeValueSubBlock(rank, raw, rawCount);
     }
 
+    // Bit i: whether slotSet has slots[i], for 64 slots below 256.
+    static LUXIR_INLINE uint64_t slotSetMask64(const uint32_t* slots, const uint64_t* slotSet) {
+      uint64_t bits = 0;
+#if defined(__AVX2__)
+      // Each lane takes the set's word its slot's upper bits name, and shifts
+      // the bit its lower five name into the sign.
+      const __m256i set = _mm256_loadu_si256((const __m256i*)slotSet);
+      const __m256i last = _mm256_set1_epi32(31);
+      for (int g = 0; g < 8; g++) {
+        __m256i slot = _mm256_loadu_si256((const __m256i*)(slots + 8 * g));
+        __m256i word = _mm256_permutevar8x32_epi32(set, _mm256_srli_epi32(slot, 5));
+        __m256i shift = _mm256_andnot_si256(slot, last);
+        bits |= (uint64_t)(uint32_t)_mm256_movemask_ps(
+            _mm256_castsi256_ps(_mm256_sllv_epi32(word, shift))) << (8 * g);
+      }
+#else
+#pragma GCC novector
+      for (uint32_t i = 0; i < 64; i++) bits |= (slotSet[slots[i] / 64] >> (slots[i] % 64) & 1) << i;
+#endif
+      return bits;
+    }
+
     // Finds how a block of a single-valued column decides: with exceptions, by
-    // the slots the range matches.
+    // the slots the range matches; under a set, where slots have few bits, by
+    // testing every value one can stand for.
     void enterBlock(int64_t block, const NumericPredicateQuery& query) {
       assert(!reader.multiValued());
       current = block;
-      framed = !query.isExactSet() && reader.blockInfo(block).slotComparable();
+      const NumBlockInfo& info = reader.blockInfo(block);
+      framed = info.slotComparable() && (!query.isExactSet() || info.bits() <= SLOT_SET_BITS);
       if (!framed) return;
+      if (query.isExactSet()) {
+        std::ranges::fill(slotSet, 0);
+        reader.valueColumn().forEachSlotValue(block, [&](uint32_t slot, int64_t value) {
+          slotSet[slot / 64] |= (uint64_t)query.matchesExact(value) << (slot % 64);
+        });
+        slotsMatch = std::ranges::any_of(slotSet, [](uint64_t bits) { return bits != 0; });
+        return;
+      }
       auto bounds = query.codecSlotBounds(reader, block);
       slotsMatch = bounds.lower <= bounds.upper;
       slotLower = bounds.lower;
@@ -1111,7 +1169,8 @@ public:
         if (bitsCount < FRAME) std::ranges::fill(slots, 0);
         reader.decodeResidualSubBlock(rank, slots, bitsCount);
         for (uint32_t w = 0; w < FRAME / 64; w++) {
-          frameBits[w] = residualMask64(slots + w * 64, slotLower, slotWidth);
+          frameBits[w] = query.isExactSet() ? slotSetMask64(slots + w * 64, slotSet)
+              : residualMask64(slots + w * 64, slotLower, slotWidth);
         }
       }
       reader.forEachException(bitsStart, bitsCount, [&](int64_t at, int64_t value) {
@@ -1257,6 +1316,8 @@ public:
     }
 
   public:
+    static constexpr uint32_t SLOT_SET_BITS = 8;
+
     explicit CrossingValues(IntColReader& reader) : reader(reader) {}
 
     // The length of the chunk at rank: to end, but within rank's 64-value
@@ -2088,11 +2149,13 @@ public:
           : (info->points() || (info->flags & FieldType::INDEX_DOCS)) && !info->endValueRanks()
               ? CountHow::SUPPLIER : CountHow::ITERATE;
       int64_t docs = info->docsWithField;
-      if (how == CountHow::ITERATE && !info->endValueRanks() && !query.isExactSet()) {
+      if (how == CountHow::ITERATE && !info->endValueRanks()) {
         // Single-valued, so a value is a document. The leaf zones are in the
         // column index; the value blocks are read only if the count resolves.
         IntColReader::Index index(segment.postingsReader(), *info);
         auto summary = index.leafMeta().summarizeRange(query.getLo(), query.getHi());
+        // An exact set's envelope proves rejection, never inclusion in gaps.
+        if (query.isExactSet()) summary.insideLower = 0;
         docs = info->numValues - summary.outside;
         int64_t crossing = docs - summary.insideLower;
         how = crossing == 0 ? CountHow::METADATA

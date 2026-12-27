@@ -1057,7 +1057,7 @@ namespace {
 class CrossingMaskTest : public LuxirTest,
                          public ::testing::WithParamInterface<int32_t> {
 protected:
-  static constexpr std::array<std::string_view, 21> FIELDS = {
+  static constexpr std::array<std::string_view, 27> FIELDS = {
       "res_i", "raw_i", "ramp_i", "sparse_i", "multi_is", "rawmulti_is",
       // Two values each: random bits, bits over a gcd, over negative and
       // extreme bases, rare ones (runs), one leading one (a sloped block of
@@ -1066,8 +1066,12 @@ protected:
       "sparserare_i", "fewbit_i", "tailbit_i",
       // Exceptions on both sides of 12-bit slots, with missing values,
       // several per document, beside slots of all 32 bits, and of decimals.
-      "patched_i", "sparsepatched_i", "patched_is", "wide_i", "cents_d"};
-  static constexpr size_t FIRST_BIT = 6, PATCHED = 16;
+      "patched_i", "sparsepatched_i", "patched_is", "wide_i", "cents_d",
+      // At most 8 bits a slot: codes of scattered values, 8 bits over a gcd
+      // from a negative base, the same with missing values and several per
+      // document, 5 bits with exceptions, and one-decimal values.
+      "code_i", "step_i", "sparsestep_i", "step_is", "outlier_i", "tenth_d"};
+  static constexpr size_t FIRST_BIT = 6, PATCHED = 16, NARROW = 21;
   const int32_t N = GetParam();
   // Ranks 63, 64 and 127 alone; n = 63, 64 and 63 + 1; unaligned mins and
   // maxes mid-run; sparse maxes in holes (doc % 100 >= 60); block edges; the
@@ -1149,6 +1153,15 @@ protected:
       values[20][(size_t)doc] = {doubleToSortableInt64(
           !exception ? cents : rng.rint(4) == 0 ? -0.0 : std::sqrt((double)(2 + 3 * rng.rint(10'000))))};
 
+      constexpr std::array<int64_t, 6> CODES = {INT64_MIN, -5, 200, 404, 1LL << 40, INT64_MAX};
+      auto step = [&] { return -300 + 3 * rng.rint(256); };
+      values[21][(size_t)doc] = {CODES[(size_t)rng.rint(6)]};
+      values[22][(size_t)doc] = {step()};
+      if (doc % 100 < 60) values[23][(size_t)doc] = {step()};
+      for (int32_t i = 0; i < doc % 4; i++) values[24][(size_t)doc].push_back(step());
+      values[25][(size_t)doc] = {patched(exception, rng.rint(32), 1LL << 40)};
+      values[26][(size_t)doc] = {doubleToSortableInt64(exception ? std::sqrt(7.0) : (double)rng.rint(200) / 10)};
+
       docs.push_back(flatdoc("id", std::to_string(doc)));
       for (size_t f = 0; f < FIELDS.size(); f++) {
         const auto& v = values[f][(size_t)doc];
@@ -1208,9 +1221,14 @@ protected:
     members.erase(std::unique(members.begin(), members.end()), members.end());
     std::vector<PointsReader::ValueRange> intervals;
     for (int64_t m : members) intervals.push_back({m, m});
-    NumericPredicateQuery query(FIELDS[f], std::span<const int64_t>(members),
-                                std::span<const PointsReader::ValueRange>(intervals));
-    check(f, query, [&](int64_t v) { return std::ranges::binary_search(members, v); });
+    MemPool pool;
+    auto bits = NumericPredicateQuery::makeMemberBits(pool, members);
+    for (auto memberBits : {std::span<const uint64_t>(), bits}) {
+      NumericPredicateQuery query(FIELDS[f], std::span<const int64_t>(members),
+                                  std::span<const PointsReader::ValueRange>(intervals), memberBits);
+      check(f, query, [&](int64_t v) { return std::ranges::binary_search(members, v); });
+      if (bits.empty()) break;
+    }
   }
 };
 
@@ -1286,7 +1304,7 @@ TEST_P(CrossingMaskTest, masksMatchScalarOracle) {
     IntColReader column(segment.postingsReader(), *segment.postingsReader().fieldInfo(name));
     EXPECT_TRUE(expect(column.blockInfo(0))) << name;
   };
-  for (size_t f = PATCHED; f < FIELDS.size(); f++) {
+  for (size_t f = PATCHED; f < NARROW; f++) {
     fullBlock(FIELDS[f], [](const auto& info) { return info.slotComparable() && info.exceptions() != 0; });
   }
   for (size_t f : {16, 17, 18, 19}) {
@@ -1308,6 +1326,28 @@ TEST_P(CrossingMaskTest, masksMatchScalarOracle) {
     checkRange(20, encoded(lo), encoded(hi));
   }
   checkRange(20, values[20][127][0], values[20][127][0]);
+
+  // Sets over few slot values: members the slots hold, members between and
+  // beyond them, exceptions, one slot value alone and none.
+  for (size_t f = NARROW; f < FIELDS.size(); f++) {
+    fullBlock(FIELDS[f], [](const auto& info) { return info.slotComparable() && info.bits() <= 8; });
+  }
+  checkSet(21, {-5, 404});
+  checkSet(21, {INT64_MIN, 0, 404, INT64_MAX});
+  checkSet(21, {199, 201, 1LL << 40});
+  for (size_t f : {22, 23, 24}) {
+    checkSet(f, {-300, -3, 0, 1, 3, 465});
+    checkSet(f, {-299, 0, 1LL << 50});
+    checkSet(f, {-302, -299, 466});
+    std::vector<int64_t> even;
+    for (int64_t v = -300; v < 470; v += 6) even.push_back(v);
+    checkSet(f, even);
+  }
+  checkSet(25, {1, 3, 5, 31});
+  checkSet(25, {0, 7, values[25][0][0], values[25][127][0], values[25][(size_t)N - 1][0]});
+  checkSet(25, {values[25][0][0], values[25][128][0]});
+  checkSet(26, {encoded(0.0), encoded(1.1), encoded(19.9)});
+  checkSet(26, {encoded(-0.0), encoded(std::sqrt(7.0)), encoded(3.05)});
 }
 
 INSTANTIATE_TEST_SUITE_P(Tails, CrossingMaskTest,

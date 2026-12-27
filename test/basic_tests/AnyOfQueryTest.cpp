@@ -151,6 +151,16 @@ TEST(AnyOfQueryBuilderTest, numericIntervalsCoalesceAndValueCountIsLimited) {
   EXPECT_EQ(90, predicate->intervals()[1].lo);
   EXPECT_EQ(90, predicate->intervals()[1].hi);
 
+  // Members without a gap are the range between them, cache key included.
+  api::Val adjacent;
+  std::array<int64_t, 3> run{46, 44, 45};
+  adjacent.kind.emplace<api::ArrInt>().v = run;
+  auto* range = dynamic_cast<NumericPredicateQuery*>(builder.createAnyOfQuery(
+      builder.canonicalizeFieldValues("num_i", ValueSequence(adjacent, "AnyOfQuery values"))));
+  ASSERT_NE(nullptr, range);
+  EXPECT_FALSE(range->isExactSet());
+  EXPECT_TRUE(range->equals(NumericPredicateQuery("num_i", 44, 46)));
+
   // No arbitrary value-count limit: request size is the natural bound.
   std::vector<int64_t> many(5000);
   for (size_t i = 0; i < many.size(); i++) {

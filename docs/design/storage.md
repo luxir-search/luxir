@@ -609,8 +609,10 @@ Readers use a kind's structure rather than decoding where they can. Range
 filters compare FOR residuals, DICT codes, ALP integers and patched
 residuals against bounds mapped into the slot domain once per block
 (`NumBlockInfo::slotComparable`); the bits of a block's exceptions, whose
-slots read 0, are then replaced by what their stored values say. Blocks with
-exceptions in a multivalued column decode instead. A RUNS block is not compared in its
+slots read 0, are then replaced by what their stored values say. An exact
+set tests each value a slot of at most 8 bits can stand for once per block,
+and probes the slots in the resulting bits. In a multivalued column, exact
+sets and blocks with exceptions decode instead. A RUNS block is not compared in its
 slot domain: its run values are decoded and each run is compared once
 against the value bounds, which settles the block's leaves one compare per
 run (a block whose matching runs are adjacent as one interval). Zone walks (`walkIntColZones`, used

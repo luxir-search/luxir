@@ -636,9 +636,6 @@ public:
             field));
       }
       auto encoded = values.numerics();
-      if (encoded.size() == 1) {
-        return pool.make<NumericPredicateQuery>(field, encoded[0], encoded[0]);
-      }
       auto intervals = pool.make_span<PointsReader::ValueRange>(encoded.size());
       size_t intervalCount = 0;
       for (int64_t value : encoded) {
@@ -651,8 +648,12 @@ public:
           intervals[intervalCount++] = {value, value};
         }
       }
+      // Members without a gap are a range, which compares and prices better.
+      if (intervalCount == 1) {
+        return pool.make<NumericPredicateQuery>(field, intervals[0].lo, intervals[0].hi);
+      }
       return pool.make<NumericPredicateQuery>(
-          field, encoded, intervals.first(intervalCount));
+          field, encoded, intervals.first(intervalCount), NumericPredicateQuery::makeMemberBits(pool, encoded));
     }
 
     assert(values.termBacked());
