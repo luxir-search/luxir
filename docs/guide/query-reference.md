@@ -1083,7 +1083,7 @@ spellings would not help.
 
 | Member | Default | Effect |
 |---|---:|---|
-| `typos` | 0.2 | Factor for a letter correction of a word that already matches. Further edits keep a quarter of the score per additional edit beyond the nearest correction. |
+| `typos` | 0.2 | Factor for a letter correction of a word that already matches, unless it is [likely](#few-results) and free. Further edits keep a quarter of the score per additional edit beyond the nearest correction. |
 | `spacing` | 0.5 | Factor for a paid split, join, or change to a mark. |
 | `missing` | 0.1 | Factor for each missing word. Two missing words multiply the factor twice. |
 | `whole_word` | 1.1 | Factor on the text score of a whole word at the caret. A corrected whole word gets it too. A value of 1 gives no extra credit. |
@@ -1126,6 +1126,22 @@ corrected when `typos_below` is 0. `"always"` does not wait for a count:
   them all.
 - With `"missing_below": "always"` the list always goes on after the first
   results, and a document may then lack up to `max_missing` words at once.
+
+If there are no first results at all, although every word is somewhere, one of the
+words is often wrong. `harry poter` finds nothing where *Poter* is only in other
+documents. A correction of a finished word is then free, not reduced by
+`factors.typos`, if it is likely: next to a word typed beside it, it is in at least
+ten times as many documents as the typed word, and in at least ten times as many as
+chance would explain. Here that is *Potter*, right behind *Harry*. One document that
+has the corrected word there can be enough if none has the typed one there. The counts
+are exact unless both words are in more than 32,768 documents. Beyond that they are
+estimates from a sample. All other corrections keep their price. With
+`"typos_below": "always"` or 0 this never applies.
+
+Such a correction is only free as long as the list has nothing with the words as they
+were typed. So a filter, or a new document, can move a result with it up or down.
+In a long pasted text, likely corrections are looked for from its beginning, until about
+a million documents were read for that. Those of the words behind keep their price.
 
 The thresholds count results before facet selections and any list filters a
 facet excludes from its counts. If those selections and filters leave the list

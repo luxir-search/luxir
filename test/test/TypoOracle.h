@@ -155,6 +155,7 @@ public:
     std::optional<std::pair<int32_t, int32_t>> lengths = {};
     Reading loosest = Reading::CORRECTED;
     bool replaceMissing = true;  // a word that is nowhere, at no cost in every reading
+    bool foundNone = false;      // the list was empty before letters of words that exist could change
     std::optional<Popularity> popularity = {};
     float boost = 1.0f;
   };
@@ -650,6 +651,46 @@ private:
     }
   }
 
+  // The words exist but not together, so one of them may be wrong. The text around a
+  // word tells: a correction that is written next to a typed neighbor far more often than
+  // the word is, and than words meet by accident, was meant and costs nothing.
+  void freeLikely(Unit& unit) const {
+    size_t at = (size_t)unit.place;
+    auto besideNeighbors = [&](const std::string& word) {
+      std::vector<Spelling> pairs;
+      if (at > 0 && query.places[at - 1].next != Link::BARRIER) {
+        pairs.push_back({.kind = Kind::SPLIT, .word = query.places[at - 1].word, .second = word});
+      }
+      if (at + 1 < query.places.size() && query.places[at].next != Link::BARRIER) {
+        pairs.push_back({.kind = Kind::SPLIT, .word = word, .second = query.places[at + 1].word});
+      }
+      for (auto& pair : pairs) countDocuments(pair);
+      return pairs;
+    };
+    int64_t asTyped = 0;
+    for (const auto& pair : besideNeighbors(unit.word)) asTyped = std::max(asTyped, pair.count);
+
+    // A spelling is one of a group. What is found out about its word holds in every group.
+    auto finishedIn = [&](const Spelling& s, size_t f) {
+      return s.kind == Kind::CORRECTION && s.docFreq[f] > 0 && !(unit.unfinished && query.fields[f].complete);
+    };
+    std::set<std::string> likely;
+    for (const auto& s : unit.spellings) {
+      if (s.kind != Kind::CORRECTION) continue;
+      for (const auto& pair : besideNeighbors(s.word)) {
+        for (size_t f = 0; f < query.fields.size(); f++) {
+          int64_t docs = pair.docFreq[f];
+          if (docs > 0 && finishedIn(s, f) && docs >= 10 * asTyped
+              && (double)docs >= 10 * expectedPair(pair, query.fields[f])) likely.insert(s.word);
+        }
+      }
+    }
+    for (auto& s : unit.spellings) {
+      if (!likely.contains(s.word)) continue;
+      for (size_t f = 0; f < query.fields.size(); f++) if (finishedIn(s, f)) s.from = Reading::TYPED;
+    }
+  }
+
   Unit makeUnit(int32_t place, int32_t places) const {
     bool join = places == 2;
     Unit unit{.place = place, .places = places};
@@ -728,6 +769,7 @@ private:
     std::erase_if(unit.spellings, [&](const Spelling& s) {
       return s.kind == Kind::SPLIT && s.from > query.loosest;
     });
+    if (query.foundNone && !join) freeLikely(unit);
     return unit;
   }
 

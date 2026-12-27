@@ -56,6 +56,9 @@ Query* TypoSteps::add(const TypedWords& typed, float tie, int32_t minMatch, int3
     // With letters off this only admits the deferred splits (see TypedWords::Rules).
     assert(typed.rules.loosest == Reading::CORRECTED || typed.rules.corrections.off);
     ofStep.rules.loosest = Reading::CORRECTED;
+    // Not if the first results have all corrections: then none of those helps.
+    ofStep.rules.likelyFree = list && list->advances[TYPOS] != 0 && list->foundNone
+        && typed.rules.factors.readings[(size_t)Reading::CORRECTED] < 1.0f;
   }
   int32_t allowance = std::min(omissions, missing);
   if (allowance > 0 && relax.drop != TypoQuery::Relax::Drop::ANY) {

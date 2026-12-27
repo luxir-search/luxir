@@ -524,6 +524,7 @@ bool TopDocsReq::endStep(CalcBase& calc) {
   }
   if (!again) return false;
   if (step->step == 0) {
+    step->foundNone = fewerThan(calc, 1);
     if (!few) stepDocs = {};
     handOnFirst(calc);
   }

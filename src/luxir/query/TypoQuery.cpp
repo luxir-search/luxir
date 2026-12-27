@@ -1233,8 +1233,8 @@ void TypoQuery::validateLogicalImpl(PlanningContext&, float multiplier) const {
   }
 }
 
-// Weights and the tie only shape scores. The frequencies of the reader's terms
-// decide which spellings there are.
+// Weights, factors, the tie, and whether likely corrections are free only shape scores.
+// The frequencies of the reader's terms decide which spellings there are.
 FilterKeyScope TypoQuery::appendFilterKey(FilterKeyBuilder& out, const FilterKeyContext& ctx) const {
   out.appendKind(kind);
   out.appendInt32(requiredPlaces());

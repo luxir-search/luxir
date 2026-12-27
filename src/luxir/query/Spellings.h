@@ -121,6 +121,10 @@ struct TypedWords {
     // it. If it never is, the estimates decide. So a split is exact unless both halves
     // are in more documents.
     int64_t splitSample = 32768;
+    // To find likely corrections, about as many documents of pairs are read for all words
+    // together. Those of the words behind keep their price then. Texts that people type
+    // read a third of it at most; a pasted one of 100 frequent words would read far more.
+    int64_t likelyReads = 1024 * 1024;
     // CORRECTED also splits the unfinished word where its beginning is somewhere,
     // even if letters may not change.
     Reading loosest = Reading::CORRECTED;
@@ -128,6 +132,9 @@ struct TypedWords {
     // this and with TYPED the loosest one, documents have the words as typed.
     bool replaceMissing = true;
     bool correctBeginnings = true;  // of the unfinished word, not only the whole
+    // No document has the words as typed, with free replacements and other spacing at most.
+    // Then a correction of a finished word is free if it is likely (see Spellings).
+    bool likelyFree = false;
     Factors factors = {};
 
     bool operator==(const Rules&) const = default;
@@ -223,6 +230,12 @@ struct Spelling {
 // test and either beats every kept one-edit correction or has the pair in its
 // best field at least ten times as often as chance predicts.
 //
+// Rules::likelyFree is about words that are somewhere and still wrong, as in "harry poter".
+// The correction of such a word is likely if some field has it beside a neighbor, as that
+// is typed, in at least ten times as many documents as any field has the word itself beside
+// one, and in at least ten times as many as chance predicts. Alone its frequency says less:
+// many right words are ten times as rare as one that is a letter away.
+//
 // Known loss: "thename", which is in 2 documents, is not split into "the name",
 // which is in 59,109, because by chance it would be in 76,440. Letting a split
 // pass that is in many times the documents of the word would not tell such cases
@@ -298,7 +311,8 @@ struct SpellingChoice {
   const IndexReader* reader = nullptr;
   SpellingChoice* next = nullptr;  // for the next typo query of the same text
 
-  // Whether it was made for these words, whatever the loosest reading of either.
+  // Whether it was made for these words, whatever the loosest reading of either, and
+  // whether or not likely corrections are free.
   bool isFor(const TypedWords& words) const;
 };
 

@@ -117,6 +117,11 @@ one letter away: `startrek` finds *Star Trek* before *Starred*, which is two let
 away. The same holds while the second word is still being typed, as in `bladeru`. The
 [reference](query-reference.md#typos) has the exact rules.
 
+Two words that exist can still be wrong together. If nothing matches `harry poter`,
+although some document has the name *Poter*, then *Potter* counts in full: it follows
+*Harry* far more often than *Poter* does. If a document has both words as typed, *Potter*
+counts a fifth as usual. [Few results](query-reference.md#few-results) has the exact rule.
+
 ### What is never corrected
 
 | Typed | Why |

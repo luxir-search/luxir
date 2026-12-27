@@ -151,12 +151,12 @@ int editsFrom(int letters, std::pair<int32_t, int32_t> lengths) {
   return letters >= lengths.second ? 2 : letters >= lengths.first ? 1 : 0;
 }
 
-// Counts the documents of a field that have a split, in a sample of those that
-// have the rarer half. Their posting blocks, segment after segment, are divided
-// into equal parts, and of each part the block a third into it is read. That is
-// one of the sample with four times as many parts as well, so samples grow. They
-// depend on nothing but the reader and the two words.
-class SplitCount {
+// Counts the documents of a field that have two words side by side, which are the halves
+// of a split or typed so, in a sample of those that have the rarer half. Their posting
+// blocks, segment after segment, are divided into equal parts, and of each part the block
+// a third into it is read. That is one of the sample with four times as many parts as
+// well, so samples grow. They depend on nothing but the reader and the two words.
+class PairCount {
   // The rarer half in a segment that has both.
   struct Half {
     IndexReader::Segment* segment;
@@ -184,25 +184,6 @@ class SplitCount {
     const auto tokens = (double)field.sumTotalTermFreq;
     const double pairs = first * second / tokens * ((tokens - (double)field.docsWithField) / tokens);
     return -docs * std::expm1(-pairs / docs) * ((double)reader.liveDocs() / (double)reader.maxDoc());
-  }
-
-  void open(Query::Context& context, const Spelling& split, std::string_view field) {
-    phrase = &split.phrase(context, field);
-    docs = 0;
-    CachedFieldInfo& info = *context.getCachedFieldInfo(field);
-    auto* first = context.getCachedTerminfo(info, split.term, TERM_STATS | TERM_DOCS);
-    auto* second = context.getCachedTerminfo(info, split.second, TERM_STATS | TERM_DOCS);
-    if (!first || !second) return;  // an overlay of every segment rules it out
-    auto expected = chance((double)first->termStats.totalTermFreq, (double)second->termStats.totalTermFreq,
-                           (double)std::min(first->termStats.docFreq, second->termStats.docFreq), info.fieldStats, context.topReader);
-    byChance = {expected, expected};
-    for (auto& segment : context.topReader.segments()) {
-      auto* rarer = first->docFreq(segment.ord) <= second->docFreq(segment.ord) ? first : second;
-      if (rarer->docFreq(segment.ord) == 0 || phrase->countShortcut(segment, nullptr).maxMatches == 0) continue;
-      halves.push_back({&segment, rarer->docsState((size_t)segment.ord), blocks});
-      docs += rarer->docFreq(segment.ord);
-      blocks += (rarer->docFreq(segment.ord) + BLOCK - 1) / BLOCK;
-    }
   }
 
   static double prefixChance(Query::Context& context, CachedFieldInfo& info, const Spelling& split,
@@ -325,7 +306,7 @@ public:
   // No more than docs documents have the split. The two words live as long as the
   // request. If it is to be proven, the split counts only if the largest sample does
   // not have fewer than by chance.
-  SplitCount(MemPool& pool, int64_t docs, int64_t lastParts, bool proven)
+  PairCount(MemPool& pool, int64_t docs, int64_t lastParts, bool proven)
       : pool(&pool), docs(docs), lastParts(lastParts), judged(!proven) {}
 
   std::span<int32_t> prefixUpper(Query::Context& context, const PrefixFrequency& prefix) const {
@@ -347,6 +328,7 @@ public:
     return sets;
   }
 
+  int64_t docsRead() const { return read; }
   int64_t least() const { return judged ? found : 0; }
   int64_t most() const { return found + docs - read; }
   // 0 if no document was seen to have it.
@@ -378,6 +360,26 @@ public:
     auto right = prefix.rawDocuments();
     auto expected = prefixChance(context, *context.getCachedFieldInfo(field), split, right);
     byChance = {expected, expected};
+  }
+
+  // Of two whole words. Narrows down what most() and the evidence can be, before a sample is read.
+  void open(Query::Context& context, const Spelling& split, std::string_view field) {
+    phrase = &split.phrase(context, field);
+    docs = 0;
+    CachedFieldInfo& info = *context.getCachedFieldInfo(field);
+    auto* first = context.getCachedTerminfo(info, split.term, TERM_STATS | TERM_DOCS);
+    auto* second = context.getCachedTerminfo(info, split.second, TERM_STATS | TERM_DOCS);
+    if (!first || !second) return;  // an overlay of every segment rules it out
+    auto expected = chance((double)first->termStats.totalTermFreq, (double)second->termStats.totalTermFreq,
+                           (double)std::min(first->termStats.docFreq, second->termStats.docFreq), info.fieldStats, context.topReader);
+    byChance = {expected, expected};
+    for (auto& segment : context.topReader.segments()) {
+      auto* rarer = first->docFreq(segment.ord) <= second->docFreq(segment.ord) ? first : second;
+      if (rarer->docFreq(segment.ord) == 0 || phrase->countShortcut(segment, nullptr).maxMatches == 0) continue;
+      halves.push_back({&segment, rarer->docsState((size_t)segment.ord), blocks});
+      docs += rarer->docFreq(segment.ord);
+      blocks += (rarer->docFreq(segment.ord) + BLOCK - 1) / BLOCK;
+    }
   }
 
   // Whether the largest sample can have all documents.
@@ -470,6 +472,7 @@ class Chooser {
   MemPool scratch;  // for one word
   Reading allowed;
   int64_t splittable;  // a word in more documents is not
+  int64_t likelyReads = 0;  // see TypedWords::Rules
   std::vector<Group> groups;
   MultiTermBudget& budget;
   Examined examined;
@@ -708,7 +711,7 @@ class Chooser {
     };
 
     Spelling spelling;
-    std::vector<std::pair<size_t, SplitCount>> counts;
+    std::vector<std::pair<size_t, PairCount>> counts;
     std::vector<PrefixFrequency> prefixes;
     std::vector<Use> uses;
     bool begun = false;
@@ -717,31 +720,31 @@ class Chooser {
       return std::span(counts).subspan(use.first, use.end - use.first);
     }
 
-    int64_t largest(int64_t (SplitCount::*count)() const) const {
+    int64_t largest(int64_t (PairCount::*count)() const) const {
       int64_t n = 0;
       for (const auto& [field, of] : counts) n = std::max(n, (of.*count)());
       return n;
     }
 
-    bool supports(const Use& use, int64_t (SplitCount::*count)() const) const {
+    bool supports(const Use& use, int64_t (PairCount::*count)() const) const {
       return uses.size() == 1 || std::ranges::any_of(fields(use), [=](const auto& f) {
         return (f.second.*count)() > 0;
       });
     }
 
-    auto bestField(int64_t (SplitCount::*count)() const) const {
+    auto bestField(int64_t (PairCount::*count)() const) const {
       return std::ranges::max_element(counts, {}, [=](const auto& f) {
         return Rank{(f.second.*count)(), -(int64_t)f.first};
       });
     }
 
-    static SplitPrice priceWith(SplitCount::Evidence evidence, SplitCompetition beatsCorrections) {
+    static SplitPrice priceWith(PairCount::Evidence evidence, SplitCompetition beatsCorrections) {
       if (beatsCorrections(evidence.count)) return SplitPrice::BEATS_CORRECTIONS;
       return evidence.tenfold ? SplitPrice::FREE : SplitPrice::SPACING;
     }
 
     std::optional<SplitPrice> priceFromBounds(SplitCompetition beatsCorrections) const {
-      auto best = bestField(&SplitCount::least);
+      auto best = bestField(&PairCount::least);
       Rank floor{best->second.least(), -(int64_t)best->first};
       for (auto f = counts.begin(); f != counts.end(); ++f) {
         if (f != best && Rank{f->second.most(), -(int64_t)f->first} > floor) return std::nullopt;
@@ -766,7 +769,7 @@ class Chooser {
   };
 
   int64_t splitParts() const {
-    return std::max<int64_t>(typed.rules.splitSample / SplitCount::BLOCK / 16, 1);
+    return std::max<int64_t>(typed.rules.splitSample / PairCount::BLOCK / 16, 1);
   }
 
   void collectSplits(Splits& splits, const Word& word, size_t at, int64_t lower, bool present, Reading from,
@@ -790,7 +793,7 @@ class Chooser {
         if (!canSplit()) return;
         for (size_t f = 0; f < left.docFreq.size(); f++) {
           if (left.docFreq[f] == 0) continue;
-          split.counts.push_back({f, SplitCount(scratch, left.docFreq[f], last, present)});
+          split.counts.push_back({f, PairCount(scratch, left.docFreq[f], last, present)});
         }
       } else {
         Spelling right = lookUp(group, behind, false);
@@ -798,7 +801,7 @@ class Chooser {
         if (!canSplit()) return;
         for (size_t f = 0; f < left.docFreq.size(); f++) {
           int64_t docs = std::min(left.docFreq[f], right.docFreq[f]);
-          if (docs > 0) split.counts.push_back({f, SplitCount(scratch, docs, last, present)});
+          if (docs > 0) split.counts.push_back({f, PairCount(scratch, docs, last, present)});
         }
       }
       if (split.counts.empty()) continue;
@@ -853,9 +856,9 @@ class Chooser {
     const Rank minimum{std::max<int64_t>(lower, 1), std::numeric_limits<int64_t>::min()};
     std::vector<Rank> enough(splits.sites.size(), minimum);
     auto canWin = [&](const Split& split) {
-      auto upper = split.largest(&SplitCount::most);
+      auto upper = split.largest(&PairCount::most);
       return std::ranges::any_of(split.uses, [&](const Split::Use& use) {
-        return Rank{upper, use.order} >= enough[use.site] && split.supports(use, &SplitCount::most);
+        return Rank{upper, use.order} >= enough[use.site] && split.supports(use, &PairCount::most);
       });
     };
 
@@ -868,13 +871,13 @@ class Chooser {
       if (splits.pairs.empty()) return false;
       size_t finished = (size_t)std::ranges::count(splits.pairs, false, &Split::begun);
       std::ranges::sort(splits.pairs, std::ranges::greater(), [](const Split& split) {
-        return Rank{split.largest(&SplitCount::most), split.uses.front().order};
+        return Rank{split.largest(&PairCount::most), split.uses.front().order};
       });
       for (Split& split : splits.pairs) {
         if (!canWin(split)) continue;
         bool begun = split.begun;
         bool certain = (begun ? splits.pairs.size() - finished : finished) == 1
-            && split.largest(&SplitCount::least) >= minimum.first;
+            && split.largest(&PairCount::least) >= minimum.first;
         bool priced = split.spelling.from != Reading::TYPED
             || (certain && split.priceFromBounds(beatsCorrections).has_value());
         for (size_t i = 0; i < split.counts.size(); i++) {
@@ -883,12 +886,12 @@ class Chooser {
           count.readSample(context, split.spelling, typed.fields[f].name, parts,
                            begun ? &split.prefixes[i] : nullptr);
         }
-        int64_t n = split.largest(&SplitCount::least);
+        int64_t n = split.largest(&PairCount::least);
         if (n == 0) continue;
         for (const auto& use : split.uses) {
           // Another group can establish the rank, but cannot establish that
           // this group has any match from which to raise its floor.
-          if (split.supports(use, &SplitCount::least)) enough[use.site] = std::max(enough[use.site], Rank{n, use.order});
+          if (split.supports(use, &PairCount::least)) enough[use.site] = std::max(enough[use.site], Rank{n, use.order});
         }
       }
     }
@@ -896,10 +899,10 @@ class Chooser {
     struct Winner { const Split* split; Rank rank; };
     std::vector<Winner> winners(splits.sites.size(), {nullptr, minimum});
     for (const auto& split : splits.pairs) {
-      int64_t n = split.largest(&SplitCount::estimate);
+      int64_t n = split.largest(&PairCount::estimate);
       for (const auto& use : split.uses) {
         Rank rank{n, use.order};
-        if (rank >= enough[use.site] && rank > winners[use.site].rank && split.supports(use, &SplitCount::most)) {
+        if (rank >= enough[use.site] && rank > winners[use.site].rank && split.supports(use, &PairCount::most)) {
           winners[use.site] = {&split, rank};
         }
       }
@@ -909,14 +912,14 @@ class Chooser {
     for (auto& split : splits.pairs) {
       auto selected = [&](const Split::Use& use) { return winners[use.site].split == &split; };
       if (!std::ranges::any_of(split.uses, selected)) continue;
-      int64_t n = split.largest(&SplitCount::estimate);
+      int64_t n = split.largest(&PairCount::estimate);
       if (!atMost(n)) continue;
       if (split.spelling.from == Reading::TYPED) {
         auto price = split.priceFromBounds(beatsCorrections);
         if (!price) {
           // At the sample limit, layout can change the estimated best field
           // or its observed rate. Full counts use reader totals.
-          size_t i = (size_t)(split.bestField(&SplitCount::estimate) - split.counts.begin());
+          size_t i = (size_t)(split.bestField(&PairCount::estimate) - split.counts.begin());
           auto& [f, best] = split.counts[i];
           price = Split::priceWith(best.sampleEvidence(), beatsCorrections);
           if (split.begun && *price != Split::priceWith(best.sampleUpperEvidence(), beatsCorrections)) {
@@ -1163,6 +1166,151 @@ class Chooser {
     return true;
   }
 
+  // A typed word in the text around it.
+  struct InText {
+    const Word* word;
+    size_t edge;
+    std::span<const int64_t> docFreq;  // by field, 0 for those of other groups
+    std::vector<const InText*> before = {}, behind = {};  // in the same group
+  };
+
+  // Two words side by side in a field.
+  struct Pair {
+    size_t field;
+    Spelling words;  // like a split
+    PairCount count;
+  };
+
+  void readSample(Pair& pair, int64_t parts) {
+    likelyReads -= pair.count.docsRead();
+    pair.count.readSample(context, pair.words, typed.fields[pair.field].name, parts, nullptr);
+    likelyReads += pair.count.docsRead();
+  }
+
+  // Of a term in the place of `at` and each neighbor, those that `least` documents can have.
+  void addPairs(std::vector<Pair>& pairs, const InText& at, std::string_view term, std::span<const int64_t> docFreq,
+                int64_t least) {
+    auto add = [&](std::string_view first, std::string_view second, const InText& neighbor) {
+      for (size_t f = 0; f < docFreq.size(); f++) {
+        int64_t docs = std::min(docFreq[f], neighbor.docFreq[f]);
+        if (docs < least) continue;
+        pairs.push_back({f, {.term = first, .second = second, .kind = Spelling::Kind::SPLIT},
+                         PairCount(scratch, docs, 16 * splitParts(), false)});
+      }
+    };
+    for (const auto* neighbor : at.before) add(neighbor->word->form, term, *neighbor);
+    for (const auto* neighbor : at.behind) add(term, neighbor->word->form, *neighbor);
+  }
+
+  // Takes the corrections of one place that are likely for what was meant, as the list had
+  // nothing for what was typed (see Rules::likelyFree). `words` are those of the place.
+  void freeLikely(std::span<const InText> words, Edge& edge) {
+    auto pays = [](const Spelling& s) {
+      return s.kind == Spelling::Kind::CORRECTION && s.from == Reading::CORRECTED && !s.atCaret;
+    };
+    // The same term may be in several groups, and is judged once.
+    std::map<std::string_view, std::vector<std::pair<const InText*, const Spelling*>>> terms;
+    int64_t highest = 0;  // documents that may have any of them beside a neighbor
+    for (const auto& s : edge.spellings) {
+      if (!pays(s)) continue;
+      const auto& at = *std::ranges::find_if(words, [&](const auto& at) { return at.word->group == s.group; });
+      terms[s.term].emplace_back(&at, &s);
+      for (const auto* neighbors : {&at.before, &at.behind}) {
+        for (const auto* neighbor : *neighbors) {
+          for (size_t f = 0; f < s.docFreq.size(); f++) highest = std::max(highest, std::min(s.docFreq[f], neighbor->docFreq[f]));
+        }
+      }
+    }
+    auto exhausted = [&] { return likelyReads >= typed.rules.likelyReads; };
+    if (highest == 0 || exhausted()) return;
+
+    static constexpr int64_t MANY = 10;
+    const int64_t first = splitParts(), last = 16 * first;
+    int64_t least = 0, most = 0, estimate = 0;  // of the word as typed
+    {
+      auto guard = scratch.rewindScopeGuard();
+      std::vector<Pair> pairs;
+      for (const auto& at : words) addPairs(pairs, at, at.word->form, at.docFreq, 1);
+      for (int64_t parts = first; parts <= last; parts *= 4) {
+        for (auto& pair : pairs) {
+          if (pair.count.least() == pair.count.most()) continue;
+          readSample(pair, parts);
+          least = std::max(least, pair.count.least());
+          if (MANY * least > highest) return;
+        }
+      }
+      for (const auto& pair : pairs) {
+        most = std::max(most, pair.count.most());
+        estimate = std::max(estimate, pair.count.estimate());
+      }
+    }
+
+    auto enough = [](int64_t asTyped) { return std::max<int64_t>(MANY * asTyped, 1); };
+    auto likely = [&](std::string_view term, const auto& offers) {
+      pollReadRequest();
+      auto guard = scratch.rewindScopeGuard();
+      std::vector<Pair> pairs;
+      for (auto [at, s] : offers) addPairs(pairs, *at, term, s->docFreq, enough(least));
+      for (auto& pair : pairs) pair.count.open(context, pair.words, typed.fields[pair.field].name);
+      std::ranges::sort(pairs, std::ranges::greater(), [](const Pair& pair) { return pair.count.most(); });
+      for (int64_t parts = first; parts <= last; parts *= 4) {
+        std::erase_if(pairs, [&](const Pair& pair) {
+          return pair.count.most() < enough(least) || !pair.count.upperEvidence().tenfold;
+        });
+        for (auto& pair : pairs) {
+          readSample(pair, parts);
+          if (pair.count.least() >= enough(most) && pair.count.lowerEvidence().tenfold) return true;
+        }
+      }
+      // Undecided only if a pair has more documents than the largest sample.
+      return std::ranges::any_of(pairs, [&](const Pair& pair) {
+        return pair.count.estimate() >= enough(estimate) && pair.count.sampleEvidence().tenfold;
+      });
+    };
+    for (auto term = terms.begin(); term != terms.end();) {
+      if (exhausted()) return;
+      if (likely(term->first, term->second)) ++term;
+      else term = terms.erase(term);
+    }
+    if (terms.empty()) return;
+    auto spellings = pool.make_span<Spelling>(edge.spellings.size());
+    std::ranges::copy(edge.spellings, spellings.begin());
+    for (auto& s : spellings) if (pays(s) && terms.contains(s.term)) s.from = Reading::TYPED;
+    edge.spellings = spellings;
+  }
+
+  std::tuple<int32_t, int32_t, bool> placesOf(const Word* word) const {
+    return {word->end(), word->places, overPoint(*word)};
+  }
+
+  // The typed words of all places, in the order of the edges. A neighbor at the caret counts as
+  // if it ended there: a beginning would be a range of terms to read for every pair.
+  std::vector<InText> inText(std::span<const Word* const> words, std::span<const Edge> edges) {
+    std::vector<InText> all;
+    std::vector<std::vector<const InText*>> starting(typed.places.size() + 1), ending(starting.size());
+    all.reserve(words.size());
+    size_t edge = 0;
+    for (size_t w = 0; w < words.size(); w++) {
+      const Word* word = words[w];
+      edge += w > 0 && placesOf(words[w - 1]) != placesOf(word);
+      if (word->kind != Kind::TYPED) continue;
+      auto docFreq = word->unfinished ? lookUp((size_t)word->group, word->form, false, false).docFreq
+          : std::ranges::find(edges[edge].spellings, word->group, &Spelling::group)->docFreq;
+      const auto& at = all.emplace_back(word, edge, docFreq);
+      starting[(size_t)word->first].push_back(&at);
+      ending[(size_t)word->end()].push_back(&at);
+    }
+    for (InText& at : all) {
+      auto take = [&](std::vector<const InText*>& to, int32_t place, const auto& from) {
+        if (place == 0 || place == std::ssize(typed.places) || typed.places[(size_t)place - 1].next == Link::BARRIER) return;
+        for (const auto* other : from[(size_t)place]) if (other->word->group == at.word->group) to.push_back(other);
+      };
+      take(at.before, at.word->first, ending);
+      take(at.behind, at.word->end(), starting);
+    }
+    return all;
+  }
+
 public:
   Chooser(Query::Context& context, const TypedWords& typed, SpellingChoice* choice)
       : context(context), typed(typed), choice(choice), pool(context.pool),
@@ -1366,7 +1514,6 @@ public:
     for (const Word& word : typed.words) {
       if (!closesSpace(word) || allowed != Reading::TYPED) words.push_back(&word);
     }
-    auto placesOf = [&](const Word* word) { return std::tuple(word->end(), word->places, overPoint(*word)); };
     std::ranges::stable_sort(words, {}, [&](const Word* word) { return std::pair(placesOf(word), word->group); });
     auto byEdge = words | std::views::chunk_by([&](auto* a, auto* b) { return placesOf(a) == placesOf(b); });
 
@@ -1447,6 +1594,13 @@ public:
       edges.back().first = one.first;
       at += same.size();
     }
+    // This depends on the words around, so it is found anew for every place and in every step.
+    if (typed.rules.likelyFree) {
+      const auto texts = inText(words, edges);
+      for (auto here : texts | std::views::chunk_by([](const auto& a, const auto& b) { return a.edge == b.edge; })) {
+        freeLikely(here, edges[here.front().edge]);
+      }
+    }
     if (SkipStats::enabled) SkipStats::typoTermsExamined += examined.total;
     return *pool.make<Spellings>(Spellings{.edges = pool.copy_span(std::span(edges)), .present = present,
                                            .completionLimited = completionLimited});
@@ -1484,6 +1638,7 @@ bool SpellingChoice::isFor(const TypedWords& words) const {
   if (!typed) return false;
   TypedWords before = *typed;
   before.rules.loosest = words.rules.loosest;
+  before.rules.likelyFree = words.rules.likelyFree;
   return before.rules == words.rules && std::ranges::equal(before.groupCorrections, words.groupCorrections)
       && std::ranges::equal(before.fields, words.fields) && std::ranges::equal(before.words, words.words)
       && std::ranges::equal(before.places, words.places, {}, &TypedWords::Place::next, &TypedWords::Place::next);
@@ -1494,7 +1649,7 @@ const Spellings& Spellings::choose(Query::Context& context, const TypedWords& ty
   if (choice && choice->isFor(typed)) {
     assert(choice->reader == &context.topReader);
     Reading loosest = choice->typed->rules.loosest;
-    if (loosest == typed.rules.loosest) return *choice->spellings;
+    if (loosest == typed.rules.loosest && choice->typed->rules.likelyFree == typed.rules.likelyFree) return *choice->spellings;
     if (loosest == Reading::SPACING && typed.rules.loosest == Reading::CORRECTED) earlier = choice->spellings;
   }
   bool unfinished = std::ranges::any_of(typed.words, &TypedWords::Word::unfinished);

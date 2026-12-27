@@ -1094,6 +1094,42 @@ TEST_F(InstantQueryTest, rareInitialsDoNotWinABeginning) {
   }
 }
 
+// Both words of "harry poter" are somewhere, but no document has both. Then the word that
+// stands beside harry so often counts as if it had been typed.
+TEST_F(InstantQueryTest, likelyCorrectionsAreFree) {
+  auto fill = [&](std::initializer_list<std::pair<std::string_view, int>> titles) {
+    helper.clear();
+    std::vector<Doc> docs;
+    for (auto [title, times] : titles) {
+      for (int i = 0; i < times; i++) docs.push_back(flatdoc("id", std::to_string(docs.size()), "title_un", std::string(title)));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  };
+  // What the first document keeps of the score that it has for the right words.
+  auto keeps = [&](std::string_view typed, std::string_view right, std::string settings = "") {
+    settings += R"(,"proximity":false)";
+    std::string id = "0";
+    auto hits = scores(type(std::format("{} ", typed), settings));
+    return hits.contains(id) ? hits.at(id) / scores(type(std::format("{} ", right), settings)).at(id) : 0.0f;
+  };
+  fill({{"harry potter", 30}, {"poter street", 1}, {"harry smith", 5}, {"other people", 300}});
+  EXPECT_FLOAT_EQ(1.0f, keeps("harry poter", "harry potter"));
+  EXPECT_FLOAT_EQ(1.0f, keeps("harry poter", "harry potter", R"(,"factors":{"typos":0.1})"));
+  EXPECT_FLOAT_EQ(0.0f, keeps("harry poter", "harry potter", R"(,"typos":false)"));
+  EXPECT_FLOAT_EQ(0.0f, keeps("harry poter", "harry potter", R"(,"typos":{"no_edit_words":["poter"]})"));
+  EXPECT_FLOAT_EQ(0.0f, keeps("harry poter", "harry potter", R"(,"relax":{"typos_below":0,"max_missing":0})"));
+  // Without a first step there is none that is empty.
+  EXPECT_FLOAT_EQ(0.2f, keeps("harry poter", "harry potter", R"(,"relax":{"typos_below":"always","max_missing":0})"));
+
+  // A document has the words as typed, so they can be right.
+  fill({{"harry potter", 30}, {"harry poter", 1}, {"other people", 300}});
+  EXPECT_FLOAT_EQ(0.2f, keeps("harry poter", "harry potter"));
+
+  // Both are common words that meet by chance.
+  fill({{"and content other", 75}, {"content other and", 75}, {"other content and", 75}, {"and other content", 75}, {"consent form", 1}});
+  EXPECT_FLOAT_EQ(0.2f, keeps("and consent", "and content"));
+}
+
 TEST_F(InstantQueryTest, thousandsAreSpacing) {
   ASSERT_TRUE(helper.indexAll({
       flatdoc("id", "a", "title_un", "20,000 leagues"),
@@ -1294,8 +1330,10 @@ TEST_F(InstantQueryTest, pointIsTheBetterOfTwoReadings) {
     std::string settings = std::array{"", R"(,"typos":[3,5])", R"(,"typos":false)"}[rng() % 3];
     if (rng() % 3 == 0) settings += R"(,"operator":"or")";
     if (rng() % 2 == 0) settings += R"(,"tie":0.4)";
+    // In one step. Corrections can be free if a first step finds nothing, as one reading alone may.
     auto of = [&](std::string_view fields, const std::string& text) {
-      return scores(run(std::format(R"({{"instant_query":{{"fields":[{}],"proximity":false{}}}}})", fields, settings), text));
+      return scores(run(std::format(R"({{"instant_query":{{"fields":[{}],"proximity":false,
+          "relax":{{"typos_below":"always","max_missing":0}}{}}}}})", fields, settings), text));
     };
     bool wholes = rng() % 2 == 0;
     std::string_view fields = wholes ? R"("a_un","b_un","w_wl")" : R"("a_un","b_un")";

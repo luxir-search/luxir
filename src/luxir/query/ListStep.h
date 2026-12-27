@@ -41,6 +41,7 @@ struct ListStep {
   const std::string_view name;  // of the list
   int32_t step = 0;
   std::array<int32_t, 2> advances{};  // how often each gate has opened
+  bool foundNone = false;  // step 0 had no results
 
   // What each parse of the query finds out about the step.
 
