@@ -193,7 +193,8 @@ POST /collections/library/_search
 "No results for all the words. Similar:" above the list.
 It is left out if counting stopped early (`count_limit`) before it came to such a document.
 For each result, `_missing_`, `_typos_` and `_spacing_` in `fields` tell
-[how it has the text](searching.md#match-keys).
+[how it has the text](searching.md#match-keys). A list by a field instead of the score
+compares the first two before the field.
 
 It also corrects in two rounds: first only words that no document has, and the
 others only if the list stays short. So a good list is not diluted by guesses.

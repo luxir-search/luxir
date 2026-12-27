@@ -28,16 +28,6 @@ MergeableCollector* MergeableCollector::mergeDiversified(MergeableCollector* a, 
   return a;
 }
 
-void TopDocsReq::CalcBase::configureDiversify() {
-  auto& op = thisOp();
-  collectorMerger.creator = [&op]() {
-    auto* collector = new MergeableCollector(op.topCount, op.sortPlan, op.view.get(),
-                                            op.requestNeedsScores, *op.diversify);
-    if (collector->useFieldSort) collector->diverseFieldCollector->primaryValues = op.sortValues;
-    return collector;
-  };
-}
-
 SearchOp::Calculator* TopDocsReq::createDiversifyCalculator(
     Calculator* parent, int64_t slot, int64_t numSlots, const StructuralConstraint* scope) {
   if (scope && domainVariants.hasResetVariants()) {

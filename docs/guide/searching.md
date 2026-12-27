@@ -794,7 +794,9 @@ ascending for everything else. `_docid_` sorts by reader-local
 `(segment, docid)` order, and after all explicit keys tie, that order is the
 final deterministic tiebreak. `_missing_`, `_typos_` and `_spacing_` say
 [how closely](#match-keys) a document has the text of an `instant_query` or
-`simple_query`. Documents missing the sort value sort last under
+`simple_query`. An `instant_query` puts the first two in front of
+[most sorts](#match-keys) that name none.
+Documents missing the sort value sort last under
 both directions unless the clause sets `missing`. Responses and
 `?explain=request` show the canonical list-of-objects form.
 
@@ -1133,6 +1135,19 @@ way, for example in a field with more weight.
 This puts the closest results first, and the cheapest first among those that are equally
 close.
 
+- With an `instant_query` a sort that names none of the three gets `_missing_` and
+  `_typos_` in front, or [`_missing_` alone](query-reference.md#few-results) if its first
+  clause reads the score. `score desc` stays as it is, by itself or before `_docid_`. Nothing
+  is put in front if the list has several `instant_query`, unless exactly one of them relaxes.
+- An `instant_query` under `optional` puts them in front too: in a list by price the documents
+  without its words come last. If you do not want that, name a key behind the price, as in
+  `["price_i", "_missing_"]`.
+- So a key at the end takes the ones in front away. To break ties, do not write
+  `["price_i", "_typos_"]`, where a cheap result that lacks a word comes first, but
+  `["_missing_", "price_i", "_typos_"]`.
+- With `collapse.sort` nothing is put in front. The metrics order the groups, and
+  `"sort": "price_i"` picks the cheapest document of each, even if it lacks a word. To have
+  the closest one, name the key: `["_missing_", "price_i"]`.
 - A sort by `_typos_` or `_spacing_` that does not name `_missing_` gets it directly before
   them, if a document can lack words. Otherwise such a document could come first
   because its other words are as typed.

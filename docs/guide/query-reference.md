@@ -1131,6 +1131,14 @@ empty, it goes on for each threshold that is not 0. Documents that lack a word
 rank by score behind the last of the first results. When returned,
 `found_complete` counts the results that have all the words.
 
+A list with a `sort` compares [missing words and changed letters](searching.md#match-keys)
+before it, so that the cheapest result is not one with a wrong word: `"sort": "price_i"`
+gives the order of `["_missing_", "_typos_", "price_i"]`. If the sort begins with the score
+or an expression of it, as in `["score desc", "id"]`, only `_missing_` comes in front.
+Nothing does if it is `score desc` alone or before `_docid_`, or if the list has a
+[`collapse.sort`](searching.md#match-keys). To have another order, name one of the match
+keys. `["price_i", "_missing_"]` is sorted by the price first.
+
 At least one scoring match stays. A required phrase, group, `+` word, scoring
 qualifier or alternative can supply it, even with `"typos": false`. A filter,
 exclusion, match-all, field existence check or optional clause cannot. Plain

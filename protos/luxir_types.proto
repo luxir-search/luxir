@@ -217,7 +217,12 @@ message TopDocs {
   // fields included. _missing_, _typos_ and _spacing_ return how a document has
   // the text of the list's InstantQuery or SimpleQuery.
   repeated string fields = 7;
-  // Empty sorts by score.
+  // Empty sorts by score. With an InstantQuery, _missing_ and _typos_ are
+  // compared before a sort that names no match key, or _missing_ alone if its
+  // first clause reads the score. "score desc", alone or before _docid_, stays as
+  // it is, and so does the sort of a list with collapse.sort. If a sort
+  // names _typos_ or _spacing_ but not _missing_, that is compared directly before
+  // them, where a document can lack words.
   repeated SortSpec sort = 8;
 
   // Maximum documents per streaming batch. Nonpositive = default (100);

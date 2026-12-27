@@ -99,6 +99,17 @@ void MatchKeys::useIn(std::span<const std::string_view> fields) {
   for (auto field : fields) if (auto key = matchKeyNamed(field)) use(*key, "fields");
 }
 
+bool MatchKeys::comeFirst(bool byMetrics) const {
+  auto instant = std::ranges::count_if(boxes, &TypedBox::instant);
+  if (box ? !box->instant : instant == 0) return false;
+  if (box && !byMetrics) return true;
+  note("no match key is compared before the sort: " + (box
+      ? std::format("with collapse.sort it only picks the best document of each group; name {} in it to have the closest one",
+                    nameOf(MatchKey::MISSING))
+      : std::format("the list has {} instant_query, and {} of them relax", instant, std::ranges::count_if(boxes, &TypedBox::relaxes))));
+  return false;
+}
+
 MatchOrder MatchKeys::orderBy(MatchKey key) {
   use(key, "sort");
   return {this, MatchCost::mask(key), key};

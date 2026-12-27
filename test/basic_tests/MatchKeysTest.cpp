@@ -92,11 +92,23 @@ TEST_F(MatchKeysTest, sorts) {
   EXPECT_EQ("21", sorted("martian", R"(["price_i","_typos_"])"));
 }
 
+TEST_F(MatchKeysTest, inFrontOfOtherSorts) {
+  auto sorted = [&](std::string_view query, std::string_view sort) {
+    std::string ids;
+    for (auto row : std::views::split(rows(query, std::format(R"("sort":{})", sort)), ' ')) ids += *row.begin();
+    return ids;
+  };
+  EXPECT_EQ("5162", sorted(box("red martian"), R"("price_i")"));
+  EXPECT_EQ("6152", sorted(box("red martian"), R"("price_i desc")"));
+  // A score has the corrections in it.
+  EXPECT_EQ("21", sorted(std::format(R"({{"rescore":{{"query":{},"expr":"1"}}}})", box("the martian")), R"(["score","price_i"])"));
+}
+
 // The sort that a list has got, what of it was not compared, and the values of its results.
 TEST_F(MatchKeysTest, resolvedSort) {
-  auto resolved = [&](std::string_view q, std::string_view sort) {
+  auto resolvedOf = [&](std::string_view query, std::string_view sort) {
     auto req = localReq(helper.getSearchEngine());
-    parseQueryRequest(std::format(R"({{"query":{},"fields":["_sort_"],"sort":{},"document_format":"rows"}})", box(q), sort), req->rawRequest(), req->mr);
+    parseQueryRequest(std::format(R"({{"query":{},"fields":["_sort_"],"sort":{},"document_format":"rows"}})", query, sort), req->rawRequest(), req->mr);
     req->rawRequest().collection = "main";
     std::string out;
     for (const auto& note : helper.getSearchEngine().explain(req->rawRequest(), {})) {
@@ -109,13 +121,22 @@ TEST_F(MatchKeysTest, resolvedSort) {
     for (auto& row : body["ops"]["q"]["docs"].get_array()) out += glz::write_json(row["_sort_"]).value();
     return out;
   };
+  auto resolved = [&](std::string_view q, std::string_view sort) { return resolvedOf(box(q), sort); };
   EXPECT_EQ("op q: sort _missing_ asc, _typos_ asc, price_i asc\nop q: _missing_ is 0 for every result and not compared\n[0,0,5][0,1,3]",
             resolved("martian", R"(["_typos_","price_i"])"));
   EXPECT_EQ("op q: sort price_i asc, _missing_ asc, _spacing_ desc, id asc\n"
             "op q: _missing_ is 0 for every result and not compared\nop q: _spacing_ is 1 for every result and not compared\n[2,0,1,\"3\"]",
             resolved("wi-fi", R"(["price_i","_spacing_ desc","id"])"));
   EXPECT_TRUE(resolved("martian", R"(["_missing_","_typos_"])").starts_with("op q: sort _missing_ asc, _typos_ asc, score desc\n"));
+  EXPECT_EQ("op q: sort _missing_ asc, _typos_ asc, price_i asc; name a match key to write another order\n"
+            "op q: _missing_ is 0 for every result and not compared\n[0,0,5][0,1,3]", resolved("martian", R"("price_i")"));
   EXPECT_EQ("[0,5][1,3]", resolved("martian", R"(["_missing_ + _typos_","price_i"])"));
+  EXPECT_EQ("op q: no match key is compared before the sort: the list has 2 instant_query, and 0 of them relax\n[5]",
+            resolvedOf(std::format(R"({{"boolean":{{"required":[{},{}]}}}})", box("martian", R"("relax":false)"), box("the", R"("relax":false)")),
+                       R"("price_i")"));
+  EXPECT_EQ("op q: no match key is compared before the sort: with collapse.sort it only picks the best document of each group; "
+            "name _missing_ in it to have the closest one\n[3][5]",
+            resolved("martian", R"-("price_i","collapse":{"field":"id","sort":["m"],"ops":{"m":"sum(price_i)"}})-"));
   EXPECT_EQ("sort '_typos_': mode and missing apply to field values; '_typos_' has exactly one value per document",
             rows(box("martian"), R"("sort":{"expr":"_typos_","missing":"_first"})"));
 }

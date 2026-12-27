@@ -18,7 +18,7 @@ static bool matches(Query::Scorer* scorer, int32_t doc) {
 }
 
 int64_t ListFront::found() const {
-  return hits->withArm([&](auto arm) -> int64_t {
+  return hits->withScoreArm([&](auto arm) -> int64_t {
     auto& collector = *(hits.get()->*arm);
     if constexpr (requires { collector.groups->seenKeys; }) return collector.groups->totalGroups();
     else return collector.totalHits();
@@ -28,7 +28,7 @@ int64_t ListFront::found() const {
 // The list has as many rows as the page. At most as many of them as stand in front are
 // left out, so the others fill what remains.
 ListFront::Rows& ListFront::pageOf(MergeableCollector& list, int64_t end) {
-  hits->withArm([&](auto arm) {
+  hits->withScoreArm([&](auto arm) {
     auto& complete = *(hits.get()->*arm);
     auto& all = *(list.*arm);
     constexpr bool grouped = requires { all.groups->keyAt(0); };
@@ -53,7 +53,7 @@ ListFront::Rows& ListFront::pageOf(MergeableCollector& list, int64_t end) {
     auto isFull = [&] { return (int64_t)page.rows.size() >= end; };
     for (const auto& hit : complete.sort()) {
       if (isFull()) return;
-      if (!hits->useFieldSort && (!line || isBefore(*line, {hit.score, hit.doc, 0}))) break;
+      if (!line || isBefore(*line, {hit.score, hit.doc, 0})) break;
       add(complete, hit);
     }
     for (const auto& hit : all.sort()) {
@@ -111,39 +111,26 @@ int64_t TopDocsReq::CalcBase::collectFront(MemPool& pool, int32_t segnum, DocSet
     return count;
   }
   std::unique_ptr<ListFront> data(front->obtain());
-  data->hits->withArm([&](auto arm) {
+  data->hits->withScoreArm([&](auto arm) {
     auto& collector = *(data->hits.get()->*arm);
     using Collector = std::decay_t<decltype(collector)>;
-    constexpr bool byField = requires { typename Collector::ExpressionBindings; };
-    bool scored = collector.topCount > 0 && (!byField || op.requestNeedsScores);
+    bool scored = collector.topCount > 0;
     // With a floor the line is known.
-    auto* source = scored && !byField && !floor ? op.step->firstSource : nullptr;
+    auto* source = scored && !floor ? op.step->firstSource : nullptr;
     auto release = scope_guard([&]() noexcept { if (source) source->releaseSegmentState(segment); });
     auto* firstSupplier = source ? source->scorerSupplier(pool, segment) : nullptr;
     auto* first = firstSupplier ? buildPullScorer(pool, *firstSupplier) : nullptr;
-    auto collect = [&] {
-      forEach([&](int32_t doc) {
-        float score = scored ? scorer->score() : 0.0f;
-        if (SkipStats::enabled) SkipStats::typoFrontDocsScored += scored;
-        collector.collect(segnum, doc, score);
-        if constexpr (!byField) {
-          bool guarded = first != nullptr && data->isBehind(score, segdoc(segnum, doc));
-          // The list may leave out a document without a group.
-          if constexpr (Collector::isCollapsed) guarded = guarded && collector.groups->read(segnum, doc) != nullptr;
-          if (guarded && matches(first, doc)) data->addGuarded(score, segdoc(segnum, doc));
-          if (floor) scorer->setMinCompetitiveScore(std::max(*floor, collector.minCompetitiveScoreForNextDoc(segnum, doc)));
-        }
-      });
-    };
-    if constexpr (byField) {
-      collector.setSegment(segment, &pool);
-      std::optional<typename Collector::ExpressionBindings> bindings;
-      if (collector.hasExpr && collector.topCount > 0) bindings.emplace(collector, pool, segment);
-      collect();
-    } else {
-      if constexpr (Collector::isCollapsed) collector.setSegment(segnum);
-      collect();
-    }
+    if constexpr (Collector::isCollapsed) collector.setSegment(segnum);
+    forEach([&](int32_t doc) {
+      float score = scored ? scorer->score() : 0.0f;
+      if (SkipStats::enabled) SkipStats::typoFrontDocsScored += scored;
+      collector.collect(segnum, doc, score);
+      bool guarded = first != nullptr && data->isBehind(score, segdoc(segnum, doc));
+      // The list may leave out a document without a group.
+      if constexpr (Collector::isCollapsed) guarded = guarded && collector.groups->read(segnum, doc) != nullptr;
+      if (guarded && matches(first, doc)) data->addGuarded(score, segdoc(segnum, doc));
+      if (floor) scorer->setMinCompetitiveScore(std::max(*floor, collector.minCompetitiveScoreForNextDoc(segnum, doc)));
+    });
   });
   front->release(data.release());
   return count;

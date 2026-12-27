@@ -1827,8 +1827,10 @@ public:
   // the value-expression path, a bare field becoming e.g. sum(field)).
   //
   // `keys` are those of the list, where a sort may name them. What they leave
-  // tied is up to the score.
-  SortPlan parseSorts(std::span<const luxir::api::SortSpec> sorts, MatchKeys* keys = nullptr) {
+  // tied is up to the score. With `keysFirst` a sort that names none gets them in
+  // front, if the list has an instant_query and no order of groups `byMetrics`.
+  SortPlan parseSorts(std::span<const luxir::api::SortSpec> sorts, MatchKeys* keys = nullptr, bool keysFirst = false,
+                      bool byMetrics = false) {
     using Mode = api::SortSpec_::SortMode;
     SortPlan out;
     if (sorts.empty()) return out;
@@ -1842,6 +1844,10 @@ public:
       missingNamed |= key == MatchKey::MISSING;
       if (!firstKey) firstKey = out.clauses.size();
       return keys->valueOf(key);
+    };
+    auto insertKey = [&](size_t at, MatchKey key) {
+      out.clauses.emplace(out.clauses.begin() + (ptrdiff_t)at, keys->orderBy(key), SortField::ASC);
+      texts.insert(texts.begin() + (ptrdiff_t)at, std::string(nameOf(key)) + " asc");
     };
     for (const auto& sortSpec : sorts) {
       ValueExprOptions options{req.schema.get(), sortSpec.vars};
@@ -1989,11 +1995,26 @@ public:
       }
     }
 
-    // One that lacks a word and has the others as typed is not better than one that
-    // has all with a correction.
-    if (firstKey && !missingNamed && keys->hasMissing()) {
-      out.clauses.emplace(out.clauses.begin() + (ptrdiff_t)*firstKey, keys->orderBy(MatchKey::MISSING), SortField::ASC);
-      texts.insert(texts.begin() + (ptrdiff_t)*firstKey, std::string(nameOf(MatchKey::MISSING)) + " asc");
+    const SortClause& leading = out.clauses[0];
+    bool scoreDesc = leading.getKind() == SortClause::SCORE && leading.getOrder() == SortField::DESC;
+    bool canonicalScore = out.clauses.size() == 1 && scoreDesc;
+    bool canonicalScoreDoc = out.clauses.size() == 2 && scoreDesc
+      && out.clauses[1].getKind() == SortClause::DOC
+      && out.clauses[1].getOrder() == SortField::ASC;
+    // Explicit doc asc is the implicit tie for both documents and groups.
+    if (canonicalScore || canonicalScoreDoc) out.useFieldSort = false;
+
+    bool named = firstKey.has_value();
+    if (named && !missingNamed && keys->hasMissing()) {
+      // One that lacks a word and has the others as typed is not better than one that
+      // has all with a correction.
+      insertKey(*firstKey, MatchKey::MISSING);
+    } else if (!named && keysFirst && out.useFieldSort && keys->comeFirst(byMetrics)) {
+      // Scores tell of corrections already.
+      bool byScore = leading.getKind() == SortClause::SCORE
+          || (leading.getKind() == SortClause::EXPR && leading.getValueProgram().needsScore);
+      if (!byScore) insertKey(0, MatchKey::TYPOS);
+      insertKey(0, MatchKey::MISSING);
     }
     if (out.clauses.back().getKind() == SortClause::MATCH) {
       out.clauses.emplace_back(SortClause::SCORE, SortField::DESC);
@@ -2003,17 +2024,9 @@ public:
     if (texts.size() > sorts.size()) {
       std::string all = "sort";
       for (const auto& text : texts) all += (&text == &texts.front() ? " " : ", ") + text;
+      if (!named) all += "; name a match key to write another order";
       keys->note(all);
     }
-
-    bool scoreDesc = out.clauses[0].getKind() == SortClause::SCORE
-      && out.clauses[0].getOrder() == SortField::DESC;
-    bool canonicalScore = out.clauses.size() == 1 && scoreDesc;
-    bool canonicalScoreDoc = out.clauses.size() == 2 && scoreDesc
-      && out.clauses[1].getKind() == SortClause::DOC
-      && out.clauses[1].getOrder() == SortField::ASC;
-    // Explicit doc asc is the implicit tie for both documents and groups.
-    if (canonicalScore || canonicalScoreDoc) out.useFieldSort = false;
     return out;
   }
 
@@ -2868,8 +2881,10 @@ public:
     }
 
     // The keys are read by the documents of the list, and rows are lists of others.
-    auto parsedSorts = parseSorts(topDocsReq.sort,
-        placement == TopDocsPlacement::ROW_OP || placement == TopDocsPlacement::FUSION_SOURCE ? nullptr : matchKeys);
+    bool takesKeys = placement != TopDocsPlacement::ROW_OP && placement != TopDocsPlacement::FUSION_SOURCE;
+    auto parsedSorts = parseSorts(topDocsReq.sort, takesKeys ? matchKeys : nullptr,
+        takesKeys && (topDocsReq.collapse || limit > 0),
+        topDocsReq.collapse && !topDocsReq.collapse->sort.empty());
     std::optional<SortPlan> headSort;
     if (topDocsReq.collapse && !topDocsReq.collapse->head_sort.empty()) {
       headSort = parseSorts(topDocsReq.collapse->head_sort);

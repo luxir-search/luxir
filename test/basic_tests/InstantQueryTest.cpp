@@ -2663,7 +2663,7 @@ static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool ra
     auto* root = static_cast<RootOp::Calc*>(ranked->rootCalc.get());
     const auto& top = static_cast<const TopDocsReq&>(*root->getOp().subOps.at("q"));
     EXPECT_EQ(sort.empty(), top.followsFirstStep());
-    EXPECT_GT(SkipStats::typoFrontDocsScored, 0);
+    EXPECT_EQ(sort.empty(), SkipStats::typoFrontDocsScored > 0);
   }
   compare(R"({"query":{"boolean":{"optional":[{"instant_query":{"q":"b","fields":["title_name"],
       "proximity":true,"relax":false}},{"boost":{"query":"title_name:extra","boost":0.301}},

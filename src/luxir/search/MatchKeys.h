@@ -43,6 +43,8 @@ public:
   // Whether documents of the list can lack words that were typed: relaxing leaves them out, or
   // the documents need not match the query, and lack all then.
   bool hasMissing() const { return box && (box->instant || !box->required); }
+  // Whether keys come before a sort that names none. Not with collapse.sort: `byMetrics`.
+  bool comeFirst(bool byMetrics) const;
   // The key as a clause of a sort, and as a value in one.
   MatchOrder orderBy(MatchKey key);
   const PluginValueCall& valueOf(MatchKey key);

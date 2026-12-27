@@ -305,11 +305,12 @@ bool TopDocsReq::mayComposeExactCountTopK() const {
       && !disableTopKCountComposition && sourceSelection->exactCountTopK;
 }
 
-// Groups in the order of a metric of all their documents have no front.
+// Groups in the order of a metric of all their documents have no front, and a list by a
+// field needs it for the count alone.
 bool TopDocsReq::mayLackWords() const {
   return step != nullptr && step->words != nullptr
       && (collapse == nullptr || topDocsProto.collapse->sort.empty())
-      && (requirements.needRankedDocs || reportCount);
+      && (reportCount || (requirements.needRankedDocs && !sortPlan.useFieldSort));
 }
 
 bool TopDocsReq::hasOwnSegmentState() const {

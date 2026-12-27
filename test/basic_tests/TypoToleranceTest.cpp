@@ -3851,7 +3851,12 @@ TEST_F(TypoToleranceTest, requests) {
         std::ranges::sort(expected);
         for (int repeat = 0; repeat < 4; repeat++) {
           bool byField = repeat == 3;
-          if (byField) std::ranges::sort(expected, {}, [&](const auto& e) { return std::pair(inX(e.second), e.second); });
+          if (byField) {
+            std::ranges::sort(expected, {}, [&](const auto& e) {
+              auto count = counted ? countsOf(e.second) : Oracle::Count{};
+              return std::tuple(count.missing, count.typos, inX(e.second), e.second);
+            });
+          }
           SCOPED_TRACE(std::format("round {} query {} repeat {}: {}", round, i, repeat, json));
           int limit = repeat ? 10 : 100;  // one response
           auto req = localReq(helper.getSearchEngine());
@@ -4018,7 +4023,9 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
   // The lists that are not by score.
   auto factor = [](const Hit& hit) { return -(double)factorOf(hit.doc); };
   const std::pair<const char*, SortKeys> sorts[] = {
-    {R"("factor_i desc")", [&](const Hit& hit) { return std::array{(double)(hit.lacks > 0), factor(hit), 0.0}; }},
+    {R"("factor_i desc")", [&](const Hit& hit) { return std::array{(double)hit.lacks, (double)hit.count.typos, factor(hit)}; }},
+    {R"(["score desc","factor_i desc"])", [&](const Hit& hit) { return std::array{(double)hit.lacks, -(double)hit.score, factor(hit)}; }},
+    {R"(["factor_i desc","_missing_"])", [&](const Hit& hit) { return std::array{factor(hit), (double)hit.lacks, -(double)hit.score}; }},
     {R"(["_typos_","factor_i desc"])", [&](const Hit& hit) { return std::array{(double)hit.lacks, (double)hit.count.typos, factor(hit)}; }},
     {R"(["_missing_","_spacing_ desc"])", [](const Hit& hit) { return std::array{(double)hit.lacks, -(double)hit.count.spacing, -(double)hit.score}; }},
     {R"(["_typos_ + 2 * _spacing_","factor_i desc"])",
@@ -4456,11 +4463,11 @@ TEST_F(TypoToleranceTest, lineOfTheFirstStep) {
     expect("402315", "");
     expect("40231", R"("min_score":3,)");
     expect("243", R"("min_score":6,)");  // the first step has none
-    expect("104532", R"("sort":"points_i asc",)");
+    expect("014532", R"("sort":"points_i asc",)");
     expect("0432", R"("sort":"points_i asc","min_score":5,)");
     expect("423", R"("collapse":"brand_i",)");
     expect("423", R"("diversify":{"field":"brand_i","max_per_key":1},)");
-    expect("105", R"("sort":"points_i asc","collapse":"brand_i",)");
+    expect("015", R"("sort":"points_i asc","collapse":"brand_i",)");
     expect("243", R"("collapse":"brand_i","min_score":6,)");
   }
   index({{"camera red bag", 10, 1}, {"camra red bag", 1, 2}, {"camera red", 5, 3}}, 1);
@@ -5194,10 +5201,12 @@ TEST_F(TypoToleranceTest, lineInOtherLists) {
     {"402315", ""},
     {"40231", R"("min_score":3,)"},
     {"243", R"("min_score":6,)"},  // the first step has none
-    {"104532", R"("sort":"points_i asc",)"},
+    {"014532", R"("sort":"points_i asc",)"},
+    {"104532", R"("sort":["_missing_","points_i"],)"},
+    {"510342", R"("sort":["points_i","_missing_"],)"},
     {"0432", R"("sort":"points_i asc","min_score":5,)"},
     {"423", R"("collapse":"brand_i",)"},
-    {"105", R"("sort":"points_i asc","collapse":"brand_i",)"},
+    {"015", R"("sort":"points_i asc","collapse":"brand_i",)"},
     {"243", R"("collapse":"brand_i","min_score":6,)"},
   };
   for (size_t segments : {1, 2}) {

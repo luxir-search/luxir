@@ -673,6 +673,20 @@ public:
   bool countsDocuments() const { return collapse == nullptr && diversify == nullptr; }
   // The documents of the first step tell what is in front of the list (see ListFront).
   bool followsFirstStep() const { return step && step->first && !sortPlan.useFieldSort; }
+  // With `counts` it keeps no rows, whatever the list is sorted by.
+  MergeableCollector* newCollector(bool counts = false) {
+    static const SortPlan byScore;
+    const SortPlan& sort = counts ? byScore : sortPlan;
+    int64_t rows = counts ? 0 : topCount;
+    auto* collector = diversify != nullptr
+        ? new MergeableCollector((size_t)rows, sort, view.get(), requestNeedsScores, *diversify)
+        : new MergeableCollector((size_t)rows, sort, view.get(), requestNeedsScores, collapse);
+    collector->withArm([&](auto arm) {
+      auto& hits = *(collector->*arm);
+      if constexpr (requires { hits.primaryValues; }) hits.primaryValues = sortValues;
+    });
+    return collector;
+  }
   bool enrichGroups() const {
     return collapse != nullptr && (topDocsProto.collapse->get_count || headSort.has_value() || !groupOps.empty())
         && pageEnd > topDocsProto.offset;
@@ -744,16 +758,7 @@ public:
       : SearchOp::Calculator(op, parent, slot, numSlots, structural),
         collectorMerger(nullptr, nullptr) {
 
-      collectorMerger.creator = [&op]() -> MergeableCollector* {
-        auto* collector = new MergeableCollector(
-            op.topCount, op.sortPlan, op.view.get(),
-            op.requestNeedsScores, op.collapse);
-        if (collector->useFieldSort) {
-          if (op.collapse != nullptr) collector->groupFieldCollector->primaryValues = op.sortValues;
-          else collector->fieldCollector->primaryValues = op.sortValues;
-        }
-        return collector;
-      };
+      collectorMerger.creator = [&op] { return op.newCollector(); };
       collectorMerger.destroyer = [](MergeableCollector* data) {
         delete data;
       };
@@ -786,9 +791,9 @@ public:
         stepDomains.resize(op.view->segments().size());
       }
       if (op.wordsWeight != nullptr) {
-        front = std::make_unique<AtomicMerger<ListFront>>([this] { return new ListFront(collectorMerger.creator()); },
+        front = std::make_unique<AtomicMerger<ListFront>>([&op] { return new ListFront(op.newCollector(op.sortPlan.useFieldSort)); },
                                                           [](ListFront* data) { delete data; });
-        collectsFront = !op.followsFirstStep();
+        collectsFront = !op.followsFirstStep() && !(op.sortPlan.useFieldSort && op.countsDocuments());
         if (op.followsFirstStep()) frontInput.resize(op.view->segments().size());
       }
       if (op.enrichGroups()) {
@@ -950,7 +955,7 @@ public:
     template <typename Collector, typename Fn>
     void withPage(MergeableCollector& list, Collector& collector, Fn&& fn) {
       if (front && thisOp().followsFirstStep()) followFirstStep(list);
-      auto* data = front ? front->getData() : nullptr;
+      auto* data = front && !list.useFieldSort ? front->getData() : nullptr;
       if (data != nullptr) fn(data->pageOf(list, thisOp().pageEnd));
       else fn(collector);
     }
@@ -1613,7 +1618,6 @@ public:
       return canonicalLiveDomain(DomainHandle::intersect(filters).pinnedWith(op.planning.filterUses));
     }
 
-    void configureDiversify();
 
     template <bool MetricGroups = false>
     void completeEmpty(FanoutScope* tg) {
@@ -3351,7 +3355,6 @@ public:
     Calc(TopDocsReq& op, Calculator* parent, int64_t slot, int64_t numSlots,
         const StructuralConstraint* structural = nullptr)
       : CalcBase(op, parent, slot, numSlots, structural) {
-      if constexpr (Admission::isDiversified) configureDiversify();
       if constexpr (MetricGroups) metricGroups = std::make_unique<MetricGroupState>(op, this);
       if constexpr (Structural) {
         assert(this->structural && op.domainVariants.hasResetVariants());

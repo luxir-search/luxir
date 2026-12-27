@@ -363,7 +363,8 @@ can contain names or other private things.
 | Allow dropping only the last typed words | `"relax": {"drop": "last"}` |
 | Never add more to a list with few results | `"relax": false` |
 | Popularity matters less, or more | `"strength"` in `popularity`, default `2` |
-| Popularity decides alone | a [`sort`](searching.md#sorting) by that field |
+| Popularity decides between results that are equally close to the text | a [`sort`](searching.md#sorting) by that field |
+| Popularity decides alone | a sort by that field and then `_missing_` |
 | Recent dates matter more, or for longer | `"strength"` or `"half_life"` in `recency` |
 | Matches in several fields count together | `"tie": 0.3` |
 | Give a whole word at the caret no extra credit | `"factors": {"whole_word": 1}` |
@@ -400,8 +401,12 @@ between results that are equal so far. Typesense makes one number of the text
 criteria and compares your own fields after it. Luxir has one score for everything:
 correcting a word that exists lowers it to a fifth, and popularity multiplies it. So a famous film
 with one corrected letter can come before an unknown one that has the word as typed.
-To let a number of your own decide only between results that match about equally well,
-sort by a rounded score first:
+
+A `sort` by a field works like theirs: the numbers of missing words and of changed letters
+are [compared first](searching.md#match-keys), and your field decides between results that
+are equal in both. It does not look at which field has the words, how rare they are or how
+close together. To have your own number decide only between results that match about equally
+well in all of that, sort by a rounded score first:
 
 ```json
 "sort": [{"expr": "floor(log(score) * 4)", "dir": "desc"}, "votes_i desc"]
