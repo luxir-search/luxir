@@ -76,6 +76,7 @@ struct MergeLimits {
   static constexpr int32_t DEFAULT_DELETES_PCT_ALLOWED = 20;
   static constexpr int64_t DEFAULT_IDLE_MERGE_AFTER_MS = 60'000;
   static constexpr int64_t MAX_IDLE_MERGE_AFTER_MS = 30LL * 24 * 3600 * 1000;
+  static constexpr int64_t SETTLED_IDLE_PERIODS = 10;
 
   uint64_t maxMergedSegmentBytes = DEFAULT_MAX_BYTES;  // 0 = unlimited
   int64_t maxMergedSegmentDocs = DEFAULT_MAX_DOCS;     // 0 = unlimited
@@ -158,9 +159,12 @@ public:
   // typically the small segments ordinary merges leave waiting for peers that
   // never come. Same input and contract as findMerges. Empty by default. A
   // policy that returns a set here should not return it again once merged,
-  // or quiet collections keep rewriting the same data.
-  virtual std::vector<MergeSpec> findIdleMerges(std::span<const MergeSegment> segments) const {
+  // or quiet collections keep rewriting the same data. `settled` is set once
+  // no segment has been flushed for MergeLimits::SETTLED_IDLE_PERIODS quiet
+  // periods, when more flushes are unlikely to follow soon.
+  virtual std::vector<MergeSpec> findIdleMerges(std::span<const MergeSegment> segments, bool settled) const {
     (void)segments;
+    (void)settled;
     return {};
   }
 

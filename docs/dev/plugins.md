@@ -469,13 +469,14 @@ core, which the writer caches.
 Each `MergeSpec` lists segment ids to merge into one, most urgent first. The
 optional `level(segment)` is reported as the segment's `merge_level` in stats.
 
-The optional `findIdleMerges(segments)` (empty by default) has the same
+The optional `findIdleMerges(segments, settled)` (empty by default) has the same
 contract. The writer asks it when `findMerges` has nothing to run and no
 segment has been flushed for `MergeLimits::idleMergeAfterMs` (the schema's
 `idle_merge_after_ms`, 0 = never), and admits at most one of its merges per
 such quiet period. `log` packs its non-terminal segments, in segId order,
-into specs that fit the caps, leaving out a segment that holds over half of
-its spec's live rows. An idle policy should stop proposing a set once
+into specs that fit the caps, leaving out a segment that holds over a quarter
+of its spec's live rows, or over half once `settled` says that no segment has
+been flushed for ten quiet periods. An idle policy should stop proposing a set once
 it is merged, or quiet collections keep rewriting the same data.
 
 The writer asks after a flush, a merge, force-merge resume, or a change to the

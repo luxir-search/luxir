@@ -1703,7 +1703,7 @@ bool IndexWriter::_reapAffordableMergeStallsLocked() {
 
 std::optional<IndexWriter::PolicyMergeSelection> IndexWriter::_selectOrdinaryMergeLocked(std::unique_lock<TimedMutex>& lock, bool& retire,
                                                                                           SelectionFailures& skipped, MergeStage& stage,
-                                                                                          bool idle) {
+                                                                                          std::optional<bool> settled) {
   std::erase_if(stalledMerges, [&](const StalledMerge& stalled) {
     if (stalled.scratch && stalled.scratch->policyGeneration &&
         *stalled.scratch->policyGeneration != policyInputsGeneration) return true;
@@ -1737,8 +1737,8 @@ std::optional<IndexWriter::PolicyMergeSelection> IndexWriter::_selectOrdinaryMer
   for (;;) {
     std::vector<MergeSpec> merges;
     try {
-      Signal::emit(idle ? "idleMergePolicyCall" : "mergePolicyCall", this);
-      merges = idle ? policy.findIdleMerges(segments) : policy.findMerges(segments);
+      Signal::emit(settled ? "idleMergePolicyCall" : "mergePolicyCall", this);
+      merges = settled ? policy.findIdleMerges(segments, *settled) : policy.findMerges(segments);
     } catch (const std::exception& e) {
       auto error = std::current_exception();
       auto kind = classifyMergeFailure(error);
@@ -1890,7 +1890,7 @@ IndexWriter::PolicyMergeSelection IndexWriter::selectPolicyMerge(std::unique_loc
     DeadlineScheduler::global().arm(sortPassSlot, storeRetryDue);
     return {};
   }
-  skipped.scratchWake = DeadlineScheduler::Clock::time_point::max();
+  skipped.wakeAtCutoff = DeadlineScheduler::Clock::time_point::max();
   auto ordinary = _selectOrdinaryMergeLocked(lock, retire, skipped, stage);
   if (!ordinary || !ordinary->segments.empty()) return std::move(ordinary).value_or(PolicyMergeSelection{});
   // No policy merge is due: rewrite segments the policy no longer merges if
@@ -1905,13 +1905,18 @@ IndexWriter::PolicyMergeSelection IndexWriter::selectPolicyMerge(std::unique_loc
   // The collection went quiet: merge what ordinary merges leave waiting for
   // peers that are not coming, one idle merge per quiet period.
   if (_idleMergeQuietLocked()) {
-    auto idle = _selectOrdinaryMergeLocked(lock, retire, skipped, stage, true);
+    auto settledAt = lastFlush
+        + MergeLimits::SETTLED_IDLE_PERIODS * std::chrono::milliseconds(_mergeLimitsLocked().idleMergeAfterMs);
+    bool settled = DeadlineScheduler::Clock::now() >= settledAt;
+    auto idle = _selectOrdinaryMergeLocked(lock, retire, skipped, stage, settled);
     if (!idle) return {};
     if (!idle->segments.empty()) {
       lastIdleMerge = DeadlineScheduler::Clock::now();
       return std::move(*idle);
     }
     if (!maySelect()) return {};
+    // Nothing is worth merging yet: ask again once the collection settles.
+    if (!settled) skipped.wakeAtCutoff = std::min(skipped.wakeAtCutoff, settledAt);
   }
   while (_sortPassQuietLocked()) {
     const auto keys = getSchema()->indexSort;
@@ -5756,8 +5761,8 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
         return probe.timedRetry && segInfos.contains(probe.id);
       }))
     _armMergeRetryLocked();
-  if (skipped.scratchWake != DeadlineScheduler::Clock::time_point::max())
-    DeadlineScheduler::global().arm(sortPassSlot, skipped.scratchWake);
+  if (skipped.wakeAtCutoff != DeadlineScheduler::Clock::time_point::max())
+    DeadlineScheduler::global().arm(sortPassSlot, skipped.wakeAtCutoff);
   if (!clientOrigin) checkAfterCutoff |= _reapAffordableMergeStallsLocked();
   auto next = _drainMergeLocked(msg);
   if (checkAfterCutoff) _requestMergeCheckLocked();

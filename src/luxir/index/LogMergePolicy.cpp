@@ -45,21 +45,22 @@ std::vector<MergeSpec> LogMergePolicy::findMerges(std::span<const MergeSegment> 
   return merges;
 }
 
-std::vector<MergeSpec> LogMergePolicy::findIdleMerges(std::span<const MergeSegment> segments) const {
+std::vector<MergeSpec> LogMergePolicy::findIdleMerges(std::span<const MergeSegment> segments, bool settled) const {
+  const int64_t growth = settled ? SETTLED_GROWTH : IDLE_GROWTH;
   std::vector<MergeSpec> merges;
   std::vector<std::pair<int64_t, uint64_t>> bin;  // live rows, segId
   uint64_t liveBytes = 0;
   int64_t liveDocs = 0;
   auto close = [&] {
-    // A merge must at least double its largest source. Without that, every
-    // small flush that goes quiet would rewrite the segment the earlier idle
-    // merges built, up to half a cap each time. Sources too large for the
-    // rest of their bin are left out, largest first.
+    // Without a minimum growth, every small flush that goes quiet would
+    // rewrite the segment the earlier idle merges built, up to half a cap
+    // each time. Sources too large for the rest of their bin are left out,
+    // largest first.
     std::ranges::sort(bin, std::greater{});
     int64_t rows = 0;
     for (const auto& member : bin) rows += member.first;
     size_t first = 0;
-    while (bin.size() - first >= 2 && 2 * bin[first].first > rows) rows -= bin[first++].first;
+    while (bin.size() - first >= 2 && growth * bin[first].first > rows) rows -= bin[first++].first;
     if (bin.size() - first >= 2) {
       auto& spec = merges.emplace_back();
       spec.reserve(bin.size() - first);
