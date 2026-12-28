@@ -93,11 +93,13 @@ struct Avx2ByteBlock {
   static LUXIR_INLINE inline void gather(const uint8_t* from, uint64_t mask, uint8_t* to) {
     PortableByteBlock::gather(from, mask, to);
   }
-  // A row of 16 entries at a time. Codes of other rows get their top bit set, and with that 0.
+  // A row of 16 entries at a time, up to the row of the highest code, as lengths have low ones.
+  // Codes of other rows get their top bit set, and with that 0.
   static LUXIR_INLINE inline Avx2ByteBlock look(const ByteTable& table, const Avx2ByteBlock& codes, uint64_t mask) {
     auto to = fill(0);
     const auto others = _mm256_set1_epi8(0x70);
-    for (int r = 0; r < 16; r++) {
+    const int last = highestOf(codes) >> 4;
+    for (int r = 0; r <= last; r++) {
       auto row = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)(table.data() + r * 16)));
       auto here = _mm256_set1_epi8((char)(r << 4));
       for (size_t i = 0; i < 2; i++) {
@@ -126,6 +128,13 @@ struct Avx2ByteBlock {
   }
 
 private:
+  static LUXIR_INLINE inline int highestOf(const Avx2ByteBlock& block) {
+    auto high = _mm256_max_epu8(block.bytes[0], block.bytes[1]);
+    // There is an instruction for the lowest of 8 words. Each gets the lower one of two bytes.
+    auto turned = _mm_xor_si128(_mm_max_epu8(_mm256_castsi256_si128(high), _mm256_extracti128_si256(high, 1)), _mm_set1_epi8(-1));
+    auto words = _mm_and_si128(_mm_min_epu8(turned, _mm_srli_epi16(turned, 8)), _mm_set1_epi16(255));
+    return 255 - (_mm_cvtsi128_si32(_mm_minpos_epu16(words)) & 255);
+  }
   // A byte of ones for each bit.
   static LUXIR_INLINE inline __m256i spread(uint32_t mask) {
     const auto from = _mm256_setr_epi64x(0, 0x0101010101010101, 0x0202020202020202, 0x0303030303030303);
