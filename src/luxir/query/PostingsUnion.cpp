@@ -216,6 +216,14 @@ double PositionalUnion::reach(double docs) const {
   return some;
 }
 
+double PositionalUnion::cost(int32_t doc, int32_t from) {
+  constexpr double READ = 5, ADVANCE = 0.05;
+  ask(doc);
+  const double rest = lastInBatch < doc ? INFINITY
+      : (reach(lastInBatch - from) + density * (lastInBatch - doc) / (double)UnionGatherer::LIST_COST) / left();
+  return READ + ADVANCE * (double)frequent.size() + std::min(reach(doc - from), rest);
+}
+
 void PositionalUnion::ask(int32_t doc) {
   if (doc == lastAsked) return;
   lastAsked = doc;

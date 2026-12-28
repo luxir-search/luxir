@@ -118,6 +118,12 @@ too: `shiing` finds *The Shining* only in a `_name` field. These fields also rec
 where a value ends. With that, a title that is exactly what was typed can come before
 longer ones.
 
+**Keep the text stored**, as it is unless you set `"stored": false`. To see how close
+the words stand to each other, a search reads the text of a few documents again.
+Without it, everything that begins with the last letter has to be looked up in the
+index, which takes longer in a large collection. The same is true after the analyzer
+of a field has changed, until its documents are indexed again.
+
 **Put the most important field first.** Without weights the fields count 1, 1/3, 1/5
 and so on, in their order. A word counts in its best field only, so a film doesn't
 rise because a name is in the title and in the cast. Give weights,

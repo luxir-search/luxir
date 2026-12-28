@@ -2193,9 +2193,9 @@ TEST_F(TypoToleranceTest, proximityScorers) {
       EXPECT_GT(corrected, before);
       EXPECT_GT(matched - total, corrected - before);
     }
-    for (size_t repeat = 0; repeat < 30; ++repeat) {
-      constexpr ClosenessSource::Route routes[] = {ClosenessSource::Route::AUTO, ClosenessSource::Route::CURSORS,
-                                                  ClosenessSource::Route::WINDOWS, ClosenessSource::Route::ROWS};
+    for (size_t repeat = 0; repeat < 36; ++repeat) {
+      constexpr ClosenessSource::Route routes[] = {ClosenessSource::Route::AUTO, ClosenessSource::Route::CURSORS, ClosenessSource::Route::WINDOWS,
+                                                  ClosenessSource::Route::ROWS, ClosenessSource::Route::TEXT, ClosenessSource::Route::MIXED};
       ClosenessSource::routeForTests = routes[repeat % std::size(routes)];
       std::vector<Oracle::Place> places;
       for (size_t i = 0, n = 1 + rng() % 4; i < n; ++i) {
@@ -2203,13 +2203,14 @@ TEST_F(TypoToleranceTest, proximityScorers) {
       }
       // Exercise each position route with a join and a split while the
       // document layouts, fields and shares vary.
-      if (repeat < 4) places = {{"spider", 0}, {"man", 1}};
-      else if (repeat < 8) places = {{"bladerunner", 0}};
+      constexpr size_t each = std::size(routes);
+      if (repeat < each) places = {{"spider", 0}, {"man", 1}};
+      else if (repeat < 2 * each) places = {{"bladerunner", 0}};
       Oracle::Query q{.places = std::move(places), .fields = {{.name = "title_w"}, {.name = "body_w", .weight = 0.6f},
                                                            {.name = "note_w", .weight = 0.4f}}};
-      q.loosest = repeat < 4 ? Oracle::Reading::SPACING : Oracle::Reading::TYPED;
+      q.loosest = repeat < each ? Oracle::Reading::SPACING : Oracle::Reading::TYPED;
       q.replaceMissing = false;
-      if (rng() % 3 == 0 && repeat >= 8) {
+      if (rng() % 3 == 0 && repeat >= 2 * each) {
         auto& last = q.places.back();
         last.word.resize(std::min<size_t>(last.word.size(), 4));
         last.unfinished = true;
@@ -2229,7 +2230,9 @@ TEST_F(TypoToleranceTest, proximityScorers) {
       }
       if (rng() % 2) randomFactors(q);
       SCOPED_TRACE(describe(q));
+      SkipStatsScope stats;
       ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      ASSERT_EQ(0, SkipStats::proximityOtherTexts);
     }
   }
 }
@@ -2979,8 +2982,14 @@ TEST_F(TypoToleranceTest, proximityStepsWithFilterAndFacet) {
       EXPECT_EQ(std::bit_cast<uint32_t>(scores[i]), std::bit_cast<uint32_t>(otherScores[i]));
     }
   };
-  route = ClosenessSource::Route::WINDOWS;
-  same(run(true));
+  for (auto other : {ClosenessSource::Route::WINDOWS, ClosenessSource::Route::TEXT, ClosenessSource::Route::MIXED}) {
+    SkipStatsScope stats;
+    route = other;
+    same(run(true));
+    EXPECT_EQ(other != ClosenessSource::Route::WINDOWS, SkipStats::proximityTexts > 0);
+    EXPECT_EQ(other != ClosenessSource::Route::TEXT, SkipStats::proximityUnionWalks > 0);
+    EXPECT_EQ(0, SkipStats::proximityOtherTexts);
+  }
 
   route = ClosenessSource::Route::AUTO;
   auto& cache = luxirNode->getWordRows();
@@ -3006,9 +3015,8 @@ TEST_F(TypoToleranceTest, proximityStepsWithFilterAndFacet) {
   EXPECT_EQ(queries.lookupsWithout, cache.stats().lookupsWithout);
 }
 
-TEST_F(TypoToleranceTest, proximityCancelsInsideAPositionWalk) {
+TEST_F(TypoToleranceTest, proximityCancelsInsideADocument) {
   SearchOverridesGuard guard(ClosenessSource::routeForTests);
-  ClosenessSource::routeForTests = ClosenessSource::Route::WINDOWS;
   proximitySchema();
   std::string body;
   for (int word = 0; word < 96; ++word) {
@@ -3018,20 +3026,25 @@ TEST_F(TypoToleranceTest, proximityCancelsInsideAPositionWalk) {
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "0", "title_w", body),
                                flatdoc("id", "1", "title_w", body)}, UpdateMessage::COMMIT).success);
 
-  std::stop_source stop;
-  auto req = localReq(helper.getSearchEngine());
-  req->control.bindCancellation(stop.get_token());
-  parseQueryRequest(R"({"query":{"instant_query":{"q":"c","fields":["title_w"],"proximity":true,
-                           "typos":false,"relax":false}},"limit":10,"get_scores":true})",
-                    req->rawRequest(), req->mr);
-  Signal::listen("positionalUnionWalk", [&](void*, void*, void*) -> void* {
-    stop.request_stop();
-    return nullptr;
-  });
-  auto remove = scope_guard([] { Signal::unlisten("positionalUnionWalk"); });
-  req->collection("main").execute(-2);
-  EXPECT_TRUE(stop.stop_requested());
-  EXPECT_EQ("request_cancelled", req->errorCode());
+  using Route = ClosenessSource::Route;
+  for (auto [route, signal] : {std::pair{Route::WINDOWS, "positionalUnionWalk"}, {Route::TEXT, "storedChunkDecoded"}}) {
+    SCOPED_TRACE(signal);
+    ClosenessSource::routeForTests = route;
+    std::stop_source stop;
+    auto req = localReq(helper.getSearchEngine());
+    req->control.bindCancellation(stop.get_token());
+    parseQueryRequest(R"({"query":{"instant_query":{"q":"c","fields":["title_w"],"proximity":true,
+                             "typos":false,"relax":false}},"limit":10,"get_scores":true})",
+                      req->rawRequest(), req->mr);
+    Signal::listen(signal, [&](void*, void*, void*) -> void* {
+      stop.request_stop();
+      return nullptr;
+    });
+    auto remove = scope_guard([&] { Signal::unlisten(signal); });
+    req->collection("main").execute(-2);
+    EXPECT_TRUE(stop.stop_requested());
+    EXPECT_EQ("request_cancelled", req->errorCode());
+  }
 }
 
 TEST_F(TypoToleranceTest, proximityPrunedTies) {
@@ -3682,8 +3695,8 @@ TEST_F(TypoToleranceTest, marksOfALoneBeginning) {
 TEST_F(TypoToleranceTest, rowsOfLetters) {
   using Docs = PrefixPair::Docs;
   SearchOverridesGuard overrides(ClosenessSource::routeForTests, PrefixPair::docsForTests);
-  constexpr ClosenessSource::Route ROUTES[] = {ClosenessSource::Route::AUTO, ClosenessSource::Route::CURSORS,
-                                               ClosenessSource::Route::WINDOWS, ClosenessSource::Route::ROWS};
+  constexpr ClosenessSource::Route ROUTES[] = {ClosenessSource::Route::AUTO, ClosenessSource::Route::CURSORS, ClosenessSource::Route::WINDOWS,
+                                               ClosenessSource::Route::ROWS, ClosenessSource::Route::TEXT, ClosenessSource::Route::MIXED};
   // The words are in more documents than the letters, or a split would find those anywhere.
   constexpr std::string_view INDEXED[] = {"c", "s", "j", "r", "cs", "cs", "cs", "cs", "csl", "c.s", "jr", "jr", "jr", "jr", "jrr",
                                           "j.r.r", "lewis", "lewin", "le", "fear", "f.e.a.r"};
@@ -3794,8 +3807,10 @@ TEST_F(TypoToleranceTest, rowsOfLetters) {
       for (int n = cached ? 2 : 1; n > 0; n--) {
         if (cached) swapReaders();
         SCOPED_TRACE(std::format("{} living documents", reader->liveDocs()));
+        SkipStatsScope stats;
         checkScorers(q);
         ASSERT_FALSE(HasFailure());
+        ASSERT_EQ(0, SkipStats::proximityOtherTexts);
       }
     }
   }

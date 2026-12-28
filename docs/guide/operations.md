@@ -2190,7 +2190,11 @@ Search has its own limits:
 - `search.word-rows-max-bytes` bounds memory for positional word rows, including
   builds and tables pinned by older readers. It defaults to a sixteenth of
   `--max-ram-mb`, or 256 MiB when the node has no RAM limit. Set it to `0`
-  to disable builds. Scoring can read positions from postings on a cache miss.
+  to disable builds. Without a table, scoring reads the positions of an
+  unfinished word from the stored text of the few documents that need them, or
+  from postings: if the text has no copy of its own (`"stored": false` or
+  `"stored_copy": false`), is not in a local file, or was indexed before the
+  field got its present analysis, or if many documents need them.
 - `search.column-codes-max-bytes` bounds memory for the codes of numeric
   columns: a byte for each document of a segment that says which values its
   column can have. An `instant_query` or `simple_query` whose score is

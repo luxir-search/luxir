@@ -542,6 +542,11 @@ public:
   // The span is used until the next call.
   void expect(std::span<const int32_t> docs);
 
+  // Of reading this document, in lists opened, if the last one read was at or before `from`.
+  // A document that is asked for here does not have to be read.
+  double cost(int32_t doc, int32_t from);
+  int32_t lastRead() const { return std::max(current, 0); }
+
   // Sorted (first, last, ordinal) occurrences until the next read. A single
   // row of any size is allowed even if its output exceeds the buffer budget.
   std::span<const WordOccurrence> read(int32_t doc);

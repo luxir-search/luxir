@@ -74,7 +74,7 @@ struct PricedClosenessLabel {
 // any globally frequent token exactly at S, in that value, on this row.
 class ClosenessSource {
 public:
-  enum class Route { AUTO, CURSORS, WINDOWS, ROWS };
+  enum class Route { AUTO, CURSORS, WINDOWS, ROWS, TEXT, MIXED };  // MIXED: the text of every other document
   static inline Route routeForTests = Route::AUTO;
   using Places = std::vector<ClosenessPlace, MemPool::allocator<ClosenessPlace>>;
 

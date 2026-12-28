@@ -170,6 +170,9 @@ TEST(PositionalUnionTest, gapsAndNarrowWindows) {
         batches.expect(batch);
         const auto rate = gap == 3000 ? 1 : 1 + random() % 8;
         for (auto asked : batch) {
+          if (random() % 2) {
+            EXPECT_GT(batches.cost(asked, batches.lastRead()), 0);
+          }
           if (random() % rate) continue;
           ASSERT_TRUE(std::ranges::equal(expected[(size_t)asked], windows.read(asked))) << asked;
           ASSERT_TRUE(std::ranges::equal(expected[(size_t)asked], batches.read(asked))) << asked;
