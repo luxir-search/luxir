@@ -33,6 +33,27 @@ struct SpellingDocs {
   // Reads a term's documents of [from, to) and returns the next one.
   int32_t read(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, const Query::Demand& demand,
                Query::SupplierExecutionMode mode, Bits& bits, int32_t base, int32_t from, int32_t to) {
+    if (state == nullptr) return readOther(pool, weight, segment, demand, mode, bits, base, from, to);
+    if (state->docsEnd == state->docsStart) {
+      int32_t bit = state->pulsedDoc - base;
+      if (state->pulsedDoc >= from) bits[bit >> 6] |= 1ULL << (bit & 63);
+      return END;
+    }
+    if (docs == nullptr) docs = pool.make<DocsOnlyEnum>(*state);
+    DocsOnlyEnum& list = *docs;
+    int32_t doc = list.docId();
+    if (doc < from) doc = list.advance(from);
+    if (doc >= to) return doc;
+    list.intoBitSet(bits, base, to);
+    // It stops on the last document before to.
+    return list.docId() == END ? END : list.nextDoc();
+  }
+
+private:
+  // Not of a list, which is what most windows read.
+  [[gnu::noinline]] int32_t readOther(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment,
+                                      const Query::Demand& demand, Query::SupplierExecutionMode mode, Bits& bits,
+                                      int32_t base, int32_t from, int32_t to) {
     if (expansion) return expansion->read(pool, weight, segment, demand, mode, bits, base, from, to);
     if (counted != nullptr) {
       if (known == nullptr) known = pool.make<QueryPrep::DocSetScorer>(counted, segment.maxDoc());
@@ -53,23 +74,8 @@ struct SpellingDocs {
       }
       return doc;
     }
-    if (phrase != nullptr) {
-      if (pairs == nullptr) pairs = (PhraseQuery::AnyScorer*)phrase->createScorer(pool, segment);
-      return pairs->membershipScan(from, to, bits.data(), base);
-    }
-    if (state->docsEnd == state->docsStart) {
-      int32_t bit = state->pulsedDoc - base;
-      if (state->pulsedDoc >= from) bits[bit >> 6] |= 1ULL << (bit & 63);
-      return END;
-    }
-    if (docs == nullptr) docs = pool.make<DocsOnlyEnum>(*state);
-    DocsOnlyEnum& list = *docs;
-    int32_t doc = list.docId();
-    if (doc < from) doc = list.advance(from);
-    if (doc >= to) return doc;
-    list.intoBitSet(bits, base, to);
-    // It stops on the last document before to.
-    return list.docId() == END ? END : list.nextDoc();
+    if (pairs == nullptr) pairs = (PhraseQuery::AnyScorer*)phrase->createScorer(pool, segment);
+    return pairs->membershipScan(from, to, bits.data(), base);
   }
 };
 
@@ -465,11 +471,15 @@ public:
     if (joined) {
       reached = follow(PathStates(paths.places() - most, most, true), wanted.readings);
     }
-    for (size_t w = 0, count = words; w < count; w++) {
-      uint64_t left = ~complete[w];
-      for (size_t k = 1; k <= most; k++) {
-        to[k - 1][w] |= reached[k][w] & left;
-        left &= ~reached[k][w];
+    Bits left;
+    for (size_t w = 0; w < words; w++) left[w] = ~complete[w];
+    for (size_t k = 1; k <= most; k++) {
+      const Bits& some = reached[k];
+      Bits& out = to[k - 1];
+      const size_t count = words;
+      for (size_t w = 0; w < count; w++) {
+        out[w] |= some[w] & left[w];
+        left[w] &= ~some[w];
       }
     }
   }
