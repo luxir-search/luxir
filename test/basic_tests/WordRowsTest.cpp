@@ -278,40 +278,30 @@ TEST(WordRowsTest, positionsAgreeWithPostings) {
         }
       }
 
-      std::vector<int32_t> mask;
+      std::vector<int32_t> asked;
       auto* live = segment.liveDocSet();
       for (int32_t doc = 0; doc < segment.maxDoc(); ++doc) {
-        if ((!live || live->get(doc)) && random() % 3 != 0) mask.push_back(doc);
+        if ((!live || live->get(doc)) && random() % 3 != 0) asked.push_back(doc);
       }
-      PositionalUnion direct(admitted.view(), segment.maxDoc(), mask, PositionalUnion::Route::CURSORS);
-      PositionalUnion masked(admitted.view(), segment.maxDoc(), mask, PositionalUnion::Route::MASKED);
-      PositionalUnion range(admitted.view(), segment.maxDoc(), 2, segment.maxDoc() - 1, std::pmr::get_default_resource());
-      // Small allowance forces a rewalk, including individual rows that
-      // cannot be staged in even one bucket.
-      PositionalUnion striped(admitted.view(), segment.maxDoc(), mask, PositionalUnion::Route::MASKED, 600);
+      PositionalUnion direct(admitted.view(), segment.maxDoc(), PositionalUnion::Route::CURSORS);
+      PositionalUnion windows(admitted.view(), segment.maxDoc(), PositionalUnion::Route::WINDOWS);
+      // A small allowance makes the windows narrow. Some rows exceed it alone.
+      PositionalUnion narrow(admitted.view(), segment.maxDoc(), PositionalUnion::Route::WINDOWS, 600);
       std::vector<WordOccurrence> decoded, matching;
       for (int32_t doc = 0; doc < segment.maxDoc(); ++doc) {
         auto& wanted = expected[(size_t)doc];
         std::ranges::sort(wanted);
         decoded.resize(table->capacity(doc));
         EXPECT_TRUE(std::ranges::equal(wanted, table->read(doc, decoded))) << doc;
+        if (!std::ranges::binary_search(asked, doc)) continue;
         matching.clear();
-        if (std::ranges::binary_search(mask, doc)) {
-          for (auto occurrence : wanted) if (selected[occurrence.ordinal]) matching.push_back(occurrence);
-        }
+        for (auto occurrence : wanted) if (selected[occurrence.ordinal]) matching.push_back(occurrence);
         EXPECT_TRUE(std::ranges::equal(matching, direct.read(doc))) << doc;
-        EXPECT_TRUE(std::ranges::equal(matching, masked.read(doc))) << doc;
-        if (doc < 96) {
-          EXPECT_TRUE(std::ranges::equal(matching, striped.read(doc))) << doc;
-        }
-        matching.clear();
-        if (doc >= 2 && doc < segment.maxDoc() - 1) {
-          for (auto occurrence : wanted) if (selected[occurrence.ordinal]) matching.push_back(occurrence);
-        }
-        EXPECT_TRUE(std::ranges::equal(matching, range.read(doc))) << doc;
+        EXPECT_TRUE(std::ranges::equal(matching, windows.read(doc))) << doc;
+        EXPECT_TRUE(std::ranges::equal(matching, narrow.read(doc))) << doc;
       }
-      EXPECT_EQ(1u, masked.stats().walks);
-      EXPECT_GT(striped.stats().walks, 1u);
+      EXPECT_LE(windows.stats().walks, 2u);
+      EXPECT_GT(narrow.stats().walks, windows.stats().walks);
     }
   };
 
@@ -325,40 +315,6 @@ TEST(WordRowsTest, positionsAgreeWithPostings) {
   CollectionHelper::UpdateBuilder merge;
   ASSERT_TRUE(helper.submit(merge.commit(true, 1)).success);
   check(1);
-}
-
-TEST(WordRowsTest, maskedStripeRecoversAfterAnOversizeRow) {
-  CollectionHelper helper("word_rows_stripe");
-  setWordRowsSchema(helper);
-  std::string huge;
-  for (int i = 0; i < 1500; ++i) huge += "one ";
-  std::vector<Doc> docs{flatdoc("id", "0", "plain", std::vector<std::string>{huge})};
-  std::vector<int32_t> mask{0};
-  for (int32_t doc = 1; doc <= 512; ++doc) {
-    docs.push_back(flatdoc("id", std::to_string(doc), "plain", std::vector<std::string>{"one two"}));
-    mask.push_back(doc);
-  }
-  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
-  TestReadScope reads;
-  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
-  ASSERT_EQ(1u, reader->segments().size());
-  auto& postings = reader->segments().front().postingsReader();
-  MemPool pool;
-  TermsEnum dictionary(pool, postings, *postings.fieldInfo("plain"));
-  ChunkedArray<TermsEnum::PostingsState> states(pool, 2);
-  while (dictionary.nextTerm()) states.push_back(dictionary.postingsState());
-
-  constexpr auto route = PositionalUnion::Route::MASKED;
-  PositionalUnion afterHuge(states.view(), (int32_t)docs.size(), mask, route, 1400);
-  PositionalUnion fresh(states.view(), (int32_t)docs.size(), std::span(mask).subspan(1), route, 1400);
-  ASSERT_EQ(1500u, afterHuge.read(0).size());
-  for (int32_t doc : std::span(mask).subspan(1)) {
-    auto expected = fresh.read(doc);
-    ASSERT_EQ(2u, expected.size());
-    EXPECT_TRUE(std::ranges::equal(expected, afterHuge.read(doc)));
-  }
-  EXPECT_LT(fresh.stats().walks, 64u);
-  EXPECT_LE(afterHuge.stats().walks, fresh.stats().walks + 6);
 }
 
 } // namespace luxir::test

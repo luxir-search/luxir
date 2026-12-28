@@ -2195,7 +2195,7 @@ TEST_F(TypoToleranceTest, proximityScorers) {
     }
     for (size_t repeat = 0; repeat < 30; ++repeat) {
       constexpr ClosenessSource::Route routes[] = {ClosenessSource::Route::AUTO, ClosenessSource::Route::CURSORS,
-                                                  ClosenessSource::Route::MASKED, ClosenessSource::Route::ROWS};
+                                                  ClosenessSource::Route::WINDOWS, ClosenessSource::Route::ROWS};
       ClosenessSource::routeForTests = routes[repeat % std::size(routes)];
       std::vector<Oracle::Place> places;
       for (size_t i = 0, n = 1 + rng() % 4; i < n; ++i) {
@@ -2691,7 +2691,7 @@ TEST_F(TypoToleranceTest, exactSpacingFillsAValue) {
 
 TEST_F(TypoToleranceTest, proximityAcrossPriceBatches) {
   SearchOverridesGuard guard(ClosenessSource::routeForTests);
-  ClosenessSource::routeForTests = ClosenessSource::Route::MASKED;
+  ClosenessSource::routeForTests = ClosenessSource::Route::WINDOWS;
   for (int32_t id = 0; id < 663; ++id) {
     auto& doc = docs.emplace_back();
     doc.fields["title_w"] = {{{"blade", 0}, {id % 3 == 0 ? "ru" : "runner" + std::to_string(id % 57),
@@ -2718,7 +2718,7 @@ TEST_F(TypoToleranceTest, proximityAcrossPriceBatches) {
 
 TEST_F(TypoToleranceTest, proximitySparsePathAcrossFields) {
   SearchOverridesGuard guard(ClosenessSource::routeForTests);
-  ClosenessSource::routeForTests = ClosenessSource::Route::MASKED;
+  ClosenessSource::routeForTests = ClosenessSource::Route::WINDOWS;
   for (int32_t id = 0; id < 520; ++id) {
     auto& doc = docs.emplace_back();
     doc.fields["title_w"] = {{{"beacon", 0}, {"chapter" + std::to_string(id), 1}}};
@@ -2979,7 +2979,7 @@ TEST_F(TypoToleranceTest, proximityStepsWithFilterAndFacet) {
       EXPECT_EQ(std::bit_cast<uint32_t>(scores[i]), std::bit_cast<uint32_t>(otherScores[i]));
     }
   };
-  route = ClosenessSource::Route::MASKED;
+  route = ClosenessSource::Route::WINDOWS;
   same(run(true));
 
   route = ClosenessSource::Route::AUTO;
@@ -3008,7 +3008,7 @@ TEST_F(TypoToleranceTest, proximityStepsWithFilterAndFacet) {
 
 TEST_F(TypoToleranceTest, proximityCancelsInsideAPositionWalk) {
   SearchOverridesGuard guard(ClosenessSource::routeForTests);
-  ClosenessSource::routeForTests = ClosenessSource::Route::MASKED;
+  ClosenessSource::routeForTests = ClosenessSource::Route::WINDOWS;
   proximitySchema();
   std::string body;
   for (int word = 0; word < 96; ++word) {
@@ -3683,7 +3683,7 @@ TEST_F(TypoToleranceTest, rowsOfLetters) {
   using Docs = PrefixPair::Docs;
   SearchOverridesGuard overrides(ClosenessSource::routeForTests, PrefixPair::docsForTests);
   constexpr ClosenessSource::Route ROUTES[] = {ClosenessSource::Route::AUTO, ClosenessSource::Route::CURSORS,
-                                               ClosenessSource::Route::MASKED, ClosenessSource::Route::ROWS};
+                                               ClosenessSource::Route::WINDOWS, ClosenessSource::Route::ROWS};
   // The words are in more documents than the letters, or a split would find those anywhere.
   constexpr std::string_view INDEXED[] = {"c", "s", "j", "r", "cs", "cs", "cs", "cs", "csl", "c.s", "jr", "jr", "jr", "jr", "jrr",
                                           "j.r.r", "lewis", "lewin", "le", "fear", "f.e.a.r"};

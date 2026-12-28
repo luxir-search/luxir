@@ -693,17 +693,6 @@ public:
     return set = readSet(within ? leads : 0);
   }
 
-  DocSet* within(size_t leads) override {
-    if (set || (set = pair.docs.get()) || refused || !hasDomain(leads)) return set;
-    if (auto* docs = inDomain(leads).get()) return docs;
-    int64_t most = mostIn(leads);
-    if (most >= segment.maxDoc()) return nullptr;
-    using Docs = PrefixPair::Docs;
-    auto how = PrefixPair::docsForTests;
-    if (how == Docs::AUTO && most > pair.size.ends.terms && domainCost(most) < all) how = Docs::DOMAIN;
-    return how == Docs::DOMAIN ? readSet(leads) : nullptr;
-  }
-
   void read(int32_t from, int32_t to, std::function_ref<int32_t(int32_t)> possible,
             std::function_ref<void(int32_t)> found) override {
     if (!literals) {

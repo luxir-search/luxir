@@ -77,22 +77,10 @@ class PostingClosenessSource final : public ClosenessSource {
     std::span<const uint32_t> terms;
   };
   struct Walk {
-    enum class Plan { BATCH, RANGE, MASK };
     const Label* label;
-    ExpansionStates states;
     uint32_t exact;
-    Plan plan = Plan::BATCH;
-    std::span<const int32_t> mask = {};
-    size_t maskAt = 0;
-    int32_t rangeEnd = -1;
-    std::pmr::vector<int32_t> rangeMask;
-    std::unique_ptr<PositionalUnion> ahead = nullptr;
-    std::unique_ptr<PositionalUnion> batch = nullptr;
-
-    Walk(const Label* label, ExpansionStates states, uint32_t exact, std::pmr::memory_resource* memory)
-        : label(label), states(states), exact(exact), rangeMask(memory) {}
+    std::unique_ptr<PositionalUnion> positions;
   };
-  static constexpr int32_t rangeDocs = 8 * DocsEnumMeta::L1_DOCS;
   struct Extent {
     int32_t first, last;
     Kind kind;
@@ -109,11 +97,8 @@ class PostingClosenessSource final : public ClosenessSource {
   const IndexReader::FrequentWords* frequent;
   bool begun;
   Route route;
-  ClosenessMask mask;
-  ClosenessRangeMask rangeMask;
   WordRowsSearch& rowSearch;
   double savedPostings;
-  int64_t candidateEstimate;
   RequestMemResource positionMemory;
   bool tryRows;
   std::span<const int32_t> denseEnds;
@@ -121,8 +106,6 @@ class PostingClosenessSource final : public ClosenessSource {
   const WordRows* table = nullptr;
   bool decoded = false;
   std::span<const int32_t> candidates;
-  std::span<const int32_t> parentCandidates;
-  bool competitive = false;
   std::span<const WordOccurrence> rowWords;
   std::vector<WordOccurrence, MemPool::allocator<WordOccurrence>>& rowScratch;
   std::vector<Ordinals, MemPool::allocator<Ordinals>>& ordinalSets;
@@ -283,48 +266,6 @@ class PostingClosenessSource final : public ClosenessSource {
     }
   }
 
-  // Charge one unit to open a state for each walk and one per decoded
-  // occurrence. Membership to build a reusable mask also costs one unit
-  // per candidate. Estimate the number of stripes from the same memory
-  // budget the reader uses. A parent's exact batch is already a mask.
-  void planWalk(Walk& walk, double positionsPerDoc) {
-    if (!parentCandidates.empty() || walk.states.size() <= PositionalUnion::cursorTermLimit) return;
-    const auto maxDoc = segment.maxDoc();
-    double remaining = maxDoc - doc;
-    double batchSize = (double)candidates.size();
-    double opportunities = std::max(batchSize, remaining * (double)candidateEstimate / maxDoc);
-    // Once there is a floor, use the density of the candidates the scorer
-    // is still sending. A singleton has no span from which to estimate it.
-    if (competitive && candidates.size() > 1) {
-      double span = (double)candidates.back() - candidates.front() + 1;
-      opportunities = std::max(batchSize, std::min(opportunities, remaining * batchSize / span));
-    }
-    double batches = std::ceil(opportunities / batchSize);
-    double openings = (double)walk.states.size();
-    constexpr double stripeBudget = (double)PositionalUnion::stripePositionBudget(PositionalUnion::defaultBufferBytes);
-    auto cost = [&](double walks, double covered, double gather = 0) {
-      double decoded = positionsPerDoc * covered;
-      return std::max(walks, std::ceil(decoded / stripeBudget)) * openings + decoded + gather;
-    };
-    double batchCost = cost(batches, opportunities);
-    double region = std::min(remaining, (double)rangeDocs);
-    double windows = std::min(batches, std::ceil(remaining / region));
-    double rangeCost = cost(windows, windows * region);
-    double best = std::min(batchCost, rangeCost);
-    if (mask && best > openings && batches > 1) {
-      auto budget = (int64_t)std::min(remaining, (best - openings) / (1 + positionsPerDoc));
-      walk.mask = mask(*walk.label, budget);
-      if (!walk.mask.empty()) {
-        if (cost(1, (double)walk.mask.size(), (double)walk.mask.size()) < best) {
-          walk.plan = Walk::Plan::MASK;
-          return;
-        }
-        walk.mask = {};
-      }
-    }
-    if (rangeCost < batchCost) walk.plan = Walk::Plan::RANGE;
-  }
-
   Walk& walk(const Label& label) {
     ReadRequestPoll check;
     for (auto& existing : walks) {
@@ -337,14 +278,10 @@ class PostingClosenessSource final : public ClosenessSource {
     ChunkedArray<TermsEnum::PostingsState> states(pool, (size_t)te.numTerms());
     uint32_t exact = NO_ORDINAL;
     const auto kinds = label.kinds(begun);
-    double positions = 0;
     auto add = [&] {
       if ((states.size() & 255) == 0) pollReadRequest();
       auto state = te.postingsState();
-      if (state.hasPositions) {
-        states.push_back(state);
-        positions += (double)state.totalTermFreq;
-      }
+      if (state.hasPositions) states.push_back(state);
     };
     if (label.shape == Shape::TERMS) {
       for (auto term : label.words) {
@@ -358,63 +295,16 @@ class PostingClosenessSource final : public ClosenessSource {
         add();
       }
     }
-    auto& walk = walks.emplace_back(&label, states.view(), exact, &positionMemory);
-    planWalk(walk, positions / segment.maxDoc());
-    return walk;
+    auto access = route == Route::WINDOWS ? PositionalUnion::Route::WINDOWS : PositionalUnion::Route::AUTO;
+    auto& added = walks.emplace_back(&label, exact, std::make_unique<PositionalUnion>(states.view(), segment.maxDoc(), access,
+        PositionalUnion::defaultBufferBytes, &positionMemory));
+    added.positions->expect(candidates);
+    return added;
   }
 
   void readFromWalk(const Label& label, std::span<const int32_t> left, auto& out) {
     auto& state = walk(label);
-    using Plan = Walk::Plan;
-    auto access = route == Route::MASKED ? PositionalUnion::Route::MASKED : PositionalUnion::Route::AUTO;
-    auto maxDoc = segment.maxDoc();
-    PositionalUnion* positions = nullptr;
-    if (state.plan == Plan::MASK) {
-      state.maskAt = (size_t)screaming::gallopLowerBound((int64_t)state.maskAt, (int64_t)state.mask.size(),
-          doc, [&](int64_t i) { return state.mask[(size_t)i]; });
-      if (state.maskAt < state.mask.size() && state.mask[state.maskAt] == doc) {
-        if (!state.ahead) {
-          state.ahead = std::make_unique<PositionalUnion>(state.states, maxDoc, state.mask.subspan(state.maskAt),
-              access, PositionalUnion::defaultBufferBytes, &positionMemory);
-        }
-        positions = state.ahead.get();
-      }
-    } else if (state.plan == Plan::RANGE) {
-      if (!state.ahead || doc >= state.rangeEnd) {
-        state.ahead.reset();
-        state.rangeEnd = doc + std::min(rangeDocs, maxDoc - doc);
-        state.rangeMask.clear();
-        // A sparse band can cover more windows for the same decoding work.
-        int32_t maskedEnd = competitive && rangeMask
-            ? rangeMask(doc, doc + std::min(16 * rangeDocs, maxDoc - doc), state.rangeMask) : doc;
-        if (maskedEnd > doc) {
-          Signal::emit("closenessRangeMask");
-          state.rangeEnd = maskedEnd;
-          state.ahead = std::make_unique<PositionalUnion>(state.states, maxDoc, state.rangeMask, access,
-              PositionalUnion::defaultBufferBytes, &positionMemory);
-          state.maskAt = 0;
-        } else {
-          state.rangeMask.clear();
-          state.ahead = std::make_unique<PositionalUnion>(state.states, maxDoc, doc, state.rangeEnd, &positionMemory);
-        }
-      }
-      auto& rows = state.rangeMask;
-      if (rows.empty()) positions = state.ahead.get();
-      else {
-        state.maskAt = (size_t)(screaming::gallopLowerBound(rows.data() + state.maskAt,
-            rows.data() + rows.size(), doc) - rows.data());
-        if (state.maskAt < rows.size() && rows[state.maskAt] == doc) positions = state.ahead.get();
-      }
-    }
-    if (!positions) {
-      // A lookahead mask is tied to the floor at which it was made. A
-      // caller that still needs a row outside it takes the exact batch route.
-      if (state.plan == Plan::RANGE) Signal::emit("closenessOutsideRangeMask");
-      const auto docs = parentCandidates.empty() ? candidates : parentCandidates;
-      if (!state.batch) state.batch = std::make_unique<PositionalUnion>(state.states, maxDoc, docs,
-          access, PositionalUnion::defaultBufferBytes, &positionMemory);
-      positions = state.batch.get();
-    }
+    auto* positions = state.positions.get();
     const auto before = positions->stats();
     const auto matches = positions->read(doc);
     const auto kinds = label.kinds(begun);
@@ -526,31 +416,20 @@ public:
   PostingClosenessSource(MemPool& pool, const IndexReader& reader, IndexReader::Segment& segment,
                          const DecodedFieldRecord& field, bool ends, bool begun, bool hasBegun,
                          const IndexReader::FrequentWords* frequent, int64_t candidates, WordRowsSearch& rows,
-                         double savedPostings, RequestMemTracker& memory, ClosenessMask mask, ClosenessRangeMask rangeMask)
+                         double savedPostings, RequestMemTracker& memory)
       : pool(pool), reader(reader), segment(segment), field(field), frequent(frequent), begun(begun), route(routeForTests),
-        mask(std::move(mask)), rangeMask(std::move(rangeMask)), rowSearch(rows), savedPostings(savedPostings),
-        candidateEstimate(std::clamp<int64_t>(candidates, 1, segment.maxDoc())),
+        rowSearch(rows), savedPostings(savedPostings),
         positionMemory(memory, "closeness positions", "closeness"),
         tryRows(route == Route::ROWS || (route == Route::AUTO && begun && hasBegun)),
         rowScratch(*pool.make_vec<WordOccurrence>()), ordinalSets(*pool.make_vec<Ordinals>()),
         boundaries(segment, field, ends, -1, candidates), cursors(*pool.make_vec<Term>()),
         unions(*pool.make_vec<Union>()), read(*pool.make_vec<ReadSlot>()), ranges(*pool.make_vec<ClosenessValue>()) {}
 
-  void batch(std::span<const int32_t> docs, bool withFloor) override {
+  void batch(std::span<const int32_t> docs) override {
     candidates = docs;
-    competitive = withFloor;
     denseEnds = {};
     endAt = 0;
-    ReadRequestPoll check;
-    for (auto& walk : walks) {
-      check();
-      if (parentCandidates.empty()) walk.batch.reset();
-    }
-  }
-
-  void candidateBatch(std::span<const int32_t> docs) override {
-    for (auto& walk : walks) walk.batch.reset();
-    parentCandidates = docs;
+    for (auto& walk : walks) walk.positions->expect(docs);
   }
 
   bool singleEnds(std::span<int32_t> ends) override {
@@ -634,11 +513,9 @@ public:
 ClosenessSource* postingClosenessSource(MemPool& pool,
     const IndexReader& reader, IndexReader::Segment& segment, const DecodedFieldRecord& field,
     bool ends, bool begun, bool hasBegun, const IndexReader::FrequentWords* frequent,
-    int64_t candidates, WordRowsSearch& rows, double savedPostings, RequestMemTracker& memory,
-    ClosenessMask mask, ClosenessRangeMask rangeMask) {
+    int64_t candidates, WordRowsSearch& rows, double savedPostings, RequestMemTracker& memory) {
   return pool.make_scoped<PostingClosenessSource>(pool, reader, segment, field, ends, begun,
-                                             hasBegun, frequent, candidates, rows, savedPostings, memory,
-                                             std::move(mask), std::move(rangeMask));
+                                             hasBegun, frequent, candidates, rows, savedPostings, memory);
 }
 
 } // namespace luxir

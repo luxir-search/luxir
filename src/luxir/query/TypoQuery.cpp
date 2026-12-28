@@ -1096,16 +1096,12 @@ public:
       }
     }
     const float coarse = required ? floor : NO_MATCH;
-    {
-      prices->candidateBatch({docs, (size_t)size});
-      auto endBatch = scope_guard([&] { prices->candidateBatch({}); });
-      for (int32_t i = 0; i < size; i += Prices::BATCH) {
-        int32_t n = std::min(size - i, Prices::BATCH);
-        const float* local = nullptr;
-        if constexpr (DocFloors) local = floors.data() + i;
-        prices->template score<DocFloors>(docs + i, n, found.data() + i, highest, coarse, nullptr,
-                                          false, nullptr, local);
-      }
+    for (int32_t i = 0; i < size; i += Prices::BATCH) {
+      int32_t n = std::min(size - i, Prices::BATCH);
+      const float* local = nullptr;
+      if constexpr (DocFloors) local = floors.data() + i;
+      prices->template score<DocFloors>(docs + i, n, found.data() + i, highest, coarse, nullptr,
+                                        false, nullptr, local);
     }
     int32_t kept = 0;
     for (int32_t i = 0; i < size; ++i) {

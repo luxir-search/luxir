@@ -168,25 +168,6 @@ public:
     return next;
   }
 
-  // The documents to read the positions of a split in: those that have the rarest other word, too.
-  // Empty if they are not known and not worth to be found first.
-  std::span<const int32_t> forPositions(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment,
-                                        const Query::Demand& demand) {
-    const DocSet* set = exactSet();
-    if (!set && (some || (some = open(pool, weight, segment, demand)))) set = some->within(1);
-    if (!set || set->type != DocSet::ARRAY) return {};
-    auto docs = ((const ArrDocSet*)set)->docs();
-    auto& domain = *alternative->split->domain;
-    const int64_t lists = alternative->split->counted.segments[(size_t)segment.ord].size.ends.sum;
-    if (domain.most(segment, 1) >= std::min<int64_t>(lists, segment.maxDoc())) return docs;
-    auto* others = domain.docs(segment, 1);
-    if (!others) return docs;
-    auto both = pool.make_span<int32_t>(docs.size());
-    size_t count = 0;
-    DocSetProbe(others).intersect(docs, [&](int32_t doc, int32_t) { both[count++] = doc; });
-    return both.first(count);
-  }
-
   // Calls fn(document, index) for those of some documents that have a split, further on each time.
   template<class Fn>
   void find(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, const Query::Demand& demand,

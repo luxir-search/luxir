@@ -82,13 +82,13 @@ uint32_t occurrenceOrdinal(const TermsEnum::PostingsState& state) {
   return (uint32_t)state.termOrdinal;
 }
 
-template <class Emit>
-bool visitPulsed(const TermsEnum::PostingsState& state, PositionalUnion::Stats& counts, Emit&& emit) {
+void readPulsed(const TermsEnum::PostingsState& state, PositionalUnion::Stats& counts, std::pmr::vector<WordOccurrence>& row) {
   ++counts.postings;
   auto ord = occurrenceOrdinal(state);
-  return PosEnum::visitPulsed(state, [&](int32_t pos) {
+  PosEnum::visitPulsed(state, [&](int32_t pos) {
     countPosition(counts);
-    return emit(pos, ord);
+    row.push_back({pos, pos, ord});
+    return true;
   });
 }
 
@@ -102,220 +102,234 @@ struct PositionalUnion::Cursor {
   explicit Cursor(const TermsEnum::PostingsState& state)
       : docs(state), positions(docs), ordinal(occurrenceOrdinal(state)) {}
 
-  template <class Emit>
-  bool visit(Stats& counts, Emit&& emit) {
+  void read(Stats& counts, std::pmr::vector<WordOccurrence>& row) {
     ++counts.postings;
     positions.startPositions<pollReadRequest>();
     for (auto pos = positions.nextPosition(); pos != PostingsReader::END; pos = positions.nextPosition()) {
       countPosition(counts);
-      if (!emit(pos, ordinal)) return false;
+      row.push_back({pos, pos, ordinal});
     }
-    return true;
   }
 };
 
-PositionalUnion::PositionalUnion(ExpansionStates states, int32_t maxDoc, std::span<const int32_t> remaining,
-                                 Route route, size_t bufferBytes, std::pmr::memory_resource* memory)
-    : states(states), remaining(remaining), maxDoc(maxDoc), limit(bufferBytes),
-      route(route == Route::AUTO ? (states.size() <= cursorTermLimit ? Route::CURSORS : Route::MASKED) : route),
-      buckets(memory), row(memory) {}
-
-PositionalUnion::PositionalUnion(ExpansionStates states, int32_t maxDoc, int32_t from, int32_t past,
+PositionalUnion::PositionalUnion(ExpansionStates states, int32_t maxDoc, Route route, size_t bufferBytes,
                                  std::pmr::memory_resource* memory)
-    : PositionalUnion(states, maxDoc, {}, Route::MASKED, defaultBufferBytes, memory) {
-  assert(0 <= from && from < past && past <= maxDoc);
-  denseStart = from;
-  denseEnd = past;
+    : states(states), maxDoc(maxDoc), limit(bufferBytes / (3 * sizeof(Hit))),
+      route(route), frequent(memory), upcoming(memory), groups(memory), hits(memory), row(memory) {
+  const size_t most = limit * sizeof(Hit) / sizeof(Cursor);
+  double postings = 0;
+  ReadRequestPoll poll;
+  for (size_t list = 0; list < states.size(); ++list) {
+    poll();
+    const auto& state = states[list];
+    if (state.docsStart == state.docsEnd) continue;  // One document. There is nothing to open.
+    if (route == Route::CURSORS || (route == Route::AUTO && (states.size() <= FEW_LISTS
+        || ((int64_t)state.docFreq * FREQUENT >= maxDoc && frequent.size() < most)))) {
+      frequent.push_back((uint32_t)list);
+    } else {
+      ++sizes[(size_t)std::bit_width((uint32_t)state.docFreq)];
+      postings += state.docFreq;
+    }
+  }
+  density = postings / maxDoc;
 }
 
 PositionalUnion::~PositionalUnion() = default;
 
-size_t PositionalUnion::lower(size_t first, size_t past, int32_t target) const {
-  if (denseStart >= 0) return (size_t)std::clamp((int64_t)target - denseStart, (int64_t)first, (int64_t)past);
-  return (size_t)screaming::gallopLowerBound((int64_t)first, (int64_t)past, target,
-      [&](int64_t i) { return remaining[(size_t)i]; });
-}
-
 size_t PositionalUnion::memory() const {
-  return buckets.capacity() * sizeof(Bucket) + bucketBytes + row.capacity() * sizeof(WordOccurrence)
-      + (cursors ? cursors->size() * sizeof(Cursor) : 0);
+  return (frequent.capacity() * sizeof(uint32_t)) + (upcoming.capacity() + groups.capacity()) * sizeof(int32_t) + hits.capacity() * sizeof(Hit)
+      + row.capacity() * sizeof(WordOccurrence) + (cursors ? cursors->size() * sizeof(Cursor) : 0);
 }
 
-size_t PositionalUnion::estimateStripe() const {
-  double positions = 0;
-  ReadRequestPoll poll;
-  for (const auto& state : states) {
-    poll();
-    positions += (double)state.totalTermFreq;
-  }
-  // Use an average over document IDs, including those outside the mask.
-  // Allow for bucket capacity and the temporary overlap when a bucket grows.
-  size_t left = maskSize() - maskIndex;
-  double room = (double)stripePositionBudget(limit) * maxDoc;
-  return positions * (double)left <= room ? left : std::max<size_t>(1, (size_t)(room / positions));
+void PositionalUnion::add(const Hit& hit) {
+  if (hits.size() >= limit && windowEnd - windowStart > 1) narrow();
+  if (hit.doc < windowEnd) hits.push_back(hit);
+  else upcoming[hit.list] = std::min(upcoming[hit.list], hit.doc);
 }
 
-void PositionalUnion::clearBuckets() {
-  std::pmr::vector<Bucket>(buckets.get_allocator()).swap(buckets);
-  bucketBytes = released = 0;
-}
-
-bool PositionalUnion::fill(size_t from, size_t past) {
-  clearBuckets();
-  firstWindow = at(from) / WINDOW;
-  size_t windows = (size_t)(at(past - 1) / WINDOW - firstWindow + 1);
-  if (windows > limit / sizeof(Bucket)) return false;
-  buckets.resize(windows);
-  ++counts.walks;
-  counts.peakBytes = std::max<uint64_t>(counts.peakBytes, memory() + sizeof(Cursor));
-
-  auto append = [&](int32_t doc, int32_t pos, uint32_t ordinal) {
-    auto& bucket = buckets[(size_t)(doc / WINDOW - firstWindow)];
-    if (bucket.size() == bucket.capacity()) {
-      size_t next = std::max<size_t>(16, 2 * bucket.size());
-      auto used = buckets.capacity() * sizeof(Bucket) + bucketBytes;
-      if (used > limit || next > (limit - used) / sizeof(Hit)) return false;
-      counts.peakBytes = std::max<uint64_t>(counts.peakBytes, memory() + next * sizeof(Hit) + sizeof(Cursor));
-      auto before = bucket.capacity();
-      bucket.reserve(next);
-      bucketBytes += (bucket.capacity() - before) * sizeof(Hit);
-    }
-    bucket.push_back({doc, pos, ordinal});
-    return true;
-  };
-  // A pulsed term can intersect the mask before any position decoding.
-  // Other terms seek between masked docs without retaining a cursor.
-  size_t visited = 0;
-  int32_t firstDoc = at(from), lastDoc = at(past - 1);
-  for (const auto& state : states) {
-    if (!(visited++ & 1023)) pollReadRequest();
-    if (state.docsStart == state.docsEnd) {
-      if (state.pulsedDoc < firstDoc || state.pulsedDoc > lastDoc) continue;
-      auto index = lower(from, past, state.pulsedDoc);
-      if (index < past && at(index) == state.pulsedDoc
-          && !visitPulsed(state, counts, [&](auto pos, auto ord) { return append(state.pulsedDoc, pos, ord); })) {
-        return false;
-      }
-      continue;
-    }
-    if (DocsOnlyEnum::firstDocLowerBound(state) > lastDoc) continue;
-    Cursor cursor(state);
-    for (auto i = from; i < past;) {
-      if (!(counts.advances++ & 1023)) pollReadRequest();
-      auto doc = cursor.docs.advance(at(i));
-      if (doc > lastDoc) break;
-      i = lower(i, past, doc);
-      if (at(i) != doc) continue;
-      if (!cursor.visit(counts, [&](auto pos, auto ord) { return append(doc, pos, ord); })) return false;
-      ++i;
-    }
-  }
-  ReadRequestPoll poll;
-  for (auto& bucket : buckets) {
-    poll();
-    std::ranges::sort(bucket, [&](const Hit& a, const Hit& b) {
-      poll();
-      return a < b;
+// There are too many hits. Those in the second half of the window are left for a later walk.
+void PositionalUnion::narrow() {
+  while (hits.size() >= limit && windowEnd - windowStart > 1) {
+    windowEnd = windowStart + (windowEnd - windowStart) / 2;
+    std::erase_if(hits, [&](const Hit& hit) {
+      if (hit.doc < windowEnd) return false;
+      upcoming[hit.list] = std::min(upcoming[hit.list], hit.doc);
+      groups[hit.list / GROUP] = std::min(groups[hit.list / GROUP], hit.doc);
+      return true;
     });
   }
-  return true;
 }
 
-void PositionalUnion::direct(int32_t doc, bool retain) {
-  auto emit = [&](int32_t pos, uint32_t ord) {
-    row.push_back({pos, pos, ord});
-    return true;
-  };
-  auto append = [&](Cursor& cursor) {
-    auto found = cursor.docs.docId();
-    if (found < doc) {
-      ++counts.advances;
-      found = cursor.docs.advance(doc);
+void PositionalUnion::expect(std::span<const int32_t> docs) {
+  assert(docs.empty() || docs.front() >= lastInBatch);
+  batch = docs;
+  batchAt = 0;
+  if (!docs.empty()) lastInBatch = docs.back();
+  offered += (int64_t)docs.size();
+}
+
+// The first document from this one on that can be read.
+int32_t PositionalUnion::nextInBatch(int32_t doc, size_t& from) const {
+  if (doc > lastInBatch) return doc;
+  from = (size_t)(screaming::gallopLowerBound(batch.data() + from, batch.data() + batch.size(), doc) - batch.data());
+  return batch[from];
+}
+
+// Returns the list's first document behind the window.
+int32_t PositionalUnion::readList(size_t list) {
+  const auto& state = states[list];
+  const bool unread = upcoming[list] == 0;
+  size_t next = batchAt;
+  upcoming[list] = PostingsReader::END;
+  if (state.docsStart == state.docsEnd) {
+    if (state.pulsedDoc >= windowEnd) return state.pulsedDoc;
+    if (state.pulsedDoc >= windowStart && nextInBatch(state.pulsedDoc, next) == state.pulsedDoc) {
+      add({state.pulsedDoc, (uint32_t)list});
     }
-    if (found == doc) cursor.visit(counts, emit);
-  };
-  if (retain && !initializedCursors) {
-    ReadRequestPoll poll;
-    for (const auto& state : states) {
-      poll();
-      if (state.docsStart == state.docsEnd) continue;
-      if (!cursors) cursors.emplace(row.get_allocator().resource());
-      cursors->emplace_back(state);
-    }
-    initializedCursors = true;
+    return upcoming[list];
   }
-  size_t next = 0;
-  size_t visited = 0;
-  for (const auto& state : states) {
-    if (!(visited++ & 1023)) pollReadRequest();
-    if (state.docsStart == state.docsEnd) {
-      if (state.pulsedDoc == doc) visitPulsed(state, counts, emit);
-    } else if (retain) {
-      append((*cursors)[next++]);
+  if (unread) {
+    auto first = DocsOnlyEnum::firstDocLowerBound(state);
+    if (first >= windowEnd) return first;
+  }
+  DocsOnlyEnum docs(state);
+  auto doc = docs.advance(windowStart);
+  ++counts.advances;
+  while (doc < windowEnd) {
+    auto wanted = nextInBatch(doc, next);
+    if (wanted == doc) {
+      add({doc, (uint32_t)list});
+      doc = docs.nextDoc();
     } else {
-      // Even one document can exceed the staging limit.
-      Cursor cursor(state);
-      append(cursor);
+      doc = docs.advance(wanted);
     }
+  }
+  return std::min(upcoming[list], doc);
+}
+
+// About so many lists have one of this many documents in a row.
+double PositionalUnion::reach(double docs) const {
+  double some = 0;
+  for (size_t bits = 1; bits < sizes.size(); ++bits) {
+    some += sizes[bits] * std::min(1.0, 0.75 * (double)(1u << bits) * docs / maxDoc);
+  }
+  return some;
+}
+
+void PositionalUnion::ask(int32_t doc) {
+  if (doc == lastAsked) return;
+  lastAsked = doc;
+  ++asked;
+  nextInBatch(doc, batchAt);
+}
+
+// About so many documents of the batch will be read, with this one. That is known from the ones before.
+double PositionalUnion::left() const {
+  const auto docs = (double)(batch.size() - batchAt);
+  return 1 + (docs - 1) * std::min(1.0, (double)asked / ((double)offered - docs + 64));
+}
+
+// The rest of the batch is one window if that is less work than one for each document that will
+// be read. Each of their windows opens the lists that have a document since the last one.
+int32_t PositionalUnion::span(int32_t doc) const {
+  if (lastInBatch - doc < width) return width;
+  const int32_t whole = lastInBatch - doc + 1;
+  const double reads = left();
+  auto cost = [&](double gap, double docs) {
+    return docs * density + (double)UnionGatherer::LIST_COST * reach(gap + docs);
+  };
+  return cost(0, whole) <= cost(0, width) + (reads - 1) * cost(whole / reads, width) ? whole : width;
+}
+
+void PositionalUnion::open() {
+  opened = true;
+  upcoming.resize(states.size());
+  groups.resize((states.size() + GROUP - 1) / GROUP);
+  if (frequent.empty()) return;
+  cursors.emplace(row.get_allocator().resource());
+  ReadRequestPoll poll;
+  for (auto list : frequent) {
+    poll();
+    cursors->emplace_back(states[list]);
+    upcoming[list] = PostingsReader::END;
+  }
+}
+
+void PositionalUnion::walk(int32_t doc) {
+  if (windowEnd == 0 || doc - windowEnd >= width) {
+    width = minWindow;
+  } else if (hits.size() <= limit / 2 && windowEnd - windowStart >= width) {
+    width = std::min(2 * width, maxWindow);
+  } else {
+    width = windowEnd - windowStart;
+  }
+  hits.clear();
+  windowStart = doc;
+  windowEnd = doc + std::min(span(doc), maxDoc - doc);
+  at = 0;
+  ++counts.walks;
+  for (size_t group = 0; group < groups.size(); ++group) {
+    if (!(group & 15)) pollReadRequest();
+    if (groups[group] >= windowEnd) continue;
+    int32_t least = PostingsReader::END;
+    size_t past = std::min(states.size(), (group + 1) * GROUP);
+    groups[group] = least;
+    for (size_t list = group * GROUP; list < past; ++list) {
+      if (upcoming[list] < windowEnd) upcoming[list] = readList(list);
+      least = std::min(least, upcoming[list]);
+    }
+    // What was left of this group's own hits is known to its lists.
+    groups[group] = std::min(least, groups[group]);
   }
   ReadRequestPoll poll;
+  std::ranges::sort(hits, [&](const Hit& a, const Hit& b) {
+    poll();
+    return a < b;
+  });
+  counts.peakBytes = std::max<uint64_t>(counts.peakBytes, memory() + sizeof(Cursor));
+}
+
+std::span<const WordOccurrence> PositionalUnion::read(int32_t doc) {
+  assert(doc >= current && doc < maxDoc);
+  if (doc == current) return row;
+  assert(doc > lastInBatch || std::ranges::binary_search(batch, doc));
+  current = doc;
+  ask(doc);
+  row.clear();
+  if (!opened) open();
+  ReadRequestPoll poll;
+  if (cursors) {
+    for (auto& cursor : *cursors) {
+      poll();
+      auto found = cursor.docs.docId();
+      if (found < doc) {
+        ++counts.advances;
+        found = cursor.docs.advance(doc);
+      }
+      if (found == doc) cursor.read(counts, row);
+    }
+  }
+  if (frequent.size() < states.size()) {
+    if (doc >= windowEnd) walk(doc);
+    at = (size_t)screaming::gallopLowerBound((int64_t)at, (int64_t)hits.size(), doc,
+                                             [&](int64_t i) { return hits[(size_t)i].doc; });
+    for (; at < hits.size() && hits[at].doc == doc; ++at) {
+      poll();
+      const auto& state = states[hits[at].list];
+      if (state.docsStart == state.docsEnd) {
+        readPulsed(state, counts, row);
+      } else {
+        Cursor cursor(state);
+        cursor.docs.advance(doc);
+        cursor.read(counts, row);
+      }
+    }
+  }
   std::ranges::sort(row, [&](const WordOccurrence& a, const WordOccurrence& b) {
     poll();
     return a < b;
   });
-  counts.peakBytes = std::max<uint64_t>(counts.peakBytes, memory() + (retain ? 0 : sizeof(Cursor)));
-}
-
-void PositionalUnion::masked(int32_t doc) {
-  if (maskIndex >= stripeEnd) {
-    auto count = stripeDocs ? std::min(stripeDocs, maskSize() - maskIndex) : estimateStripe();
-    while (!fill(maskIndex, maskIndex + count)) {
-      if (count == 1) {
-        clearBuckets();
-        stripeEnd = maskIndex + 1;
-        stripeDocs = 0;  // An unbufferable row says nothing about the next one.
-        direct(doc, false);
-        return;
-      }
-      count /= 2;
-    }
-    stripeEnd = maskIndex + count;
-    auto used = buckets.capacity() * sizeof(Bucket) + bucketBytes;
-    stripeDocs = used <= limit / 2 ? 2 * count : count;
-  }
-  auto window = (size_t)(doc / WINDOW - firstWindow);
-  ReadRequestPoll poll;
-  for (; released < window; ++released) {
-    poll();
-    bucketBytes -= buckets[released].capacity() * sizeof(Hit);
-    Bucket(buckets.get_allocator().resource()).swap(buckets[released]);
-  }
-  auto [first, past] = std::ranges::equal_range(buckets[window], doc, {}, &Hit::doc);
-  row.reserve((size_t)(past - first));
-  for (; first != past; ++first) {
-    poll();
-    row.push_back({first->position, first->position, first->ordinal});
-  }
   counts.peakBytes = std::max<uint64_t>(counts.peakBytes, memory());
-}
-
-std::span<const WordOccurrence> PositionalUnion::read(int32_t doc) {
-  assert(doc >= current);
-  if (doc == current) return row;
-  current = doc;
-  row.clear();
-  if (states.empty()) return row;
-  maskIndex = lower(maskIndex, maskSize(), doc);
-  if (maskIndex == maskSize() || at(maskIndex) != doc) return row;
-  if (route == Route::CURSORS) direct(doc, true);
-  else masked(doc);
-  // The caller has a private copy of the returned row. Once it passes the
-  // last masked doc in a window the whole underlying bucket is disposable.
-  if (route == Route::MASKED && !buckets.empty()
-      && (maskIndex + 1 == stripeEnd || at(maskIndex + 1) / WINDOW != doc / WINDOW)) {
-    bucketBytes -= buckets[released].capacity() * sizeof(Hit);
-    Bucket(buckets.get_allocator().resource()).swap(buckets[released++]);
-  }
   return row;
 }
 

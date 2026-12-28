@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <algorithm>
 #include <cstring>
 #include <deque>
@@ -457,26 +458,31 @@ public:
   }
 };
 
-// Positional union over unique physical-term states for one slot. Remaining
-// docs are a sorted superset of what the scorer can still ask for. Probes are
-// monotone. No score floor can remove a future doc from this mask.
+// The positions of many terms, the completions of a slot, in the documents that are asked for. They
+// are asked for in ascending order, often only some of a segment. Lists with a document in every
+// stretch of the segment keep a cursor. For the others a walk finds those of the documents of
+// a window and leaves with each list the document where it goes on. So the next walk, wherever
+// it starts, only opens the lists that have a document before the end of its window.
+// Positions are only read of a document that is asked for.
 class PositionalUnion {
   struct Cursor;
   struct Hit {
     int32_t doc;
-    int32_t position;
-    uint32_t ordinal;
+    uint32_t list;
 
     auto operator<=>(const Hit&) const = default;
   };
-  using Bucket = std::pmr::vector<Hit>;
-  static constexpr int32_t WINDOW = DocsEnumMeta::L1_DOCS;
+  static constexpr size_t GROUP = 64;
 
 public:
   static constexpr size_t defaultBufferBytes = 16 * 1024 * 1024;
-  static constexpr size_t cursorTermLimit = 8;
-  static constexpr size_t stripePositionBudget(size_t bytes) { return bytes / (3 * sizeof(Hit)); }
-  enum class Route { AUTO, CURSORS, MASKED };
+  // A list keeps a cursor if there are no more than these, or with so many documents on average.
+  static constexpr size_t FEW_LISTS = 8;
+  static constexpr int32_t FREQUENT = 1024;
+  // Of a window. The first is small, and so is one after a gap.
+  static constexpr int32_t minWindow = DocsEnumMeta::L1_DOCS;
+  static constexpr int32_t maxWindow = 32 * DocsEnumMeta::L1_DOCS;
+  enum class Route { AUTO, CURSORS, WINDOWS };
   struct Stats {
     uint64_t walks = 0;
     uint64_t advances = 0;
@@ -487,47 +493,54 @@ public:
 
 private:
   ExpansionStates states;
-  std::span<const int32_t> remaining;
   int32_t maxDoc;
-  int32_t denseStart = -1;
-  int32_t denseEnd = -1;
-  size_t limit;
+  size_t limit;  // hits of a window. One document can have more.
   Route route;
   Stats counts;
   int32_t current = -1;
-  size_t maskIndex = 0;
-  size_t stripeEnd = 0;
-  size_t stripeDocs = 0;
-  int32_t firstWindow = 0;
-  size_t released = 0;
-  size_t bucketBytes = 0;
-  std::pmr::vector<Bucket> buckets;
+  int32_t windowStart = 0, windowEnd = 0;
+  int32_t width = minWindow;
+  size_t at = 0;
+  bool opened = false;  // the cursors and what is upcoming
+  std::span<const int32_t> batch;  // of the next documents, some of which are read
+  size_t batchAt = 0;
+  int32_t lastInBatch = -1;
+  int32_t lastAsked = -1;
+  int64_t offered = 0, asked = 0;
+  std::pmr::vector<uint32_t> frequent;  // the lists that keep a cursor
+  std::array<uint32_t, 32> sizes{};     // the others by the bits of their number of documents
+  double density = 0;                   // their postings per document
+  std::pmr::vector<int32_t> upcoming;  // no document of the list is between the last window and this
+  std::pmr::vector<int32_t> groups;    // the least of each GROUP
+  std::pmr::vector<Hit> hits;
   std::optional<std::pmr::deque<Cursor>> cursors;
-  bool initializedCursors = false;
   std::pmr::vector<WordOccurrence> row;
 
-  void clearBuckets();
-
-  size_t maskSize() const { return denseStart < 0 ? remaining.size() : (size_t)(denseEnd - denseStart); }
-  int32_t at(size_t i) const { return denseStart < 0 ? remaining[i] : denseStart + (int32_t)i; }
-  size_t lower(size_t first, size_t past, int32_t target) const;
-  size_t estimateStripe() const;
   size_t memory() const;
-  bool fill(size_t from, size_t past);
-  void direct(int32_t doc, bool retain);
-  void masked(int32_t doc);
+  void add(const Hit& hit);
+  void narrow();
+  int32_t readList(size_t list);
+  int32_t nextInBatch(int32_t doc, size_t& from) const;
+  void ask(int32_t doc);
+  double left() const;
+  double reach(double docs) const;
+  int32_t span(int32_t doc) const;
+  void open();
+  void walk(int32_t doc);
 
 public:
-  // Supply an allocation-lifetime request resource to charge bucket storage,
+  // Supply an allocation-lifetime request resource to charge the hits,
   // retained cursors, and returned rows, including growth overlap.
-  PositionalUnion(ExpansionStates states, int32_t maxDoc, std::span<const int32_t> remaining,
-                  Route route = Route::AUTO, size_t bufferBytes = defaultBufferBytes,
+  PositionalUnion(ExpansionStates states, int32_t maxDoc, Route route = Route::AUTO,
+                  size_t bufferBytes = defaultBufferBytes,
                   std::pmr::memory_resource* memory = std::pmr::get_default_resource());
-  PositionalUnion(ExpansionStates states, int32_t maxDoc, int32_t from, int32_t past,
-                  std::pmr::memory_resource* memory);
   ~PositionalUnion();
   PositionalUnion(const PositionalUnion&) = delete;
   PositionalUnion& operator=(const PositionalUnion&) = delete;
+
+  // The next reads are of these documents, up to the last one, and then of any behind it.
+  // The span is used until the next call.
+  void expect(std::span<const int32_t> docs);
 
   // Sorted (first, last, ordinal) occurrences until the next read. A single
   // row of any size is allowed even if its output exceeds the buffer budget.

@@ -2988,15 +2988,7 @@ TEST_F(InstantQueryTest, openQuotesBesideAFilterThatLeavesOutSegments) {
 
 TEST_F(InstantQueryTest, competitivePrefixPositionRanges) {
   SearchOverridesGuard guard(ClosenessSource::routeForTests, TypoQuery::exhaustiveProximityForTests);
-  ClosenessSource::routeForTests = ClosenessSource::Route::MASKED;
-  std::atomic<int> masked = 0;
-  std::atomic<int> outside = 0;
-  Signal::listen("closenessRangeMask", [&](void*, void*, void*) -> void* { ++masked; return nullptr; });
-  Signal::listen("closenessOutsideRangeMask", [&](void*, void*, void*) -> void* { ++outside; return nullptr; });
-  auto unlisten = scope_guard([] {
-    Signal::unlisten("closenessRangeMask");
-    Signal::unlisten("closenessOutsideRangeMask");
-  });
+  ClosenessSource::routeForTests = ClosenessSource::Route::WINDOWS;
   SchemaBuilder schema;
   auto& title = schema.field("title_name");
   title.parent = "_name";
@@ -3033,15 +3025,48 @@ TEST_F(InstantQueryTest, competitivePrefixPositionRanges) {
       auto want = runSelectionList(helper, request);
       ASSERT_OK(want);
       TypoQuery::exhaustiveProximityForTests = false;
-      masked = 0;
       auto got = runSelectionList(helper, request);
       ASSERT_OK(got);
       ASSERT_EQ(10, got->docList()->row_count);
       expectSameRows(*want->docList(), *got->docList(), "unused");
-      EXPECT_GT(masked, 0);
-      EXPECT_EQ(0, outside);
     }
   }
+  helper.clear();
+  helper.collection().setSchema(Schema::createDefaultSchema(true));
+}
+
+// Few documents need the positions of a beginning. They are not read in all that have the word
+// beside it, nor does each of them open all its lists again.
+TEST_F(InstantQueryTest, beginningIsReadInFewDocuments) {
+  SearchOverridesGuard guard(ClosenessSource::routeForTests, TypoQuery::exhaustiveProximityForTests);
+  ClosenessSource::routeForTests = ClosenessSource::Route::WINDOWS;
+  SchemaBuilder schema;
+  auto& title = schema.field("title_name");
+  title.parent = "_name";
+  title.endpos = true;
+  helper.clear();
+  schema.set(helper.collection());
+  constexpr int32_t rows = 6 * DocsEnumMeta::L1_DOCS;
+  std::vector<Doc> docs;
+  for (int32_t row = 0; row < rows; ++row) {
+    auto last = std::format("m{}", row % 400);
+    auto text = row % 5000 == 4000 ? std::format("{} the old x {}", last, last) : std::format("the green {} x x x x", last);
+    docs.push_back(flatdoc("id", std::to_string(row), "title_name", std::move(text)));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto request = R"({"query":{"instant_query":{"q":"the old m","fields":["title_name"],"typos":false}},
+      "limit":4,"fields":["id"],"get_scores":true,"max_parallel":-2})";
+  TypoQuery::exhaustiveProximityForTests = true;
+  auto want = runSelectionList(helper, request);
+  ASSERT_OK(want);
+  TypoQuery::exhaustiveProximityForTests = false;
+  SkipStatsScope stats;
+  auto got = runSelectionList(helper, request);
+  ASSERT_OK(got);
+  ASSERT_EQ(4, got->docList()->row_count);
+  expectSameRows(*want->docList(), *got->docList(), "unused");
+  EXPECT_GT(SkipStats::proximityUnionPostings, 0);
+  EXPECT_LT(SkipStats::proximityUnionPostings, rows);
   helper.clear();
   helper.collection().setSchema(Schema::createDefaultSchema(true));
 }

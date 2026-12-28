@@ -105,9 +105,6 @@ public:
     // has one of so many other places from now on, and of no more later. Without any the
     // documents can be all that are left.
     virtual DocSet* settle(size_t leads) = 0;
-    // The same documents for who reads all their positions, which takes longer than to find the
-    // documents first if there are many in the domain. Null if there are few, or no domain.
-    virtual DocSet* within(size_t leads) = 0;
     // The documents of [from, to) in ascending order, or those that are possible, which gives the
     // first one from a document on. The last range can be asked for again.
     virtual void read(int32_t from, int32_t to, std::function_ref<int32_t(int32_t)> possible,

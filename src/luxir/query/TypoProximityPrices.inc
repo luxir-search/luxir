@@ -155,10 +155,7 @@ class ProximityPrices : public Prices {
   std::vector<ClosenessState, MemPool::allocator<ClosenessState>>& kernel;
   std::vector<float, MemPool::allocator<float>>& leads;
   std::span<const int32_t> batchDocs;
-  std::span<const int32_t> parentCandidates;
   std::vector<float, MemPool::allocator<float>>& candidateScores;
-  float batchFloor = 0.0f;
-  std::span<const int32_t> pathMask;
   std::span<ReadingPath> readingPaths;
   std::span<int32_t> batchEnds;
   bool fixedPath = false;
@@ -452,135 +449,6 @@ class ProximityPrices : public Prices {
     return false;
   }
 
-  // Every path that can receive a positional bonus covers every typed place.
-  // A place covered by finite term lists can anchor that path even if it is
-  // far from the begun word, or occurs in another field. The documents of a
-  // split are read if it is part of the anchor. Elsewhere its rarest word is
-  // sufficient for this superset.
-  std::span<const int32_t> sparsePathMask(int64_t candidateBudget) {
-    if (!pathMask.empty()) return pathMask.size() <= (size_t)candidateBudget ? pathMask : std::span<const int32_t>{};
-    if (paths.places() < 2 || candidateBudget <= 0) return {};
-    auto ceiling = candidateBudget + 1;
-    std::vector<int64_t> costs(paths.places());
-    auto anchor = [](const TypoWeight::Alternative& alternative) {
-      if (alternative.phrase || (alternative.completion && !alternative.completion->pairUpper.empty())) {
-        return alternative.halves[0];
-      }
-      return alternative.completion ? nullptr : alternative.info;
-    };
-    auto visit = [&](const Edge& edge, auto&& term) {
-      for (size_t r = edge.begin; r < edge.end; ++r) {
-        for (size_t t = rows[r].begin; t < rows[r].end; ++t) term(anchor(*terms[t].alternative), *terms[t].alternative);
-      }
-    };
-    ReadRequestPoll poll;
-    for (const auto& edge : edges) {
-      poll();
-      int64_t count = 0;
-      visit(edge, [&](const CachedTermInfo* info, const TypoWeight::Alternative& a) {
-        auto* docs = a.docs(segment.ord);
-        if (!info) count = ceiling;
-        else count = std::min(ceiling, count + (docs ? docs->card() : info->docFreq(segment.ord)));
-      });
-      for (int32_t place = edge.first; place < edge.first + edge.places; ++place) {
-        auto& cost = costs[(size_t)place];
-        cost = std::min(ceiling, cost + count);
-      }
-    }
-    auto at = std::ranges::min_element(costs);
-    if (*at == ceiling || *at == 0) return {};
-    auto place = (int32_t)(at - costs.begin());
-    std::vector<const TermsEnum::PostingsState*> postings;
-    std::vector<const TypoWeight::Alternative*> splits;
-    auto collect = [&](int32_t place, bool anchors) {
-      postings.clear();
-      bool finite = true;
-      for (const auto& edge : edges) {
-        poll();
-        if (edge.first > place || edge.first + edge.places <= place) continue;
-        visit(edge, [&](const CachedTermInfo* info, const TypoWeight::Alternative& a) {
-          if (!info) finite = false;
-          else if (anchors && (a.phrase || a.docs(segment.ord))) splits.push_back(&a);
-          else if (const auto* state = info->docsState((size_t)segment.ord)) postings.push_back(state);
-        });
-      }
-      return finite;
-    };
-    if (!collect(place, true)) return {};
-    auto docs = gatherPositionMask(postings, splits);
-
-    // The other places can reject most of this set. Probe only these
-    // candidates, using postings that are independent of the text cursors.
-    auto retained = pool.make_span<uint8_t>(docs.size());
-    for (int32_t other = 0; other < (int32_t)costs.size() && !docs.empty(); ++other) {
-      if (other == place || !collect(other, false) || postings.size() > docs.size()) continue;
-      auto hits = retained.first(docs.size());
-      std::ranges::fill(hits, 0);
-      for (const auto* state : postings) {
-        DocsOnlyEnum term(*state);
-        for (size_t i = 0; i < docs.size();) {
-          poll();
-          if (hits[i]) { ++i; continue; }
-          auto doc = term.advance(docs[i]);
-          i = (size_t)(screaming::gallopLowerBound(docs.data() + i, docs.data() + docs.size(), doc) - docs.data());
-          if (i < docs.size() && docs[i] == doc) hits[i++] = 1;
-        }
-      }
-      size_t kept = 0;
-      for (size_t i = 0; i < docs.size(); ++i) {
-        if (hits[i]) docs[kept++] = docs[i];
-      }
-      docs = docs.first(kept);
-    }
-    return pathMask = docs;
-  }
-
-  std::span<int32_t> gatherPositionMask(std::span<const TermsEnum::PostingsState* const> postings,
-                                        std::span<const TypoWeight::Alternative* const> splits) {
-    ReadRequestPoll check;
-    MemPool scratch(pool.upstream_resource());
-    auto bits = scratch.make_span_zeroed<uint64_t>(((size_t)segment.maxDoc() + 63) / 64);
-    for (const auto* state : postings) {
-      check();
-      gatherUnionPostings(*state, bits, segment.maxDoc());
-    }
-    for (const auto* split : splits) {
-      check();
-      if (auto* docs = split->docs(segment.ord)) {
-        docs->forEach([&](int32_t doc) LUXIR_INLINE { bits[(size_t)doc >> 6] |= 1ULL << (doc & 63); });
-        continue;
-      }
-      auto* pairs = (PhraseQuery::AnyScorer*)split->phrase->createScorer(scratch, segment);
-      if (pairs) pairs->membershipScan(0, segment.maxDoc(), bits.data(), 0);
-    }
-    size_t count = 0;
-    for (uint64_t word : bits) count += std::popcount(word);
-    auto mask = pool.make_span<int32_t>(count);
-    size_t at = 0;
-    for (size_t word = 0; word < bits.size(); ++word) {
-      check();
-      for (uint64_t hit = bits[word]; hit; hit &= hit - 1) {
-        int32_t doc = (int32_t)(word * 64 + std::countr_zero(hit));
-        mask[at++] = doc;
-      }
-    }
-    return mask.first(at);
-  }
-
-  // The documents with a split, if they are few and known.
-  std::span<const int32_t> splitMask(const ClosenessLabel& label, int64_t candidateBudget) {
-    auto at = std::ranges::find(labels, &label, [](const auto* offered) { return &offered->label; });
-    assert(at != labels.end());
-    const auto& a = *terms[(size_t)(at - labels.begin())].alternative;
-    std::span<const int32_t> docs;
-    if (a.completion && a.completion->split) {
-      docs = expansions[a.completion->slot].forPositions(pool, weight, segment, demand);
-    } else if (const DocSet* set = a.docs(segment.ord); set && set->type == DocSet::ARRAY) {
-      docs = ((const ArrDocSet*)set)->docs();
-    }
-    return (int64_t)docs.size() <= candidateBudget ? docs : std::span<const int32_t>{};
-  }
-
   double positionPostings(size_t field) const {
     double candidates = demand.expectedCandidates >= 0 ? demand.expectedCandidates : (double)demand.candidates;
     candidates = std::min(candidates, demand.scoredShare * segment.maxDoc());
@@ -603,57 +471,10 @@ class ProximityPrices : public Prices {
   }
 
   // The score of a lone completion, and the bonus of a word longer than the
-  // typed one. competitiveRange must skip no document that singleBonus reads.
+  // typed one.
   float alone(float text, float bonus) const { return fromExactText(text, 0.0f, lanes[0].factor, bonus); }
   float longerBonus(const Field& field, float u) const {
     return closeness::total(plan.weight, field.factor, times(field.shares.single.start, u));
-  }
-
-  int32_t competitiveRange(int32_t from, int32_t to, std::pmr::vector<int32_t>& docs) {
-    const auto& a = *terms[0].alternative;
-    const auto& field = fields[(size_t)a.field];
-    const auto* norms = field.norms;
-    if (!norms || !norms->isByDoc() || norms->isConstant()) return from;
-    // The longer occurrences only help with start credit. A literal hit
-    // may also ask for these positions, using its boosted text price.
-    auto last = [&](bool exact) {
-      int32_t n = 0;
-      for (; n < 256; ++n) {
-        float u = completionPrice(a.weight, *a.bm25.scorer, n);
-        if (alone(a.textPrice(u, exact), longerBonus(field, u)) < batchFloor) break;
-      }
-      return n - 1;
-    };
-    auto longer = last(false);
-    if (longer == 255) return from;
-    auto exact = last(true);
-    // The typed beginning need not be a word itself.
-    auto* posting = a.wholeCount(segment.ord) > 0 ? a.info->docsState((size_t)segment.ord) : nullptr;
-    std::optional<DocsOnlyEnum> literal;
-    if (exact > longer && posting) literal.emplace(*posting);
-    int32_t whole = literal ? literal->advance(from) : PostingsReader::END;
-    auto* set = expansions[a.completion->slot].bitSet();
-    NormMask known = set ? NormMask{{set->bits().words, (size_t)(segment.maxDoc() + 63LL) / 64}, 0,
-                                   segment.maxDoc()} : NormMask{};
-    auto covered = [&](int32_t end) { return (size_t)(end - from) >= 8 * docs.size() ? end : from; };
-    docs.push_back(from);
-    ReadRequestPoll poll;
-    for (int32_t base = from + 1; base < to; base += std::min(64, to - base)) {
-      poll();
-      uint64_t hits = (set ? known.word(base) : ~0ull) & (~0ull >> (64 - std::min(64, to - base)));
-      for (; hits; hits &= hits - 1) {
-        int32_t doc = base + std::countr_zero(hits);
-        auto norm = norms->byDocValue(doc);
-        if (norm > longer) {
-          if (norm > exact || !literal) continue;
-          if (whole < doc) whole = literal->advance(doc);
-          if (whole != doc) continue;
-        }
-        if (docs.size() == DocsEnumMeta::L1_DOCS) return covered(doc);
-        docs.push_back(doc);
-      }
-    }
-    return covered(to);
   }
 
   void openField(size_t f) {
@@ -663,18 +484,8 @@ class ProximityPrices : public Prices {
     const auto& planned = plan.fields[f];
     field.source = postingClosenessSource(pool, plan.reader, segment, record, planned.ends,
                                           planned.begun, planned.hasBegun, planned.frequent, demand.candidates,
-                                          plan.wordRows, planned.hasBegun ? positionPostings(f) : 0, plan.memory,
-                                          [this](const ClosenessLabel& label, int64_t budget) {
-                                            auto pairs = splitMask(label, budget);
-                                            auto docs = sparsePathMask(pairs.empty() ? budget : (int64_t)pairs.size());
-                                            return docs.empty() ? pairs : docs;
-                                          },
-                                          !directPrefix() ? ClosenessRangeMask{} :
-                                              ClosenessRangeMask([this](int32_t from, int32_t to, auto& docs) {
-                                                return competitiveRange(from, to, docs);
-                                              }));
-    if (!parentCandidates.empty()) field.source->candidateBatch(parentCandidates);
-    field.source->batch(batchDocs, batchFloor > 0.0f);
+                                          plan.wordRows, planned.hasBegun ? positionPostings(f) : 0, plan.memory);
+    field.source->batch(batchDocs);
     if (record.norms()) {
 #ifndef NDEBUG
       info.assertNormsReady((size_t)segment.ord);
@@ -1481,11 +1292,6 @@ public:
     return write;
   }
 
-  void candidateBatch(std::span<const int32_t> docs) {
-    parentCandidates = docs;
-    for (Field& field : fields) if (field.source) field.source->candidateBatch(docs);
-  }
-
   std::span<float> candidatePriceBuffer(size_t size) {
     candidateScores.resize(size);
     return candidateScores;
@@ -1505,9 +1311,8 @@ public:
     pollReadRequest();
     size_t size = (size_t)n;
     batchDocs = {docs, size};
-    batchFloor = floor;
     for (Field& field : fields) {
-      if (field.source) field.source->batch(batchDocs, batchFloor > 0.0f);
+      if (field.source) field.source->batch(batchDocs);
     }
     if (fixedPath) priceText<false>(docs, size);
     else priceText<true>(docs, size);
