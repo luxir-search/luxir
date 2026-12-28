@@ -349,7 +349,7 @@ public:
 
   template <bool Capture>
   TypedText read(std::span<const TypedText::Unit> units, std::span<const TypedText::Source> source,
-                 std::span<const std::string_view> noEditWords) {
+                 std::span<const std::string_view> noEditWords, std::span<const std::string_view> optionalBetween) {
     // Another reading of the whole text by every group, over the same places.
     std::vector<std::string_view> others;
     const size_t primary = texts.size();
@@ -436,11 +436,37 @@ public:
         }
       }
     }
+    if (places.size() > 2 && !optionalBetween.empty()) markBetween(originals, units, results, optionalBetween);
     return {{.places = keep(places), .fields = keep(fields), .words = keep(words),
              .groupCorrections = keep(groupCorrections)}, keep(results), layout};
   }
 
 private:
+  // Marks the places of listed words that may be missing between their neighbors. Something can
+  // only be left out between two words that are not on the list, with nothing that divides them.
+  void markBetween(std::span<Group> groups, std::span<const TypedText::Unit> units,
+                   std::span<const TypedText::Result> results, std::span<const std::string_view> entries) {
+    std::vector<bool> listed(places.size()), literal(places.size());
+    for (const Group& group : groups) {
+      for (const auto& entry : entries) {
+        auto forms = analyzedProtection(*group.chain, group.longTerms, {&entry, 1});
+        if (forms.size() != 1) continue;  // the field has no such word, or several for it
+        for (const Word& word : words) {
+          if (word.group == group.id && word.kind == Kind::TYPED && word.places == 1 && word.form == forms.front()) {
+            listed[(size_t)word.first] = true;
+          }
+        }
+      }
+    }
+    for (size_t u = 0; u < units.size(); u++) {
+      if (units[u].literal) std::fill_n(literal.begin() + results[u].first, results[u].places, true);
+    }
+    for (size_t p = 1; p + 1 < places.size(); p++) {
+      places[p].between = listed[p] && !literal[p] && !listed[p - 1] && !listed[p + 1]
+          && places[p - 1].next != Link::BARRIER && places[p].next != Link::BARRIER;
+    }
+  }
+
   std::span<const std::string_view> analyzedProtection(TokenChain& chain, TermPolicy policy,
                                                         std::span<const std::string_view> entries) {
     const auto& token = chain.getToken();
@@ -585,12 +611,13 @@ private:
 TypedText readTypedText(std::span<const TypedText::Unit> units, std::span<const ResolvedWeightedField> fields,
                         const Analyzer* named, FieldResolver& resolver, std::pmr::memory_resource& arena,
                         std::span<const TypedText::Source> source, std::span<const std::string_view> noEditWords,
-                        bool noEditAtCaret, bool spacing, const FieldTypoOptions* fieldDefaults) {
+                        bool noEditAtCaret, bool spacing, const FieldTypoOptions* fieldDefaults,
+                        std::span<const std::string_view> optionalBetween) {
   Reader reader(fields, named, resolver, arena,
                 std::ranges::any_of(units, [](const TypedText::Unit& unit) { return unit.caret != 0; }),
                 noEditAtCaret, spacing, fieldDefaults);
-  if (!source.empty()) return reader.read<true>(units, source, noEditWords);
-  return reader.read<false>(units, {}, noEditWords);
+  if (!source.empty()) return reader.read<true>(units, source, noEditWords, optionalBetween);
+  return reader.read<false>(units, {}, noEditWords, optionalBetween);
 }
 
 } // namespace luxir

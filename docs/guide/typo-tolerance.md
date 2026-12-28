@@ -122,6 +122,9 @@ pinafore` finds *HMS Pinafore*: such a word counts a half. The letters have to s
 directly beside the name, once that is typed. `ymca` finds *Y.M.C.A.*, in full if the
 index has no *YMCA*.
 
+With `"optional_between": ["and"]`, `procter and gamble` also finds *Procter & Gamble*. The
+[reference](query-reference.md#optional-between-its-neighbors) says when.
+
 Two words that exist can still be wrong together. If nothing matches `harry poter`,
 although some document has the name *Poter*, then *Potter* counts in full: it follows
 *Harry* far more often than *Poter* does. If a document has both words as typed, *Potter*
@@ -228,6 +231,7 @@ for.
 | Leave letters as typed in one field | `{"field": "sku_name", "typos": false}` in `fields` |
 | Keep splits and joins with letters as typed | `instant_query` with `"typos": false`, or `simple_query` with `"typos": false, "spacing": true` |
 | Turn splits, joins and changes to marks off | `"spacing": false`, or in a field's entry |
+| Find *Procter & Gamble* with `procter and gamble` | `"optional_between": ["and"]` |
 | Let users ask for exact words | nothing to do: quotes |
 | Every result must have all the words | `instant_query` with `"relax": {"max_missing": 0}` |
 | Change what letter corrections cost | `instant_query` with [score factors](query-reference.md#score-factors) such as `"factors": {"typos": 0.3}` |

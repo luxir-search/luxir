@@ -109,6 +109,32 @@ TEST_F(TypedTextTest, unitsJoinIfNothingStandsBetween) {
             show({{"state"}, {"of"}, {"art"}}, {"stopped", "words"}));
 }
 
+// Only between two words that are not listed themselves, and if nothing divides them.
+TEST_F(TypedTextTest, listedWordsAreOptionalBetweenTheirNeighbors) {
+  std::vector<std::string_view> names{"words"}, entries{"And", "the"};
+  auto between = [&](std::vector<Unit> units) {
+    std::vector<ResolvedWeightedField> fields;
+    for (auto name : names) fields.push_back({name, &resolver.resolve(name, OpClass::SEARCH), 1.0f});
+    auto text = readTypedText(units, fields, named, resolver, arena, {}, {}, false, true, nullptr, entries);
+    std::string out;
+    for (const auto& place : text.words.places) out += place.between ? 'x' : '.';
+    return out;
+  };
+  EXPECT_EQ(".x.", between({{"romeo"}, {"and"}, {"juliet"}}));
+  EXPECT_EQ(".x.x.", between({{"rock-AND-roll"}, {"and"}, {"soul"}}));
+  EXPECT_EQ("....", between({{"lion"}, {"and"}, {"the"}, {"witch"}}));
+  EXPECT_EQ("...", between({{"and"}, {"romeo"}, {"and"}}));
+  EXPECT_EQ("...", between({{"romeo", true}, {"and"}, {"juliet"}}));
+  EXPECT_EQ("...", between({{"romeo"}, {"and", true}, {"juliet"}}));
+  EXPECT_EQ("...", between({{"romeo"}, {.text = "and", .literal = true}, {"juliet"}}));
+  EXPECT_EQ("...", between({{"romeo"}, {"ands"}, {"juliet"}}));
+  names = {"tag", "stopped"};
+  EXPECT_EQ(".x.", between({{"romeo"}, {"and"}, {"juliet"}}));
+  EXPECT_EQ("..", between({{"romeo"}, {"the"}, {"juliet"}}));  // no place, so nothing is missing
+  entries = {"x-y", "&"};
+  EXPECT_EQ("....", between({{"romeo"}, {"x-y"}, {"juliet"}}));
+}
+
 // Three and more are one word as well, all of them. A letter at the caret may be the
 // beginning of the next one.
 TEST_F(TypedTextTest, singleLettersJoin) {

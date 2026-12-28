@@ -688,6 +688,7 @@ applies when the rescore is a non-scoring filter. In the expression form:
 | `analyzer` | Optional [registered analyzer name](#query-time-analyzer) for term and phrase clauses on text fields. Other fields and prefix and fuzzy clauses are unaffected. |
 | `typos` | `true` also finds [other spellings](#typos) of plain words. Off by default. |
 | `spacing` | Allows splits, joins and changes to marks. Unset follows the letter corrections enabled in each field. |
+| `optional_between` | [Words that may be missing between their neighbors](#optional-between-its-neighbors), as a list. Unset is none. |
 
 What can be typed:
 
@@ -972,6 +973,35 @@ not alone or beside a word that is frequent as well.
 A word gets a free correction only when it has no as-typed match in any searched
 field, including fields that offer no corrections.
 
+### Optional between its neighbors
+
+Most analyzers make no word of a `&` that stands alone, so *Procter & Gamble* is indexed
+as two words side by side. With `"optional_between": ["and"]`, `procter and gamble` finds
+it all the same: a typed `and` is then also met where the word before it stands directly in
+front of the word behind it, in one field that indexes positions. No word is missing, and
+the two count as standing together. If all words are asked for, the score is 4 percent
+lower for each word that is only met like this. So a title with the word normally comes
+before one without it if they are equal otherwise, and `popularity` can turn it round.
+
+- The neighbors can have other letters and marks where the query allows it: `proctor and
+  gamble`. Neighbors that would have to be split or joined do not count: `bladerunner and
+  gosling` needs the `and`.
+- The word behind may be unfinished, from its second letter on, if the word before is
+  as typed. A single letter is a whole word there: `q and a` finds *Q&A*, but `procter and g`
+  does not find *Procter & Gamble* yet.
+- Of the two neighbors, one has to be in no more than 80,000 documents, or one in 10 of a
+  larger collection. Where both are more frequent in a field, as in `the and of`, the word
+  is needed there. If that is so only because of their corrections, just the neighbors as
+  typed count. [`?explain=resolved`](http-api.md#explain-modes) says so.
+- A word stays needed if it is typed in quotes, with `+`, or under a name, and beside
+  another word of the list. If the text begins or ends with it, it is a word as any other.
+- The list can have other words, such as `["and", "und"]`. Each entry is one word and
+  is analyzed for each field. It has no effect in a field that has no such word, as it
+  drops `and` as a stop word, or that has several for it. Explain names these as well.
+
+A typed `&` does not stand for `and`: `law & order` finds *Law and Order* because that
+has both words, but no closer than any other text with a word between them.
+
 ### Words close together
 
 `proximity` gives extra credit when a hit has all the words in a run and they
@@ -1047,6 +1077,7 @@ group, a word with `*` or `~`, or `name:` with a name that `qualifiers` has.
 | `caret` | An offset in Unicode code points from the start of `q`. Unset or past the end uses the end. Negative offsets are an error. With `prefix:false` the caret has no effect. |
 | `typos` | Letter corrections. `true` (default), `false`, or [length and protection settings](#typos). |
 | `spacing` | Splits, joins and changes to marks. `true` by default. Accepts a boolean on the query or in a field entry. |
+| `optional_between` | [Words that may be missing between their neighbors](#optional-between-its-neighbors), as a list. Unset is none. |
 | `relax` | What a list with [few results](#few-results) does: `true`, `false`, or `{"typos_below": 20, "missing_below": 20, "max_missing": 2, "drop": "any"}`. |
 | `factors` | [Score factors](#score-factors) for letter corrections, spacing, missing words, and whole words at the caret. |
 | `tie` | Adds this share of the scores of the other fields to the best one. In `[0, 1]`, default `0`. |

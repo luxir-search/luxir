@@ -473,6 +473,7 @@ can contain names or other private things.
 | Correct the unfinished word only to a whole word | `"prefix": {"typos": "whole"}` |
 | Leave letters as typed | `"typos": false` |
 | Leave spacing as typed | `"spacing": false`, or in a field's entry |
+| `procter and gamble` also finds *Procter & Gamble* | `"optional_between": ["and"]` |
 | Digits have to be right: `rtx 3080` is not `rtx 3090` | `"typos": {"no_edits": ["digits"]}` |
 | Every result has all the words | `"relax": {"max_missing": 0}` |
 | Allow dropping only the last typed words | `"relax": {"drop": "last"}` |

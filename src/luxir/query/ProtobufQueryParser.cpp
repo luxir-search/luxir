@@ -546,6 +546,18 @@ static float tieOf(std::optional<float> tie, std::string_view label, float defau
   return value;
 }
 
+// The words that are optional between their neighbors.
+static std::span<const std::string_view> optionalBetween(const std::optional<api::ArrStr>& settings,
+                                                         std::string_view query) {
+  if (!settings) return {};
+  for (auto entry : settings->v) {
+    if (entry.empty() || entry.find_first_of(" \t\r\n") != std::string_view::npos) {
+      throw RequestError(std::format("{} 'optional_between' got '{}'. Write each entry as one word, such as 'and'.", query, entry));
+    }
+  }
+  return settings->v;
+}
+
 // A field can opt into correction even when the query's default is off. Returns whether
 // letter corrections and spacing are both on, for the query or for any of its fields.
 template <class Request>
@@ -566,6 +578,7 @@ bool setTypoOptions(SimpleQueryOptions& options, const Request& request, bool de
     }
   }
   if (overrides && (corrects || spaces)) options.fieldTypos = fields;
+  options.optionalBetween = optionalBetween(request.optional_between, options.query);
   if (defaultsOn || corrects || spaces) {
     auto& rules = options.words.emplace();
     rules.loosest = corrects ? Reading::CORRECTED : spaces ? Reading::SPACING : Reading::TYPED;
@@ -633,7 +646,7 @@ luxir::Query* ProtobufQueryParser::parseSimpleQuery(const luxir::api::SimpleQuer
   // per-field expansion.
   options.min_match = sq.min_match;
   setTypoOptions(options, sq, false);
-  if (options.proximity && !options.words) {
+  if (!options.words && (options.proximity || !options.optionalBetween.empty())) {
     options.literalOnly = true;
     options.words.emplace();
     options.words->loosest = Reading::TYPED;

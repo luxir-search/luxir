@@ -63,6 +63,7 @@ struct SimpleQueryOptions {
   std::optional<TypedWords::Rules> words;
   std::span<const std::string_view> noEditWords;
   bool noEditAtCaret = false;  // the letters of the word at the caret stay, in every field
+  std::span<const std::string_view> optionalBetween;  // see TypedWords::Place::between
   std::optional<FieldTypoOptions> fieldTypos;
   // A clause scores best + tie * (sum - best) over its fields.
   float tie = 1.0f;
@@ -70,7 +71,7 @@ struct SimpleQueryOptions {
   bool searchBox = false;
   std::optional<TypedProximity> proximity;
   IndexReader* reader = nullptr;
-  bool literalOnly = false;
+  bool literalOnly = false;    // the words have to be as they are typed, or missing between their neighbors
   bool captureLayout = false;  // internal scoring geometry, also available in resolved explain
 
   explicit SimpleQueryOptions(const CoerceContext& coerceContext)

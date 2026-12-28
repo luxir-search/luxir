@@ -17,6 +17,7 @@
 #include <boost/container/small_vector.hpp>
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 
 #include "luxir/analysis/AnalysisRegistry.h"
 #include "luxir/api/build.h"
@@ -128,6 +129,7 @@ public:
     if (opts.weighByOrder && resolver().explains()) {
       resolver().note(fmt::format("{} fields:{}", opts.query, weighted(request.binding.fields)));
     }
+    if (resolver().explains()) noteUnusedOptional();
     for (const Entry& entry : opts.qualifiers) {
       const auto& [name, qualifier] = entry;
       try {
@@ -466,12 +468,7 @@ private:
     if (clauses.empty() && filters.empty() && std::ranges::any_of(level.exclusions, &Lowered::filter)) {
       filters.push_back(matchAll());
     }
-    // An intermediate minimum on optional clauses counts deduplicated votes.
-    // Leave that level to ordinary Boolean lowering in literal mode.
-    if (opts.words && (!opts.literalOnly || minMatch <= 1 || minMatch >= (int32_t)clauses.size()
-                       || std::ranges::any_of(clauses, &Clause::required))) {
-      gatherWords(clauses, filters, minMatch, whole);
-    }
+    if (opts.words) gatherWords(clauses, filters, minMatch, whole);
     source = {};
     return {collapse(clauses, filters, level.exclusions, minMatch), clauses.empty() && !filters.empty(), silent};
   }
@@ -572,7 +569,25 @@ private:
 
     std::span<const Field> fields() const { return operands.front()->fields; }
     int32_t places() const { return (int32_t)text.words.places.size(); }
+    bool hasOptional() const {
+      return std::ranges::any_of(text.words.places, [](const auto& place) { return place.between; });
+    }
   };
+
+  // The words that may be missing between their neighbors, if that can matter: these are two places
+  // already, and there is nothing to add to the score for the third one but closeness.
+  std::span<const std::string_view> optionalWords(bool all, int32_t minMatch, bool proximity) const {
+    return all || minMatch > 2 || proximity ? opts.optionalBetween : std::span<const std::string_view>{};
+  }
+
+  // Whether words that have to be as they are typed can score by how close they are.
+  bool scoresCloseness(std::span<const Field> fields) {
+    return opts.proximity && std::ranges::all_of(fields, [&](const Field& f) {
+      return isText(f) && f.target->path == resolver().path();
+    }) && std::ranges::any_of(fields, [](const Field& f) {
+      return f.type().hasPositions() && (!f.proximity || (!f.proximity->off && f.proximity->factor.value_or(1.0f) > 0.0f));
+    });
+  }
 
   // The gathering lists can skip other clauses and silent operands. Only
   // silent text in the same binding contributes its analyzed increments.
@@ -598,24 +613,25 @@ private:
   }
 
   // If a request may relax the list, a plain place without '+' or a name can be missing.
-  Gathered gather(std::vector<const Operand*> operands, bool relaxes = false) {
+  Gathered gather(std::vector<const Operand*> operands, std::span<const std::string_view> optional, bool relaxes = false) {
     auto isFree = [](const Operand* o) { return !o->plus && !o->named; };
     bool mayLack = relaxes && std::ranges::any_of(operands, isFree);
     std::vector<TypedText::Unit> units;
     for (const Operand* o : operands) {
       if (!units.empty()) units.back().barrier = o->at != operands[units.size() - 1]->at + 1;
-      units.push_back({.text = o->text, .needed = mayLack && !isFree(o), .caret = o->caret});
+      units.push_back({.text = o->text, .needed = mayLack && !isFree(o), .literal = !isFree(o), .caret = o->caret});
     }
     Gathered words{.operands = std::move(operands), .mayLack = mayLack};
     auto layout = captureLayout ? layoutSource(words) : std::vector<TypedText::Source>{};
     words.text = readTypedText(units, words.fields(), analyzer, resolver(), arena, layout, opts.noEditWords, opts.noEditAtCaret,
                                !opts.literalOnly && !opts.words->corrections.spacingOff,
-                               opts.fieldTypos ? &*opts.fieldTypos : nullptr);
+                               opts.fieldTypos ? &*opts.fieldTypos : nullptr, optional);
     words.text.words.rules = *opts.words;
     return words;
   }
 
   SimpleQueryNode node(const Gathered& words, int32_t minMatch) {
+    noteOptional(words.text.words, minMatch == 0 || minMatch >= words.places());
     auto* out = api::build::allocMessage<SimpleQueryWords>(arena);
     const TypedProximity* proximity = nullptr;
     if (opts.proximity && words.text.layout) {
@@ -638,7 +654,9 @@ private:
 
   // The operator holds for the places of a unit as for the units of a list: with
   // AND, wi-fi needs both of its places wherever it stands, with OR one.
-  SimpleQueryNode alone(const Operand* operand) { return node(noted(gather({operand})), defaultAnd ? 0 : 1); }
+  SimpleQueryNode alone(const Operand* operand) {
+    return node(noted(gather({operand}, optionalWords(defaultAnd, 1, opts.proximity.has_value()))), defaultAnd ? 0 : 1);
+  }
 
   // Tells ?explain=resolved which words are looked up together.
   Gathered noted(Gathered words) {
@@ -651,6 +669,35 @@ private:
     resolver().note(fmt::format("{} {}:{} in{}", opts.query, opts.words->loosest == Reading::CORRECTED ? "typos" : "words",
                                 typed, weighted(words.fields())));
     return words;
+  }
+
+  // An entry that is not one word in a field, such as a stop word or '&', does nothing there.
+  void noteUnusedOptional() {
+    for (auto entry : opts.optionalBetween) {
+      for (const Field& f : request.binding.fields) {
+        if (!isText(f)) continue;
+        TokenChain& chain = textChain(f);
+        chain.setValue(entry);
+        chain.reset();
+        int32_t tokens = 0;
+        while (chain.tail->incrementToken()) tokens++;
+        if (tokens == 1) continue;
+        resolver().note(fmt::format("{} optional_between '{}' is {} in '{}' and has no effect there", opts.query, entry,
+                                    tokens == 0 ? "no word" : "several words", f.name));
+      }
+    }
+  }
+
+  void noteOptional(const TypedWords& typed, bool all) {
+    if (!resolver().explains()) return;
+    std::vector<std::string_view> forms;
+    for (const auto& word : typed.words) {
+      if (word.kind != TypedWords::Word::Kind::TYPED || word.places != 1 || !typed.places[(size_t)word.first].between) continue;
+      if (!std::ranges::contains(forms, word.form)) forms.push_back(word.form);
+    }
+    if (forms.empty()) return;
+    std::string price = all ? fmt::format(", factor {} for each one that is missing", TypedWords::Factors::ONLY_NEIGHBORS) : "";
+    resolver().note(fmt::format("{} optional between their neighbors: {}{}", opts.query, fmt::join(forms, " "), price));
   }
 
   void noteLayout(const SimpleQueryNode& q) {
@@ -711,38 +758,59 @@ private:
   //
   // Only what the whole input requires of the document itself can relax: a word
   // in parentheses or beside a '|' belongs to them.
+  //
+  // Words that have to be as they are typed gain nothing by it but closeness, and
+  // that one of them may be missing between its neighbors. Without either they stay
+  // as they are, which is the cheaper query. So they do for closeness if only some of
+  // several optional clauses are asked for, as these count a word typed twice once.
   void gatherWords(Clauses& clauses, Filters& filters, int32_t& minMatch, bool whole = false) {
     minMatch = std::min(minMatch, (int32_t)clauses.size());
     bool votes = std::ranges::none_of(clauses, &Clause::required);  // or else optional clauses only rank
+    bool some = votes && minMatch > 1 && minMatch < (int32_t)clauses.size();
     // Anyone can type a name of its own for each word, if a pattern allows them.
     auto alike = [](const Clause& a, const Clause& b) {
       return a.required != b.required ? a.required : fieldsBefore(a.operand->fields, b.operand->fields);
     };
-    std::map<Clause, std::vector<const Operand*>, decltype(alike)> lists;
+    struct List {
+      std::vector<const Operand*> operands{};
+      bool stays = false;
+    };
+    std::map<Clause, List, decltype(alike)> lists;
     for (const Clause& c : clauses) {
-      if (isPlainWord(c.operand)) lists[c].push_back(c.operand);
+      if (isPlainWord(c.operand)) lists[c].operands.push_back(c.operand);
     }
     Clauses out;
     std::vector<std::pair<size_t, Gathered>> voting;  // and where in out
     for (const Clause& clause : clauses) {
-      if (!isPlainWord(clause.operand)) {
+      List* list = isPlainWord(clause.operand) ? &lists[clause] : nullptr;
+      if (!list || list->stays) {
         out.push_back(clause);
         continue;
       }
-      const auto& operands = lists[clause];
+      const auto& operands = list->operands;
       if (operands.front() != clause.operand) continue;
       bool sameDocument = operands.front()->fields.front().target->path == resolver().path();
       bool relaxes = whole && clause.required && sameDocument;
-      Gathered words = gather(operands, relaxes);
+      auto optional = optionalWords(clause.required, minMatch, opts.proximity && !(opts.literalOnly && some));
+      Gathered words = gather(operands, optional, relaxes);
+      bool literal = opts.literalOnly && !(sameDocument && words.hasOptional());
       std::vector<const Operand*> together;
+      std::vector<std::pair<const Operand*, bool>> others;  // and whether the unit is looked up at all
       for (size_t u = 0; u < operands.size(); u++) {
         const auto& unit = words.text.units[u];
-        if (unit.apart || (opts.literalOnly && unit.places != 1)) out.push_back({operands[u]->q, clause.required});
+        if (unit.apart || (literal && unit.places != 1)) others.emplace_back(operands[u], false);
         else if (sameDocument && (unit.places == 1 || clause.required == defaultAnd)) together.push_back(operands[u]);
-        else out.push_back({alone(operands[u]), clause.required});
+        else others.emplace_back(operands[u], true);
       }
+      if (!together.empty() && !others.empty()) words = gather(together, optional, relaxes);
+      if (opts.literalOnly && (some || !scoresCloseness(words.fields())) && (together.empty() || !words.hasOptional())) {
+        list->stays = true;
+        out.push_back(clause);
+        continue;
+      }
+      for (auto [operand, lookedUp] : others) out.push_back({lookedUp ? alone(operand) : operand->q, clause.required});
       if (together.empty()) continue;
-      words = noted(together.size() < operands.size() ? gather(together, relaxes) : std::move(words));
+      words = noted(std::move(words));
       if (!clause.required && votes) voting.emplace_back(out.size(), std::move(words));
       out.push_back({!clause.required && votes ? SimpleQueryNode{} : node(words, clause.required ? 0 : 1), clause.required});
     }
@@ -979,15 +1047,7 @@ private:
   Lowered word(const Binding& binding, std::string_view text, const Unit& unit, const Scope& scope, size_t caret = 0) {
     Lowered out = match(binding, text);
     if (!opts.words || scope.excluded || unit.sign == Sign::PROHIBITED || binding.filter) return out;
-    if (opts.literalOnly) {
-      if (std::ranges::any_of(binding.fields, [&](const Field& f) {
-            return !isText(f) || f.target->path != resolver().path();
-          })) return out;
-      if (std::ranges::none_of(binding.fields, [](const Field& f) {
-            return f.type().hasPositions() && (!f.proximity || (!f.proximity->off
-                && f.proximity->factor.value_or(1.0f) > 0.0f));
-          })) return out;
-    }
+    if (opts.literalOnly && opts.optionalBetween.empty() && !scoresCloseness(binding.fields)) return out;
     auto prefixValue = [](const Field& f) {
       return f.prefix && (f.type().type() == FieldType::STRING || f.type().type() == FieldType::ID);
     };

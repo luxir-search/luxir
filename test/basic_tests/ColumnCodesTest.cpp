@@ -314,7 +314,8 @@ TEST_F(ColumnCodesTest, typedTextRankedByColumns) {
       {"field":"released_dt","half_life":"1y","strength":3},{"field":"released_dt","half_life":"7d"}])";
   auto run = [&](std::string_view q, std::string_view factors, std::string_view box, std::string_view more, int32_t maxParallel) {
     std::string_view fields = box.contains("\"fields\"") ? "" : R"(,"fields":["title_un","names_un",{"field":"body_un","weight":0.5}])";
-    return instant(q, std::format("{}{}{}{}", fields, factors.empty() ? "" : ",", factors, box).substr(1), more, maxParallel);
+    return instant(q, std::format(R"({}{}{}{},"optional_between":["ash"])", fields, factors.empty() ? "" : ",", factors, box).substr(1),
+                   more, maxParallel);
   };
   // What the ceilings of the text follow from, up to factors that hardly any float can have.
   const std::string always = R"(,"relax":{"typos_below":"always","missing_below":"always","max_missing":2})";
@@ -418,6 +419,44 @@ TEST_F(ColumnCodesTest, typedTextRankedByColumns) {
   int64_t one = priced(popular);
   int64_t two = priced(popular + R"(,"recency":{"field":"same_dt","half_life":"90d"})");
   EXPECT_LE(two, one + one / 10 + 20);
+}
+
+// Closeness does not need a word that may be missing between its neighbors. That must not raise
+// the ceilings for the other words, which no answer would show, as it only costs work.
+TEST_F(ColumnCodesTest, listedWordsRaiseNoOtherCeiling) {
+  // Only titles that know where they end can be whole.
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef def;
+  ASSERT_TRUE(api::read_json(def, R"({"fields":{
+    "title_un":{"type":"text","endpos":true,"analyzer":{"tokenizer":"unicode_word","filters":["nfkc_cf"]}}
+  }})", arena));
+  helper.collection().updateSchema(def, api::SchemaRequest_::Mode::SET);
+  std::vector<Doc> docs;
+  for (int i = 0; i < 20000; i++) {
+    // Every one has the listed word, and none has its neighbors side by side. Most have the last one elsewhere.
+    std::string title = i % 4 == 0 ? "stone and sea" : "stone and";
+    for (uint32_t n = i % 3 == 0 ? rng() % 6 : 0; n > 0; n--) title += " tale";
+    docs.push_back(flatdoc("id", std::to_string(i), "title_un", title, "body_un", i % 4 == 0 ? "tale" : "sea",
+                           "votes_i", (int64_t)std::exp2((double)(rng() % 1600) / 100.0)));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  prime({"votes_i"});
+  for (std::string_view q : {"stone and sea", "stone and se", "stone sea"}) {
+    SCOPED_TRACE(q);
+    std::array<int64_t, 2> cuts;
+    std::array<std::vector<std::pair<std::string, uint32_t>>, 2> found;
+    for (size_t listed = 0; listed < 2; listed++) {
+      SkipStatsScope stats;
+      auto got = instant(q, std::format(R"("fields":["title_un","body_un"],"popularity":{{"field":"votes_i","reference":20000}},"optional_between":[{}])",
+                                        listed ? "\"and\"" : ""), R"(,"count_limit":-1)");
+      ASSERT_OK(got);
+      found[listed] = hits(*got->docList());
+      cuts[listed] = SkipStats::typoCeilingCuts;
+    }
+    EXPECT_EQ(found[0], found[1]);
+    EXPECT_GT(cuts[0], 1000);
+    EXPECT_EQ(cuts[0], cuts[1]);
+  }
 }
 
 } // namespace

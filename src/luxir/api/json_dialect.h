@@ -48,9 +48,9 @@
 //   plugin field type, with an optional "params" sibling: {"type": "pair",
 //   "params": {...}} == {"plugin_type": {"name": "pair", "params": {...}}},
 //   which is what writes produce.
-// - FieldVariants and NormalizerDef flatten their presence wrappers to a
-//   plain label map and filter array. Empty containers retain presence on
-//   the wire.
+// - FieldVariants, NormalizerDef and ArrStr flatten their presence wrappers to a
+//   plain label map, filter array and array of strings. Empty containers retain
+//   presence on the wire.
 // - AnalyzerComponent (an AnalyzerDef tokenizer or filter) reads accept a bare
 //   STRING as name-only sugar: "lowercase" == {"name": "lowercase"}. Unlike the
 //   other sugars, writes use the bare string whenever params is empty, so the
@@ -926,6 +926,22 @@ struct to<JSON, luxir::api::FieldVariants> {
   template <auto Opts, class... Args>
   static void op(const luxir::api::FieldVariants &value, Args &&...args) noexcept {
     serialize<JSON>::template op<Opts>(value.entries, std::forward<Args>(args)...);
+  }
+};
+template <>
+struct from<JSON, luxir::api::ArrStr> {
+  template <auto Opts>
+  static void op(luxir::api::ArrStr &value,
+                 hpp_proto::concepts::is_non_owning_context auto &ctx, auto &it, auto &end) {
+    decltype(auto) strings = ::hpp_proto::detail::as_modifiable(ctx, value.v);
+    glz::util::parse_repeated<Opts>(false, strings, ctx, it, end);
+  }
+};
+template <>
+struct to<JSON, luxir::api::ArrStr> {
+  template <auto Opts, class... Args>
+  static void op(const luxir::api::ArrStr &value, Args &&...args) noexcept {
+    serialize<JSON>::template op<Opts>(value.v, std::forward<Args>(args)...);
   }
 };
 template <>

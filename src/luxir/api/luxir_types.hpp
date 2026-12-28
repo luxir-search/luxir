@@ -1795,6 +1795,7 @@ struct SimpleQuery {                                           // needs Qualifie
   Operator operator_ = Operator::OPERATOR_UNSPECIFIED;
   int32_t min_match = 0;
   std::optional<bool> spacing = {};
+  std::optional<ArrStr> optional_between = {};
 };
 struct Popularity {
   std::string_view field;
@@ -1856,6 +1857,7 @@ struct InstantQuery {                                          // needs Qualifie
   Operator operator_ = Operator::OPERATOR_UNSPECIFIED;
   std::optional<bool> spacing = {};
   std::optional<InstantFactors> factors = {};
+  std::optional<ArrStr> optional_between = {};
 };
 struct RangeQuery {                                            // needs Val
   using Relation = luxir::api::RangeQuery_::Relation;

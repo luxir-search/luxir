@@ -76,6 +76,10 @@ TEST_F(MatchKeysTest, countsOfHits) {
   EXPECT_EQ("1:000 2:010", rows(box("\\\"the\\\" martian"), byId));
   helper.indexAll({flatdoc("id", "8", "title_un", "c s lewis")}, UpdateMessage::COMMIT);
   EXPECT_EQ("8:001", rows(box("cs lewis"), byId));
+  // A word that is optional between its neighbors is not missing, but is not as typed.
+  EXPECT_EQ("4:001", rows(box("blade and runner", R"("optional_between":["and"])"), byId));
+  EXPECT_EQ("4:011", rows(box("blade and runer", R"("optional_between":["and"])"), byId));
+  EXPECT_EQ("4:100", rows(box("blade and runner", R"("optional_between":[],"relax":{"missing_below":"always"})"), byId));
 }
 
 TEST_F(MatchKeysTest, initialsBesideACorrectedWord) {

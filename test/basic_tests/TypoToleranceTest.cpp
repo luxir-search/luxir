@@ -6358,6 +6358,7 @@ TEST_F(TypoToleranceTest, typedTextInSteps) {
   std::array<size_t, 3> settled = {};  // lists by their last step
   size_t inFront = 0;  // lists where a document with a better score lacks a word
   size_t beside = 0;   // those that need more than the words that can be missing
+  size_t optional = 0;  // texts with a word that can be missing between its neighbors
   for (int round = 0; round < 9; round++) {
     docs.assign((1 + (size_t)round % 3) * 80, {});
     for (auto& doc : docs) {
@@ -6434,6 +6435,17 @@ TEST_F(TypoToleranceTest, typedTextInSteps) {
         q += " ";
       }
       if (!titles.places.empty()) leaves.push_back(titles);
+      // One of the words that are between two others can be missing there.
+      if (words.places.size() > 2 && rng() % 2) {
+        auto at = words.places.begin() + 1 + (ptrdiff_t)(rng() % (words.places.size() - 2));
+        at->between = !at->needed && at[-1].next == Oracle::Link::SPACE && at->next == Oracle::Link::SPACE;
+        settings += std::format(R"(,"optional_between":["{}"])", at->word);
+        optional += at->between;
+      }
+      if (rng() % 3 == 0) {
+        settings += R"(,"factors":{"missing":1})";
+        words.factors.lacking = {1, 1, 1};
+      }
       bool hasOtherScoringMatch = !leaves.empty() || !phrases.empty();
       size_t others = leaves.size() + phrases.size() + filtered + excluded.size();
       if (!words.places.empty()) leaves.push_back(words);
@@ -6537,6 +6549,7 @@ TEST_F(TypoToleranceTest, typedTextInSteps) {
   for (size_t of : settled) EXPECT_GT(of, 20u);
   EXPECT_GT(inFront, 5u);
   EXPECT_GT(beside, 1u);
+  EXPECT_GT(optional, 20u);
 }
 
 // The rule of lineOfTheFirstStep for typed text, whether its words are in one query or in several.

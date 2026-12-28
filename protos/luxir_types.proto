@@ -1234,6 +1234,9 @@ message SimpleQuery {
   // Splits, joins and changes to marks. Unset follows effective field typos.
   // With true, a list of fields cannot mix nested paths, as with typos.
   optional bool spacing = 9;
+
+  // As InstantQuery.optional_between.
+  ArrStr optional_between = 10;
 }
 
 message SimpleField {
@@ -1343,6 +1346,16 @@ message InstantQuery {
 
   // Score factors for this query.
   InstantFactors factors = 15;
+
+  // Words that need not be there where their neighbors stand side by side: romeo
+  // and juliet is also met by a field with "romeo juliet", and so by "Romeo &
+  // Juliet", as a free-standing '&' is no word. No word is missing then, but the
+  // score is slightly lower than with it. The neighbors may have other marks and
+  // letters where corrections allow it. An unfinished word behind counts from its
+  // second letter on. A word stays as it is if it is quoted, excluded, or typed
+  // with '+' or a name, and beside another one of the list. Each entry is one
+  // word, analyzed for each field, such as "and". A list in JSON.
+  ArrStr optional_between = 16;
 }
 
 message InstantFactors {

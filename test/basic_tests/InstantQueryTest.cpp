@@ -127,6 +127,143 @@ TEST_F(InstantQueryTest, spacingIsIndependentOfLetters) {
                        R"([{"field":"title_un","typos":false},"body_un"])", R"(,"typos":true)"));
 }
 
+TEST_F(InstantQueryTest, optionalBetweenItsNeighbors) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_un", "procter & gamble"),
+                               flatdoc("id", "2", "title_un", "procter and gamble"),
+                               flatdoc("id", "3", "title_un", "gamble procter", "body_un", "and"),
+                               flatdoc("id", "4", "title_un", "procter", "body_un", "gamble"),
+                               flatdoc("id", "5", "title_un", "q&a")}, UpdateMessage::COMMIT).success);
+  constexpr std::string_view first = R"(,"relax":false,"optional_between":["and"])", off = R"(,"relax":false,"optional_between":[])";
+  auto found = [&](std::string_view q, std::string_view settings, bool caret = false) {
+    std::string out;
+    for (const auto& [id, score] : scores(type(q, settings, caret))) out += id;
+    return out;
+  };
+  EXPECT_EQ("123", found("procter and gamble", first));
+  EXPECT_EQ("23", found("procter and gamble", off));
+  EXPECT_EQ("123", found("proctor and gambel", first));
+  EXPECT_EQ("123", found("procter and gamble", R"(,"relax":false,"typos":false,"spacing":false,"optional_between":["and"])"));
+  EXPECT_EQ("1", found("procter plus gamble", R"(,"relax":false,"typos":false,"optional_between":["plus"])"));
+  // Quoted, excluded or needed, it is a word as any other.
+  EXPECT_EQ("23", found("procter +and gamble", first));
+  EXPECT_EQ("2", found("\"procter and gamble\"", first));
+  EXPECT_EQ("23", found("procter \"and\" gamble", first));
+  EXPECT_EQ("14", found("procter -and gamble", first));
+  // The last word may be begun, but one letter is a whole word.
+  EXPECT_EQ("123", found("procter and gam", first, true));
+  EXPECT_EQ("23", found("procter and g", first, true));
+  EXPECT_EQ("5", found("q and a", first, true));
+
+  // It is no gap: what is behind stands as close as in the text itself. If all words are asked
+  // for, a little is left out of the score for each one that is missing.
+  auto scoreOf = [&](std::string_view q, std::string_view id, std::string_view settings) { return scores(type(q, settings)).at(std::string(id)); };
+  float exact = scoreOf("procter gamble", "1", first);
+  EXPECT_FLOAT_EQ(0.96f * exact, scoreOf("procter and gamble", "1", first));
+  constexpr std::string_view either = R"(,"relax":false,"operator":"or","optional_between":["and"])";
+  EXPECT_FLOAT_EQ(exact, scoreOf("procter and gamble", "1", either));
+
+  auto simple = [&](std::string_view settings) {
+    return scores(run(std::format(R"({{"simple_query":{{"q":"procter and gamble","fields":["title_un","body_un"],
+                                       "operator":"and"{}}}}})", settings))).contains("1");
+  };
+  EXPECT_FALSE(simple(""));
+  EXPECT_FALSE(simple(R"(,"typos":true,"optional_between":[])"));
+  EXPECT_TRUE(simple(R"(,"typos":true,"optional_between":["and"])"));
+  EXPECT_TRUE(simple(R"(,"optional_between":["and"])"));
+}
+
+// Where a word is very frequent, a text is worth more without it, as it is shorter then.
+TEST_F(InstantQueryTest, titleWithTheOptionalWordIsFirst) {
+  helper.clear();
+  std::vector<Doc> docs{flatdoc("id", "1", "title_un", "tales: romeo & juliet"), flatdoc("id", "2", "title_un", "tales of romeo & juliet"),
+                        flatdoc("id", "3", "title_un", "tales of romeo and juliet")};
+  for (int i = 4; i < 30; i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "title_un",
+                           "a history of salt and pepper in all the cold countries of the north and what people there have made of them"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  for (auto proximity : {"true", "false"}) {
+    SCOPED_TRACE(proximity);
+    auto ranked = [&](std::string_view q, std::string_view more = "") {
+      auto found = scores(type(q, std::format(R"(,"proximity":{},"optional_between":["and","of"]{})", proximity, more)));
+      EXPECT_EQ(3, found.size());
+      return found["3"] > found["2"] && found["2"] > found["1"];
+    };
+    EXPECT_TRUE(ranked("tales of romeo and juliet"));
+    // What has everything that a document lacking a word has is still the better one.
+    EXPECT_TRUE(ranked("tales of romeo and juliet theatre", R"(,"relax":{"missing_below":"always"},"factors":{"missing":1})"));
+  }
+}
+
+// Without corrections a text that has no listed word is searched as if there were no list.
+TEST_F(InstantQueryTest, optionalWordsLeaveOtherTextsAlone) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_un", "romeo & juliet", "body_un", "a play and a film", "name_s", "nurse"),
+                               flatdoc("id", "2", "title_un", "juliet meets romeo", "body_un", "wi-fi"),
+                               flatdoc("id", "3", "title_un", "romeo romeo", "body_un", "juliet and wi fi")}, UpdateMessage::COMMIT).success);
+  std::string request;
+  auto search = [&](std::string_view q, std::string_view list) {
+    request = std::format(R"({{"simple_query":{{"q":"{}","fields":["title_un^2","body_un","name_s"]{}}}}})", q, list);
+    return scores(run(request));
+  };
+  auto looksUpTogether = [&] {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(std::format(R"({{"query":{}}})", request), req->rawRequest(), req->mr);
+    auto notes = helper.getSearchEngine().explain(req->rawRequest(), {});
+    return std::ranges::any_of(notes, [](const auto& note) { return note.starts_with("simple_query words:"); });
+  };
+  for (auto fields : {R"()", R"(,"fields":["title_un^2","body_un"])"}) {
+    for (auto settings : {R"()", R"(,"operator":"and")", R"(,"min_match":2)", R"(,"proximity":true)", R"(,"proximity":true,"operator":"and")",
+                          R"(,"proximity":true,"min_match":2)"}) {
+      SCOPED_TRACE(std::format("{} {}", fields, settings));
+      const std::string plain = std::format("{}{}", settings, fields), list = plain + R"(,"optional_between":["and"])";
+      for (auto q : {"romeo juliet", "romeo romeo juliet", "nurse romeo juliet", "romeo wi-fi juliet", "and juliet romeo", "romeo (and | meets) juliet"}) {
+        auto expected = search(q, plain);
+        const bool together = looksUpTogether();
+        EXPECT_EQ(expected, search(q, list)) << q;
+        EXPECT_EQ(together, looksUpTogether()) << q;
+      }
+      // For one word of several the neighbors say as much, unless closeness counts.
+      search("romeo and juliet", list);
+      const std::string_view set = settings;
+      EXPECT_EQ(set.contains("operator") || (set.contains("proximity") && !set.contains("min_match")), looksUpTogether());
+    }
+  }
+}
+
+// A field that drops the word has none to leave out.
+TEST_F(InstantQueryTest, optionalWordBesideAStopWordField) {
+  helper.clear();
+  SchemaBuilder schema;
+  std::string error;
+  ASSERT_TRUE(api::read_json(schema.field("stopped"), R"({"type":"text","analyzer":{"tokenizer":"unicode_word",
+      "filters":["lowercase",{"name":"stop","params":{"words":["and"]}}]}})", schema.mr(), &error)) << error;
+  schema.set(helper.collection());
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "stopped", "romeo & juliet"), flatdoc("id", "2", "title_un", "romeo & juliet"),
+                               flatdoc("id", "3", "stopped", "romeo and juliet", "title_un", "and"),
+                               flatdoc("id", "4", "stopped", "romeo", "title_un", "juliet")}, UpdateMessage::COMMIT).success);
+  auto request = [&](std::string_view fields) {
+    return std::format(R"({{"instant_query":{{"q":"romeo and juliet","fields":[{}],"relax":false,"optional_between":["and","&"]}}}})", fields);
+  };
+  auto found = [&](std::string_view fields) {
+    std::string out;
+    for (const auto& [id, score] : scores(run(request(fields)))) out += id;
+    return out;
+  };
+  EXPECT_EQ("13", found(R"("stopped")"));  // there it is no word that has to be found
+  EXPECT_EQ("2", found(R"("title_un")"));
+  EXPECT_EQ("23", found(R"("stopped","title_un")"));
+
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(std::format(R"({{"query":{}}})", request(R"("stopped","title_un")")), req->rawRequest(), req->mr);
+  std::string notes;
+  for (const auto& note : helper.getSearchEngine().explain(req->rawRequest(), {})) if (note.contains("optional_between")) notes += note + "\n";
+  EXPECT_EQ("instant_query optional_between 'and' is no word in 'stopped' and has no effect there\n"
+            "instant_query optional_between '&' is no word in 'stopped' and has no effect there\n"
+            "instant_query optional_between '&' is no word in 'title_un' and has no effect there\n", notes);
+}
+
 TEST_F(InstantQueryTest, correctionsAtTheCaret) {
   helper.clear();
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_un", "blade"),
@@ -1623,12 +1760,15 @@ TEST_F(InstantQueryTest, explainShowsTheWeights) {
   auto notes = [&](std::string_view q) {
     auto req = localReq(helper.getSearchEngine());
     auto& top = req->collection("main").topDocs("q");
-    EXPECT_TRUE(api::read_json(top.rawQuery(), R"({"instant_query":{"fields":["title_un","body_un"],"prefix":false}})", top.mr()));
+    EXPECT_TRUE(api::read_json(top.rawQuery(), R"({"instant_query":{"fields":["title_un","body_un"],"prefix":false,
+        "optional_between":["and","x-y"]}})", top.mr()));
     std::get<api::InstantQuery>(top.rawQuery().kind).q = q;
     return helper.getSearchEngine().explain(req->rawRequest(), {});
   };
   EXPECT_TRUE(std::ranges::contains(notes("\"blade runner\""), std::string("instant_query fields: title_un^1, body_un^0.33333334")));
   EXPECT_TRUE(std::ranges::contains(notes("blade wi-fi"), std::string("instant_query typos: blade wi-fi in title_un^1, body_un^0.33333334")));
+  EXPECT_TRUE(std::ranges::contains(notes("blade and wi-fi"), std::string("instant_query optional between their neighbors: and, factor 0.96 for each one that is missing")));
+  EXPECT_TRUE(std::ranges::contains(notes("blade"), std::string("instant_query optional_between 'x-y' is several words in 'title_un' and has no effect there")));
 }
 
 // The best field and a share of the others, for whatever is typed.
@@ -1832,6 +1972,7 @@ TEST_F(InstantQueryTest, wrongSettingsAreRefused) {
       {R"("fields":["title_un"],"relax":{"off":true,"max_missing":1})", "Write 'relax': false by itself"},
       {R"("fields":["title_un"],"analyzer":"nosuch")", "nosuch"},
       {R"("fields":["title_un"],"caret":-1)", "instant_query 'caret' must not be negative"},
+      {R"("fields":["title_un"],"optional_between":["and so"])", "instant_query 'optional_between' got 'and so'"},
       {R"("fields":["title_un"],"qualifiers":{"a b":{"fields":["tag_s"],"filter":true}})", "instant_query qualifier 'a b'"},
       {R"("fields":["title_un"],"popularity":[{"field":"views_i","reference":5},{"field":"views_i","reference":5}])",
        "instant_query takes only one 'popularity' for now"},
@@ -1846,7 +1987,7 @@ TEST_F(InstantQueryTest, wrongSettingsAreRefused) {
     EXPECT_FALSE(req->ok()) << settings;
     EXPECT_NE(std::string::npos, req->errorMsg().find(error)) << settings << ": " << req->errorMsg();
   }
-  for (auto unknown : {R"("min_match":1)", R"("prefix":"none")", R"("fill_below":3)"}) {
+  for (auto unknown : {R"("min_match":1)", R"("optional_between":true)", R"("prefix":"none")", R"("fill_below":3)"}) {
     api::Query query;
     std::pmr::monotonic_buffer_resource arena;
     EXPECT_FALSE(api::read_json(query, std::format(R"({{"instant_query":{{{}}}}})", unknown), arena)) << unknown;
@@ -2021,6 +2162,17 @@ TEST_F(InstantQueryTest, initialsAreHighlighted) {
     ASSERT_TRUE(api::write_json(*req->docList(), rows));
     EXPECT_NE(std::string::npos, rows.find(marked)) << rows;
   }
+}
+
+TEST_F(InstantQueryTest, neighborsOfAMissingWordAreHighlighted) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_un", "Procter & Gamble and Gamble")}, UpdateMessage::COMMIT).success);
+  auto req = runSelectionList(helper, R"({"query":{"instant_query":{"q":"proctor and gam","fields":["title_un"],"optional_between":["and"]}},
+      "highlight":{},"fields":["title_un"],"document_format":"rows"})");
+  ASSERT_OK(req);
+  std::string rows;
+  ASSERT_TRUE(api::write_json(*req->docList(), rows));
+  EXPECT_TRUE(rows.contains("<em>Procter</em> &amp; <em>Gamble</em> <em>and</em> <em>Gamble</em>")) << rows;
 }
 
 } // namespace

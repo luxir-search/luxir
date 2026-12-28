@@ -1026,7 +1026,7 @@ TEST(JsonDialect, InstantQueryForms) {
             written(R"({"recency":{"field":"released_dt","half_life":"365d"}})"));
   for (auto json : {R"({"fields":[{"field":"title_t","weight":2}],"popularity":[{"field":"a_i","reference":9},{"field":"b_i","reference":5}]})",
                     R"({"recency":[{"field":"released_dt","half_life":"365d"},{"field":"released_dt","half_life":"7d","strength":1}]})",
-                    R"({"q":"dune","typos":[4,8]})"}) {
+                    R"({"q":"dune","typos":[4,8]})", R"({"optional_between":["and","und"]})", R"({"optional_between":[]})"}) {
     EXPECT_EQ(std::format(R"({{"instant_query":{}}})", json), written(json));
   }
   EXPECT_EQ(R"({"instant_query":{"q":"dune"}})", written(R"({"q":"dune","popularity":[],"recency":[]})"));
