@@ -269,8 +269,8 @@ TEST_F(ColumnCodesTest, typedTextRankedByColumns) {
   const std::string several = R"("popularity":{"field":"votes_is","reference":100,"strength":0.3},"recency":[
       {"field":"released_dt","half_life":"1y","strength":3},{"field":"released_dt","half_life":"7d"}])";
   auto run = [&](std::string_view q, std::string_view factors, std::string_view box, std::string_view more, int32_t maxParallel) {
-    std::string_view fields = box.contains("\"fields\"") ? "" : R"("fields":["title_un",{"field":"body_un","weight":0.5}],)";
-    return instant(q, std::format("{}{}{}", fields, factors, box), more, maxParallel);
+    std::string_view fields = box.contains("\"fields\"") ? "" : R"(,"fields":["title_un",{"field":"body_un","weight":0.5}])";
+    return instant(q, std::format("{}{}{}{}", fields, factors.empty() ? "" : ",", factors, box).substr(1), more, maxParallel);
   };
   // What the ceilings of the text follow from, up to factors that hardly any float can have.
   const std::string always = R"(,"relax":{"typos_below":"always","missing_below":"always","max_missing":2})";
@@ -290,7 +290,7 @@ TEST_F(ColumnCodesTest, typedTextRankedByColumns) {
   std::map<std::string_view, std::array<size_t, 2>> asked;  // and how many of them were cut
   for (std::string_view q : {"s", "t", "th", "the", "sto", "the s", "a st", "stone t", "stone ", "st the a", "nigh storn",
                              "thesea s", "thestars", "ni ght s", "seastone t", "cs", "cs t", "tale cs", "s c s", "st -ash"}) {
-    for (std::string_view factors : {popular, recent, both, several}) {
+    for (std::string_view factors : {std::string(), popular, recent, both, several}) {
       for (std::string_view more : {"", R"(,"count_limit":-1)", R"(,"filter":["keep_i:1"],"count_limit":-1)",
                                     R"(,"filter":["votes_i:[5 TO *]"],"count_limit":50)", R"(,"filter":["votes_i:[5 TO *]"])",
                                     R"(,"filter":["-keep_i:1"])"}) {
