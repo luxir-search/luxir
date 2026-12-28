@@ -382,6 +382,15 @@ TEST_F(MemPoolTest, align) {
   }
 }
 
+#ifndef NDEBUG
+// What was forgotten to be set shows in whatever is added to it.
+TEST_F(MemPoolTest, poisonShowsInSums) {
+  MemPool pool;
+  EXPECT_LT(*pool.make_arr<float>(1) + 1e30f, 0.0f);
+  EXPECT_LT(*pool.make_arr<double>(1) + 1e30, 0.0);
+}
+#endif
+
 #ifndef MEMPOOL_MALLOC
 TEST_F(MemPoolTest, blockSizeIncludesHeader) {
   for (size_t trailing : {1, 2}) {

@@ -272,14 +272,15 @@ public:
   // so their contents are garbage and every element must be written before
   // it is read. Callers that want cleared storage say so with
   // make_arr_zeroed/make_span_zeroed. Debug builds poison the storage first
-  // so reliance on the pre-2026-08 zeroing behavior fails loudly instead of
-  // reading recycled bytes.
+  // so reliance on zeros fails loudly instead of reading recycled bytes. As
+  // a float or double the poison is far below zero, so no sum or limit hides
+  // it: a tiny number would vanish in the first one, and std::max drops a NaN.
   template <typename T>
   T* make_arr(size_t size) {
     static_assert(std::is_trivially_destructible<T>::value, "element type for MemPool::make_arr() must be trivially destructible");
     char* storage = allocArray(sizeof(T)*size, alignof(T));
 #ifndef NDEBUG
-    memset(storage, 0xA5, sizeof(T) * size);
+    memset(storage, 0xFE, sizeof(T) * size);
 #endif
     return new (storage) T[size];
   }
