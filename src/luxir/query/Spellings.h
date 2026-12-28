@@ -109,7 +109,7 @@ struct TypedWords {
   struct Factors {
     static constexpr double DEFAULT_SPACING = 0.5;
     static constexpr double DEFAULT_TYPOS = 0.2;
-    static constexpr double DEFAULT_MISSING = 0.2;
+    static constexpr double DEFAULT_MISSING = 0.1;
     static constexpr float DEFAULT_WHOLE_WORD = 1.1f;
     // For each word that a document lacks between its neighbors (see Place::between), if all words are
     // asked for. Without the word a text is shorter, and that must not make it the better one.

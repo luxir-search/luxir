@@ -1367,7 +1367,7 @@ message InstantFactors {
   // For a paid split, join or change to marks. Positive and at most 1.
   // Unset = 0.5.
   optional double spacing = 2;
-  // Per missing word. Positive and at most 1. Unset = 0.2.
+  // Per missing word. Positive and at most 1. Unset = 0.1.
   optional double missing = 3;
   // Extra factor on the text score of a whole word at the caret, also of a
   // corrected one.

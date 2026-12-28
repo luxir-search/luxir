@@ -731,8 +731,8 @@ TEST_F(InstantQueryTest, requestFactorsPriceTheSameHits) {
   };
   auto defaults = priced("");
   ASSERT_EQ(4u, defaults.size());
-  EXPECT_EQ(defaults, priced(R"(,"factors":{"typos":0.2,"spacing":0.5,"missing":0.2,"whole_word":1.1})"));
-  auto doubled = priced(R"(,"factors":{"typos":0.4,"spacing":1,"missing":0.4})");
+  EXPECT_EQ(defaults, priced(R"(,"factors":{"typos":0.2,"spacing":0.5,"missing":0.1,"whole_word":1.1})"));
+  auto doubled = priced(R"(,"factors":{"typos":0.4,"spacing":1,"missing":0.2})");
   ASSERT_EQ(4u, doubled.size());
   EXPECT_EQ(defaults.at("1"), doubled.at("1"));
   for (auto id : {"2", "3", "4"}) EXPECT_EQ(2 * defaults.at(id), doubled.at(id)) << id;
@@ -742,8 +742,8 @@ TEST_F(InstantQueryTest, requestFactorsPriceTheSameHits) {
     return scores(type("blade runner violet ", std::format(
         R"(,"typos":false,"spacing":false,"proximity":false,"relax":{{"missing_below":"always"}}{})", factors)));
   };
-  EXPECT_EQ(partial(""), partial(R"(,"factors":{"missing":0.2})"));
-  EXPECT_EQ(4 * partial(R"(,"factors":{"missing":0.1})").at("3"), partial("").at("3"));
+  EXPECT_EQ(partial(""), partial(R"(,"factors":{"missing":0.1})"));
+  EXPECT_EQ(4 * partial("").at("3"), partial(R"(,"factors":{"missing":0.2})").at("3"));
   EXPECT_EQ(scores(type("blaed ")), scores(type("blaed ", R"(,"factors":{"typos":0.4})")));
 
   auto whole = [&](int factor) {

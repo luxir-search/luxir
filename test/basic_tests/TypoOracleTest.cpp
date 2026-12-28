@@ -321,15 +321,15 @@ TEST(TypoOracleTest, omissions) {
   auto q = query("web cam color");
   // The factor is on the document if it has all words, else on each place.
   q.omissions = 1;
-  EXPECT_EQ(scores(docs, q), (Scores{all, joined, 0.2f * join, 0.2f * (web + colour), 0}));
+  EXPECT_EQ(scores(docs, q), (Scores{all, joined, 0.1f * join, 0.1f * (web + colour), 0}));
   // What lacks one place is not scored as if it lacked two.
   q.omissions = 2;
-  EXPECT_EQ(scores(docs, q), (Scores{all, joined, 0.2f * join, 0.2f * (web + colour), 0.04f * color}));
+  EXPECT_EQ(scores(docs, q), (Scores{all, joined, 0.1f * join, 0.1f * (web + colour), 0.01f * color}));
   // The words that must be there. A join covers two.
   q.places[2].needed = true;
-  EXPECT_EQ(scores(docs, q), (Scores{all, joined, 0, 0.2f * (web + colour), 0.04f * color}));
+  EXPECT_EQ(scores(docs, q), (Scores{all, joined, 0, 0.1f * (web + colour), 0.01f * color}));
   q.places[0].needed = true;
-  EXPECT_EQ(scores(docs, q), (Scores{all, joined, 0, 0.2f * (web + colour), 0}));
+  EXPECT_EQ(scores(docs, q), (Scores{all, joined, 0, 0.1f * (web + colour), 0}));
   q.places[1].needed = true;
   EXPECT_EQ(scores(docs, q), (Scores{all, joined, 0, 0, 0}));
   q = query("web cam color");
@@ -342,7 +342,7 @@ TEST(TypoOracleTest, omissions) {
   q = query("sumers wifi");
   q.loosest = Reading::SPACING;
   q.omissions = 1;
-  EXPECT_EQ(scores(docs, q), (Scores{idf(1, 2), 0.2f * idf(1, 2)}));
+  EXPECT_EQ(scores(docs, q), (Scores{idf(1, 2), 0.1f * idf(1, 2)}));
 }
 
 TEST(TypoOracleTest, orderWithOmissions) {
