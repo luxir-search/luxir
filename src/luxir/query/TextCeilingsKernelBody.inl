@@ -117,8 +117,55 @@ class Keeper {
     for (size_t k = 0; k < state.omitted; k++) word.lacking[k] = state.lacking[k][w] & word.docs;
   }
 
-  // Those that can reach the floor by what they have of the text, and their factors.
+  // The documents of a word by the strictest reading that they can have.
+  using Read = std::array<uint64_t, READINGS>;
+
+  // A document with all places has some reading only if that allows one of its words at each.
+  Read readingsOf(const Word& word, uint64_t complete) const {
+    Read out{word.docs};
+    Read freer{};  // those that need a freer one than each
+    for (int32_t place = 0; place < (int32_t)state.places; place++) {
+      Read allowed{};
+      for (size_t c = 0; c < state.count; c++) {
+        const Class& from = *state.found[c];
+        if (from.place <= place && place < from.place + from.places) allowed[from.reading] |= word.here[c];
+      }
+      for (size_t r = 1; r < READINGS; r++) allowed[r] |= allowed[r - 1];
+      for (size_t r = 0; r < READINGS; r++) freer[r] |= allowed.back() & ~allowed[r];
+    }
+    for (size_t r = 1; r < READINGS; r++) {
+      out[r] = complete & freer[r - 1] & ~freer[r];
+      out[0] &= ~out[r];
+    }
+    return out;
+  }
+
+  // The higher of what there was and what those that are asked for have by their reading, or
+  // by the strictest one.
+  static ByteBlock raise(ByteBlock to, const ByReading& tables, uint8_t strictest, const Bytes& codes, uint64_t docs,
+                         const Read* read) {
+    for (size_t r = READINGS - 1; read && r > strictest; r--) {
+      uint64_t those = docs & (*read)[r];
+      if (those == 0) continue;
+      to = most(to, ByteBlock::look(tables[r], blockOf(codes), those));
+      docs &= ~those;
+    }
+    return docs ? most(to, ByteBlock::look(tables[strictest], blockOf(codes), docs)) : to;
+  }
+
+  // Those that can reach the floor by what they have of the text, and their factors. Few can
+  // with the strictest reading of each word, and only for them it matters which one they have.
   uint64_t keepWord(const Word& word) {
+    const uint64_t kept = keepRead(word, nullptr);
+    if (!state.byReading) return kept;
+    uint64_t complete = kept;
+    for (size_t k = 0; k < state.omitted; k++) complete &= ~word.lacking[k];
+    if (complete == 0) return kept;
+    const Read read = readingsOf(word, complete);
+    return read[0] == word.docs ? kept : kept & keepRead(word, &read);
+  }
+
+  uint64_t keepRead(const Word& word, const Read* read) {
     const size_t count = state.count, fields = state.fields.size();
     const float tie = state.tie;
     const auto found = state.found;
@@ -146,10 +193,10 @@ class Keeper {
           uint64_t here = word.here[c], whole = word.whole[c];
           if (here == 0) continue;
           any = true;
-          text = most(text, ByteBlock::look(from.text, blockOf(lengths), here));
-          if (whole) text = most(text, ByteBlock::look(from.wholeText, blockOf(lengths), whole));
+          text = raise(text, from.text, from.reading, lengths, here, read);
+          if (whole) text = raise(text, from.wholeText, from.reading, lengths, whole, read);
           if (!close) continue;
-          unit = most(unit, ByteBlock::look(from.unit, blockOf(lengths), here));
+          unit = raise(unit, from.unit, from.reading, lengths, here, read);
           uint64_t typed = from.literal ? here : from.wholeLiteral ? whole : 0;
           for (int32_t p = place; p < place + from.places; p++) {
             state.present[(size_t)p * fields + f] |= here;

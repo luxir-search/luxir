@@ -214,6 +214,36 @@ TEST_F(ColumnCodesTest, windowsReadInRuns) {
   }
 }
 
+// Documents are passed over by what all of their words can give together. The floor is that of 20 hits,
+// as corrections are looked for if there are fewer.
+TEST_F(ColumnCodesTest, ceilingsOfTypedText) {
+  std::vector<Doc> docs;
+  auto add = [&](int times, const std::string& title, const std::string& body) {
+    while (times-- > 0) docs.push_back(flatdoc("id", std::to_string(docs.size()), "title_un", title, "body_un", body));
+  };
+  // Where one word is a correction, the others count for less, too.
+  add(10, "one ther two", "one two pen four five six");
+  add(40, "the", "one two pen four five six");
+  add(6000, "one two the four five six", "one two pen four five six");
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  SearchOverridesGuard guard(TypoQuery::lookAheadForTests, TypoQuery::exhaustiveProximityForTests);
+  TypoQuery::lookAheadForTests = true;
+  auto priced = [&](std::string_view q) {
+    auto run = [&](bool exhaustive) {
+      TypoQuery::exhaustiveProximityForTests = exhaustive;
+      return instant(q, R"("fields":["title_un","body_un"])", R"(,"count_limit":-1)");
+    };
+    auto want = run(true);
+    SkipStatsScope stats;
+    auto got = run(false);
+    EXPECT_TRUE(want->ok() && got->ok()) << q;
+    EXPECT_EQ(10, want->docList()->row_count) << q;
+    EXPECT_EQ(hits(*want->docList()), hits(*got->docList())) << q;
+    return SkipStats::typoDocsScored;
+  };
+  EXPECT_LT(priced("ther pe"), 2000);
+}
+
 // The hits, scores, their order and the counts of typed text do not depend on the codes,
 // and most of its matches are passed over by them.
 TEST_F(ColumnCodesTest, typedTextRankedByColumns) {

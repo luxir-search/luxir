@@ -18,6 +18,11 @@ namespace luxir::ceilings {
 
 struct alignas(64) Bytes : std::array<uint8_t, 64> {};
 
+// Readings of words, from the strictest one on. All words of a document count with the factor of
+// the same one.
+inline constexpr size_t READINGS = 3;
+using ByReading = std::array<ByteTable, READINGS>;
+
 // Terms of a field that the same readings allow, by what they need.
 struct Class {
   int32_t place;
@@ -27,9 +32,11 @@ struct Class {
   bool wholeLiteral = false;            // those with the whole word do
   const uint64_t* bits = nullptr;       // of the window
   const uint64_t* wholeBits = nullptr;  // those with the whole word among completions, if it matters
-  ByteTable text;
-  ByteTable wholeText;
-  ByteTable unit;
+  uint8_t reading = 0;  // the strictest one that allows it
+  // By the strictest reading that the document can have, from that one on.
+  ByReading text;
+  ByReading wholeText;
+  ByReading unit;
 };
 
 struct Field {
@@ -68,6 +75,8 @@ struct State {
   std::span<ByteTable> deficits;
   std::span<ByteTable> needs;  // by the places that are lacked, and there by the code
   std::array<uint8_t, 1 + TypoQuery::MAX_OMISSIONS> reach;  // the most that such a document can have
+
+  bool byReading = false;      // whether their factors differ
 
   // Of the window.
   std::span<const Class*> found;  // by place, and there by field

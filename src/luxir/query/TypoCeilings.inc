@@ -10,9 +10,10 @@
 // one of its terms gives there at that length in each field. A join counts at its
 // first place, and the edges of a path begin at different ones, so no path has more.
 // Closeness, which counts for documents with all places, is at most a share of the sum
-// over the places of what one occurrence gives in the same field. All in bytes, rounded
-// up. What a document needs with its factor to reach the floor is a byte for each code,
-// rounded down.
+// over the places of what one occurrence gives in the same field. A document with all
+// places is read in one way: if one of them has only a correction, the words at the others
+// count as little. All in bytes, rounded up. What a document needs with its factor to reach
+// the floor is a byte for each code, rounded down.
 class TextCeilings : ceilings::State {
   static constexpr size_t CODES = 256;
   static constexpr double UNITS = 250.0;  // steps of what one occurrence at each place gives
@@ -33,6 +34,7 @@ class TextCeilings : ceilings::State {
   MemPool& pool;
   std::span<Class> classes;  // by place, and there by field
   double scale = 0.0;
+  std::array<double, ceilings::READINGS> read{};  // the highest factor of each reading and the freer ones
   std::span<const float> omissions;  // the factors of documents that lack places
   ScoreFloorProvider* factors;  // of the parent, or null if the floor is one of the text
   std::array<double, CODES> highest;  // of the factor by its code, or by the sum of the deficits
@@ -81,8 +83,8 @@ class TextCeilings : ceilings::State {
     unit.fill(0.0f);
     Field& field = fields[(size_t)to.field];
     double closeness = positions ? (double)positions->plan.weight * positions->fields[(size_t)to.field].factor : 0.0;
-    double lane = 0.0;  // they all have the same
-    for (const auto& l : prices.lanes) if (to.group->alternatives[0]->from <= l.reading) lane = std::max(lane, (double)l.factor);
+    to.reading = (uint8_t)to.group->alternatives[0]->from;  // they all have the same
+    const double lane = read[to.reading];
     bool severalWhole = false;
     // Terms of the same weight differ by how often a document of up to some length has them at most.
     using Frequencies = std::array<int32_t, CODES>;
@@ -176,16 +178,20 @@ public:
     tie = prices.tie;
     close = positions != nullptr;
     if (factors) coded = factors->ceilings();
-    std::vector<std::pair<size_t, Class>> from;  // with its edge
+    for (const auto& lane : prices.lanes) {
+      for (size_t r = 0; r <= (size_t)lane.reading; r++) read[r] = std::max(read[r], (double)lane.factor);
+    }
+    byReading = places > 1 && prices.paths.all() && read.back() < read.front();
+    struct Begin {
+      const Matches::Group* group;
+      size_t edge;
+      int32_t place, places, field;
+    };
+    std::vector<Begin> from;
     matches.forGroups([&](size_t edge, int32_t first, int32_t count, const Matches::Group& group) {
-      Class to{};
-      to.group = &group;
-      to.place = first;
-      to.places = count;
-      to.field = group.alternatives[0]->field;
-      from.push_back({edge, to});
+      from.push_back({&group, edge, first, count, group.alternatives[0]->field});
     });
-    std::ranges::stable_sort(from, {}, [](const auto& f) { return std::pair(f.second.place, f.second.field); });
+    std::ranges::stable_sort(from, {}, [](const Begin& f) { return std::pair(f.place, f.field); });
     classes = pool.make_span<Class>(from.size());
     found = pool.make_span<const ceilings::Class*>(classes.size());
     present = pool.make_span<uint64_t>(places * fields.size());
@@ -201,9 +207,12 @@ public:
     std::vector<Made> made(from.size());
     std::vector<float> texts(places * fields.size()), once(places * fields.size());
     for (size_t c = 0; c < from.size(); c++) {
-      classes[c] = from[c].second;
+      classes[c].group = from[c].group;
+      classes[c].place = from[c].place;
+      classes[c].places = from[c].places;
+      classes[c].field = from[c].field;
       auto& to = made[c];
-      makeClass(classes[c], to.text, to.wholeText, to.unit, prices, positions, weight, segment, from[c].first);
+      makeClass(classes[c], to.text, to.wholeText, to.unit, prices, positions, weight, segment, from[c].edge);
       size_t at = (size_t)classes[c].place * fields.size() + (size_t)classes[c].field;
       texts[at] = std::max({texts[at], to.text[0], to.wholeText[0]});
       once[at] = std::max(once[at], to.unit[0]);
@@ -237,9 +246,13 @@ public:
     scale = total > 0.0 ? (IMPOSSIBLE - 1) / total : 0.0;
     for (size_t c = 0; c < classes.size(); c++) {
       double unitScale = UNITS / std::max(unitTotals[(size_t)classes[c].field], (double)std::numeric_limits<float>::min());
-      classes[c].text = up(made[c].text, margin * scale);
-      classes[c].wholeText = up(made[c].wholeText, margin * scale);
-      classes[c].unit = up(made[c].unit, unitScale);
+      Class& to = classes[c];
+      for (size_t r = to.reading; r < (byReading ? ceilings::READINGS : to.reading + (size_t)1); r++) {
+        const double less = read[r] < read[to.reading] ? read[r] / read[to.reading] : 1.0;
+        to.text[r] = up(made[c].text, margin * scale * less);
+        if (to.whole) to.wholeText[r] = up(made[c].wholeText, margin * scale * less);
+        if (close) to.unit[r] = up(made[c].unit, unitScale * less);
+      }
     }
     Prices256 steps;
     std::iota(steps.begin(), steps.end(), 0.0f);

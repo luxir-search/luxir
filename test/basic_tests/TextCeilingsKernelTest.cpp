@@ -75,6 +75,7 @@ TEST(TextCeilingsKernelTest, everyLevelKeepsTheSame) {
     state.deficits = deficits;
     state.needs = needs;
     for (auto& most : state.reach) most = (uint8_t)(150 + below(105));
+    state.byReading = below(2) != 0;
 
     // From next to none up to all of them.
     auto docs = [&] {
@@ -100,9 +101,10 @@ TEST(TextCeilingsKernelTest, everyLevelKeepsTheSame) {
           to.wholeLiteral = below(2) != 0;
           to.bits = held.emplace_back(docs()).data();
           if (below(2) != 0) to.wholeBits = held.emplace_back(docs()).data();
-          bytes(to.text, 120);
-          bytes(to.wholeText, 120);
-          bytes(to.unit, 60);
+          to.reading = (uint8_t)below(ceilings::READINGS);
+          for (auto& table : to.text) bytes(table, 120);
+          for (auto& table : to.wholeText) bytes(table, 120);
+          for (auto& table : to.unit) bytes(table, 60);
         }
       }
     }
