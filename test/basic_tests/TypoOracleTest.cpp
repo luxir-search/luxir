@@ -206,7 +206,10 @@ TEST(TypoOracleTest, splits) {
   docs = {doc({"abcd"}), doc({"ab cd"}), doc({"x"})};
   Scores split{idf(1, 3), 0.5f * idf(1, 3), 0};
   EXPECT_EQ(scores(docs, query("abcd"), {.splitCount = 0, .splitShare = 4}), (Scores{idf(1, 3), 0, 0}));
-  EXPECT_EQ(scores(docs, query("abcd"), {.splitCount = 0, .splitShare = 3}), split);
+  EXPECT_EQ(scores(docs, query("abcd"), {.splitCount = 0, .splitShare = 3, .commonSplitShare = 1}), split);
+  // Nor is a word that is somewhere split into two common ones, unless they stand together far more often.
+  EXPECT_EQ(scores(docs, query("abcd"), {.splitCount = 0, .splitShare = 3}), (Scores{idf(1, 3), 0, 0}));
+  EXPECT_EQ(scores(docs, query("abcd"), {.splitCount = 0, .splitShare = 3, .commonSplitRatio = 1}), split);
   EXPECT_EQ(scores(docs, query("abcd"), {.splitCount = 1, .splitShare = 4}), split);
   EXPECT_EQ(scores({doc({"ab cd"})}, query("abcd"), {.splitCount = 0}), (Scores{idf(1, 1)}));
   // A mark of the word belongs to neither half, but the point of a number is none.

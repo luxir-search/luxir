@@ -332,6 +332,7 @@ class PairCount {
       int32_t block = (int32_t)(place - half.firstBlock);
       ranges.push_back(boundaries.at(*pool, half, block));
       known.push_back({place, std::min<int64_t>(half.state->docFreq - block * BLOCK, BLOCK)});
+      if (SkipStats::enabled) SkipStats::typoPairSampleDocs += known.back().docs;
     }
     readHalf();
     std::ranges::inplace_merge(known, known.begin() + (ptrdiff_t)before, {}, &Block::place);
@@ -699,6 +700,7 @@ class Chooser {
   Reading allowed;
   int64_t splittable;  // a word in more documents is not
   int64_t begunSplittable;  // the same for a beginning, into a word and a beginning
+  int64_t commonSplitThreshold;
   int64_t likelyReads = 0;  // see TypedWords::Rules
   std::vector<Group> groups;
   MultiTermBudget& budget;
@@ -848,7 +850,8 @@ class Chooser {
     for (auto* query : count.beginnings) {
       // The step that chose the typed beginning admitted it for this list.
       if (!query->declareFrequency(context).atMost(threshold)) {
-        count.lower = count.stated.lower = threshold + 1;
+        // Sampling must see the same dictionary bound in every step.
+        count.lower = threshold + 1;
         return false;
       }
     }
@@ -904,6 +907,26 @@ class Chooser {
     return most(live);
   }
 
+  // The caller has already checked the raw upper bound in this field.
+  bool commonHalf(size_t field, std::string_view term) {
+    if (!hasDeletes) return true;
+    int64_t live = 0;
+    std::vector<Dictionary*> uncertain;
+    for (Dictionary& d : groups[(size_t)typed.fields[field].group].dictionaries) {
+      if (d.field != field || !d.words || !d.terms->seek(term)) continue;
+      int32_t df = d.terms->docFreq();
+      live += std::max(0, df - d.deletes);
+      if (live > commonSplitThreshold) return true;
+      if (d.deletes) uncertain.push_back(&d);
+    }
+    for (auto* d : uncertain) {
+      int32_t lower = std::max(0, d->terms->docFreq() - d->deletes);
+      live += liveCount(*d, commonSplitThreshold + 1 - live + lower) - lower;
+      if (live > commonSplitThreshold) return true;
+    }
+    return false;
+  }
+
   Spelling lookUp(size_t group, std::string_view term, bool value, bool requireLive = true,
                   Spellings::TermPresence* presence = nullptr) {
     auto raw = scratch.make_span_zeroed<int64_t>(this->typed.fields.size());
@@ -943,6 +966,8 @@ class Chooser {
     std::vector<PrefixFrequency> prefixes;
     std::vector<Use> uses;
     bool begun = false;
+    bool common = false;
+    bool sampledOut = false;
 
     auto fields(const Use& use) const {
       return std::span(counts).subspan(use.first, use.end - use.first);
@@ -952,6 +977,10 @@ class Chooser {
       int64_t n = 0;
       for (const auto& [field, of] : counts) n = std::max(n, (of.*count)());
       return n;
+    }
+
+    int64_t upperRank() const {
+      return largest(sampledOut ? &PairCount::estimate : &PairCount::most);
     }
 
     bool supports(const Use& use, int64_t (PairCount::*count)() const) const {
@@ -1031,6 +1060,9 @@ class Chooser {
         if (!atMost(limit)) return;
         for (size_t f = 0; f < left.docFreq.size(); f++) {
           int64_t docs = std::min(left.docFreq[f], right.docFreq[f]);
+          if (present && !split.common && docs > commonSplitThreshold) {
+            split.common = commonHalf(f, before) && commonHalf(f, behind);
+          }
           if (docs > 0) split.counts.push_back({f, PairCount(scratch, docs, last, present)});
         }
       }
@@ -1043,6 +1075,7 @@ class Chooser {
         if (same != splits.pairs.end()) {
           same->uses.push_back({site, order, same->counts.size(), same->counts.size() + split.counts.size()});
           same->counts.append_range(split.counts | std::views::as_rvalue);
+          same->common |= split.common;
           continue;
         }
       }
@@ -1084,9 +1117,11 @@ class Chooser {
     if (splits.pairs.empty()) return false;
     static constexpr int64_t FEW = 16;  // too few to estimate a frequency from
     const Rank minimum{std::max<int64_t>(lower, 1), std::numeric_limits<int64_t>::min()};
+    const int64_t ratio = typed.rules.commonSplitRatio;
+    const double needed = (double)minimum.first * (double)ratio;
     std::vector<Rank> enough(splits.sites.size(), minimum);
     auto canWin = [&](const Split& split) {
-      auto upper = split.largest(&PairCount::most);
+      auto upper = split.upperRank();
       return std::ranges::any_of(split.uses, [&](const Split::Use& use) {
         return Rank{upper, use.order} >= enough[use.site] && split.supports(use, &PairCount::most);
       });
@@ -1101,10 +1136,10 @@ class Chooser {
       if (splits.pairs.empty()) return false;
       size_t finished = (size_t)std::ranges::count(splits.pairs, false, &Split::begun);
       std::ranges::sort(splits.pairs, std::ranges::greater(), [](const Split& split) {
-        return Rank{split.largest(&PairCount::most), split.uses.front().order};
+        return Rank{split.upperRank(), split.uses.front().order};
       });
       for (Split& split : splits.pairs) {
-        if (!canWin(split)) continue;
+        if (split.sampledOut || !canWin(split)) continue;
         bool begun = split.begun;
         bool certain = (begun ? splits.pairs.size() - finished : finished) == 1
             && split.largest(&PairCount::least) >= minimum.first;
@@ -1112,16 +1147,27 @@ class Chooser {
             || (certain && split.priceFromBounds(beatsCorrections).has_value());
         for (size_t i = 0; i < split.counts.size(); i++) {
           auto& [f, count] = split.counts[i];
-          if (certain && priced && count.least() >= FEW && !count.countsAll()) continue;
+          if (!split.common && certain && priced && count.least() >= FEW && !count.countsAll()) continue;
           count.readSample(context, split.spelling, typed.fields[f].name, parts,
                            begun ? &split.prefixes[i] : nullptr);
         }
-        int64_t n = split.largest(&PairCount::least);
+        // An empty first sample cannot rank this pair against the other divisions.
+        if (split.common && parts == first && split.largest(&PairCount::estimate) > 0) {
+          bool exact = std::ranges::all_of(split.counts, [](const auto& field) { return field.second.countsAll(); });
+          split.sampledOut = std::ranges::none_of(split.counts, [&](const auto& field) {
+            const auto& count = field.second;
+            // An exact pair that fails the ratio can still outrank another division.
+            if (count.countsAll()) return (exact && count.least() != count.most()) || count.most() / ratio >= minimum.first;
+            return count.canReach(needed);
+          });
+        }
+        auto observed = split.sampledOut ? &PairCount::estimate : &PairCount::least;
+        int64_t n = split.largest(observed);
         if (n == 0) continue;
         for (const auto& use : split.uses) {
           // Another group can establish the rank, but cannot establish that
           // this group has any match from which to raise its floor.
-          if (split.supports(use, &PairCount::least)) enough[use.site] = std::max(enough[use.site], Rank{n, use.order});
+          if (split.supports(use, observed)) enough[use.site] = std::max(enough[use.site], Rank{n, use.order});
         }
       }
     }
@@ -1143,7 +1189,7 @@ class Chooser {
       auto selected = [&](const Split::Use& use) { return winners[use.site].split == &split; };
       if (!std::ranges::any_of(split.uses, selected)) continue;
       int64_t n = split.largest(&PairCount::estimate);
-      if (!atMost(n)) continue;
+      if (!atMost(split.common ? n / ratio : n)) continue;
       if (split.spelling.from == Reading::TYPED) {
         auto price = split.priceFromBounds(beatsCorrections);
         if (!price) {
@@ -2005,6 +2051,7 @@ public:
         allowed(typed.rules.loosest),
         splittable(std::max(typed.rules.splitCount, context.topReader.liveDocs() / typed.rules.splitShare)),
         begunSplittable(std::max(typed.rules.begunSplitCount, context.topReader.liveDocs() / typed.rules.begunSplitShare)),
+        commonSplitThreshold(std::max(typed.rules.splitCount, context.topReader.liveDocs() / typed.rules.commonSplitShare)),
         groups(groupsOf(typed)),
         budget(choice ? choice->budget : context.multiTermBudget()),
         examined(budget.scanAllowance()),
@@ -2039,9 +2086,9 @@ public:
     auto upperBound = [&] {
       return std::ranges::max(counts | std::views::transform([&](const auto& count) { return count[point].upper; }));
     };
-    auto lowerBound = [&] {
-      return std::ranges::max(counts | std::views::transform([&](const auto& count) { return count[point].stated.lower; }));
-    };
+    const int64_t lower = std::ranges::max(counts | std::views::transform([&](const auto& count) {
+      return count[point].stated.lower;
+    }));
     bool absent = fits(0);
     bool free = absent && typed.rules.replaceMissing;
     if (earlier && free) return *earlier;
@@ -2114,7 +2161,6 @@ public:
       }
       bool begun = allowBegun && word.unfinished;
       if ((!earlier || begun) && canSplit(word)) {
-        int64_t lower = lowerBound();
         if (!earlier) collectSplits(splits, word, spellings.size(), lower, !absent, spaced, fits, words.size() > 1, false);
         if (begun) collectSplits(splits, word, spellings.size(), lower, !absent, spaced, fits, words.size() > 1, true);
       }
@@ -2171,7 +2217,7 @@ public:
       }
     }
     if (!splits.pairs.empty()) {
-      if (chooseSplits(splits, lowerBound(), fits, beatsCorrections)) baseline = 0;
+      if (chooseSplits(splits, lower, fits, beatsCorrections)) baseline = 0;
       for (const auto& site : splits.sites | std::views::reverse) {
         if (site.chosen) spellings.insert(spellings.begin() + (ptrdiff_t)site.at, *site.chosen);
       }
@@ -2210,7 +2256,8 @@ public:
       const auto& rules = typed.rules;
       keyOfRules.appendByte((uint8_t)rules.loosest);
       keyOfRules.appendBool(rules.replaceMissing);
-      for (int64_t n : {rules.common, rules.splitCount, rules.splitShare, rules.splitSample}) keyOfRules.appendInt64(n);
+      for (int64_t n : {rules.common, rules.splitCount, rules.splitShare,
+                       rules.commonSplitShare, rules.commonSplitRatio, rules.splitSample}) keyOfRules.appendInt64(n);
       keyOfRules.appendSize(typed.fields.size());
       for (const auto& field : typed.fields) {
         keyOfRules.appendString(field.name);

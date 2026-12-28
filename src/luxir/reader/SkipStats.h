@@ -511,6 +511,7 @@ struct SkipStats {
   static inline std::array<int64_t, MAX_SWEEP_LEVELS> maxScoreCompactionKeptByLevel{};
   // Dictionary terms examined for the corrections of typed words (Spellings).
   static inline int64_t typoTermsExamined = 0;
+  static inline int64_t typoPairSampleDocs = 0;  // documents in blocks read to sample neighboring words
   // Documents scored by each reading of typed words that all have to match.
   static inline std::array<int64_t, 3> typoDocsByReading{};
   static inline int64_t typoDocsPassedOver{};
@@ -530,7 +531,7 @@ struct SkipStats {
   static inline int64_t typoFrontDocsScored{};  // for the front of a list alone
 
   static void reset() {
-    typoTermsExamined = 0;
+    typoTermsExamined = typoPairSampleDocs = 0;
     typoDocsByReading = {};
     typoDocsPassedOver = typoCeilingCuts = typoFactorCuts = typoCeilingRuns = 0;
     typoDocsScored = typoFrontDocsScored = 0;

@@ -148,11 +148,13 @@ protected:
   std::shared_ptr<IndexReader> reader;
   size_t matched = 0, corrected = 0, joined = 0, lacking = 0;  // by checkScorers
   size_t counted = 0;  // documents that lack words or have changed letters, by checkCounts
+  // Texts in which two words touch, and in which they do not.
+  const Oracle::Value asAn{{"as", 0}, {"an", 1}}, anAs{{"an", 0}, {"as", 1}};
   // The checks leave out deleted documents. A completion that comes from the filter cache does not
   // have them, but everything else does.
   bool livingOnly = false;
 
-  void checkScorers(const Oracle::Query& q, const Oracle::Rules& limits = rules());
+  void checkScorers(const Oracle::Query& q, const Oracle::Rules& limits = rules(nullptr));
   void checkHitsAbove(const Oracle::Query& q, const std::vector<Oracle::Match>& ranked, float floor);
   void checkCounts(Query::Context& context, const TypedPart& typed, int64_t places,
                    const std::function<std::optional<Oracle::Count>(int32_t)>& expected);
@@ -391,7 +393,8 @@ protected:
         }
       }
       words = {places, fields, written, {.corrections = {.lengths = q.lengths}, .common = rules.common, .splitCount = rules.splitCount,
-                                         .splitShare = rules.splitShare, .begunSplitCount = rules.begunSplitCount,
+                                         .splitShare = rules.splitShare, .commonSplitShare = rules.commonSplitShare,
+                                         .commonSplitRatio = rules.commonSplitRatio, .begunSplitCount = rules.begunSplitCount,
                                          .begunSplitShare = rules.begunSplitShare, .loosest = (Reading)q.loosest,
                                          .replaceMissing = q.replaceMissing, .likelyFree = q.foundNone,
                                          .factors = {q.factors.readings, q.factors.lacking, q.factors.wholeWord}}, corrections};
@@ -467,13 +470,13 @@ protected:
   }
 
   // The two words that stand for one. Empty for none.
-  std::string splitOf(std::string_view word, int64_t sample = 32768) {
+  std::string splitOf(std::string_view word, int64_t sample = 32768, int64_t splitCount = 5000) {
     std::vector<TypedWords::Place> places(1);
     std::vector<TypedWords::Field> fields{{"body_w"}};
     std::vector<TypedWords::Word> words{{word}};
     MemPool pool;
     Query::Context context(pool, *reader);
-    TypedWords typed{places, fields, words, {.splitCount = 5000, .splitSample = sample}};
+    TypedWords typed{places, fields, words, {.splitCount = splitCount, .splitSample = sample}};
     auto spellings = Spellings::choose(context, typed).edges[0].spellings;
     auto split = std::ranges::find(spellings, Spelling::Kind::SPLIT, &Spelling::kind);
     if (split == spellings.end()) return {};
@@ -495,7 +498,14 @@ protected:
   }
 
   // Low enough that some words are too common to be split.
-  static Oracle::Rules rules() { return {.common = 3, .splitCount = 10, .splitShare = 8, .begunSplitCount = 2, .begunSplitShare = 25}; }
+  static Oracle::Rules rules(std::mt19937* random = nullptr) {
+    Oracle::Rules rules{.common = 3, .splitCount = 10, .splitShare = 8, .begunSplitCount = 2, .begunSplitShare = 25};
+    if (random) {
+      rules.commonSplitShare = 2 + (*random)() % 3;
+      rules.commonSplitRatio = 1 + (*random)() % 3;
+    }
+    return rules;
+  }
 };
 
 namespace {
@@ -731,6 +741,51 @@ TEST_F(TypoToleranceTest, spellings) {
   EXPECT_GT(marks, 20u);
   EXPECT_GT(corrections, 50u);
   EXPECT_GT(joins, 10u);
+}
+
+TEST_F(TypoToleranceTest, commonSplitsAgainstTheOracle) {
+  docs.resize(36);
+  for (size_t i = 0; i < docs.size(); ++i) {
+    auto& doc = docs[i];
+    auto& body = doc.fields["body_w"].emplace_back();
+    body = i < 6 ? asAn : anAs;
+    if (i < 5) body.push_back({"asan", 2});
+    if (i < 9) doc.fields["note_w"] = {body};
+    if (i >= 4 && i < 9) {
+      doc.fields["title_w"] = {{{"a", 0}, {"san", 1}}};
+      body.push_back({"a", 3});
+      body.push_back({"san", 4});
+    }
+    body.push_back({i < 9 ? "to" : "be", 5});
+    body.push_back({i < 9 ? "be" : "to", 6});
+    if (i == 0) body.push_back({"tobe", 7});
+    doc.deleted = i == 4 || i % 11 == 10;
+  }
+  indexDocs(12);
+  int kept = 0, refused = 0;
+  for (int i = 0; i < 12; ++i) {
+    auto policy = rules(&rng);
+    for (auto [word, apart] : {std::pair<std::string, bool>{"asan", false}, {"asan", true}, {"tobe", false}, {"tobe", true}}) {
+      // Apart, note_w has spellings of its own, but its words count for the same split.
+      Oracle::Query q{.places = {{word}}, .fields = {{.name = "note_w", .complete = !apart}, {"body_w"}, {"title_w"}},
+                      .loosest = Oracle::Reading::SPACING};
+      Typed typed(q, policy);
+      Oracle expected(docs, q, policy);
+      MemPool pool;
+      Query::Context context(pool, *reader);
+      const auto& result = Spellings::choose(context, typed.words);
+      if (!apart) expectSame(expected, 1, result, typed.words.rules.loosest);
+      auto split = std::ranges::find(expected.word(0).spellings, Oracle::Kind::SPLIT, &Oracle::Spelling::kind);
+      bool accepted = split != expected.word(0).spellings.end();
+      EXPECT_EQ(word == "tobe" || policy.commonSplitRatio == 1, accepted);
+      EXPECT_EQ(accepted, std::ranges::contains(result.edges[0].spellings, Spelling::Kind::SPLIT, &Spelling::kind));
+      if (accepted) { EXPECT_EQ(word == "tobe" ? "to" : "as", split->word); }
+      kept += accepted;
+      refused += !accepted;
+    }
+  }
+  EXPECT_GT(kept, 0);
+  EXPECT_GT(refused, 0);
 }
 
 // The first step corrects only what is nowhere.
@@ -1399,6 +1454,49 @@ TEST_F(TypoToleranceTest, splitsOfUnlikeSegments) {
   }
 }
 
+TEST_F(TypoToleranceTest, commonSplitsThatFitUseExactCounts) {
+  constexpr int64_t sample = 16 * Postings::DOCS_BLOCK_SIZE;
+  for (bool reverse : {false, true}) {
+    for (int known : {1, 2}) {
+      docs.assign((size_t)sample, {});
+      for (int i = 0; i < sample; ++i) {
+        bool first = i < sample / 2;
+        auto& text = docs[(size_t)i].fields["body_w"].emplace_back();
+        text = first != reverse && i % (sample / 2) < 1000 ? asAn : anAs;
+        if (first == reverse && i % (sample / 2) < known) text.push_back({"asan", 2});
+      }
+      indexUncached((size_t)sample / 2);
+      EXPECT_EQ(known == 1 ? "as an" : "", splitOf("asan", sample, 1000)) << reverse;
+    }
+  }
+}
+
+TEST_F(TypoToleranceTest, commonSplitStopsAtTheFirstSampleWithMatches) {
+  constexpr int32_t block = Postings::DOCS_BLOCK_SIZE;
+  constexpr int32_t blocks = 64;
+  for (bool firstHasMatches : {true, false}) {
+    docs.assign(blocks * block, {});
+    for (int i = 0; i < blocks * block; ++i) {
+      bool adjacent = i % 4 == 0 && (firstHasMatches || i / block != blocks / 3);
+      auto& text = docs[(size_t)i].fields["body_w"].emplace_back();
+      text = adjacent ? asAn : anAs;
+      if (i < 6) text.push_back({"asan", 2});
+      if (i < 64) {
+        text.push_back({"asa", 3});
+        text.push_back({"n", 4});
+      }
+    }
+    indexUncached(docs.size());
+    SkipStatsScope stats;
+    EXPECT_EQ("", splitOf("asan", 16 * block, 1000));
+    if (firstHasMatches) {
+      EXPECT_EQ(block, SkipStats::typoPairSampleDocs);
+    } else {
+      EXPECT_GT(SkipStats::typoPairSampleDocs, block);
+    }
+  }
+}
+
 TEST_F(TypoToleranceTest, repartitioningCanChangeASplitSample) {
   constexpr int32_t block = Postings::DOCS_BLOCK_SIZE;
   std::vector<Doc> docs;
@@ -1833,6 +1931,43 @@ std::string describe(const Oracle::Match& m) {
 }
 
 } // namespace
+
+TEST_F(TypoToleranceTest, commonSplitUsesLiveHalvesBeforeAndAfterMerge) {
+  docs.resize(8);
+  const Oracle::Value joined{{"asan", 0}};
+  for (size_t i = 0; i < docs.size(); ++i) {
+    docs[i].fields["body_w"] = {i < 2 ? asAn : i < 7 ? anAs : joined};
+    docs[i].deleted = i >= 2 && i < 6;
+  }
+  indexDocs(4);
+  Oracle::Query q{.places = {{"asan"}}, .fields = {{"body_w"}}};
+  auto ids = [&](int64_t threshold) {
+    Oracle::Rules policy{.splitCount = threshold};
+    Typed typed(q, policy);
+    TypoQuery query(typed.words, q.tie, q.minMatch);
+    numbered = {&query};
+    auto clear = scope_guard([] { numbered.clear(); });
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(R"({"query":{"numbered_typo":{"n":0}},"fields":["id"]})", req->rawRequest(), req->mr);
+    req->collection("main").execute(false);
+    EXPECT_OK(req);
+    auto found = std::get<api::ColStr>(req->docList()->columns.at("id").kind).v;
+    std::set<std::string> expected;
+    for (const auto& hit : Oracle(docs, q, policy).matches()) expected.insert(std::to_string(hit.doc));
+    std::set<std::string> actual(found.begin(), found.end());
+    EXPECT_EQ(expected, actual);
+    return actual;
+  };
+  auto kept = ids(3);
+  auto refused = ids(2);
+  EXPECT_EQ((std::set<std::string>{"0", "1", "7"}), kept);
+  EXPECT_EQ((std::set<std::string>{"7"}), refused);
+  CollectionHelper::UpdateBuilder merge;
+  ASSERT_TRUE(helper.submit(merge.commit(true, 1)).success);
+  EXPECT_EQ(4, helper.getIndexWriter()->snapshots.readers.getReader()->maxDoc());
+  EXPECT_EQ(kept, ids(3));
+  EXPECT_EQ(refused, ids(2));
+}
 
 // With a floor, that of a document or one that rises, no document that has it is
 // missing or scored differently, asked for in blocks and one by one.
@@ -4801,6 +4936,47 @@ TEST_F(TypoToleranceTest, completionValues) {
   auto withoutWhole = run("id", true, "AB-1");
   ASSERT_OK(withoutWhole);
   EXPECT_EQ(3, withoutWhole->docList()->found);
+}
+
+TEST_F(TypoToleranceTest, commonSplitRulesSeparateCachedChoicesAndFilters) {
+  docs.resize(15);
+  for (size_t i = 0; i < docs.size(); ++i) {
+    auto& body = docs[i].fields["body_w"].emplace_back(asAn);
+    if (i >= 12) body = Oracle::Value{{"asan", 0}};
+  }
+  indexDocs(5);
+  setFilterCache({.minSegmentDocs = 0, .admissionThreshold = 1});
+  auto scores = [&](int64_t share, int64_t ratio, bool filter, bool parallel = false) {
+    Oracle::Query q{.places = {{"asan"}}, .fields = {{"body_w"}}};
+    Typed typed(q, {.splitCount = 5, .commonSplitShare = share, .commonSplitRatio = ratio});
+    TypoQuery query(typed.words, q.tie, q.minMatch);
+    numbered = {&query};
+    auto clear = scope_guard([] { numbered.clear(); });
+    auto req = localReq(helper.getSearchEngine());
+    auto form = filter ? R"("query":"*:*","filter":[{"numbered_typo":{"n":0}}])"
+                       : R"("query":{"numbered_typo":{"n":0}})";
+    parseQueryRequest(std::format(R"({{{},"get_scores":true,"limit":20,"fields":["id"]}})", form),
+                      req->rawRequest(), req->mr);
+    req->collection("main").execute(parallel);
+    EXPECT_OK(req);
+    std::map<std::string, float> out;
+    const auto& hits = *req->docList();
+    auto ids = std::get<api::ColStr>(hits.columns.at("id").kind).v;
+    auto values = std::get<api::ColFloat>(hits.columns.at("_score_").kind).v;
+    for (size_t i = 0; i < ids.size(); ++i) out.emplace(ids[i], values[i]);
+    return out;
+  };
+  for (bool filter : {false, true}) {
+    auto refused = scores(2, 5, filter);
+    EXPECT_EQ(3u, refused.size());
+    EXPECT_EQ(refused, scores(2, 5, filter, true));
+    auto kept = scores(2, 4, filter);
+    EXPECT_EQ(15u, kept.size());
+    EXPECT_EQ(kept, scores(2, 4, filter, true));
+    EXPECT_EQ(kept, scores(1, 5, filter, true));
+    EXPECT_EQ(kept, scores(1, 5, filter));
+    EXPECT_EQ(refused, scores(2, 5, filter));
+  }
 }
 
 TEST_F(TypoToleranceTest, completionBounds) {

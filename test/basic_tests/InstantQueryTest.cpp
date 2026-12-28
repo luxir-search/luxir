@@ -416,6 +416,32 @@ TEST_F(InstantQueryTest, beginningsOfKnownWordsAreNotSplit) {
   }
 }
 
+// Two very common halves hold back the split of a known word only once it is finished.
+TEST_F(InstantQueryTest, commonHalvesCountOnceFinished) {
+  helper.clear();
+  std::vector<Doc> docs;
+  for (int i = 0; i < 1001; ++i) {
+    docs.push_back(flatdoc("id", std::to_string(i), "title_un",
+                           i < 500 ? "as an as trend the hunger" : "as an as trust the hunger"));
+  }
+  docs.push_back(flatdoc("id", "one", "title_un", "asan astronomy"));
+  docs.push_back(flatdoc("id", "two", "title_un", "asan astrology"));
+  docs.push_back(flatdoc("id", "completion", "title_un", "asanlu"));
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  constexpr auto steps = R"(,"relax":{"typos_below":"always","max_missing":0},"proximity":false)";
+  auto atCaret = scores(type("asan", steps, true));
+  auto finished = scores(type("asan ", steps, true));
+  EXPECT_EQ(1004u, atCaret.size());
+  EXPECT_EQ(2u, finished.size());
+  for (auto id : {"one", "two"}) {
+    EXPECT_TRUE(atCaret.contains(id));
+    EXPECT_TRUE(finished.contains(id));
+  }
+  EXPECT_TRUE(atCaret.contains("completion"));
+  EXPECT_EQ(1003u, scores(type("astr", steps, true)).size());
+  EXPECT_TRUE(scores(type("thehunge", steps, true)).contains("0"));
+}
+
 TEST_F(InstantQueryTest, correctionLimitUsesIndexedCounts) {
   helper.clear();
   std::vector<std::string> terms;
@@ -841,6 +867,28 @@ TEST_F(InstantQueryTest, commonWordsSkipSplittingInEveryStep) {
   EXPECT_FALSE(first.contains("1011"));
   EXPECT_TRUE(later.contains("10"));
   EXPECT_FALSE(later.contains("1011"));
+}
+
+TEST_F(InstantQueryTest, rareWordSkipsAVeryCommonSplitInEveryStep) {
+  helper.clear();
+  std::vector<Doc> docs;
+  for (int i = 0; i < 1600; ++i) docs.push_back(flatdoc("id", std::to_string(i), "title_un", "as an"));
+  for (auto id : {"asan1", "asan2", "asan3"}) docs.push_back(flatdoc("id", id, "title_un", "asan"));
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto asan = [&](std::string_view relax, bool caret = false) {
+    return scores(run(std::format(R"({{"instant_query":{{"fields":["title_un"],"relax":{}}}}})", relax),
+                      caret ? "asan" : "asan ", caret, 1603));
+  };
+  for (auto relax : {"false", R"({"typos_below":1603,"missing_below":1603,"max_missing":0})"}) {
+    auto found = asan(relax);
+    EXPECT_EQ(3u, found.size());
+    for (auto id : {"asan1", "asan2", "asan3"}) EXPECT_TRUE(found.contains(id));
+  }
+  EXPECT_EQ(3u, asan("false", true).size());
+  ASSERT_TRUE(helper.deleteByIds({"asan2", "asan3"}, UpdateMessage::COMMIT).success);
+  EXPECT_EQ(1601u, asan("false").size());
+  ASSERT_TRUE(helper.deleteById("asan1", UpdateMessage::COMMIT).success);
+  EXPECT_EQ(1600u, asan("false").size());
 }
 
 TEST_F(InstantQueryTest, explainReportsWhenCorrectionsAreCut) {

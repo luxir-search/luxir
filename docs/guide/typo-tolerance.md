@@ -89,8 +89,11 @@ marks the words that were found, so users see why a result is there.
   document, so it finds *Dune*. The same goes for a word that is rare beside a
   similar one.
 - **Split and joined words:** `bladerunner` finds *Blade Runner*, and `wifi`,
-  `wi-fi` and `wi fi` find each other. Only a word that is common itself is not
-  split: one in more than 1,000 documents that are also more than 1 in 800.
+  `wi-fi` and `wi fi` find each other. A word in more than 1,000 documents that
+  are also more than 1 in 800 is not split. When both halves are very common
+  in the same field, a word already in the index is split only if the pair
+  appears in at least 1,000 times as many documents. That applies once the word
+  is finished: while it is typed, `thema` also finds *The Matrix*.
 - **Numbers in text** are words like any others. `fahrenheit 452` does not find
   *Fahrenheit 451*, as three digits are too short, but `1948` finds a title with
   *1984* if no document has 1948. `"no_edits": "digits"` keeps every digit as it was

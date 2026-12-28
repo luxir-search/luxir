@@ -129,6 +129,10 @@ struct TypedWords {
     // not split: that costs most, and changes nothing.
     int64_t splitCount = 1000;
     int64_t splitShare = 800;
+    // Two very common halves can bury a rare typed word. Above max(splitCount,
+    // live documents / commonSplitShare), require this many times the word's live frequency.
+    int64_t commonSplitShare = 20;
+    int64_t commonSplitRatio = 1000;
     // The same for the first word and the beginning of the second. There all documents count
     // that have a word beginning with what was typed.
     int64_t begunSplitCount = 10;
@@ -311,6 +315,13 @@ struct Spelling {
 // the correction. A pair that has too few by the test above for what it needs is not read on: beside
 // "the" ten times chance is every second document. Alone its frequency says less: many right words
 // are ten times as rare as one that is a letter away.
+//
+// A finished split of a word that is somewhere needs commonSplitRatio times as many live
+// documents as the word if both halves clear the commonSplitShare threshold in the same field.
+// Not so while it is typed: "thema" is more often the beginning of "the matrix" than a word.
+// The first sample can rule that out above the sample limit, as for likely corrections.
+// Where all documents fit, only exact counts or bounds decide. Larger pairs use estimates,
+// which can change with the layout of the segments. A refused winner has no runner-up.
 //
 // Initials are often typed together. A word of two or three letters is also read as a row
 // of single letters, "cs lewis" as "c s lewis", where the row stands directly beside a

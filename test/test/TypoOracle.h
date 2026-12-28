@@ -174,6 +174,8 @@ public:
     // Do not split a word above this document count.
     int64_t splitCount = 1000;
     int64_t splitShare = 800;
+    int64_t commonSplitShare = 20;
+    int64_t commonSplitRatio = 1000;
     // The same for a word and the beginning of the next one.
     int64_t begunSplitCount = 10;
     int64_t begunSplitShare = 20000;
@@ -556,6 +558,15 @@ private:
     }
     for (auto& pair : pairs) {
       if (!std::ranges::contains(best, &pair)) continue;
+      if (!begun && present > 0 && pair.count / present < rules.commonSplitRatio) {
+        int64_t frequent = std::max(rules.splitCount, liveDocuments / rules.commonSplitShare);
+        bool common = false;
+        for (size_t f = 0; f < query.fields.size() && !common; ++f) {
+          common = !query.fields[f].value
+              && std::min(frequency(liveFreq[f], pair.word), frequency(liveFreq[f], pair.second)) > frequent;
+        }
+        if (common) continue;
+      }
       for (size_t f = 0; f < best.size(); ++f) if (best[f] != &pair) pair.docFreq[f] = 0;
       unit.spellings.push_back(std::move(pair));
     }
