@@ -1962,7 +1962,7 @@ A request that was running when the previous process died.
 |---|---|---|---|---|
 | <a id="field-luxir.instantfactors.typos"></a>[`typos`](#field-luxir.instantfactors.typos) | 1 | `double` | optional | For a letter correction of a word that already matches. Unset = 0.2. Positive and at most 1. It must not exceed spacing if letter corrections and spacing are both on, for the query or for any of its fields. |
 | <a id="field-luxir.instantfactors.spacing"></a>[`spacing`](#field-luxir.instantfactors.spacing) | 2 | `double` | optional | For a paid split, join or change to marks. Positive and at most 1. Unset = 0.5. |
-| <a id="field-luxir.instantfactors.missing"></a>[`missing`](#field-luxir.instantfactors.missing) | 3 | `double` | optional | Per missing word. Positive and at most 1. Unset = 0.1. |
+| <a id="field-luxir.instantfactors.missing"></a>[`missing`](#field-luxir.instantfactors.missing) | 3 | `double` | optional | Per missing word. Positive and at most 1. Unset = 0.2. |
 | <a id="field-luxir.instantfactors.whole_word"></a>[`whole_word`](#field-luxir.instantfactors.whole_word) | 4 | `double` | optional | Extra factor on the text score of a whole word at the caret, also of a corrected one. Finite and at least 1. Unset = 1.1. |
 
 <a id="message-luxir.instantfield"></a>

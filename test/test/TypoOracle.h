@@ -45,7 +45,7 @@ namespace luxir::test {
 //   (sum of factor * part) * popularity
 //
 // With omissions the documents that have all words are followed by those that lack
-// one place, then two: they score as if words may be missing, but are worth a tenth
+// one place, then two: they score as if words may be missing, but are worth a fifth
 // for each place. A document takes the interpretations that lack fewest.
 //
 // Tokens and typed words are valid UTF-8 in indexed form, the same in every
@@ -142,7 +142,7 @@ public:
 
   struct Factors {
     std::array<float, 3> readings{1.0f, 0.5f, 0.2f};
-    std::array<float, 3> lacking{1.0f, 0.1f, 0.01f};  // by places that the document lacks
+    std::array<float, 3> lacking{1.0f, 0.2f, 0.04f};  // by places that the document lacks
     float wholeWord = 1.1f;
   };
 

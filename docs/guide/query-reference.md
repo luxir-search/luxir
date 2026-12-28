@@ -1109,7 +1109,7 @@ spellings would not help.
 |---|---:|---|
 | `typos` | 0.2 | Factor for a letter correction of a word that already matches, unless it is [likely](#few-results) and free. Further edits keep a quarter of the score per additional edit beyond the nearest correction. |
 | `spacing` | 0.5 | Factor for a paid split, join, or change to a mark. |
-| `missing` | 0.1 | Factor for each missing word. Two missing words multiply the factor twice. |
+| `missing` | 0.2 | Factor for each missing word. Two missing words multiply the factor twice. |
 | `whole_word` | 1.1 | Factor on the text score of a whole word at the caret. A corrected whole word gets it too. A value of 1 gives no extra credit. |
 
 The first three factors must be positive and at most 1. To disable those matches,
@@ -1120,8 +1120,11 @@ includes the defaults: with `"spacing": 0.1`, set `typos` too. The whole-word
 factor must be finite and at least 1. These settings do not change which
 corrections or omissions are allowed.
 
-With `missing` above `typos`, a document that lacks a word can come before one
-that has the word in a corrected spelling.
+A document that lacks a word gets no score for that word either, so with equal
+factors it usually comes behind one that has the word with one letter corrected.
+It can come first if the other one needs more letters corrected, if its remaining
+words score more, or if it is more popular. A smaller `missing`, such as 0.1, makes
+that rarer.
 
 ### Few results
 

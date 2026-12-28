@@ -106,10 +106,11 @@ struct TypedWords {
   struct Factors {
     static constexpr double DEFAULT_SPACING = 0.5;
     static constexpr double DEFAULT_TYPOS = 0.2;
+    static constexpr double DEFAULT_MISSING = 0.2;
     static constexpr float DEFAULT_WHOLE_WORD = 1.1f;
 
     std::array<float, std::size(READINGS)> readings{1.0f, (float)DEFAULT_SPACING, (float)DEFAULT_TYPOS};
-    std::array<float, 3> omissions{1.0f, 0.1f, 0.01f};
+    std::array<float, 3> omissions{1.0f, (float)DEFAULT_MISSING, (float)(DEFAULT_MISSING * DEFAULT_MISSING)};
     float wholeWord = DEFAULT_WHOLE_WORD;
 
     bool operator==(const Factors&) const = default;
