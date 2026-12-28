@@ -919,16 +919,13 @@ public:
   void setScoreFloors(ScoreFloorProvider* to) requires(positional) { provider = to; }
 
   // Whoever offers them here takes one match after another.
-  bool attachScoreFloors(ScoreFloorProvider* to) override {
+  void attachScoreFloors(ScoreFloorProvider* to) override {
     if constexpr (positional) {
       assert(matches == nullptr);
       double most = demand.scoredShare * (double)weight.mostMatches(segment);
       bool pays = most >= CeilingCost::WORTH + CeilingCost::FACTOR || TypoQuery::lookAheadForTests;
-      if (prices == nullptr || !pays || !to->hasCeilings()) return false;
-      provider = to;
-      return true;
+      if (prices != nullptr && pays && to->hasCeilings()) provider = to;
     }
-    return false;
   }
 
   // While documents are dropped by their ceilings, a caller that raises the floor often
