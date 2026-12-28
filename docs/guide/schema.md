@@ -956,6 +956,11 @@ A tokenizer is followed by the configured token filters:
 | `kstem` | Filter: KStem English stemming; optional `possessive` parameter. |
 | `stop` | Filter: remove tokens in the required non-empty `params.words` list. |
 
+`unicode_word` writes U+2018 and U+2019 as ASCII apostrophes (U+0027) in
+the words that retain them under UAX#29. Word boundaries, offsets, and positions
+follow the original text. Bare query literals, such as prefixes, get the same
+character mapping without word segmentation.
+
 A field's analyzer runs at both index and query time. A query can analyze its
 text with a [named analyzer](#named-analyzers) instead through the
 [query-time analyzer](query-reference.md#query-time-analyzer) option.

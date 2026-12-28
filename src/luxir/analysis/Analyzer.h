@@ -205,16 +205,16 @@ public:
   // For multiterm query input - prefix and fuzzy terms (and term-range
   // endpoints when those land) never go through tokenization, but must still
   // fold the way indexed terms were folded or a capitalized prefix silently
-  // matches nothing.  Default identity; rewriting filters (and tokenizers
-  // with a fused fold) override.  See TokenFilter::normalizeTerm for
+  // matches nothing. Default identity; tokenizers and filters that normalize
+  // term text override. See TokenFilter::normalizeTerm for
   // forwarding.  Cold path: per-call std::string allocation is fine.
   virtual void normalizeTerm(std::string& term) { unused(term); }
 };
 
 class Tokenizer : public TokenStream {
 protected:
-  // Private scan cursors. These move forward through the source as we carve out
-  // tokens; each token is published as a string_view into [tokStart, start_).
+  // Private scan cursors. These can move forward through the source as we carve
+  // out tokens. The source span may differ from a token's normalized text.
   const char *start_ = nullptr;
   const char *end_ = nullptr;
   // Start of the current value. start_ advances as we scan, so token offsets are

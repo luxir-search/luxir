@@ -95,6 +95,23 @@ protected:
   }
 };
 
+TEST_F(InstantQueryTest, curlyApostrophesInSearchBoxes) {
+  ASSERT_TRUE(helper.indexAll({
+      flatdoc("id", "straight", "title_un", "D\u00d6N'T", "title_t", "D\u00d6N'T"),
+      flatdoc("id", "left", "title_un", "D\u00d6N\u2018T", "title_t", "D\u00d6N\u2018T"),
+      flatdoc("id", "right", "title_un", "D\u00d6N\u2019T", "title_t", "D\u00d6N\u2019T")},
+      UpdateMessage::COMMIT).success);
+  for (std::string_view field : {"title_un", "title_t"}) {
+    for (std::string_view mark : {"'", "\u2018", "\u2019"}) {
+      auto word = std::format("{}{}t", field == "title_un" ? "d\u00f6n" : "don", mark);
+      for (std::string_view query : {"simple_query", "instant_query"}) {
+        auto json = std::format(R"({{"{}":{{"q":"{}","fields":["{}"],"typos":false,"spacing":false}}}})",
+                                query, word, field);
+        EXPECT_EQ(3u, scores(run(json)).size()) << json;
+      }
+    }
+  }
+}
 
 TEST_F(InstantQueryTest, spacingIsIndependentOfLetters) {
   helper.indexAll({flatdoc("id", "4", "body_un", "blade runner"),

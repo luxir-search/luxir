@@ -135,10 +135,32 @@ namespace {
 static_assert(UNI_ALGO_UNICODE_VERSION == nfkc_cf_data::unicodeVersion,
               "Regenerate NFKC_CF tables when upgrading uni-algo's Unicode data");
 
+// Apply after word breaking: U+2018 and U+2019 are MidNumLet, so a word span
+// contains them only where they join letters or digits under UAX#29.
+std::string_view normalizeWordApostrophes(std::string_view word, std::string& buf) {
+  size_t copied = 0;
+  for (size_t i = word.find('\xe2'); i != word.npos && word.size() - i >= 3; i = word.find('\xe2', i + 1)) {
+    auto mark = word.substr(i, 3);
+    if (mark != "\u2018" && mark != "\u2019") continue;
+    if (copied == 0) buf.clear();
+    buf.append(word.substr(copied, i - copied));
+    buf.push_back('\'');
+    copied = i + 3;
+  }
+  if (copied == 0) return word;
+  buf.append(word.substr(copied));
+  return buf;
+}
+
+void normalizeWordApostrophes(std::string& term) {
+  std::string buf;
+  if (normalizeWordApostrophes(term, buf).data() != term.data()) term = std::move(buf);
+}
+
 // UAX#29 word-boundary tokenizer straight over uni-algo, codepoint by
 // codepoint. Emits word-like segments only (letters, numbers, ideographs, ...);
 // punctuation and whitespace runs are dropped, like Lucene's StandardTokenizer.
-// Each token is a string_view into the source (no copy). Chains use the
+// Tokens borrow the source unless an apostrophe is rewritten. Chains use the
 // region-dispatching StandardTokenizer below; this is the conformance oracle
 // its fast paths are tested against.
 class ReferenceWordTokenizer : public Tokenizer {
@@ -146,6 +168,7 @@ class ReferenceWordTokenizer : public Tokenizer {
   using Iter = decltype(std::declval<View&>().begin());
   std::optional<View> view;  // word_only view over the current value
   Iter it{};                 // cursor into `view`
+  std::string apostropheBuf;
 
 public:
   // setValue (run by the chain before reset) has populated start_/end_.
@@ -158,11 +181,13 @@ public:
     token.clear();
     if (!view || it == view->end()) return false;
     std::string_view w = *it;  // word_only yields a view into the source value
-    token.text = w;
+    token.text = normalizeWordApostrophes(w, apostropheBuf);
     token.setOffset((int) (w.data() - base_), (int) (w.data() + w.size() - base_));
     ++it;
     return true;
   }
+
+  void normalizeTerm(std::string& term) override { normalizeWordApostrophes(term); }
 };
 
 // Conservative NFC + stream-safe quick check. Counts use NFKD, as required
@@ -329,10 +354,10 @@ inline bool isAsciiWs(unsigned char c) {
 // is one pure-ASCII region (usually many words) for the byte-class DFA above,
 // with no per-token fold work at all (already lowercased, NFKC is a no-op on
 // ASCII), and the region holding the high byte, up to the next safe split
-// after it, goes through uni-algo word_only + per-token NFKC_CF (+ fold), the
-// fully conformant path.
+// after it, goes through uni-algo word_only, apostrophe normalization and any
+// fused filters.
 //
-// Tokens point into the value or `lowered` (or the case / fold scratch
+// Tokens point into the value or `lowered` (or the apostrophe / case / fold scratch
 // buffers): the producer's private reusable buffers, per the borrow contract.
 class StandardTokenizer : public Tokenizer {
   using View = decltype(una::views::word_only::utf8(std::declval<std::string_view>()));
@@ -346,6 +371,7 @@ class StandardTokenizer : public Tokenizer {
   const char* dfaEnd = nullptr;
   std::optional<View> view;      // active non-ASCII region: word_only over it
   Iter it{};
+  std::string apostropheBuf;      // apostrophe normalization scratch for the current token
   std::string buf;               // case-filter scratch for the current token
   std::string foldBuf;           // accent-fold scratch for the current token
   const WordFold fold;
@@ -372,9 +398,10 @@ public:
     view.reset();
   }
 
-  // The fused filter half applies to a bare term; the segmentation half does
-  // not (see TokenStream::normalizeTerm).
+  // A bare term also gets the character rewrite and any fused filters. A
+  // prefix can end in an apostrophe that is internal to the full word.
   void normalizeTerm(std::string& term) override {
+    normalizeWordApostrophes(term);
     if (fold == WordFold::NONE) return;
     std::string scratch;
     std::string_view folded = fold == WordFold::LOWERCASE ? applyLowercase(term, scratch)
@@ -405,16 +432,16 @@ private:
   // released) when it is exhausted.
   [[gnu::noinline]] bool viewNext() {
     while (it != view->end()) {
-      // Capture the source span before the case filter repoints token.text
-      // at `buf`. `lowered` is a length-preserving ASCII-lowercased copy, so
-      // byte offsets into it equal byte offsets into the original value, and
-      // Token::inputText() reads the word back from there. The class stays
+      // Capture the source span before the spelling or case rewrite.
+      // `lowered` is a length-preserving ASCII-lowercased copy, so offsets
+      // into it index the original value in Token::inputText(). The class stays
       // unknown: classifying here would be a second pass over every word, and
       // Token::wordClass() does it only for a filter that asks.
       std::string_view w = *it;
       token.setOffset((int) (w.data() - textBase),
                       (int) (w.data() + w.size() - textBase));
       ++it;
+      w = normalizeWordApostrophes(w, apostropheBuf);
       if (fold == WordFold::NONE) {
         token.text = w;
         return true;

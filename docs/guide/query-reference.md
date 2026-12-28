@@ -850,8 +850,9 @@ filters of those that end in `_s`.
   a key path is only itself. `attrs.*` is every key path.
 - A name of your own is typed in capital or small letters: `Year:1965` works too,
   and two of them must not differ only in that. It must not be empty, start with
-  `+`, `-` or `|`, or contain a space, `*`, `:`, `"`, `(`, `)` or `\`. Its fields
-  are checked with the request, whether the input uses it or not.
+  `+`, `-` or `|`, or contain whitespace, `*`, `:`, `(`, `)`, `\` or a phrase
+  delimiter such as `"` or a curly double quote. Its fields are checked with
+  the request, whether the input uses it or not.
 
 ### Typos
 
