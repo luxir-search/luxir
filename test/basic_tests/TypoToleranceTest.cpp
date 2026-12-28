@@ -2193,6 +2193,26 @@ void TypoToleranceTest::checkScorers(const Oracle::Query& q) {
       }
     }
     EXPECT_EQ(PostingsReader::END, next(whole));
+    // With scores, for somebody who passes over documents that lack a word, and with a floor that rises.
+    auto* passes = scoring->scorerSupplier(pool, segment);
+    auto passing = passes->makePlanContext(Query::Demand::fromLeadCost(std::numeric_limits<int64_t>::max()));
+    passing.passesLacking = true;
+    auto* front = (TypoQuery::Scorer*)passes->resolve(pool, passing)->build(pool);
+    std::vector<size_t> complete;
+    for (size_t m = 0; m < matches.size(); m++) if (matches[m].lacks == 0) complete.push_back(m);
+    float floor = 0.0f;
+    size_t passed = 0;
+    for (int32_t doc = next(front); doc != PostingsReader::END; doc = next(front)) {
+      for (; passed < complete.size() && expected[complete[passed]] < doc; passed++) EXPECT_LT(matches[complete[passed]].score, floor);
+      ASSERT_LT(passed, complete.size());
+      ASSERT_EQ(expected[complete[passed]], doc);
+      EXPECT_EQ(0, front->lacks());
+      float score = front->score();
+      if (score >= floor) sameScore(complete[passed], score);
+      passed++;
+      if (rng() % 4 == 0) front->setMinCompetitiveScore(floor = std::max(floor, score));
+    }
+    for (; passed < complete.size(); passed++) EXPECT_LT(matches[complete[passed]].score, floor);
     for (size_t m = 0; m < expected.size(); m++) {
       ASSERT_EQ(expected[m], next(pulled)) << describe(matches[m]);
       sameScore(m, pulled->score());

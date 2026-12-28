@@ -747,6 +747,9 @@ public:
     bool disableFilteredUnionWandForTests = false;
     // A parent that consumes membership before testing a score bound.
     bool scoresAfterMembership = false;
+    // The consumer passes over documents that lack a word (see ListStep::words), so the
+    // query that knows about it may leave them out.
+    bool passesLacking = false;
 
     bool operator==(const PlanContext&) const = default;
 

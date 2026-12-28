@@ -85,25 +85,31 @@ int64_t TopDocsReq::CalcBase::collectFront(MemPool& pool, int32_t segnum, DocSet
   auto& segment = op.view->segments()[(size_t)segnum];
   auto* words = (TypoQuery::Scorer*)op.wordsWeight->createScorer(pool, segment);
   auto* supplier = words != nullptr ? mainScorerSupplier(pool, segment) : nullptr;
-  auto* scorer = supplier != nullptr ? buildPullScorer(pool, *supplier) : nullptr;
+  if (supplier == nullptr) return 0;
+  auto context = supplier->makePlanContext(Query::Demand::fromLeadCost(std::numeric_limits<int64_t>::max()));
+  context.passesLacking = true;
+  auto* scorer = supplier->resolve(pool, context)->build(pool);
   if (scorer == nullptr) return 0;
   words->onlyComplete();
   if (floor) scorer->setMinCompetitiveScore(*floor);
   int64_t count = 0;
+  // With a floor the scorer passes over most documents, and else the words are cheaper.
+  Query::Scorer& lead = floor ? *scorer : *words;
+  Query::Scorer& other = floor ? *words : *scorer;
   auto forEach = [&](auto&& fn) {
     DocSetProbe accepts(eligible);
-    for (int32_t doc = words->next(); doc != PostingsReader::END;) {
-      int32_t match = scorer->docId() < doc ? scorer->advance(doc) : scorer->docId();
+    for (int32_t doc = lead.next(); doc != PostingsReader::END;) {
+      int32_t match = other.docId() < doc ? other.advance(doc) : other.docId();
       if (match == PostingsReader::END) break;
       if (match > doc) {
-        doc = words->advance(match);
+        doc = lead.advance(match);
         continue;
       }
       if (accepts.get(doc)) {
         count++;
         fn(doc);
       }
-      doc = words->next();
+      doc = lead.next();
     }
   };
   if (pass == FrontPass::COUNT) {

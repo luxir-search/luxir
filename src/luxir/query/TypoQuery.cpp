@@ -500,18 +500,20 @@ public:
   DropCheck(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, Query::SupplierExecutionMode mode)
       : prices(*pool.make<Pricing>(pool, weight, segment, Query::Demand{}, mode, completionStates(pool, weight, segment))) {}
 
-  // The documents ascend, also from call to call. A provider has a floor for each.
-  void check(std::span<const int32_t> docs, ScoreFloorProvider* provider, float floor) {
+  // The documents ascend, also from call to call. A provider has a floor for each. Those that
+  // lack a word may be dropped if they are not asked for.
+  void check(std::span<const int32_t> docs, ScoreFloorProvider* provider, float floor, bool onlyComplete) {
     std::array<float, Prices::BATCH> floors, scores;
+    std::array<uint8_t, Prices::BATCH> lacks{};
     for (size_t n; !docs.empty(); docs = docs.subspan(n)) {
       n = std::min(docs.size(), floors.size());
       floors.fill(floor);
       if (provider && !provider->floors(docs.first(n), std::span(floors).first(n))) {
         throw std::logic_error("documents were dropped without a floor");
       }
-      prices.score(docs.data(), (int32_t)n, scores.data(), prices.getHighest(), NO_MATCH);
+      prices.score(docs.data(), (int32_t)n, scores.data(), prices.getHighest(), NO_MATCH, lacks.data());
       for (size_t i = 0; i < n; i++) {
-        if (scores[i] >= floors[i]) {
+        if (scores[i] >= floors[i] && !(onlyComplete && lacks[i] > 0)) {
           throw std::logic_error(std::format("document {} was dropped with a score of {}, and {} is enough", docs[i], scores[i], floors[i]));
         }
       }
@@ -880,7 +882,7 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
   [[gnu::cold]] void checkDropped(DroppedBy by, std::span<const int32_t> docs, ScoreFloorProvider* provider) {
     auto*& check = checks[(size_t)by];
     if (check == nullptr) check = pool.make<DropCheck<Pricing>>(pool, weight, segment, mode);
-    check->check(docs, provider, floor);
+    check->check(docs, provider, floor, without);
   }
 
   void scoreCurrent() {
@@ -998,8 +1000,11 @@ public:
   }
 
   void onlyComplete() override {
-    assert(prices == nullptr && docid < 0);
+    assert(docid < 0);
     without = omissions > 0;
+    if (prices == nullptr || !without) return;
+    prices->onlyComplete();
+    lanes = prices->lanesFrom(highest, floor);
   }
 
   void setTally(MatchTally* to) {
@@ -1305,7 +1310,9 @@ class TypoWeight::Supplier final : public Query::ScorerSupplier {
     }
 
     Query::Scorer* buildScorer(MemPool& pool) override {
-      return supplier.weight.buildScorer(pool, supplier.segment, reached(), supplier.mode);
+      auto* scorer = supplier.weight.buildScorer(pool, supplier.segment, reached(), supplier.mode);
+      if (scorer && context().passesLacking) ((TypoQuery::Scorer*)scorer)->onlyComplete();
+      return scorer;
     }
 
   public:

@@ -801,6 +801,7 @@ private:
   std::span<const uint8_t> jointLiteral;
 
   Limits highest;             // in the segment
+  bool allPlaces = false;     // documents that lack some are not asked for
   std::array<int64_t, 1 << std::size(READINGS)> termsByLanes = {};  // one bit for each lane
   std::array<int64_t, 1 << std::size(READINGS)> blocksByLanes = {};
   std::array<int64_t, 1 << std::size(READINGS)> pairsByLanes = {};
@@ -1373,10 +1374,12 @@ public:
   // then, and fewer places may lead.
   void settle() { imagine(); }
 
+  void onlyComplete() { allPlaces = paths.all(); }
+
   // The limits by which a document can have its floor or more, as bits.
   uint32_t lanesFrom(const Limits& limits, float floor) const {
     uint32_t from = 0;
-    for (size_t l = 0; l < this->limits(); l++) from |= (uint32_t)(limits[l] > NO_MATCH && limits[l] >= floor) << l;
+    for (size_t l = 0; l < (allPlaces ? wholes() : this->limits()); l++) from |= (uint32_t)(limits[l] > NO_MATCH && limits[l] >= floor) << l;
     return from;
   }
 
