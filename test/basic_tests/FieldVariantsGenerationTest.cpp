@@ -398,6 +398,44 @@ TEST_F(FieldVariantsGenerationTest, annOnlyChangePreservesIntroductionsAndCovera
   }
 }
 
+TEST_F(FieldVariantsGenerationTest, analysisCoverageCountsLiveFieldDocuments) {
+  CollectionHelper helper;
+  auto writer = helper.getIndexWriter();
+  writer->setAutomaticMerges(false);
+  auto coverage = [&] {
+    return view(*writer)["fields"]["title"]["representations"]["self"]["analysis_coverage"].get<Json::object_t>();
+  };
+  auto define = [&](std::string_view analyzer, std::string_view index = "match") {
+    put(helper.collection(), std::format(R"({{"fields":{{"title":{{"type":"text","analyzer":"{}","index":"{}"}}}}}})",
+                                         analyzer, index));
+  };
+  define("whitespace");
+  EXPECT_EQ("empty", coverage().at("status").get<std::string>());
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "old", "title", "Some Tales"),
+                               flatdoc("id", "gone", "title", "A Tale"), flatdoc("id", "absent")},
+                              UpdateMessage::COMMIT).success);
+  EXPECT_EQ("same", coverage().at("status").get<std::string>());
+  define("english");
+  EXPECT_EQ("other", coverage().at("status").get<std::string>());
+  define("english", "none");
+  ASSERT_TRUE(helper.index(flatdoc("id", "unindexed", "title", "More Tales"), UpdateMessage::COMMIT).success);
+  define("english");
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "new", "title", "New Tales"), flatdoc("id", "gone")},
+                              UpdateMessage::COMMIT).success);
+  auto mixed = coverage();
+  EXPECT_EQ("mixed", mixed.at("status").get<std::string>());
+  for (auto bucket : {"same", "other", "unknown"}) {
+    EXPECT_EQ(1u, mixed.at(bucket)["segments"].get<uint64_t>());
+    EXPECT_EQ(1u, mixed.at(bucket)["documents"].get<uint64_t>());
+  }
+  CollectionHelper::UpdateBuilder merge;
+  ASSERT_TRUE(helper.submit(merge.commit(true, 1)).success);
+  auto unknown = coverage();
+  EXPECT_EQ("unknown", unknown.at("status").get<std::string>());
+  EXPECT_EQ(1u, unknown.at("unknown")["segments"].get<uint64_t>());
+  EXPECT_EQ(3u, unknown.at("unknown")["documents"].get<uint64_t>());
+}
+
 TEST_F(FieldVariantsGenerationTest, longTermsResolvedSettingsAndStoredSourceSurviveReopenAndMerge) {
   std::string source(300, 'x');
   auto checkSource = [&](CollectionHelper& helper) {

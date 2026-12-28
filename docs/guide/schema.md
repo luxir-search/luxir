@@ -1633,6 +1633,12 @@ GET /collections/authors/_schema?view=resolved
           "type": "string"
         },
         "self": {
+          "analysis_coverage": {
+            "other": {"segments": 0, "documents": 0},
+            "same": {"segments": 1, "documents": 2},
+            "status": "same",
+            "unknown": {"segments": 0, "documents": 0}
+          },
           "analyzer": {
             "filters": ["nfkc_cf", "fold"],
             "tokenizer": "unicode_word"
@@ -1674,11 +1680,21 @@ field.) The resolved view is diagnostic, not a schema write body. It contains:
 | `introduced_generation` | Start of this representation's current continuous availability. Redefining a representation or removing and re-adding its label starts a new introduction. |
 | `oldest_generation` | Minimum schema generation across all committed live segments, even those lacking this field; `null` for an empty index. |
 | `coverage_complete` | True for an empty index or when that minimum reaches the introduction generation. |
+| `analysis_coverage` (indexed TEXT) | Compares each segment's analysis fingerprint with the current representation. Each of `same`, `other`, and `unknown` gives a count of contributing `segments` and live `documents` with the field. `status` is the nonempty bucket's name, `mixed` when more than one bucket is populated, or `empty` when none is populated. |
 
 Coverage is derived from segment schema generations, not from counting
 documents that contain the field. Merges keep the minimum input generation and cannot establish
 backfill. Deleting some documents from an old segment does not refine its
 generation.
+
+Analysis coverage includes the effective analyzer, component versions, and
+`long_terms`. It ignores segments with no live documents for this indexed
+representation. A different fingerprint goes in `other`. A merge of different
+fingerprints or an analyzer component without a version goes in `unknown`.
+The documents counted for a merged unknown segment share that classification
+because the segment has one fingerprint for the entire field. Reindexing
+re-establishes analysis coverage. For nested fields, the document counts are
+live rows in the field's nested space.
 
 ### Changes to a live collection
 

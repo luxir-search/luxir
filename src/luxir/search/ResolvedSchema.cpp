@@ -2,23 +2,75 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/search/ReaderManager.h"
-#include "luxir/store/Manifest.h"
+#include "luxir/reader/DocsReader.h"
+#include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include <glaze/glaze.hpp>
+#include <array>
 #include <format>
 
 namespace luxir {
+namespace {
+
+using Json = glz::generic_sorted_u64;
+
+int32_t liveFieldDocuments(IndexReader::Segment& segment, int32_t ordinal, const FieldRecordHeader& field, int32_t live) {
+  if (field.docsWithField == segment.maxDoc()) return live;
+  if (live == segment.maxDoc()) return field.docsWithField;
+  auto& postings = segment.postingsReader();
+  DocsReader docs(postings, *postings.fieldInfo(ordinal));
+  return docs.bitset()->intersectionCardinality(segment.liveDocSet()->bits());
+}
+
+Json analysisCoverage(IndexReader& reader, std::string_view name, const TextFieldType& type) {
+  enum Comparison { SAME, OTHER, UNKNOWN };
+  struct Counts {
+    uint64_t segments = 0;
+    uint64_t documents = 0;
+  };
+  constexpr std::string_view names[] = {"same", "other", "unknown"};
+  std::array<Counts, std::size(names)> counts;
+  const auto current = type.analysisFingerprint();
+  for (auto& segment : reader.segments()) {
+    if (!segment.hasSpace()) continue;
+    OperationReadScope reads;
+    ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
+    auto& postings = segment.postingsReader();
+    int32_t ordinal = postings.findOrdinal(name);
+    if (ordinal < 0) continue;
+    auto field = postings.fieldHeader(ordinal);
+    int32_t live = segment.numLive();
+    if (!live) continue;
+    int32_t documents = liveFieldDocuments(segment, ordinal, field, live);
+    if (!documents) continue;
+    auto fingerprint = field.analysisFingerprint;
+    auto comparison = !current || !fingerprint ? UNKNOWN : current == fingerprint ? SAME : OTHER;
+    counts[comparison].segments++;
+    counts[comparison].documents += documents;
+  }
+  Json result;
+  std::string_view status = "empty";
+  for (size_t i = 0; i < counts.size(); ++i) {
+    auto name = names[i];
+    result[name]["segments"] = counts[i].segments;
+    result[name]["documents"] = counts[i].documents;
+    if (counts[i].segments) status = status == "empty" ? name : "mixed";
+  }
+  result["status"] = status;
+  return result;
+}
+
+} // namespace
 
 std::string ReaderManager::resolvedSchema() {
-  auto current = snapshot();
-  auto schema = current->schema;
+  auto reader = getReader();
+  auto schema = reader->schema();
   std::optional<api::SchemaVersion> oldest;
-  std::pmr::monotonic_buffer_resource arena;
-  auto info = Manifest::decode(current->bytes, arena);
-  for (const auto& seg : info.segments) {
-    if (seg.live_docs > 0) oldest = oldest ? std::min(*oldest, seg.schema.version) : seg.schema.version;
+  for (const auto& seg : reader->segments()) {
+    if (seg.segInfo.live_docs <= 0) continue;
+    oldest = oldest ? std::min(*oldest, seg.segInfo.schema) : seg.segInfo.schema;
   }
   auto fields = schema->signatures();
-  using Json = glz::generic_sorted_u64;
   Json result;
   result["generation"] = schema->gen_;
   result["fields"] = Json::object_t{};
@@ -82,8 +134,12 @@ std::string ReaderManager::resolvedSchema() {
     }
     // The analyzer property is always the expanded definition; a named analyzer
     // additionally reports the name it came from.
-    if (auto* text = dynamic_cast<const TextFieldType*>(type); text && !text->analyzer_->presetName.empty()) {
-      rep["analyzer_preset"] = text->analyzer_->presetName;
+    if (auto* text = dynamic_cast<const TextFieldType*>(type)) {
+      if (!text->analyzer_->presetName.empty()) rep["analyzer_preset"] = text->analyzer_->presetName;
+      if (text->indexed()) {
+        auto path = spaceParentPath(name);
+        rep["analysis_coverage"] = analysisCoverage(*(path.empty() ? reader : reader->view(path)), name, *text);
+      }
     }
     if (auto* vector = dynamic_cast<const VectorFieldType*>(type)) {
       const auto& config = vector->ann();

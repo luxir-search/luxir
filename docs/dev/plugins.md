@@ -834,6 +834,11 @@ Rules:
   throws. Built-ins cannot be replaced.
 - Put expensive shared state (a word set, a dictionary) in the factory, which is shared by
   every field using the definition; stages are per chain and not thread-safe.
+- Set the factory's `version` to a stable string. Change it whenever the component's
+  code, defaults, or data can change the terms or positions it emits for the same
+  input. Include the version of any external analysis data in that string. A factory
+  with an empty version makes the field's analysis fingerprint unknown and prevents
+  postings-assisted reuse of stored text. Luxir trusts the declared version.
 - Follow the token borrow contract in `Analyzer.h`: a filter never writes the bytes it was
   given, it copies into its own buffer and repoints `token.text`. Set `normalizing = true`
   and override `normalizeTerm` only if the transformation is safe to apply to a multiterm
