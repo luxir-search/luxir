@@ -1259,12 +1259,8 @@ public:
     return true;
   }
 
-  bool attachScoreFloors(ScoreFloorProvider* provider) override {
-    if constexpr (std::is_same_v<Pricing, ProximityPrices>) {
-      scorer.setScoreFloors(provider);
-      return true;
-    }
-    return false;
+  void attachScoreFloors(ScoreFloorProvider* provider) override {
+    if constexpr (std::is_same_v<Pricing, ProximityPrices>) scorer.setScoreFloors(provider);
   }
 
   int32_t scoreNextWindow(ScoreWindow& out, DocSet* filter, int32_t min, int32_t max, float minCompetitiveScore) override {

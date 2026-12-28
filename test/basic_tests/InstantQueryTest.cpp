@@ -27,6 +27,7 @@
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
 #include "test/SchemaBuilder.h"
+#include "test/TaskSpawnCounter.h"
 #include "test/TestUtils.h"
 
 using namespace luxir;
@@ -3333,4 +3334,50 @@ TEST_F(InstantQueryTest, relaxWithDomainConsumingQuery) {
         for (auto detail : piece.details) explained |= detail.contains(reason);
     EXPECT_TRUE(explained);
   }
+}
+
+// With a free core the small segments go first, by their living documents. Nothing is ever
+// published here, so all run on this thread.
+TEST_F(InstantQueryTest, smallSegmentsFirst) {
+  FanoutGrainGuard grain(10'000'000'000);
+  SearchOverridesGuard guard(TopDocsReq::visitsForTests);
+  std::vector<int32_t> visits;
+  TopDocsReq::visitsForTests = &visits;
+  helper.clear();
+  helper.getIndexWriter()->setAutomaticMerges(false);
+  auto visited = [&](std::string_view box = {}, std::string_view list = {}, LoadTopology cores = {4, 8}) {
+    LoadRegistry registry(cores);
+    LoadRegistry::Registration owner(registry);
+    FanoutLoadGuard load(&owner);
+    visits.clear();
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"bla","fields":["title_un"]{}}}}},"limit":3{}}})", box, list),
+                      req->rawRequest(), req->mr);
+    req->collection("main").execute(0);
+    EXPECT_OK(req);
+    return visits;
+  };
+  using Visits = std::vector<int32_t>;
+  // Documents of each segment, and those that stay.
+  constexpr std::pair<int, int> sizes[] = {{30, 28}, {50, 5}, {10, 9}, {40, 30}, {20, 15}};
+  std::vector<std::string> gone;
+  for (size_t s = 0; s < std::size(sizes); s++) {
+    if (s == 3) { EXPECT_EQ((Visits{0, 1, 2}), visited()); }  // too few
+    std::vector<Doc> docs;
+    for (int i = 0; i < sizes[s].first; i++) {
+      docs.push_back(flatdoc("id", std::format("{}-{}", s, i), "title_un", "blade", "views_i", i + 1, "cat_s", "in"));
+      if (i >= sizes[s].second) gone.push_back(std::format("{}-{}", s, i));
+    }
+    helper.indexAll(docs, UpdateMessage::COMMIT);
+  }
+  constexpr auto popularity = R"(,"popularity":{"field":"views_i","reference":20})";
+  constexpr auto filter = R"(,"filter":["cat_s:in"])", counted = R"(,"filter":["cat_s:in"],"count_limit":-1)";
+  EXPECT_EQ((Visits{2, 4, 0, 3, 1}), visited());
+  EXPECT_EQ((Visits{0, 1, 2, 3, 4}), visited({}, {}, {1, 2}));  // just the other thread of the core is free
+  EXPECT_EQ((Visits{2, 4, 0, 3, 1}), visited(popularity));
+  EXPECT_EQ((Visits{2, 4, 0, 3, 1}), visited({}, filter));
+  EXPECT_EQ((Visits{0, 1, 2, 3, 4}), visited(popularity, filter));  // a floor skips by the zones of the column
+  EXPECT_EQ((Visits{2, 4, 0, 3, 1}), visited(popularity, counted));  // but not where all are counted
+  ASSERT_TRUE(helper.deleteByIds(gone, UpdateMessage::COMMIT).success);
+  EXPECT_EQ((Visits{1, 2, 4, 0, 3}), visited());
 }

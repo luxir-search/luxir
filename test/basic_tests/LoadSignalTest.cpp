@@ -91,6 +91,7 @@ TEST(LoadSignalTest, budgetTiers) {
       auto budget = LoadRegistry::fanoutBudget(50'000);
       EXPECT_EQ(reads + 1, taskClockReadsForTests.load());
       EXPECT_EQ(LoadRegistry::classify((uint32_t)hot, {4, 8}), budget.cls);
+      EXPECT_EQ(budget.cls, LoadRegistry::look());  // which is not among the samples below
       if (hot < 3) {
         EXPECT_EQ(50'000u, budget.grainNs);
         EXPECT_EQ(3 - hot, budget.maxPublished);

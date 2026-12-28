@@ -670,6 +670,8 @@ public:
   }
   // A list of documents asks the weight of its first step too, as one of groups does.
   static inline bool forgetFirstDocsForTests = false;
+  // The segments in the order in which they are ranked, for a list that stays on one thread.
+  static inline std::vector<int32_t>* visitsForTests = nullptr;
   // Not groups.
   bool countsDocuments() const { return collapse == nullptr && diversify == nullptr; }
   // The documents of the first step tell what is in front of the list (see ListFront).
@@ -1681,15 +1683,19 @@ public:
 #ifndef NDEBUG
       prunedFanout = kind == FanoutKind::PRUNED;
 #endif
-      // Where a floor saves only the prices of matches, as for typed text, the large segments
-      // may as well run at once. If there are cores for that the small ones go first,
-      // which soon have a floor. Any order is right for a pruned list, as its segments may run
-      // side by side: what ties with the floor of another one is kept, matches are counted by
-      // segment whatever the floor is, and a collapsed list that is counted is not pruned.
-      if (kind == FanoutKind::PRUNED && n > 2 && op.weight->readsEveryMatch() && canPublishFanout(tg)) {
+      // Where a floor saves little but the prices of matches, as for typed text, the large
+      // segments may as well run at once. If there is a core for that the small ones go first,
+      // which soon have a floor. The first two of a pruned list always run one after another,
+      // so of three the large one would just come last. Any order is right for a pruned list,
+      // as its segments may run side by side: what ties with the floor of another one is kept,
+      // matches are counted by segment whatever the floor is, and a collapsed list that is
+      // counted is not pruned.
+      if (kind == FanoutKind::PRUNED && n > 3 && op.weight->floorSavesLittle() && fanoutFindsFreeCore(tg)) {
+        std::vector<uint64_t> units(n);
+        for (size_t s = 0; s < n; s++) units[s] = fanoutDomainUnits(op.view->segments()[s], domains[s]);
         order.resize(n);
         std::iota(order.begin(), order.end(), 0);
-        std::ranges::stable_sort(order, {}, [&](int32_t s) { return op.view->segments()[(size_t)s].maxDoc(); });
+        std::ranges::stable_sort(order, {}, [&](int32_t s) { return units[(size_t)s]; });
       }
       bool back = fanoutCallerStartsAtBack(tg);
       auto segmentAt = [&](size_t i) {
@@ -1705,6 +1711,7 @@ public:
         return [this, tg, segnum, domain = domains[(size_t)segnum]]() {
           assert(domain.isDeliverable());
           domain.assertScope(thisOp().view->segments()[(size_t)segnum]);
+          if (visitsForTests) [[unlikely]] visitsForTests->push_back(segnum);
           doCollect<Structural, MetricGroups, Admission>(tg, segnum, domain);
         };
       });

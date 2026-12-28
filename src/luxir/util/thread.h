@@ -246,10 +246,11 @@ inline bool fanoutCallerStartsAtBack(const FanoutScope* tg) {
   return tg && (tg->publishesEvery() || tg->grainNs() != FANOUT_GRAIN_NEVER);
 }
 
-// Whether an adaptive fan-out would find a core for another share now.
-inline bool canPublishFanout(const FanoutScope* tg) {
+// Whether an adaptive fan-out would find a free core now. The siblings of busy ones do not
+// count, as they only get larger shares.
+inline bool fanoutFindsFreeCore(const FanoutScope* tg) {
   return tg && !tg->publishesEvery() && tg->grainNs() != FANOUT_GRAIN_NEVER
-      && LoadRegistry::fanoutBudget(tg->grainNs()).maxPublished > 0;
+      && LoadRegistry::look() == LoadClass::IDLE_CORE;
 }
 
 /// Children are listed so the LAST is what the caller should run first.

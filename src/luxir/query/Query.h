@@ -228,10 +228,7 @@ public:
 
   // A producer may test these floors during pricing, after recording membership.
   // It still emits canonical scores in its own units.
-  virtual bool attachScoreFloors(ScoreFloorProvider* provider) {
-    unused(provider);
-    return false;
-  }
+  virtual void attachScoreFloors(ScoreFloorProvider* provider) { unused(provider); }
 
   // Produce the next window of verified competitive candidates in [min, max),
   // intersected with filter (null = all), filtered by minCompetitiveScore.
@@ -2237,9 +2234,10 @@ public:
     /// Whether scored windows count the matches that they pass over, so that a count
     /// or a domain costs no exhaustive ranking: see BulkScorer::attachTally().
     virtual bool tallies() const noexcept { return false; }
-    /// Whether every match is read whatever the floor is, which saves only the prices of
-    /// matches. Large segments may then be ranked at the same time.
-    virtual bool readsEveryMatch() const noexcept { return tallies(); }
+    /// Whether a floor saves little but the prices of matches, since most of them are read
+    /// whatever it is. Large segments may then be ranked at the same time. Not so where a
+    /// floor also skips ranges, as by the zones of a factor's column.
+    virtual bool floorSavesLittle() const noexcept { return tallies(); }
 
     /// Metadata-only: no supplier, index walks, locks or cardinality counts.
     /// Levels name the work a count still needs; within a request a level only

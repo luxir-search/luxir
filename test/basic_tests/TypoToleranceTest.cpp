@@ -1763,7 +1763,7 @@ void TypoToleranceTest::checkFactors(Query::Weight& weight, IndexReader::Segment
     BulkScorer* bulk = supplier->buildBulk(pool, supplier->planBulk(Query::ScorerSupplier::BulkUse::SCORED_WINDOWS, {}));
     MatchTally tally{.enough = INT64_MAX};
     if (counts) { ASSERT_TRUE(bulk->attachTally(&tally)); }
-    if (!bulk->attachScoreFloors(&by)) return;
+    bulk->attachScoreFloors(&by);
     auto total = [&](size_t m) { return scores[m] * by.factors[(size_t)docs[m]]; };
     size_t m = 0;
     ScoreWindow window;
