@@ -278,7 +278,7 @@ class PostingClosenessSource final : public ClosenessSource {
 
   // Analyzes the text of the document unless its postings are cheaper for this label.
   bool readText(const Label& label) {
-    if (textDoc == doc) return true;
+    if (textDoc == doc) return !textWords.empty();
     double opening = 0;
     if (!text) {
       if (!tryText || !prefersText(label, StoredWords::OPEN_COST)) return false;
@@ -301,11 +301,8 @@ class PostingClosenessSource final : public ClosenessSource {
       text.reset();
       return false;
     }
-    if (textWords.empty()) {
-      dropText();
-      return false;
-    }
     textDoc = doc;
+    if (textWords.empty()) return false;
     skipCount(SkipStats::proximityTexts);
     return true;
   }
@@ -313,8 +310,8 @@ class PostingClosenessSource final : public ClosenessSource {
   std::nullopt_t dropText() {
     static std::atomic_flag reported;
     if (!reported.test_and_set()) {
-      LOG_WARN("Field '{}' has other words in the stored text of document {} of segment {} than in its postings, or that "
-               "text is missing. Only the postings are used. Reindex the documents if the analysis has changed. (Reported once.)",
+      LOG_WARN("Stored text in field '{}' disagrees with postings in document {} of segment {} despite matching "
+               "analysis fingerprints. Only the postings are used. (Reported once.)",
                std::string_view(field.name), doc, segment.segInfo.seg_id);
     }
     skipCount(SkipStats::proximityOtherTexts);
@@ -323,11 +320,8 @@ class PostingClosenessSource final : public ClosenessSource {
     return std::nullopt;
   }
 
-  // What the words of a label that stand in the text have in their postings. A document has at
-  // least one of them there, or nobody would have asked. With another analysis than the one of
-  // the postings, each word that is found has to have as many positions as in the text. A word
-  // that the text lacks beside another one goes unnoticed, and so do documents before the first
-  // difference: only what is close in them can count for less then.
+  // Names come from the text and positions from postings. If the text has no completion,
+  // the match that brought this document here still has to be found in the postings.
   std::optional<std::span<const WordOccurrence>> readByText(const Label& label) {
     if (!readText(label)) return {};
     const auto& set = ordinals(label);
@@ -350,14 +344,15 @@ class PostingClosenessSource final : public ClosenessSource {
       if (!state.hasPositions) continue;
       DocsPosEnum docs(state);
       PosEnum positions(docs);
-      if (docs.advance(doc) != doc || (size_t)docs.termFreq() != next - i) return dropText();
+      if (docs.advance(doc) != doc) return dropText();
+      if ((size_t)docs.termFreq() != next - i) return dropText();
       positions.startPositions<pollReadRequest>();
       for (int32_t p = positions.nextPosition(); p < END; p = positions.nextPosition()) {
         if ((rowScratch.size() & 255) == 0) pollReadRequest();
         rowScratch.push_back({p, p, (uint32_t)dictionary.ord()});
       }
     }
-    if (rowScratch.empty()) return dropText();
+    if (rowScratch.empty()) return {};
     std::ranges::sort(rowScratch, [&](const auto& a, const auto& b) { check(); return a < b; });
     return rowScratch;
   }

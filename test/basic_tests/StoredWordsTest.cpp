@@ -12,6 +12,7 @@
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/TestReadScope.h"
+#include "test/TestUtils.h"
 
 namespace luxir::test {
 namespace {
@@ -148,6 +149,10 @@ TEST(StoredWordsTest, onlyUnderTheDefinitionInForce) {
   expectUsed(0);
   index("1");
   expectUsed(1);
+  define("");
+  expectUsed(1);
+  define(R"("lowercase")");
+  expectUsed(1);
   merge();
   expectUsed(0);
   index("0");
@@ -187,42 +192,100 @@ std::vector<std::pair<std::string, float>> search(CollectionHelper& helper, std:
 
 } // namespace
 
-// The engine can be built with another analysis under the same name. The postings are right then.
-TEST(StoredWordsTest, postingsAnswerForAnotherAnalysis) {
-  constexpr std::string_view WHITESPACE = R"("tokenizer":"whitespace")";
-  struct Case {
-    std::string_view change;
-    int64_t texts;  // read before one shows the difference
+TEST(StoredWordsTest, mixedAnalysisSurvivesReopenAndUsesPostings) {
+  CollectionHelper helper("main");
+  helper.clear();
+  helper.getIndexWriter()->setAutomaticMerges(false);
+  auto define = [&](std::string_view filters) {
+    setSchema(helper, std::format(R"({{"fields":{{"title":{{"type":"text","endpos":true,
+        "analyzer":{{"tokenizer":"whitespace","filters":[{}]}}}}}}}})", filters),
+              api::SchemaRequest_::Mode::REPLACE_ALL);
   };
-  for (auto [change, texts] : {Case{R"("char_filters":[{"name":"mapping","params":{"mappings":["ponies => pony"]}}])", 1},
-                               {R"("char_filters":[{"name":"mapping","params":{"mappings":["ponies => ponied"]}}])", 1},
-                               {R"("char_filters":[{"name":"mapping","params":{"mappings":["ponies => ponieless"]}}])", 1},
-                               {R"("filters":[{"name":"stop","params":{"words":["ponies"]}}])", 0},
-                               {R"("filters":["example_reject_bad"])", 0}}) {
-    SCOPED_TRACE(change);
-    CollectionHelper helper("main");
-    helper.clear();
-    auto define = [&](std::string_view more) {
-      setSchema(helper, std::format(R"({{"fields":{{"title":{{"type":"text","endpos":true,"analyzer":{{{}{}{}}}}}}}}})",
-                                    WHITESPACE, more.empty() ? "" : ",", more), api::SchemaRequest_::Mode::REPLACE_ALL);
-    };
-    define("");
-    ASSERT_TRUE(helper.indexAll({flatdoc("id", "0", "title", "a bad tale ponies"), flatdoc("id", "1", "title", "a bad tale of three ponies"),
-                                 flatdoc("id", "2", "title", "ponied pony ponies tale")}, UpdateMessage::COMMIT).success);
-    auto want = search(helper, "tale ponie", Route::CURSORS);
-    ASSERT_EQ(3u, want.size());
-    auto before = readerOf(helper)->schema();
-    EXPECT_EQ(want, search(helper, "tale ponie", Route::TEXT));
-    define(change);
-    auto after = readerOf(helper)->schema();
-    ASSERT_LT(before->introductionVersion("title"), after->introductionVersion("title"));
-    const_cast<Schema&>(*after).introducedGen["title"] = before->introductionVersion("title");
-    SkipStatsScope stats;
-    EXPECT_EQ(want, search(helper, "tale ponie", Route::TEXT));
-    EXPECT_EQ(texts, SkipStats::proximityTexts);
-    EXPECT_EQ(1, SkipStats::proximityOtherTexts);
-    EXPECT_LT(0, SkipStats::proximityUnionPostings);
+  define("");
+  ASSERT_TRUE(helper.index(flatdoc("id", "a", "title", "A Tale tale of ponies"), UpdateMessage::COMMIT).success);
+  auto fingerprint = [](IndexReader& reader) {
+    TestReadScope reads;
+    auto& postings = reader.segments().front().postingsReader();
+    int32_t ordinal = postings.findOrdinal("title");
+    auto header = postings.fieldHeader(ordinal);
+    EXPECT_EQ(header.analysisFingerprint, postings.fieldInfo(ordinal)->analysisFingerprint());
+    return header.analysisFingerprint;
+  };
+  const auto original = fingerprint(*readerOf(helper));
+  ASSERT_NE(0u, original);
+  {
+    TestReadScope reads;
+    IndexReader reopened(helper.getIndexWriter()->dir);
+    EXPECT_EQ(original, fingerprint(reopened));
+    EXPECT_EQ(1u, checkField(reopened, "title"));
   }
+  define(R"("lowercase")");
+  ASSERT_TRUE(helper.index(flatdoc("id", "b", "title", "A Tale of Ponies"), UpdateMessage::COMMIT).success);
+  {
+    SkipStatsScope stats;
+    auto want = search(helper, "tale ponie", Route::CURSORS);
+    ASSERT_EQ(2u, want.size());
+    EXPECT_EQ(want, search(helper, "tale ponie", Route::TEXT));
+    EXPECT_EQ(1, SkipStats::proximityAnalysisMismatch);
+    EXPECT_EQ(1, SkipStats::proximityTexts);
+  }
+  CollectionHelper::UpdateBuilder input;
+  ASSERT_TRUE(helper.submit(input.commit(true, 1)).success);
+  ASSERT_EQ(1u, readerOf(helper)->segments().size());
+  {
+    TestReadScope reads;
+    IndexReader reopened(helper.getIndexWriter()->dir);
+    EXPECT_EQ(0u, fingerprint(reopened));
+  }
+  SkipStatsScope stats;
+  auto want = search(helper, "tale ponie", Route::CURSORS);
+  ASSERT_EQ(2u, want.size());
+  EXPECT_EQ(want, search(helper, "tale ponie", Route::TEXT));
+  EXPECT_EQ(0, SkipStats::proximityTexts);
+  EXPECT_EQ(1, SkipStats::proximityAnalysisMismatch);
+  EXPECT_EQ(0, SkipStats::proximityOtherTexts);
+}
+
+TEST(StoredWordsTest, unversionedPluginUsesPostings) {
+  CollectionHelper helper("main");
+  helper.clear();
+  setSchema(helper, R"({"fields":{"title":{"type":"text","endpos":true,
+      "analyzer":{"tokenizer":"whitespace","filters":["example_reject_bad"]}}}})",
+      api::SchemaRequest_::Mode::REPLACE_ALL);
+  ASSERT_TRUE(helper.index(flatdoc("id", "a", "title", "a tale of ponies"), UpdateMessage::COMMIT).success);
+  {
+    TestReadScope reads;
+    auto reader = readerOf(helper);
+    auto& postings = reader->segments().front().postingsReader();
+    ASSERT_EQ(0u, postings.fieldInfo("title")->analysisFingerprint());
+  }
+  auto want = search(helper, "tale ponie", Route::CURSORS);
+  ASSERT_EQ(1u, want.size());
+  SkipStatsScope stats;
+  EXPECT_EQ(want, search(helper, "tale ponie", Route::TEXT));
+  EXPECT_EQ(0, SkipStats::proximityTexts);
+  EXPECT_EQ(1, SkipStats::proximityAnalysisMismatch);
+}
+
+TEST(StoredWordsTest, mergedFieldCanLackStoredText) {
+  CollectionHelper helper("main");
+  helper.clear();
+  helper.getIndexWriter()->setAutomaticMerges(false);
+  for (bool stored : {false, true}) {
+    setSchema(helper, std::format(R"({{"fields":{{"title":{{"type":"text","endpos":true,
+        "analyzer":"whitespace","stored":{}}}}}}})", stored), api::SchemaRequest_::Mode::REPLACE_ALL);
+    ASSERT_TRUE(helper.index(flatdoc("id", stored ? "kept" : "missing", "title", "a tale of ponies"),
+                             UpdateMessage::COMMIT).success);
+  }
+  CollectionHelper::UpdateBuilder merge;
+  ASSERT_TRUE(helper.submit(merge.commit(true, 1)).success);
+  auto want = search(helper, "tale ponie", Route::CURSORS);
+  ASSERT_EQ(2u, want.size());
+  SkipStatsScope stats;
+  EXPECT_EQ(want, search(helper, "tale ponie", Route::TEXT));
+  EXPECT_EQ(1, SkipStats::proximityTexts);
+  EXPECT_EQ(0, SkipStats::proximityAnalysisMismatch);
+  EXPECT_EQ(0, SkipStats::proximityOtherTexts);
 }
 
 // What a document costs is known before it is read, also for the first one, and without norms.

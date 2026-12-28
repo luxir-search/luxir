@@ -527,6 +527,7 @@ struct SkipStats {
   static inline int64_t proximityUnionWalks{};
   static inline int64_t proximityUnionPostings{};
   static inline int64_t proximityTexts{};       // documents read from their stored text
+  static inline int64_t proximityAnalysisMismatch{};  // segment fields rejected before reading text
   static inline int64_t proximityOtherTexts{};  // stored texts with other words than the postings
   static inline int64_t typoFrontDocsScored{};  // for the front of a list alone
 
@@ -536,7 +537,8 @@ struct SkipStats {
     typoDocsPassedOver = typoCeilingCuts = typoFactorCuts = typoCeilingRuns = 0;
     typoDocsScored = typoFrontDocsScored = 0;
     proximityPositionDocs = proximityTextCuts = proximityFactCuts = proximitySingletonProofs = 0;
-    proximityEssentialCuts = proximityUnionWalks = proximityUnionPostings = proximityTexts = proximityOtherTexts = 0;
+    proximityEssentialCuts = proximityUnionWalks = proximityUnionPostings = proximityTexts = 0;
+    proximityAnalysisMismatch = proximityOtherTexts = 0;
     rowOperationRows = rowOperationLeafPlans = 0;
     docBlocksDecoded = 0;
     catalogVisits = 0;

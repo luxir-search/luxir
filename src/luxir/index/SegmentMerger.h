@@ -135,6 +135,7 @@ class SegmentMerger {
     FieldType::Type type = FieldType::Type::NONE;
     int32_t flags = 0;
     bool keepEnds = false;
+    uint64_t analysisFingerprint = 0;
   };
 
   struct MergeFieldInfo {
@@ -1146,10 +1147,12 @@ private:
   template <class Fields>
   static FieldMergePlan planFieldMerge(const Fields& fields, const FieldType* current, bool sourceHasEnds = false) {
     auto type = fields.front().record->type;
+    auto fingerprint = fields.front().record->analysisFingerprint();
     int32_t flags = 0;
     int32_t commonFlags = ~0, indexedFlags = 0;
     auto storage = FieldType::storage(type);
     for (const auto& field : fields) {
+      if (fingerprint && fingerprint != field.record->analysisFingerprint()) fingerprint = 0;
       flags |= field.record->flags;
       if (storage == FieldType::Storage::TEXT && (field.record->flags & FieldType::INDEX_DOCS)) {
         commonFlags &= field.record->flags;
@@ -1178,7 +1181,7 @@ private:
       if (current && current->type_ == type) flags = (flags & ~indexFlags) | (current->flags_ & indexFlags);
       else if (!allIndexed(fields)) flags &= ~FieldType::INDEX_DOCS_FREQS_POSITIONS;
     }
-    return {current, type, flags, keepEnds};
+    return {current, type, flags, keepEnds, fingerprint};
   }
 
   static int64_t pointValueBound(const MergeFieldInfo& field) {
@@ -3074,6 +3077,7 @@ private:
       field.header.type = sourceField.type;
       field.header.flags = plan.flags;
       field.header.typeParameters = sourceField.typeParameters;
+      field.header.analysisFingerprint = plan.analysisFingerprint;
       field.setPostings(std::move(written));
       merger.installTextPresence(space, sortedFields, field, preparedNorms.presence, plan.keepEnds);
       if (norms) field.setNorms(*norms);
@@ -3165,6 +3169,7 @@ private:
     outputFieldInfo.header.type = type;
     outputFieldInfo.header.flags = allFlags;
     outputFieldInfo.header.typeParameters = firstInfo.typeParameters;
+    outputFieldInfo.header.analysisFingerprint = batch.plan.analysisFingerprint;
     NormsWriter::PreparedNorms preparedNorms;
     if (textStorage) {
       preparedNorms = NormsWriter::prepare(pool, postingsWriter, space.ordinal, normBytes,

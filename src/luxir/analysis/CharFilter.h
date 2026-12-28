@@ -42,6 +42,7 @@ public:
 class CharFilterFactory {
 public:
   std::string name;
+  std::string version;  // Empty if the stage cannot vouch for reproducible analysis.
   bool normalizing = false;
   virtual ~CharFilterFactory() = default;
   virtual std::unique_ptr<CharFilter> create() const = 0;

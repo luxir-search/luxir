@@ -132,8 +132,8 @@ Bounds readBounds(Reader& in, BoundsKind kind) {
           : in.readPackedTerm("upper dictionary endpoint outside record");
       return DictionaryBounds{lower, upper, lowerMode, upperMode};
     }
-    case BoundsKind::GEO: return GeoBounds{{in.readLittleEndian32(), in.readLittleEndian32()},
-                                          {in.readLittleEndian32(), in.readLittleEndian32()}};
+    case BoundsKind::GEO: return GeoBounds{{in.readLittleEndian<int32_t>(), in.readLittleEndian<int32_t>()},
+                                          {in.readLittleEndian<int32_t>(), in.readLittleEndian<int32_t>()}};
     case BoundsKind::INTERVAL: return IntervalBounds{readScalarBounds(in), readScalarBounds(in)};
   }
   std::unreachable();
@@ -222,6 +222,8 @@ void checkHeader(const Errors& errors, const FieldRecordHeader& header, int32_t 
     errors.invalid("nonphysical field type");
   }
   if (auto* reason = FieldType::typeParametersError(type, header.typeParameters)) errors.invalid(reason);
+  if (header.analysisFingerprint && !FieldRecordHeader::hasAnalysisFingerprint(type, flags))
+    errors.invalid("analysis fingerprint on incompatible field");
   if (flags & FieldType::SCHEMA_ROLES) errors.invalid("schema role in field flags");
   if (flags & ~FieldType::KNOWN_FLAGS) errors.invalid("unknown flags");
   if (type == FieldType::SPARSE_VECTOR && flags != SparseVectorFieldType::FLAGS) {
@@ -315,6 +317,7 @@ FieldRecordHeader readHeader(Reader& in) {
     auto terms = (int64_t)in.readVarUInt(INT64_MAX);
     auto df = terms + (int64_t)in.readVarUInt(INT64_MAX - terms);
     header.indexedTotals = {terms, df, df + (int64_t)in.readVarUInt(INT64_MAX - df)};
+    if (header.type == FieldType::TEXT) header.analysisFingerprint = in.readLittleEndian<uint64_t>();
   }
   if (state & HAS_BOUNDS) {
     auto kind = boundsKind(header.type, header.flags);
@@ -967,6 +970,7 @@ void FieldRecordCodec::encode(OutputStream& stream, const IndexFieldInfo& fieldI
     out.writeVarUInt(numTerms);
     out.writeVarUInt(df - numTerms);
     out.writeVarUInt(ttf - df);
+    if (header.type == FieldType::TEXT) out.writeLittleEndian(header.analysisFingerprint);
   }
   if (hasBounds) {
     switch (boundsKind(header.type, header.flags)) {
@@ -994,7 +998,7 @@ struct FieldRecordLayoutBuilder {
                               const BlockLayout& layout, int32_t runCount, BoundsKind bounds) {
     auto parts = header.parts;
     auto totalsOffset = DecodedFieldRecord::totalsOffset(parts);
-    auto boundsOffset = DecodedFieldRecord::boundsOffset(parts, header.flags);
+    auto boundsOffset = DecodedFieldRecord::boundsOffset(parts, header.type, header.flags);
     auto* base = (char*)::operator new(layout.allocationBytes(runCount));
     FieldRecordPtr record(::new (base) DecodedFieldRecord(header, ordinal));
 
@@ -1004,6 +1008,8 @@ struct FieldRecordLayoutBuilder {
     }
     if (header.flags & FieldType::INDEX_DOCS) ::new (base + totalsOffset) IndexedTotals(header.indexedTotals);
     auto* boundsData = base + boundsOffset;
+    if (FieldRecordHeader::hasAnalysisFingerprint(header.type, header.flags))
+      ::new (boundsData - sizeof(uint64_t)) uint64_t(header.analysisFingerprint);
     switch (bounds) {
       case BoundsKind::SCALAR: ::new (boundsData) ScalarBounds(std::get<ScalarBounds>(header.bounds)); break;
       case BoundsKind::DICTIONARY: ::new (boundsData) DictionaryBounds(std::get<DictionaryBounds>(header.bounds)); break;
@@ -1028,7 +1034,7 @@ struct FieldRecordLayoutBuilder {
     header.parts.add(FieldPart::COLUMN);
     header.parts.set(FieldPart::DOCS, bool(source.docsBitmap()));
     header.parts.set(FieldPart::VALUE_RANKS, bool(source.endValueRanks()));
-    auto offset = DecodedFieldRecord::boundsOffset(header.parts, header.flags);
+    auto offset = DecodedFieldRecord::boundsOffset(header.parts, header.type, header.flags);
     BlockLayout layout(offset + sizeof(ScalarBounds), header.parts, ColumnKind::NUMBER);
     auto record = build(header, -1, layout, 0, BoundsKind::SCALAR);
     auto* base = reinterpret_cast<char*>(const_cast<DecodedFieldRecord*>(record.get()));
@@ -1067,7 +1073,7 @@ FieldRecordPtr FieldRecordCodec::decode(std::span<const char> bytes, int32_t max
   auto kind = columnKind(header);
   auto bounds = std::holds_alternative<std::monostate>(header.bounds)
       ? BoundsKind::NONE : boundsKind(header.type, header.flags);
-  auto boundsOffset = DecodedFieldRecord::boundsOffset(parts, header.flags);
+  auto boundsOffset = DecodedFieldRecord::boundsOffset(parts, header.type, header.flags);
   BlockLayout layout(boundsOffset + boundsBytes(bounds), parts, kind);
   static_assert(alignof(TermRun) <= MAX_ALIGN && std::is_trivially_destructible_v<TermRun>);
   static_assert((uint64_t)Postings::MAX_TERM_BLOCKS * sizeof(TermRun)

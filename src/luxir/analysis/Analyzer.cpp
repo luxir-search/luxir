@@ -6,6 +6,7 @@
 #include "luxir/analysis/AsciiScan.h"
 #include "luxir/analysis/KStemmer.h"
 #include "luxir/analysis/NfkcCfData.h"
+#include "luxir/analysis/TextTokenWalk.h"
 #include "luxir/util/log.h"
 
 #include <algorithm>
@@ -34,7 +35,7 @@
 
 // The uni-algo dependency is confined to this translation unit; the rest of the
 // codebase sees only the factory functions declared in Analyzer.h. uni-algo is
-// pinned/vendored (Unicode 15.1.0) - its version is part of the index format.
+// pinned/vendored. Its Unicode data version contributes to analysis fingerprints.
 
 namespace luxir {
 
@@ -807,6 +808,7 @@ std::unique_ptr<TokenFilterFactory> kstemFilter(const api::AnalyzerComponent& de
   };
   auto factory = std::make_unique<Factory>();
   factory->name = std::string(def.name);
+  factory->version = "1";  // Includes the KStem word list.
   factory->normalizing = false;
   factory->tokenLocal = true;
   for (const auto& [key, value] : def.params) {
@@ -836,13 +838,14 @@ void requireNoParams(const api::AnalyzerComponent& def, std::string_view kind) {
 // forwards to the plain constructor function Make.  Stateful marks a stage
 // that buffers across tokens (see TokenStreamFactory::stateful).
 template <std::unique_ptr<Tokenizer> (*Make)(), bool Stateful = false>
-std::unique_ptr<const TokenizerFactory> plainTokenizer(const api::AnalyzerComponent& def) {
+std::unique_ptr<const TokenizerFactory> plainTokenizer(const api::AnalyzerComponent& def, std::string version) {
   requireNoParams(def, "tokenizer");
   struct Factory : TokenizerFactory {
     std::unique_ptr<Tokenizer> create() const override { return Make(); }
   };
   auto factory = std::make_unique<Factory>();
   factory->name = std::string(def.name);
+  factory->version = std::move(version);
   factory->stateful = Stateful;
   factory->tokenLocal = true;
   return factory;
@@ -850,7 +853,7 @@ std::unique_ptr<const TokenizerFactory> plainTokenizer(const api::AnalyzerCompon
 
 template <std::unique_ptr<TokenStream> (*Make)(std::unique_ptr<TokenStream>),
           bool Normalizing = true, bool Stateful = false>
-std::unique_ptr<TokenFilterFactory> plainFilter(const api::AnalyzerComponent& def) {
+std::unique_ptr<TokenFilterFactory> plainFilter(const api::AnalyzerComponent& def, std::string version) {
   requireNoParams(def, "filter");
   struct Factory : TokenFilterFactory {
     std::unique_ptr<TokenStream> create(std::unique_ptr<TokenStream> source) const override {
@@ -859,6 +862,7 @@ std::unique_ptr<TokenFilterFactory> plainFilter(const api::AnalyzerComponent& de
   };
   auto factory = std::make_unique<Factory>();
   factory->name = std::string(def.name);
+  factory->version = std::move(version);
   factory->stateful = Stateful;
   factory->normalizing = Normalizing;
   factory->tokenLocal = true;
@@ -932,6 +936,7 @@ std::unique_ptr<TokenFilterFactory> stopFilter(const api::AnalyzerComponent& def
   };
   auto factory = std::make_unique<Factory>();
   factory->name = def.name;
+  factory->version = "1";
   factory->stateful = true;
   factory->tokenLocal = true;
   auto add = [&](std::string_view word) {
@@ -959,15 +964,29 @@ std::unique_ptr<TokenFilterFactory> stopFilter(const api::AnalyzerComponent& def
 
 }  // namespace
 
+std::string AnalysisRegistry::unicodeAnalysisVersion(std::string_view version) {
+  return fmt::format("{}/{}", version, UNI_ALGO_UNICODE_VERSION);
+}
+
 void AnalysisRegistry::registerBuiltins() {
-  // unicode_word is stateful: it carries a segmentation cursor and rebuilds it in reset().
-  addTokenizer("whitespace", plainTokenizer<makeWhitespaceTokenizer>);
-  addTokenizer("keyword", plainTokenizer<makeKeywordTokenizer>);
-  addTokenizer("unicode_word", plainTokenizer<makeUnicodeWordTokenizer, true>);
-  addFilter("lowercase", plainFilter<makeLowercaseFilter>);
-  addFilter("nfkc_cf", plainFilter<makeNfkcCasefoldFilter>);
-  addFilter("fold", plainFilter<makeAccentFoldFilter>);
-  addFilter("english_possessive", plainFilter<makeEnglishPossessiveFilter, false>);
+  addTokenizer("whitespace", [](const auto& def) { return plainTokenizer<makeWhitespaceTokenizer>(def, "1"); });
+  addTokenizer("keyword", [](const auto& def) { return plainTokenizer<makeKeywordTokenizer>(def, "1"); });
+  // unicode_word carries a segmentation cursor and rebuilds it in reset().
+  addTokenizer("unicode_word", [](const auto& def) {
+    return plainTokenizer<makeUnicodeWordTokenizer, true>(def, unicodeAnalysisVersion("1"));
+  });
+  addFilter("lowercase", [](const auto& def) {
+    return plainFilter<makeLowercaseFilter>(def, unicodeAnalysisVersion("1"));
+  });
+  addFilter("nfkc_cf", [](const auto& def) {
+    return plainFilter<makeNfkcCasefoldFilter>(def, unicodeAnalysisVersion("1"));
+  });
+  addFilter("fold", [](const auto& def) {
+    return plainFilter<makeAccentFoldFilter>(def, unicodeAnalysisVersion("1"));
+  });
+  addFilter("english_possessive", [](const auto& def) {
+    return plainFilter<makeEnglishPossessiveFilter, false>(def, "1");
+  });
   addFilter("kstem", kstemFilter);
   addFilter("stop", stopFilter);
   registerBuiltinCharFilters();
@@ -1063,13 +1082,58 @@ std::shared_ptr<const Analyzer> Analyzer::compile(const api::AnalyzerDef& author
   if (def.char_filters.empty()) value["char_filters"] = glz::generic_sorted_u64::array_t{};
   if (glz::write_json(value, json)) throw std::runtime_error("Cannot serialize canonical analyzer");
   return std::shared_ptr<const Analyzer>(new Analyzer(std::move(tokenizer), std::move(filters), std::move(cleanups),
-                                                      std::move(json), std::move(presetName)));
+                                                      std::move(json), std::move(presetName), effective));
+}
+
+static uint64_t fingerprintComponents(const Analyzer& analyzer, const api::AnalyzerDef& def) {
+  std::string bytes;
+  auto append = [&](std::string_view part) {
+    fmt::format_to(std::back_inserter(bytes), "{}:{}", part.size(), part);
+  };
+  auto size = [&](size_t count) { fmt::format_to(std::back_inserter(bytes), "{}:", count); };
+  std::vector<std::byte> wire;
+  // JSON loses distinctions such as bytes versus strings. Sort parameter maps
+  // recursively and use the typed wire encoding for the other values.
+  auto parameter = [&](this const auto& self, const api::Val& val) -> void {
+    bytes.push_back((char)val.kind.index());
+    if (auto* object = std::get_if<api::Map>(&val.kind)) {
+      std::vector entries(object->fields.begin(), object->fields.end());
+      std::ranges::sort(entries, {}, [](const auto& entry) { return entry.first; });
+      size(entries.size());
+      for (const auto& [key, value] : entries) {
+        append(key);
+        self(*value);
+      }
+    } else if (auto* array = std::get_if<api::ArrVal>(&val.kind)) {
+      size(array->v.size());
+      for (const auto& item : array->v) self(item);
+    } else {
+      if (!api::encode(val, wire)) throw std::runtime_error("Cannot serialize analysis parameter");
+      size(wire.size());
+      if (!wire.empty()) bytes.append((const char*)wire.data(), wire.size());
+    }
+  };
+  auto component = [&](const api::AnalyzerComponent& c, const auto& factory) {
+    if (factory.version.empty()) return false;
+    append(c.name);
+    append(factory.version);
+    parameter(api::Val{api::Map{c.params}});
+    return true;
+  };
+  if (!component(*def.tokenizer, *analyzer.tokenizer)) return 0;
+  size(def.char_filters.size());
+  for (size_t i = 0; i < def.char_filters.size(); ++i)
+    if (!component(def.char_filters[i], *analyzer.charFilters[i])) return 0;
+  size(def.filters.size());
+  for (size_t i = 0; i < def.filters.size(); ++i)
+    if (!component(def.filters[i], *analyzer.filters[i])) return 0;
+  return std::max(uint64_t{1}, XXH3_64bits(bytes.data(), bytes.size()));
 }
 
 Analyzer::Analyzer(std::unique_ptr<const TokenizerFactory> tok,
                    std::vector<std::unique_ptr<const TokenFilterFactory>> fs,
                    std::vector<std::unique_ptr<const CharFilterFactory>> cs, std::string canonical,
-                   std::string presetName)
+                   std::string presetName, const api::AnalyzerDef& def)
     : canonical(std::move(canonical)), tokenizer(std::move(tok)),
       filters(std::move(fs)), charFilters(std::move(cs)), presetName(std::move(presetName)),
       fusedHead(tokenizer->name == "unicode_word" && !filters.empty() && filters[0]->name == "nfkc_cf"),
@@ -1078,7 +1142,14 @@ Analyzer::Analyzer(std::unique_ptr<const TokenizerFactory> tok,
       stateful(tokenizer->stateful ||
                std::any_of(filters.begin(), filters.end(), [](const auto& f) { return f->stateful; })),
       tokenLocal(charFilters.empty() && tokenizer->tokenLocal &&
-                 std::ranges::all_of(filters, [](const auto& f) { return f->tokenLocal; })) {}
+                 std::ranges::all_of(filters, [](const auto& f) { return f->tokenLocal; })),
+      componentFingerprint(fingerprintComponents(*this, def)) {}
+
+uint64_t Analyzer::fingerprint(TermPolicy longTerms) const {
+  if (!componentFingerprint) return 0;
+  const uint8_t walk[] = {TextTokenWalk::VERSION, (uint8_t)longTerms};
+  return std::max(uint64_t{1}, XXH3_64bits_withSeed(walk, sizeof(walk), componentFingerprint));
+}
 
 std::unique_ptr<TokenChain> Analyzer::createChain() const {
   std::unique_ptr<Tokenizer> head =

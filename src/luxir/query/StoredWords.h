@@ -42,8 +42,8 @@ public:
   StoredWords(IndexReader::Segment& segment, const DecodedFieldRecord& field, const TextFieldType& type,
               std::string_view source, const DecodedFieldRecord& resource, int32_t fid, std::pmr::memory_resource* memory);
 
-  // Null if the text is not kept, can be another one than the one indexed (the segment has
-  // documents older than a definition), or would have to be fetched one document at a time.
+  // Null if the stored source is unsuitable or the segment cannot establish that the
+  // current analysis produces its postings.
   static std::unique_ptr<StoredWords> open(const IndexReader& reader, IndexReader::Segment& segment,
                                            const DecodedFieldRecord& field, std::pmr::memory_resource* memory);
 
@@ -52,9 +52,8 @@ public:
   double cost(int32_t doc) const;  // of reading a document
 
   // Each word as often as the postings have to have it, until the next read. None if these cannot
-  // be the words that were indexed: the text can be missing, and an analyzer of another build of
-  // the engine or of a plugin can see other words in it. That shows here only if their number is
-  // another one, which the norm tells exactly up to 40.
+  // be the words that were indexed. The norm can detect missing text after a merge with
+  // a segment that did not store it.
   std::span<const std::string_view> read(int32_t doc);
 };
 

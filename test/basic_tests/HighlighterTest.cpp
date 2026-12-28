@@ -743,7 +743,7 @@ TEST_F(HighlighterTest, contextMarksInAdjacentBuckets) {
   expectWhole(json, *fast->docList());
 }
 
-TEST_F(HighlighterTest, stalePostingsDiscardFirstPickOnLaterMismatch) {
+TEST_F(HighlighterTest, stalePostingsSkipCheckpointAnalysis) {
   auto schema = [&](bool lower) {
     SchemaBuilder builder;
     auto& body = builder.field("body");
@@ -764,7 +764,7 @@ TEST_F(HighlighterTest, stalePostingsDiscardFirstPickOnLaterMismatch) {
   auto fast = run(json, stats);
   ASSERT_OK(fast);
   EXPECT_EQ(1u, stats.count(HighlightPath::MISMATCH));
-  EXPECT_EQ(2u, stats.buckets.load());
+  EXPECT_EQ(0u, stats.buckets.load());
   expectWhole(json, *fast->docList());
   EXPECT_EQ(2u, tagged(*fast->docList(), 0, "body").size());
 }

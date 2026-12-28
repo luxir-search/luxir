@@ -4,6 +4,7 @@
 #include "StoredWords.h"
 
 #include "luxir/analysis/TextTokenWalk.h"
+#include "luxir/reader/SkipStats.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/search/Similarity.h"
 #include "luxir/store/ReadScopeBinding.h"
@@ -30,7 +31,11 @@ std::unique_ptr<StoredWords> StoredWords::open(const IndexReader& reader, IndexR
   auto source = name.substr(0, name.rfind("__"));
   const auto* kept = schema.getFieldTypePtr(source);
   if (!kept || !kept->hasStoredPhraseSource() || flattenedType(kept) || kept->isPluginOutput()) return nullptr;
-  if (segment.segInfo.schema < std::max(schema.introductionVersion(name), schema.introductionVersion(source))) return nullptr;
+  const auto& text = static_cast<const TextFieldType&>(*type);
+  if (!text.matchesAnalysisFingerprint(field.analysisFingerprint())) {
+    skipCount(SkipStats::proximityAnalysisMismatch);
+    return nullptr;
+  }
 
   auto& postings = segment.postingsReader();
   const auto* resource = postings.fieldInfo(kept->storedResource_);
@@ -38,7 +43,7 @@ std::unique_ptr<StoredWords> StoredWords::open(const IndexReader& reader, IndexR
   const auto* metadata = postings.openStoredMetadata(*resource);
   int32_t fid = metadata->fieldId(source);
   if (fid < 0 || metadata->sourceBacked((size_t)fid)) return nullptr;
-  return std::make_unique<StoredWords>(segment, field, (const TextFieldType&)*type,
+  return std::make_unique<StoredWords>(segment, field, text,
                                        std::string_view(metadata->fieldNames()[(size_t)fid]), *resource, fid, memory);
 }
 
