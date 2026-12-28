@@ -558,7 +558,7 @@ class ProximityPrices : public Prices {
 
   float positionalBonus(Field& field, const ProximityPlan::Field& planned,
                         std::span<const ClosenessSlot> ready, std::span<const ClosenessValue> values, size_t largest) {
-    kernel.resize(2 * largest);
+    kernel.resize(ClosenessScratch::BANKS * largest);
     leads.resize(values.size());
     auto lead = [&](int32_t start) { return field.source->frequentLead(start); };
     ClosenessField input{ready, weight.getQuery().getLayout()->runs, values, field.factor, field.shares, {}, plan.weight};

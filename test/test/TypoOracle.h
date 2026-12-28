@@ -1098,11 +1098,15 @@ public:
   };
 
   using Slots = std::vector<std::vector<Occurrence>>;
+  // A slot can be left out where the next one stands directly behind the one before: never, if
+  // a whole word of the next one stands there, or whatever does.
+  enum class Pass : uint8_t { NEVER, FINISHED, ANY };
 
   // The plain Cartesian product, including absent slots. Examine each chosen
   // tuple for forward and backward chains and for a full exact run.
   static float occurrenceProduct(const Slots& slots, const std::vector<int32_t>& gaps, Interval interval,
-                                 bool lead, int32_t leading, int32_t trailing, const Field& field) {
+                                 bool lead, int32_t leading, int32_t trailing, const Field& field,
+                                 std::span<const Pass> passes = {}) {
     if (slots.empty()) return 0.0f;
     // Force each rounding independently of the compiler's contraction policy.
     auto round = [](float value) {
@@ -1110,8 +1114,18 @@ public:
       return rounded;
     };
     std::vector<const Occurrence*> chosen;
+    static const Occurrence LEFT_OUT;
     float best = 0.0f;
+    // Whether the slot before this one was left out, and may be.
+    auto closesUp = [&](size_t k) {
+      const auto* a = chosen[k - 2];
+      const auto* b = chosen[k];
+      return a && b && a->last + 1 == b->first && (passes[k - 1] == Pass::ANY || std::ranges::any_of(slots[k], [&](const auto& hit) {
+        return hit.first == b->first && hit.last == b->last && !hit.begun;
+      }));
+    };
     auto evaluate = [&] {
+      for (size_t k = 0; k < chosen.size(); k++) if (chosen[k] == &LEFT_OUT && !closesUp(k + 1)) return;
       float forward = 0.0f;
       float backward = 0.0f;
       float exact = 0.0f;
@@ -1120,6 +1134,9 @@ public:
       for (size_t k = 0; k < chosen.size(); k++) {
         const auto* b = chosen[k];
         const auto* a = k == 0 ? nullptr : chosen[k - 1];
+        if (b == &LEFT_OUT) continue;
+        const bool close = a == &LEFT_OUT;
+        if (close) a = chosen[k - 2];
         if (!b) {
           inOrder = false;
           forward = backward = 0.0f;
@@ -1131,7 +1148,7 @@ public:
         int64_t distance = !a ? 0
             : a->last < b->first ? (int64_t)b->first - a->last
             : b->last < a->first && !a->begun && !b->begun ? (int64_t)b->last - a->first : 0;
-        const int64_t gap = gaps[k - 1];
+        const int64_t gap = close ? 1 : gaps[k - 1];
         const int64_t miss = std::abs(std::abs(distance) - gap);
         inOrder &= distance > 0 && distance <= 100 && distance == gap;
         if (distance == 0 || std::abs(distance) > 100 || miss > 7) {
@@ -1159,6 +1176,11 @@ public:
       if (k == slots.size()) return evaluate();
       if (slots[k].empty()) {
         chosen.push_back(nullptr);
+        enumerate(k + 1);
+        chosen.pop_back();
+      }
+      if (!passes.empty() && passes[k] != Pass::NEVER) {
+        chosen.push_back(&LEFT_OUT);
         enumerate(k + 1);
         chosen.pop_back();
       }

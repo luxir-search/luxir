@@ -54,7 +54,7 @@ void BM_Closeness(benchmark::State& state) {
       totalPlaces += doc.slots[slot].places.size();
     }
   }
-  std::vector<ClosenessState> scratch(maxPlaces * 2);
+  std::vector<ClosenessState> scratch(maxPlaces * ClosenessScratch::BANKS);
   const std::array runs{TypedLayout::Run{0, 0, (int32_t)slotCount, (int32_t)slotCount}};
   const std::array values{ClosenessValue{0, length}};
   auto noFrequentWord = [](int32_t) { return false; };
@@ -92,7 +92,7 @@ void BM_ClosenessRepeated(benchmark::State& state) {
   const std::array runs{TypedLayout::Run{0, 0, n, n}};
   const std::array values{ClosenessValue{0, positions}};
   const ClosenessField field{slots, runs, values};
-  std::vector<ClosenessState> scratch(2 * positions);
+  std::vector<ClosenessState> scratch(ClosenessScratch::BANKS * positions);
 #ifdef __linux__
   test::PerfCounts instructions;
   bool counted = instructions.start();

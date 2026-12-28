@@ -81,8 +81,14 @@ struct ClosenessPlace {
 };
 
 struct ClosenessSlot {
+  // Where the next slot stands directly behind the one before, a path can leave this one out, as
+  // if nothing had been typed between them: never, only if a whole word of the next one stands
+  // there, or whatever does. Not the first and the last slot of a run, nor two neighbors.
+  enum class Pass : uint8_t { NEVER, FINISHED, ANY };
+
   std::span<const ClosenessPlace> places;  // ascending by (first, last), with ties
   TypedLayout::Word typed;
+  Pass pass = Pass::NEVER;
 };
 
 struct ClosenessValue {
@@ -115,7 +121,8 @@ struct ClosenessState {
 };
 
 struct ClosenessScratch {
-  std::span<ClosenessState> states;  // two banks, each as long as the largest slot list
+  static constexpr size_t BANKS = 3;
+  std::span<ClosenessState> states;  // so many banks, each as long as the largest slot list
   std::span<float> leads = {};       // one per value, only with multiple values and frequentLead
 };
 
