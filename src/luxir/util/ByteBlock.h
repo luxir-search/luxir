@@ -8,9 +8,13 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__AVX512VBMI__) || defined(__AVX2__)
+// The x86 target regions are GCC's; other compilers get the portable block. A block of a
+// region is for functions of a region that has as much.
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+#define LUXIR_BYTES_X86
 #include <immintrin.h>
 #elif defined(__aarch64__) && defined(__ARM_NEON)
+#define LUXIR_BYTES_NEON
 #include <arm_neon.h>
 #endif
 
@@ -24,6 +28,7 @@ struct alignas(64) ByteTable : std::array<uint8_t, 256> {};
 // 64 bytes side by side, one for each document of a word of a mask. This one is for any
 // CPU, and says what the others below have to do.
 struct PortableByteBlock {
+  static constexpr bool GATHERS_AT_ONCE = false;
   std::array<uint8_t, 64> bytes;
 
   static PortableByteBlock fill(uint8_t value) {
@@ -35,6 +40,12 @@ struct PortableByteBlock {
     PortableByteBlock to;
     std::memcpy(to.bytes.data(), from, 64);
     return to;
+  }
+  void store(uint8_t* to) const { std::memcpy(to, bytes.data(), 64); }
+  // Moves the bytes that the mask has next to each other, in order. Others are not read.
+  // There has to be room for 64.
+  static void gather(const uint8_t* from, uint64_t mask, uint8_t* to) {
+    for (; mask; mask &= mask - 1) *to++ = from[std::countr_zero(mask)];
   }
   // The entries of the codes that the mask has, and 0 for the others.
   static PortableByteBlock look(const ByteTable& table, const PortableByteBlock& codes, uint64_t mask) {
@@ -61,9 +72,12 @@ struct PortableByteBlock {
   }
 };
 
-#if defined(__AVX2__)
+#ifdef LUXIR_BYTES_X86
+#pragma GCC push_options
+#pragma GCC target("avx2")
 
 struct Avx2ByteBlock {
+  static constexpr bool GATHERS_AT_ONCE = false;
   __m256i bytes[2];
 
   static LUXIR_INLINE inline Avx2ByteBlock fill(uint8_t value) {
@@ -72,6 +86,12 @@ struct Avx2ByteBlock {
   }
   static LUXIR_INLINE inline Avx2ByteBlock load(const uint8_t* from) {
     return {{_mm256_loadu_si256((const __m256i*)from), _mm256_loadu_si256((const __m256i*)(from + 32))}};
+  }
+  LUXIR_INLINE inline void store(uint8_t* to) const {
+    for (size_t i = 0; i < 2; i++) _mm256_storeu_si256((__m256i*)(to + i * 32), bytes[i]);
+  }
+  static LUXIR_INLINE inline void gather(const uint8_t* from, uint64_t mask, uint8_t* to) {
+    PortableByteBlock::gather(from, mask, to);
   }
   // A row of 16 entries at a time. Codes of other rows get their top bit set, and with that 0.
   static LUXIR_INLINE inline Avx2ByteBlock look(const ByteTable& table, const Avx2ByteBlock& codes, uint64_t mask) {
@@ -115,15 +135,20 @@ private:
   }
 };
 
-#endif
-
-#if defined(__AVX512VBMI__)
+#pragma GCC pop_options
+#pragma GCC push_options
+#pragma GCC target("avx2,avx512f,avx512bw,avx512vbmi,avx512vbmi2")
 
 struct VbmiByteBlock {
+  static constexpr bool GATHERS_AT_ONCE = true;
   __m512i bytes;
 
   static LUXIR_INLINE inline VbmiByteBlock fill(uint8_t value) { return {_mm512_set1_epi8((char)value)}; }
   static LUXIR_INLINE inline VbmiByteBlock load(const uint8_t* from) { return {_mm512_loadu_si512(from)}; }
+  LUXIR_INLINE inline void store(uint8_t* to) const { _mm512_storeu_si512(to, bytes); }
+  static LUXIR_INLINE inline void gather(const uint8_t* from, uint64_t mask, uint8_t* to) {
+    _mm512_storeu_si512(to, _mm512_maskz_compress_epi8(mask, _mm512_maskz_loadu_epi8(mask, from)));
+  }
   static LUXIR_INLINE inline VbmiByteBlock look(const ByteTable& table, VbmiByteBlock codes, uint64_t mask) {
     const uint8_t* t = table.data();
     auto low = _mm512_permutex2var_epi8(_mm512_load_si512(t), codes.bytes, _mm512_load_si512(t + 64));
@@ -135,11 +160,13 @@ struct VbmiByteBlock {
   friend LUXIR_INLINE inline uint64_t atLeast(VbmiByteBlock a, VbmiByteBlock b) { return _mm512_cmpge_epu8_mask(a.bytes, b.bytes); }
 };
 
+#pragma GCC pop_options
 #endif
 
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#ifdef LUXIR_BYTES_NEON
 
 struct NeonByteBlock {
+  static constexpr bool GATHERS_AT_ONCE = false;
   uint8x16_t bytes[4];
 
   static LUXIR_INLINE inline NeonByteBlock fill(uint8_t value) {
@@ -148,6 +175,12 @@ struct NeonByteBlock {
   }
   static LUXIR_INLINE inline NeonByteBlock load(const uint8_t* from) {
     return {{vld1q_u8(from), vld1q_u8(from + 16), vld1q_u8(from + 32), vld1q_u8(from + 48)}};
+  }
+  LUXIR_INLINE inline void store(uint8_t* to) const {
+    for (size_t i = 0; i < 4; i++) vst1q_u8(to + i * 16, bytes[i]);
+  }
+  static LUXIR_INLINE inline void gather(const uint8_t* from, uint64_t mask, uint8_t* to) {
+    PortableByteBlock::gather(from, mask, to);
   }
   // A lookup gives 0 for an index that is behind its 64 entries.
   static LUXIR_INLINE inline NeonByteBlock look(const ByteTable& table, const NeonByteBlock& codes, uint64_t mask) {
@@ -184,31 +217,6 @@ private:
   static LUXIR_INLINE inline uint8x16_t bit() { return vreinterpretq_u8_u64(vdupq_n_u64(0x8040201008040201)); }
 };
 
-#endif
-
-// The best one of the CPU that this is built for.
-#if defined(__AVX512VBMI__)
-using ByteBlock = VbmiByteBlock;
-#elif defined(__AVX2__)
-using ByteBlock = Avx2ByteBlock;
-#elif defined(__aarch64__) && defined(__ARM_NEON)
-using ByteBlock = NeonByteBlock;
-#else
-using ByteBlock = PortableByteBlock;
-#endif
-
-// Moves the bytes that the mask has next to each other, in order. Others are not read.
-// There has to be room for 64.
-#if defined(__AVX512VBMI__) && defined(__AVX512VBMI2__)
-inline constexpr bool GATHERS_BYTES_AT_ONCE = true;
-LUXIR_INLINE inline void gatherBytes(const uint8_t* from, uint64_t mask, uint8_t* to) {
-  _mm512_storeu_si512(to, _mm512_maskz_compress_epi8(mask, _mm512_maskz_loadu_epi8(mask, from)));
-}
-#else
-inline constexpr bool GATHERS_BYTES_AT_ONCE = false;
-inline void gatherBytes(const uint8_t* from, uint64_t mask, uint8_t* to) {
-  for (; mask; mask &= mask - 1) *to++ = from[std::countr_zero(mask)];
-}
 #endif
 
 } // namespace luxir

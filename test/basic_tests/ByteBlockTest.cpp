@@ -16,7 +16,22 @@ std::array<uint8_t, 64> bytesOf(const Block& block) {
   return std::bit_cast<std::array<uint8_t, 64>>(block);
 }
 
-// Each block that this CPU has does what the plain loops do.
+// The blocks that this is built for. TextCeilingsKernelTest has all that the CPU can run.
+template <class F>
+void forBlocks(F&& f) {
+  f.template operator()<PortableByteBlock>();
+#if defined(LUXIR_BYTES_X86) && defined(__AVX2__)
+  f.template operator()<Avx2ByteBlock>();
+#endif
+#if defined(LUXIR_BYTES_X86) && defined(__AVX512BW__) && defined(__AVX512VBMI__) && defined(__AVX512VBMI2__)
+  f.template operator()<VbmiByteBlock>();
+#endif
+#ifdef LUXIR_BYTES_NEON
+  f.template operator()<NeonByteBlock>();
+#endif
+}
+
+// Each block does what the plain loops do.
 TEST(ByteBlockTest, likeThePlainLoops) {
   std::mt19937_64 rng(17);
   ByteTable table;
@@ -30,14 +45,14 @@ TEST(ByteBlockTest, likeThePlainLoops) {
     uint64_t mask = round % 5 == 0 ? ~0ull : round % 5 == 1 ? 0 : rng() & rng();
     auto run = [&]<class Block>() {
       auto x = Block::load(a.data() + 1), y = Block::load(b.data() + 1);
+      std::array<uint8_t, 65> stored;
+      x.store(stored.data() + 1);
+      EXPECT_TRUE(std::ranges::equal(std::span(stored).subspan(1), std::span(a).subspan(1)));
       return std::tuple(bytesOf(x), bytesOf(Block::fill(a[0])), bytesOf(Block::look(table, x, mask)),
                         bytesOf(most(x, y)), bytesOf(add(x, y)), atLeast(x, y));
     };
     auto plain = run.template operator()<PortableByteBlock>();
-    ASSERT_EQ(plain, run.template operator()<ByteBlock>()) << round;
-#if defined(__AVX2__)
-    ASSERT_EQ(plain, run.template operator()<Avx2ByteBlock>()) << round;
-#endif
+    forBlocks([&]<class Block>() { ASSERT_EQ(plain, run.template operator()<Block>()) << round; });
   }
 }
 
@@ -50,13 +65,17 @@ TEST(ByteBlockTest, sideBySide) {
     if (round % 50 == 0) mask = round % 100 == 0 ? ~0ull : 0;
     std::array<uint8_t, 65> from;
     std::ranges::generate(from, [&] { return (uint8_t)rng(); });
-    std::array<uint8_t, 64> to;
-    gatherBytes(from.data() + 1, mask, to.data());
+    std::vector<uint8_t> wanted;
+    for (size_t i = 0; i < 64; i++) if (mask >> i & 1) wanted.push_back(from[i + 1]);
+    forBlocks([&]<class Block>() {
+      std::array<uint8_t, 64> to;
+      Block::gather(from.data() + 1, mask, to.data());
+      ASSERT_TRUE(std::ranges::equal(wanted, std::span(to).first(wanted.size()))) << round;
+    });
     uint64_t bits = rng(), low = screaming::BitSet::extractBits(bits, mask), want = 0;
     int at = 0;
     for (int i = 0; i < 64; i++) {
       if (!(mask >> i & 1)) continue;
-      ASSERT_EQ(from[(size_t)i + 1], to[(size_t)at]) << round;
       want |= (bits >> i & 1) << at++;
     }
     ASSERT_EQ(want, low) << round;

@@ -138,6 +138,8 @@ locations, browse `src/luxir/<area>/`.
      `query/SimilarTerms.h` merges them over a reader's segments, and `Spellings`
      (`query/Spellings.h`) chooses with it the terms that may stand for typed words. `TypoQuery`
      (`query/TypoQuery.h`) finds and scores the documents that have them.
+     `TextCeilingsKernel` tells it for 64 documents at a time which ones can still get into a
+     list (`TextCeilingsKernelBody.inl`, included once per instruction set).
      Where some may lack a word (`ListStep::words`), `ListFront` (`search/ops/ListFront.h`)
      keeps them behind those that were in the list in its first step.
      `MatchCounts` (`query/MatchCounts.h`) tells for a document how many words are missing and

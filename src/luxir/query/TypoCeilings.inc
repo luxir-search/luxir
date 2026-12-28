@@ -13,7 +13,7 @@
 // over the places of what one occurrence gives in the same field. All in bytes, rounded
 // up. What a document needs with its factor to reach the floor is a byte for each code,
 // rounded down.
-class TextCeilings {
+class TextCeilings : ceilings::State {
   static constexpr size_t CODES = 256;
   static constexpr double UNITS = 250.0;  // steps of what one occurrence at each place gives
   static constexpr uint8_t IMPOSSIBLE = 255;  // more than any document has
@@ -21,94 +21,23 @@ class TextCeilings {
   // and each product is rounded by up to that much.
   static constexpr double STEP = std::numeric_limits<float>::denorm_min();
   using Table = ByteTable;
-  struct alignas(64) Bytes : std::array<uint8_t, 64> {};
   using Prices256 = std::array<float, CODES>;
 
-  // Terms of a field that the same readings allow, by what they need.
-  struct Class {
+  struct Class : ceilings::Class {
     const Matches::Group* group;
-    int32_t place;
-    int32_t places;
-    int32_t field;
-    bool literal = false;                 // all of its documents have the word as typed
-    bool wholeLiteral = false;            // those with the whole word do
-    DocsOnlyEnum* whole = nullptr;        // the documents with the whole word among completions
-    Matches::Bits* wholeDocs = nullptr;
-    const Matches::Bits* bits = nullptr;  // of the window
-    Table text;
-    Table wholeText;
-    Table unit;
+    DocsOnlyEnum* whole = nullptr;       // the documents with the whole word among completions
+    Matches::Bits* wholeDocs = nullptr;  // of the window
   };
-
-  struct Field {
-    const uint8_t* flat = nullptr;
-    const NormsReader* packed = nullptr;
-    int64_t round = 0;  // the last one that asked for its lengths
-    // Closeness by the sum of what one occurrence gives at each place.
-    Table start;
-    Table whole;
-    // Closeness needs a run, and here all places are in the same one.
-    bool together = false;
-    bool used = false;
-  };
-
-  // What is known of 64 documents, whichever they are.
-  struct Word {
-    uint64_t docs;                                          // that are asked for
-    ByteBlock factor;                                       // codes of `highest`, if there are factors
-    std::span<ByteBlock> lengths;                           // by field, if it has one of the classes
-    std::span<uint64_t> here, whole;                        // by class of the window: who has it, and who has the word whole
-    std::array<uint64_t, TypoQuery::MAX_OMISSIONS> lacking;  // so many places
-  };
-
-  // Documents of several words side by side. A factor leaves few of a word, and there may be
-  // few matches to begin with, while 64 are asked for the price of one.
-  struct Packed {
-    // Up to so many of a word: if there are more, two such words do not fit together. To
-    // move that many one after another, as on AVX2 and NEON, costs more than it saves.
-    static constexpr int32_t MOST = GATHERS_BYTES_AT_ONCE ? 32 : 12;
-    using Row = std::array<uint8_t, 2 * 64>;  // up to 64 are written behind those that are there
-    struct Part {
-      size_t word;
-      int32_t first;  // document of it
-      int32_t at;
-      uint64_t docs;
-    };
-
-    int32_t size = 0;   // in documents
-    size_t count = 0;   // of the words that they are from
-    std::array<Part, 64> parts;
-    Row factor;
-    Word word = {};
-  };
+  using Field = ceilings::Field;
 
   MemPool& pool;
-  int32_t maxDoc;
-  size_t places;
   std::span<Class> classes;  // by place, and there by field
-  std::span<const Class*> found;  // those that the window has
-  size_t count = 0;               // of them
-  std::span<Field> fields;
-  int64_t round = 0;              // documents are asked for in rounds of up to 64
-  Word word = {};
-  Packed packed;
-  std::span<uint64_t> present;  // by place and field, of the word
-  std::span<uint64_t> literal;
-  std::span<ByteBlock> units;   // by field
-  // Of the fields of a place the best one counts, and the others by the tie.
-  float tie;
-  Table best;
-  Table others;
   double scale = 0.0;
   std::span<const float> omissions;  // the factors of documents that lack places
   ScoreFloorProvider* factors;  // of the parent, or null if the floor is one of the text
-  std::span<const ScoreFloorProvider::Coded> coded;
-  const bool close;             // whether closeness can give something
-  std::span<Table> deficits;    // of several factors, to add up
   std::array<double, CODES> highest;  // of the factor by its code, or by the sum of the deficits
   float floor = 0.0f;
-  std::span<Table> needs;       // by the places that are lacked
-  std::array<uint8_t, 1 + TypoQuery::MAX_OMISSIONS> reach;  // the most that such a document can have
+  const ceilings::KeepFn keepIn = ceilings::supported().back().keep;
 
   // The most for what is no number, too. A loop of these becomes vector code, which one of
   // std::ceil does not.
@@ -240,10 +169,13 @@ public:
   // Positions are given if closeness counts.
   TextCeilings(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, const Prices& prices,
                const ProximityPrices* positions, const Matches& matches, ScoreFloorProvider* factors)
-      : pool(pool), maxDoc(segment.maxDoc()), places(prices.paths.places()),
-        fields(pool.make_span<Field>(weight.getQuery().getTyped().fields.size())), tie(prices.tie),
-        omissions(weight.getFactors().omissions), factors(factors),
-        coded(factors ? factors->ceilings() : std::span<const ScoreFloorProvider::Coded>{}), close(positions != nullptr) {
+      : pool(pool), omissions(weight.getFactors().omissions), factors(factors) {
+    maxDoc = segment.maxDoc();
+    places = prices.paths.places();
+    fields = pool.make_span<Field>(weight.getQuery().getTyped().fields.size());
+    tie = prices.tie;
+    close = positions != nullptr;
+    if (factors) coded = factors->ceilings();
     std::vector<std::pair<size_t, Class>> from;  // with its edge
     matches.forGroups([&](size_t edge, int32_t first, int32_t count, const Matches::Group& group) {
       Class to{};
@@ -255,12 +187,12 @@ public:
     });
     std::ranges::stable_sort(from, {}, [](const auto& f) { return std::pair(f.second.place, f.second.field); });
     classes = pool.make_span<Class>(from.size());
-    found = pool.make_span<const Class*>(classes.size());
+    found = pool.make_span<const ceilings::Class*>(classes.size());
     present = pool.make_span<uint64_t>(places * fields.size());
     literal = pool.make_span<uint64_t>(places * fields.size());
-    units = pool.make_span<ByteBlock>(fields.size());
-    for (Word* to : {&word, &packed.word}) {
-      to->lengths = pool.make_span<ByteBlock>(fields.size());
+    units = pool.make_span<ceilings::Bytes>(fields.size());
+    for (auto* to : {&word, &side}) {
+      to->lengths = pool.make_span<ceilings::Bytes>(fields.size());
       to->here = pool.make_span<uint64_t>(classes.size());
       to->whole = pool.make_span<uint64_t>(classes.size());
     }
@@ -384,190 +316,6 @@ private:
     }
   }
 
-  // Of 64 documents from this one on, what a column has for them.
-  ByteBlock codes(const uint8_t* byDoc, int32_t first) const {
-    if (first + 64 <= maxDoc) return ByteBlock::load(byDoc + first);
-    Bytes last{};
-    std::copy(byDoc + first, byDoc + maxDoc, last.begin());
-    return ByteBlock::load(last.data());
-  }
-
-  // Their lengths, or 0, which stands for all, where those are not known.
-  ByteBlock lengths(const Field& field, int32_t first) const {
-    if (field.flat) return codes(field.flat, first);
-    if (!field.packed) return ByteBlock::fill(0);
-    std::array<int32_t, 64> docs;
-    Bytes unpacked;
-    int32_t count = std::min(64, maxDoc - first);
-    std::iota(docs.begin(), docs.begin() + count, first);
-    field.packed->byDocValues(docs.data(), count, unpacked.data());
-    return ByteBlock::load(unpacked.data());
-  }
-
-  // Where closeness is possible at all in a field, and where all has been typed.
-  std::pair<uint64_t, uint64_t> together(size_t f) const {
-    uint64_t once = 0, twice = 0, whole = ~0ull;
-    for (size_t p = 0; p < places; p++) {
-      uint64_t here = present[p * fields.size() + f];
-      twice |= once & here;
-      once |= here;
-      whole &= literal[p * fields.size() + f];
-    }
-    uint64_t any = fields[f].together ? twice : once;
-    return {any, any & whole};
-  }
-
-  // Of a word those that can reach the floor by their factors, whose codes of `highest` it
-  // gives, with the most that a document has that lacks as many places.
-  uint64_t keepByFactor(uint64_t docs, size_t w, int32_t first, std::span<const Matches::Bits> lacking,
-                        ByteBlock& to) const {
-    to = codes(coded[0].byDoc, first);
-    if (coded.size() > 1) {
-      to = ByteBlock::look(deficits[0], to, docs);
-      for (size_t i = 1; i < coded.size(); i++) {
-        to = add(to, ByteBlock::look(deficits[i], codes(coded[i].byDoc, first), docs));
-      }
-    }
-    uint64_t drops = 0, complete = docs;
-    for (size_t k = lacking.size() + 1; k-- > 0;) {
-      uint64_t of = k == 0 ? complete : lacking[k - 1][w] & docs;
-      if (of == 0) continue;
-      complete &= ~of;
-      drops |= of & atLeast(ByteBlock::look(needs[k], to, of), ByteBlock::fill((uint8_t)(reach[k] + 1)));
-    }
-    return docs & ~drops;
-  }
-
-  // Of a word of the window.
-  void gather(size_t w, int32_t first, std::span<const Matches::Bits> lacking) {
-    round++;
-    for (size_t c = 0; c < count; c++) {
-      const Class& from = *found[c];
-      uint64_t here = word.here[c] = (*from.bits)[w] & word.docs;
-      word.whole[c] = here && from.whole ? here & (*from.wholeDocs)[w] : 0;
-      Field& field = fields[(size_t)from.field];
-      if (here == 0 || field.round == round) continue;
-      word.lengths[(size_t)from.field] = lengths(field, first);
-      field.round = round;
-    }
-    for (size_t k = 0; k < lacking.size(); k++) word.lacking[k] = lacking[k][w] & word.docs;
-  }
-
-  // Those that can reach the floor by what they have of the text, and their factors.
-  uint64_t keepWord(const Word& word, size_t omitted) {
-    uint64_t lacks = 0;
-    for (size_t k = 0; k < omitted; k++) lacks |= word.lacking[k];
-    const uint64_t complete = word.docs & ~lacks;
-    // Closeness counts for documents with all places.
-    const bool close = this->close && complete != 0;
-    if (close) {
-      std::ranges::fill(present, 0);
-      std::ranges::fill(literal, 0);
-      std::ranges::fill(units, ByteBlock::fill(0));
-    }
-    auto sum = ByteBlock::fill(0);
-    for (size_t c = 0; c < count;) {
-      int32_t place = found[c]->place;
-      auto highest = ByteBlock::fill(0), all = ByteBlock::fill(0);
-      while (c < count && found[c]->place == place) {
-        auto f = (size_t)found[c]->field;
-        auto text = ByteBlock::fill(0), unit = ByteBlock::fill(0);
-        bool any = false;
-        for (; c < count && found[c]->place == place && (size_t)found[c]->field == f; c++) {
-          const Class& from = *found[c];
-          uint64_t here = word.here[c], whole = word.whole[c];
-          if (here == 0) continue;
-          any = true;
-          text = most(text, ByteBlock::look(from.text, word.lengths[f], here));
-          if (whole) text = most(text, ByteBlock::look(from.wholeText, word.lengths[f], whole));
-          if (!close) continue;
-          unit = most(unit, ByteBlock::look(from.unit, word.lengths[f], here));
-          uint64_t typed = from.literal ? here : from.wholeLiteral ? whole : 0;
-          for (int32_t p = place; p < place + from.places; p++) {
-            present[(size_t)p * fields.size() + f] |= here;
-            literal[(size_t)p * fields.size() + f] |= typed;
-          }
-        }
-        if (!any) continue;
-        highest = most(highest, text);
-        if (tie > 0.0f) all = add(all, tie < 1.0f ? ByteBlock::look(others, text, word.docs) : text);
-        if (close) units[f] = add(units[f], unit);
-      }
-      if (tie == 0.0f) sum = add(sum, highest);
-      else sum = add(sum, tie < 1.0f ? add(all, ByteBlock::look(best, highest, word.docs)) : all);
-    }
-    auto extra = ByteBlock::fill(0);
-    for (size_t f = 0; close && f < fields.size(); f++) {
-      auto [any, whole] = together(f);
-      if (any == 0) continue;
-      extra = most(extra, ByteBlock::look(fields[f].start, units[f], any));
-      if (whole) extra = most(extra, ByteBlock::look(fields[f].whole, units[f], whole));
-    }
-    // What lacks some places needs more of the others.
-    uint64_t kept = 0;
-    for (size_t k = 0; k <= omitted; k++) {
-      uint64_t of = k == 0 ? complete : word.lacking[k - 1];
-      if (of == 0) continue;
-      auto need = coded.empty() ? ByteBlock::fill(needs[k][0]) : ByteBlock::look(needs[k], word.factor, of);
-      kept |= of & atLeast(k == 0 ? add(sum, extra) : sum, need);
-    }
-    return kept;
-  }
-
-  // Adds those of a word of the window.
-  void pack(size_t w, uint64_t docs, int32_t first) {
-    if (!coded.empty()) gatherBytes((const uint8_t*)&word.factor, docs, packed.factor.data() + packed.size);
-    packed.parts[packed.count++] = {w, first, packed.size, docs};
-    packed.size += std::popcount(docs);
-  }
-
-  // What some words of the window have for those that are packed.
-  static uint64_t extract(const Matches::Bits& bits, std::span<const Packed::Part> parts) {
-    uint64_t out = 0;
-    for (const auto& part : parts) out |= screaming::BitSet::extractBits(bits[part.word], part.docs) << part.at;
-    return out;
-  }
-
-  ByteBlock lengths(const Field& field, std::span<const Packed::Part> parts) const {
-    if (!field.flat && !field.packed) return ByteBlock::fill(0);
-    Packed::Row row;
-    if (field.flat) {
-      for (const auto& part : parts) gatherBytes(field.flat + part.first, part.docs, row.data() + part.at);
-    } else {
-      std::array<int32_t, 64> docs;
-      size_t count = 0;
-      for (const auto& part : parts) {
-        for (uint64_t rest = part.docs; rest; rest &= rest - 1) docs[count++] = part.first + std::countr_zero(rest);
-      }
-      field.packed->byDocValues(docs.data(), (int32_t)count, row.data());
-    }
-    return ByteBlock::load(row.data());
-  }
-
-  // Asks for those that are packed, and tells the words that they are from.
-  void keepPacked(std::span<uint64_t> bits, std::span<const Matches::Bits> lacking) {
-    if (packed.size == 0) return;
-    const auto parts = std::span<const Packed::Part>(packed.parts).first(packed.count);
-    Word& all = packed.word;
-    all.docs = packed.size == 64 ? ~0ull : (1ull << packed.size) - 1;
-    if (!coded.empty()) all.factor = ByteBlock::load(packed.factor.data());
-    round++;
-    for (size_t c = 0; c < count; c++) {
-      const Class& from = *found[c];
-      all.here[c] = extract(*from.bits, parts);
-      all.whole[c] = all.here[c] && from.whole ? all.here[c] & extract(*from.wholeDocs, parts) : 0;
-      Field& field = fields[(size_t)from.field];
-      if (all.here[c] == 0 || field.round == round) continue;
-      all.lengths[(size_t)from.field] = lengths(field, parts);
-      field.round = round;
-    }
-    for (size_t k = 0; k < lacking.size(); k++) all.lacking[k] = extract(lacking[k], parts);
-    uint64_t kept = keepWord(all, lacking.size());
-    for (const auto& part : parts) bits[part.word] = screaming::BitSet::depositBits(kept >> part.at, part.docs);
-    packed.size = 0;
-    packed.count = 0;
-  }
-
   // Which ones have the whole word among completions. If they are few, each is looked up,
   // as the list of a short word is long. That reads a block for each at most, and one to get
   // to the window is read in any case.
@@ -575,14 +323,14 @@ private:
     DocsOnlyEnum& docs = *from.whole;
     std::fill_n(from.wholeDocs->begin(), bits.size(), 0);
     int64_t many = 0;
-    for (size_t w = 0; w < bits.size(); w++) many += std::popcount(bits[w] & (*from.bits)[w]);
+    for (size_t w = 0; w < bits.size(); w++) many += std::popcount(bits[w] & from.bits[w]);
     if ((many - 1) * Postings::DOCS_BLOCK_SIZE * maxDoc >= (int64_t)docs.numDocs() * (end - start)) {
       if (docs.docId() < start) docs.advance(start);
       if (docs.docId() < end) docs.intoBitSet(*from.wholeDocs, start, end);
       return;
     }
     for (size_t w = 0; w < bits.size(); w++) {
-      for (uint64_t rest = bits[w] & (*from.bits)[w]; rest; rest &= rest - 1) {
+      for (uint64_t rest = bits[w] & from.bits[w]; rest; rest &= rest - 1) {
         int32_t doc = start + (int32_t)(w * 64) + std::countr_zero(rest);
         if (docs.docId() < doc) docs.advance(doc);
         if (docs.docId() == doc) (*from.wholeDocs)[w] |= rest & (0 - rest);
@@ -600,29 +348,17 @@ public:
     setFloor(to);
     count = 0;
     for (Class& from : classes) {
-      from.bits = matches.bitsOf(*from.group);
-      if (!from.bits) continue;
+      const Matches::Bits* its = matches.bitsOf(*from.group);
+      if (!its) continue;
+      from.bits = its->data();
       found[count++] = &from;
-      if (from.whole) findWhole(from, bits, start, end);
+      if (!from.whole) continue;
+      findWhole(from, bits, start, end);
+      from.wholeBits = from.wholeDocs->data();
     }
-    uint64_t byFactor = 0;
-    for (size_t w = 0; w < bits.size(); w++) {
-      if (bits[w] == 0) continue;
-      int32_t first = start + (int32_t)(w * 64);
-      word.docs = coded.empty() ? bits[w] : keepByFactor(bits[w], w, first, lacking, word.factor);
-      byFactor += (uint64_t)std::popcount(bits[w] & ~word.docs);
-      bits[w] = 0;
-      const int32_t many = std::popcount(word.docs);
-      if (many == 0) continue;
-      if (many > Packed::MOST) {
-        gather(w, first, lacking);
-        bits[w] = keepWord(word, lacking.size());
-        continue;
-      }
-      if (packed.size + many > 64) keepPacked(bits, lacking);
-      pack(w, word.docs, first);
-    }
-    keepPacked(bits, lacking);
+    omitted = lacking.size();
+    for (size_t k = 0; k < omitted; k++) State::lacking[k] = lacking[k].data();
+    uint64_t byFactor = keepIn(*this, bits, start);
     if (SkipStats::enabled) SkipStats::typoFactorCuts += (int64_t)byFactor;
   }
 };

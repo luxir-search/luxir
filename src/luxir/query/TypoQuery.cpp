@@ -29,6 +29,7 @@
 #include "PrefixFrequency.h"
 #include "PrefixPair.h"
 #include "TermInSetQuery.h"
+#include "TextCeilingsKernel.h"
 #include "QueryVisitor.h"
 #include "ReadDeclarer.h"
 #include "TermQuery.h"
@@ -39,7 +40,6 @@
 #include "luxir/search/OpRecord.h"
 #include "luxir/search/OwnershipRelation.h"
 #include "luxir/util/ApiError.h"
-#include "luxir/util/ByteBlock.h"
 
 namespace luxir {
 namespace {
