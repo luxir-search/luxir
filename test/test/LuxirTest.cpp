@@ -213,8 +213,10 @@ class LuxirTestListener : public testing::EmptyTestEventListener {
   }
 
   void OnTestEnd(const testing::TestInfo &test_info) override {
-    unused(test_info);
-    // std::cout << "ENDING TEST " << test_info.name() << std::endl;
+    if (test_info.result()->Failed()) {
+      std::cout << std::format("To repeat: --gtest_filter={}.{} --gtest_random_seed={} --effort={}\n", test_info.test_suite_name(),
+                               test_info.name(), LuxirTest::global_random_seed, LuxirTest::effort);
+    }
     assert(MemPool::sanityCheck());
     if (retainedCollections) {
       // Removal drains writers before their idle work can reach a later test's hooks.

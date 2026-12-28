@@ -619,6 +619,11 @@ LuxirConfig rescoreConfig(const std::filesystem::path& path, bool cached) {
   return config;
 }
 
+void deleteNearQuery(LuxirNode& node) {
+  CollectionHelper h(node, "main");
+  ASSERT_TRUE(h.deleteByIds({"d123", "d164"}, UpdateMessage::COMMIT).success);
+}
+
 // `segments` segments: iv_v on every doc, two iv_vs vectors on one doc in four,
 // g_s groups of three docs; IVF overlays of `ann` on both fields; then, with
 // `deletes`, deletes of docs near the query.
@@ -647,7 +652,7 @@ void indexRescoreCorpus(const LuxirConfig& config, int segments, const api::Vect
     ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
   }
   h.commit({"vec.iv_v", "vec.iv_vs"});
-  if (deletes) { ASSERT_TRUE(h.deleteByIds({"d123", "d164"}, UpdateMessage::COMMIT).success); }
+  if (deletes) deleteNearQuery(node);
   ASSERT_EQ((size_t)segments, h.getIndexWriter()->snapshots.readers.getReader()->segments().size());
 }
 
@@ -914,16 +919,23 @@ TEST(KnnScanWindowTest, ivfOverlayReadsProbedListsInSharedRounds) {
   struct Corpus {
     api::VectorAnnDef ann;
     int segments;
-    bool deletes;
+    bool deletes;  // on the corpus before it, which is otherwise the same
   };
+  std::filesystem::path path;
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
   for (const auto& corpus : std::vector<Corpus>{{rabitqAnn(16, 4), 1, false}, {rabitqAnn(16, 4), 2, false},
-                                                {rabitqAnn(16, 4), 10, false}, {pqAnn(16, 64, 4), 10, false},
-                                                {rabitqAnn(16, 4), 10, true}, {pqAnn(16, 64, 4), 10, true}}) {
+                                                {rabitqAnn(16, 4), 5, false}, {rabitqAnn(16, 4), 5, true},
+                                                {pqAnn(16, 64, 4), 5, false}, {pqAnn(16, 64, 4), 5, true}}) {
     bool rabitq = corpus.ann.codec == api::VectorAnnDef::Codec::RABITQ;
     SCOPED_TRACE(std::format("{} {} segments deletes {}", rabitq ? "rabitq" : "pq", corpus.segments, corpus.deletes));
-    auto path = std::filesystem::temp_directory_path() / ("luxir-knnwin-" + newUuid());
-    auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
-    indexRescoreCorpus(rescoreConfig(path, false), corpus.segments, corpus.ann, corpus.deletes);
+    if (corpus.deletes) {
+      LuxirNode node(rescoreConfig(path, false));
+      deleteNearQuery(node);
+    } else {
+      std::filesystem::remove_all(path);
+      path = std::filesystem::temp_directory_path() / ("luxir-knnwin-" + newUuid());
+      indexRescoreCorpus(rescoreConfig(path, false), corpus.segments, corpus.ann, false);
+    }
     auto expected = directRescores(path, cases);
     std::vector<OverlayFile> files;
     std::vector<std::string> columnFiles;

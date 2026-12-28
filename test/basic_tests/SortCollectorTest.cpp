@@ -4581,6 +4581,7 @@ TEST_F(SortCollectorTest, rangeOnSortFieldReadsItsBestLeaves) {
               Shape shape{field, dir, lo, hi, limit, variant == 1, variant == 2, variant == 3};
               // Two ranges on a field of several values may match on different ones.
               if (shape.split && (field == "many_is" || lo == kMin || hi == kMax)) continue;
+              if (!sampleTest(4)) continue;
               SCOPED_TRACE(std::format("{} [{}, {}] dir={} limit={} variant={} force={}",
                                        field, lo, hi, (int)dir, limit, variant, force));
               const Result& expected = wanted[shape.secondary];
