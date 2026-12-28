@@ -398,8 +398,9 @@ struct SearchConfig {
   // included. -1 = auto: a sixteenth of max_ram_mb, or unlimited when that is;
   // 0 builds none.
   int64_t fuzzy_tables_max_bytes = -1;
-  // Includes builds and readers pinning retired tables. Auto uses a sixteenth
-  // of the node budget, or 256 MiB with no node limit. Zero builds none.
+  // Includes builds and readers pinning retired tables. Auto uses an eighth
+  // of the node budget, but at least 256 MiB, or half of the budget if that is
+  // less. 256 MiB with no node limit. Zero builds none.
   int64_t word_rows_max_bytes = -1;
   // One byte per document and numeric column that factors on typed text read
   // (ColumnCodes), builds included. -1 = auto: a sixteenth of max_ram_mb, or
@@ -498,7 +499,9 @@ struct LuxirConfig {
 
   std::string log_level = "info";
   LogConfig log;
-  size_t queryCacheBytes = 64ULL * 1024 * 1024;
+  // Of each collection. -1 = auto: a 32nd of max_ram_mb, but 64 MiB at least and
+  // 256 MiB at most, which is also the value without a limit; 0 caches nothing.
+  int64_t queryCacheBytes = -1;
   FipsConfig fips;
   ServerConfig server;
   StoreConfig store;

@@ -45,6 +45,27 @@ TEST(WordRowsTest, configuredBudget) {
   EXPECT_EQ((uint64_t)config.search.word_rows_max_bytes, node.getWordRows().limit());
 }
 
+TEST(WordRowsTest, defaultBudgetsFollowTheMemoryOfTheNode) {
+  struct { int64_t node, rows, cache; } cases[] = {{256, 128, 64}, {512, 256, 64}, {4096, 512, 128}, {16384, 2048, 256}, {0, 256, 256}};
+  for (auto [node, rows, cache] : cases) {
+    LuxirConfig config;
+    config.max_ram_mb = node;
+    config.resolveRamBudgets();
+    EXPECT_EQ(rows << 20, config.search.word_rows_max_bytes) << node;
+    EXPECT_EQ(cache << 20, config.queryCacheBytes) << node;
+  }
+  LuxirConfig tiny, none;
+  tiny.max_ram_mb = 1;
+  tiny.resolveRamBudgets();
+  EXPECT_EQ(512 << 10, tiny.search.word_rows_max_bytes);
+  EXPECT_EQ(64 << 20, tiny.queryCacheBytes);
+  none.max_ram_mb = 4096;
+  none.search.word_rows_max_bytes = none.queryCacheBytes = 0;
+  none.resolveRamBudgets();
+  EXPECT_EQ(0, none.search.word_rows_max_bytes);
+  EXPECT_EQ(0, none.queryCacheBytes);
+}
+
 TEST(WordRowsTest, primingAndPinnedBudget) {
   CollectionHelper helper("word_rows_prime");
   setWordRowsSchema(helper);

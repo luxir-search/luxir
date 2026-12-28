@@ -2188,8 +2188,9 @@ Search has its own limits:
   unlimited when that is; `0` builds no tables. See
   [Tables for fuzzy queries](#tables-for-fuzzy-queries).
 - `search.word-rows-max-bytes` bounds memory for positional word rows, including
-  builds and tables pinned by older readers. It defaults to a sixteenth of
-  `--max-ram-mb`, or 256 MiB when the node has no RAM limit. Set it to `0`
+  builds and tables pinned by older readers. It defaults to an eighth of
+  `--max-ram-mb`, but at least 256 MiB, or half of `--max-ram-mb` if that is
+  less. It is 256 MiB when the node has no RAM limit. Set it to `0`
   to disable builds. Without a table, scoring reads the positions of an
   unfinished word from the stored text of the few documents that need them, or
   from postings: if the text has no copy of its own (`"stored": false` or
@@ -2234,9 +2235,12 @@ Search has its own limits:
 - `multi_match` field lists containing patterns may resolve to at most `64`
   distinct physical targets after resolving search bindings and deduplicating,
   including explicit fields. See [Multi-match](query-reference.md#field-patterns).
-- `query-cache-bytes` caps each collection's filter cache (default `64MB`; `0`
-  disables it). Eviction ranks filters by recent charged and credited work
-  per effective residency byte, lowest first; ties evict older publications.
+- `query-cache-bytes` caps each collection's filter cache. It defaults to a 32nd
+  of `--max-ram-mb`, but at least 64 MiB and at most 256 MiB, and is 256 MiB when
+  the node has no RAM limit; `0` disables it. With many busy collections the
+  caches add up, so set it lower there. A set larger than a fifth of the limit is
+  not kept. Eviction ranks filters by recent charged and credited work per
+  effective residency byte, lowest first; ties evict older publications.
   A lazy refresh under capacity pressure covers at least 4,096 cache activity
   epochs, including ordinary uses and shared serves over the same interval.
   Payload sweeps stop when values fit the budget; only metadata retains a low

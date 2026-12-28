@@ -194,7 +194,7 @@ Collections::Collections(const LuxirConfig& config, std::string lifetime, Collec
     : now(std::move(now)), metrics(std::move(metrics)), termHeads(std::move(termHeads)), wordRows(std::move(wordRows)),
       columnCodes(std::move(columnCodes)),
       config(config), lifetime(std::move(lifetime)), events(events), indexRamBudget(indexRamBudget), arena(arena),
-      verifyOnOpen(config.store.verify_on_open == "full"), cacheDefaultBytes(config.queryCacheBytes) {
+      verifyOnOpen(config.store.verify_on_open == "full"), cacheDefaultBytes((size_t)config.queryCacheBytes) {
   if (!verifyOnOpen && config.store.verify_on_open != "none") throw std::invalid_argument("store.verify-on-open must be none or full");
   // Backend, then plugin layers (innermost first), then the core wrappers below.
   const auto& storage = StorageRegistry::global();
