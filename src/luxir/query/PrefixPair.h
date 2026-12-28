@@ -15,15 +15,16 @@ namespace luxir {
 
 // The documents of a segment that have a split or a row of letters, once somebody has read
 // them all: the count for which it was chosen, or of a begun split the first reader who was to
-// see most of them. The readers of a list share them, and so do its steps.
+// see most of them. The readers of a list share them, and so do its steps. Those of a row are
+// shared with other requests by the filter cache.
 class PairDocs {
   std::mutex making;
-  std::unique_ptr<DocSet> docs;
+  std::shared_ptr<DocSet> docs;
   std::atomic<DocSet*> made{nullptr};
   RequestMemTracker* memory = nullptr;
   size_t charged = 0;
 
-  DocSet* publish(RequestMemTracker& tracker, std::unique_ptr<DocSet> all, size_t charge);
+  DocSet* publish(RequestMemTracker& tracker, std::shared_ptr<DocSet> all, size_t charge);
 
 public:
   ~PairDocs();
@@ -31,8 +32,11 @@ public:
 
   DocSet* get() const { return made.load(std::memory_order_acquire); }
 
+  // Somebody else keeps them for as long as the request lives.
+  void borrow(DocSet* pinned) { made.store(pinned, std::memory_order_release); }
+
   // Both return null if the request has no memory for them.
-  DocSet* keep(RequestMemTracker& tracker, std::unique_ptr<DocSet> all);
+  DocSet* keep(RequestMemTracker& tracker, std::shared_ptr<DocSet> all);
   DocSet* getOrMake(RequestMemTracker& tracker, int32_t maxDoc, std::function_ref<std::unique_ptr<DocSet>()> make);
 };
 

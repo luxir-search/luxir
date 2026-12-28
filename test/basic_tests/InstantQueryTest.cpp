@@ -1133,6 +1133,36 @@ TEST_F(InstantQueryTest, initialsTypedTogether) {
   EXPECT_EQ(Ids{}, found("jrr tolkein ", R"(,"typos":false)"));
 }
 
+// The documents of a row outlive the request, and no answer depends on whether they do. Nothing
+// is in the body of any document.
+TEST_F(InstantQueryTest, documentsOfInitialsAreKept) {
+  helper.clear();
+  auto cache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0, .admissionThreshold = 1});
+  helper.getIndexWriter()->snapshots.readers.filterCache = cache;
+  auto add = [&](std::string id, std::string title) {
+    return helper.indexAll({flatdoc("id", id, "title_un", title)}, UpdateMessage::NO_COMMIT).success;
+  };
+  for (int i = 0; i < 30; i++) ASSERT_TRUE(add(std::format("smith{}", i), "J R R Smith"));
+  for (int i = 0; i < 3; i++) ASSERT_TRUE(add(std::format("tolkien{}", i), i ? "J. R. R. Tolkien" : "R. Tolkien and J. Smith"));
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "jrr", "title_un", "JRR Library")}, UpdateMessage::COMMIT).success);
+  auto expectSame = [&](std::string_view q, size_t found) {
+    auto first = scores(type(q, R"(,"typos":false,"relax":false)"));
+    EXPECT_EQ(found, first.size());
+    // The letters are read for "tolkien" from the second request on.
+    auto hits = cache->counters().hits;
+    for (int i = 0; i < 3; i++) ASSERT_EQ(first, scores(type(q, R"(,"typos":false,"relax":false)"))) << i;
+    EXPECT_GT(cache->counters().hits, hits);
+    cache->clear();
+    EXPECT_EQ(first, scores(type(q, R"(,"typos":false,"relax":false)")));
+  };
+  expectSame("jrr smith", 30);
+  expectSame("jrr tolkien", 2);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "tolkien1", "title_un", "Another"), flatdoc("id", "more", "title_un", "J.R.R. Tolkien"),
+                               flatdoc("id", "tolkien3", "title_un", "J R R Tolkien")}, UpdateMessage::COMMIT).success);
+  expectSame("jrr smith", 30);
+  expectSame("jrr tolkien", 3);
+}
+
 // Both words of "harry poter" are somewhere, but no document has both. Then the word that
 // stands beside harry so often counts as if it had been typed.
 TEST_F(InstantQueryTest, likelyCorrectionsAreFree) {

@@ -7,8 +7,7 @@ struct SpellingDocs {
 
   const TermsEnum::PostingsState* state;
   Query::Weight* phrase;
-  DocSet* counted;  // of the phrase, or some more
-  bool within;
+  DocSet* counted;  // of the phrase
   DocsOnlyEnum* docs = nullptr;
   PhraseQuery::AnyScorer* pairs = nullptr;
   QueryPrep::DocSetScorer* known = nullptr;
@@ -17,7 +16,7 @@ struct SpellingDocs {
   SpellingDocs() = default;
   SpellingDocs(const TypoWeight::Alternative& a, IndexReader::Segment& segment, CompletionStates states)
       : state(a.phrase == nullptr && !a.completion ? a.info->docsState((size_t)segment.ord) : nullptr),
-        phrase(a.phrase), counted(a.phrase ? a.docs(segment.ord) : nullptr), within(a.within),
+        phrase(a.phrase), counted(a.phrase ? a.docs(segment.ord) : nullptr),
         expansion(a.completion ? &states[a.completion->slot] : nullptr) {}
 
   int32_t firstUnread() const { return state != nullptr ? DocsOnlyEnum::firstDocLowerBound(*state) : 0; }
@@ -56,7 +55,7 @@ private:
                                       const Query::Demand& demand, Query::SupplierExecutionMode mode, Bits& bits,
                                       int32_t base, int32_t from, int32_t to, const Bits* possible, size_t leads) {
     if (expansion) return expansion->read(pool, weight, segment, demand, mode, bits, base, from, to, possible, leads);
-    if (pairs == nullptr && (counted == nullptr || within)) pairs = (PhraseQuery::AnyScorer*)phrase->createScorer(pool, segment);
+    if (pairs == nullptr && counted == nullptr) pairs = (PhraseQuery::AnyScorer*)phrase->createScorer(pool, segment);
     if (counted == nullptr && possible == nullptr) return pairs->membershipScan(from, to, bits.data(), base);
     if (counted != nullptr && known == nullptr) known = pool.make<QueryPrep::DocSetScorer>(counted, segment.maxDoc());
     // A document has to be in all of these. Positions are read last.

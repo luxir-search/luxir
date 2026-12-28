@@ -565,20 +565,20 @@ void FilterCache::Use::storePrefixTerms(size_t ord, const TermFreqStats& terms) 
   if (!slot->prefixTerms) slot->prefixTerms = terms;
 }
 
-std::optional<int64_t> FilterCache::Use::loadPrefixEstimate() const {
+std::optional<int64_t> FilterCache::Use::loadEstimate() const {
   if (!entry) return {};
   std::lock_guard lock(entry->mutex);
-  if (entry->prefixEstimateCoreGen != readerCoreGen || entry->prefixEstimate < 0) return {};
+  if (entry->estimateCoreGen != readerCoreGen || entry->estimate < 0) return {};
   touchEpoch(entry->lastUsed, epoch);
-  return entry->prefixEstimate;
+  return entry->estimate;
 }
 
-void FilterCache::Use::storePrefixEstimate(int64_t estimate) {
+void FilterCache::Use::storeEstimate(int64_t estimate) {
   if (!entry) return;
   std::lock_guard lock(entry->mutex);
-  if (entry->resident && readerCoreGen >= entry->prefixEstimateCoreGen) {
-    entry->prefixEstimateCoreGen = readerCoreGen;
-    entry->prefixEstimate = estimate;
+  if (entry->resident && readerCoreGen >= entry->estimateCoreGen) {
+    entry->estimateCoreGen = readerCoreGen;
+    entry->estimate = estimate;
     touchEpoch(entry->lastUsed, epoch);
   }
 }

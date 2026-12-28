@@ -212,7 +212,7 @@ struct Spelling {
   std::span<MultiTermQuery* const> prefixes = {};  // COMPLETION: admitted unions by field
 
   bool begun = false;  // SPLIT: the second half is unfinished
-  // SPLIT: what was counted, by field, for a row wherever it stands.
+  // SPLIT: what was found, by field, for a row only beside its neighbor.
   std::span<const CountedSplit> counted = {};
 
   Presence in(size_t field) const {
@@ -239,7 +239,8 @@ struct Spelling {
     std::span<std::span<const std::string_view>> all() { return std::span(words).first(count); }
   };
   Slots slots(MemPool& pool) const;
-  // SPLIT: finds the documents. Its scorers are of the class PhraseQuery::AnyScorer.
+  // SPLIT: finds the documents. The scorers of its weight are of the class PhraseQuery::AnyScorer.
+  Query& query(Query::Context& context, std::string_view field) const;
   Query::Weight& phrase(Query::Context& context, std::string_view field) const;
 };
 
@@ -286,9 +287,9 @@ struct Spelling {
 // times the documents of one that can be split is not read so: "of" and "us" are in too many
 // texts. Nor is a row if all that has to stand there, letters and neighbor, is in more than 25
 // times as many. What is too frequent to be looked for anywhere can still be found beside a
-// neighbor. A row that is looked for by its letters is counted to the end if at most splitSample
-// documents have those, and left out if it is nowhere. Like those of a split, the documents so
-// found are kept, for all readers and steps of a list.
+// neighbor. The documents of a row and of a row beside a neighbor do not depend on the text, so the
+// filter cache keeps them for other requests, too. A row that is not beside its neighbor in any is
+// left out. That only saves time: what it matches and its price are the same without them.
 //
 // Rows and likely corrections depend on the text around a word. The rest depends on
 // the word alone, so a word that is repeated, and the next step of a list, take it over.
@@ -324,6 +325,15 @@ struct Spellings {
     static constexpr int64_t UNCOUNTED = -1;
     std::span<int64_t> docFreq;
     std::span<CountedSplit> counted;
+    std::span<bool> found;  // all documents
+    // Beside a neighbor in a field, where all documents are known. For all steps, too.
+    struct Beside {
+      Spelling::Neighbor neighbor;
+      size_t field;
+      CountedSplit& counted;
+      const Beside* next;
+    };
+    const Beside** beside;
   };
 
   // What covers the same neighboring places, in all groups.

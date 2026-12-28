@@ -738,7 +738,7 @@ PairDocs::~PairDocs() {
   if (memory) memory->release(charged);
 }
 
-DocSet* PairDocs::publish(RequestMemTracker& tracker, std::unique_ptr<DocSet> all, size_t charge) {
+DocSet* PairDocs::publish(RequestMemTracker& tracker, std::shared_ptr<DocSet> all, size_t charge) {
   all->card();  // Readers only read.
   charged = charge;
   memory = &tracker;
@@ -747,7 +747,7 @@ DocSet* PairDocs::publish(RequestMemTracker& tracker, std::unique_ptr<DocSet> al
   return docs.get();
 }
 
-DocSet* PairDocs::keep(RequestMemTracker& tracker, std::unique_ptr<DocSet> all) {
+DocSet* PairDocs::keep(RequestMemTracker& tracker, std::shared_ptr<DocSet> all) {
   std::lock_guard lock(making);
   if (docs) return docs.get();
   size_t size = all->ramBytesUsed();

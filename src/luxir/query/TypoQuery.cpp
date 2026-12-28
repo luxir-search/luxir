@@ -88,9 +88,8 @@ public:
     FieldBm25 bm25 = {};  // one for all corrections in a field
     Completion* completion = nullptr;
     const CountedSplit* counted = nullptr;  // of a split
-    bool within = false;  // only some of the documents counted have the row, those with its neighbor
 
-    // The documents of a split if they are known, or some more.
+    // The documents of a split if they are known.
     DocSet* docs(int32_t segmentOrd) const { return counted ? counted->docs(segmentOrd) : nullptr; }
 
     auto priceOrder() const { return std::pair(field, from); }
@@ -239,10 +238,7 @@ public:
               .field = (int32_t)f, .from = s.from, .typos = (uint8_t)s.edits,
               .spacing = (uint8_t)(s.spacing + dividesPoint), .weight = typedFields[f].weight * s.discount,
               .wholeBoost = s.atCaret ? getFactors().wholeWord : 0.0f});
-          if (!s.counted.empty()) {
-            a.counted = &s.counted[f];
-            a.within = !s.beside.forms.empty();
-          }
+          if (!s.counted.empty()) a.counted = &s.counted[f];
           if (completes) {
             auto& prefixQuery = *s.prefixes[f];
 #ifndef NDEBUG

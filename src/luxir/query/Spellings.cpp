@@ -23,6 +23,7 @@
 #include "PhraseQuery.h"
 #include "PrefixFrequency.h"
 #include "PrefixPair.h"
+#include "QueryPrep.h"
 #include "QueryStats.h"
 #include "SimilarTerms.h"
 #include "TermInSetQuery.h"
@@ -1403,9 +1404,6 @@ class Chooser {
   // not in more than so many: "a a" is in too many places, "a a milne" is not.
   static constexpr int64_t INITIALS = 10;
   static constexpr int64_t ROW_LEADS = 25;
-  // Beside a neighbor in fewer than so many times the documents of the rarest letter, a row is
-  // looked for faster by the neighbor. Measured.
-  static constexpr int64_t LETTERS_LEAD = 4;
 
   bool rareForInitials(const Word& word, std::function_ref<bool(int64_t)> atMost) const {
     if (atMost(INITIALS * splittable)) return true;
@@ -1447,31 +1445,214 @@ class Chooser {
       if (letters.size() == 3) row.middle = letters[1];
       row.atCaret = word->unfinished && !completionLimited;
       row.docFreq = docFreq;
-      all.push_back({row, rarest, docFreq, counted});
+      all.push_back({row, rarest, docFreq, counted, pool.make_span_zeroed<bool>(rarest.size()), pool.make<const Spellings::Initials::Beside*>(nullptr)});
     }
     return pool.copy_span(std::span(all));
   }
 
-  // Counts a row in a field, once for all steps. Only the price needs its frequency, so the
-  // first sample is enough for that. A row that it has not seen is taken to be in as many
-  // documents as could be missed so. If all of its documents are wanted, and those that have its
-  // letters are not too many, they are read to the end: a row that is nowhere would raise the
-  // highest score of each of them.
-  void countRow(const Spellings::Initials& of, size_t f, bool all) {
-    auto guard = scratch.rewindScopeGuard();
-    auto& docFreq = of.docFreq[f];
-    const bool fresh = docFreq == Spellings::Initials::UNCOUNTED;
-    const auto parts = splitParts();
-    PairCount count(scratch, of.rarest[f], 16 * parts, false);
-    all &= count.countsAll();
-    if (docFreq == 0 || !(fresh || (all && of.counted[f].upper.empty()))) return;
-    if (fresh) {
-      count.readSample(context, of.row, typed.fields[f].name, parts, nullptr);
-      docFreq = std::max({int64_t{1}, count.estimate(), of.rarest[f] / (parts * PairCount::BLOCK)});
+  // Finds the documents of a query in the segments. They do not depend on the text, so the filter
+  // cache keeps them.
+  struct KeptDocs {
+    // To read a phrase, by documents that can have it. Measured on rows.
+    static constexpr double NANOS_PER_DOC = 20;
+
+    Query::Context& context;
+    std::span<int32_t> upper;
+    std::span<CountedSplit::Segment> segments;
+    bool all = true;
+
+    KeptDocs(Query::Context& context, std::span<int32_t> upper)
+        : context(context), upper(upper),
+          segments(arenaCreate<std::unique_ptr<CountedSplit::Segment[]>>(
+              context.arena(), std::make_unique<CountedSplit::Segment[]>(upper.size()))->get(), upper.size()) {}
+
+    FilterCache::Use* use(const Query& query) const {
+      return context.planningContext().getFilterUse(query, FilterKeyScope::SEGMENT_STABLE, FilterCache::AdmissionLane::EXPANSION);
     }
-    if (all) count.readSample(context, of.row, typed.fields[f].name, 16 * parts, nullptr);
-    if (count.most() == 0) docFreq = 0;
-    else if (count.readsAll()) of.counted[f] = count.counted(context, nullptr);
+
+    void know(size_t ord, DocSet* docs) {
+      segments[ord].docs.borrow(docs);
+      upper[ord] = docs->card();
+    }
+
+    // Where the cache does not have them, they are read if that is to be done `now`, or once
+    // requests have paid as many nanoseconds as `price` says. To have them spares this one as many
+    // as `spared` says.
+    void find(IndexReader::Segment& segment, FilterCache::Use* use, double spared, double price, bool now, auto&& read) {
+      const auto ord = (size_t)segment.ord;
+      if (PrefixPair::docsForTests == PrefixPair::Docs::WINDOWS) {
+        all = false;
+        return;
+      }
+      const auto work = FilterCache::Work::nanoseconds(spared);
+      if (auto resident = use ? use->look(ord) : std::nullopt) {
+        know(ord, use->accept(std::move(*resident), work).docSet());
+        return;
+      }
+      auto claim = use ? use->probeUnfinished(ord, work, price) : FilterCache::Probe();
+      const bool shares = claim.kind() == FilterCache::Probe::Kind::BUILD;
+      if (!now && !shares) {
+        all = false;
+        return;
+      }
+      const auto begin = std::chrono::steady_clock::now();
+      std::shared_ptr<DocSet> made = read();
+      const auto nanos = QueryPrep::elapsedBuildNanos(begin);
+      if (auto* kept = segments[ord].docs.keep(context.planningContext().memoryTracker, made)) upper[ord] = kept->card();
+      else all = false;
+      if (shares) use->offerShared(ord, std::move(made), nanos, &claim);
+    }
+  };
+
+  // Finds the documents of a row in a field. They are read if the neighbors of the row have, one
+  // with another, as many of the documents `asked` for as there are with its letters: the search
+  // would read more. Otherwise the phrases with the neighbors are read (see besideNeighbor), and
+  // the letters for the next requests: from the second one on if few have them (see splitSample),
+  // or else once requests have so paid for them. What a row matches is the same. Returns whether
+  // all are known.
+  bool findRow(const Spellings::Initials& of, size_t f, int64_t asked) {
+    const auto field = typed.fields[f].name;
+    auto& query = of.row.query(context, field);
+    CachedFieldInfo& info = *context.getCachedFieldInfo(field);
+    const auto row = of.row.row();
+    std::array<CachedTermInfo*, Spelling::Row::MAX> letters = {};
+    for (size_t i = 0; i < row.count; i++) letters[i] = context.getCachedTerminfo(info, row.words[i], TERM_STATS | TERM_DOCS);
+    KeptDocs found(context, pool.make_span_zeroed<int32_t>(context.numSegments()));
+    auto* use = found.use(query);
+    Query::Weight* weight = nullptr;
+    const bool few = of.rarest[f] <= typed.rules.splitSample;
+    const double share = std::min(1.0, (double)asked / (double)of.rarest[f]);
+    for (auto& segment : context.topReader.segments()) {
+      const auto ord = (size_t)segment.ord;
+      int32_t lead = segment.maxDoc();
+      for (size_t i = 0; i < row.count; i++) lead = std::min(lead, letters[i] ? letters[i]->docFreq(segment.ord) : 0);
+      found.upper[ord] = lead;
+      if (lead == 0) continue;
+      if (auto* before = of.counted[f].docs(segment.ord)) {
+        found.know(ord, before);
+        continue;
+      }
+      const double price = lead * KeptDocs::NANOS_PER_DOC;
+      found.find(segment, use, price * share, few ? 0 : price, share == 1, [&] {
+        if (!weight) weight = query.createWeight(context, 0);
+        return QueryPrep::materializeRawFilter(*weight, nullptr, segment);
+      });
+    }
+    of.counted[f] = {found.upper, found.segments};
+    return found.all;
+  }
+
+  // The live documents of a row that are known.
+  int64_t liveDocs(const CountedSplit& counted) const {
+    int64_t docs = 0;
+    for (auto& segment : context.topReader.segments()) {
+      auto* known = counted.docs(segment.ord);
+      if (!known) continue;
+      auto* live = segment.liveDocSet();
+      docs += live ? DocSet::intersectionCard(known, live) : known->card();
+    }
+    return docs;
+  }
+
+  // Counts a row in a field, once for all steps, but for what a later one asks besides. For the
+  // price the first sample is enough, whether more is known or not. A row that it has not seen is
+  // taken to be in as many documents as could be missed so. One that is nowhere is left out: it
+  // would raise the highest score of each document with its letters.
+  void countRow(const Spellings::Initials& of, size_t f, int64_t asked) {
+    auto& docFreq = of.docFreq[f];
+    if (docFreq == 0 || asked == 0 || of.found[f]) return;
+    of.found[f] = findRow(of, f, asked);
+    const int64_t live = of.found[f] ? liveDocs(of.counted[f]) : -1;
+    const int64_t first = splitParts() * PairCount::BLOCK;
+    if (live == 0) docFreq = 0;
+    if (docFreq != Spellings::Initials::UNCOUNTED) return;
+    if (live > 0 && of.rarest[f] <= first) {
+      docFreq = live;
+      return;
+    }
+    const auto field = typed.fields[f].name;
+    auto* use = hasDeletes ? nullptr : context.planningContext().getFilterUse(of.row.query(context, field),
+        FilterKeyScope::SEGMENT_STABLE, FilterCache::AdmissionLane::EXPANSION);
+    if (auto known = use ? use->loadEstimate() : std::nullopt) {
+      docFreq = *known;
+      return;
+    }
+    auto guard = scratch.rewindScopeGuard();
+    PairCount count(scratch, of.rarest[f], splitParts(), false);
+    count.readSample(context, of.row, field, splitParts(), nullptr);
+    docFreq = count.most() == 0 ? 0 : std::max({int64_t{1}, count.estimate(), of.rarest[f] / first});
+    if (use) use->storeEstimate(docFreq);
+  }
+
+  // The documents where a row stands beside its neighbor. Where those of the row are known, only the
+  // ones that have the neighbor, too, are checked: a phrase looks for the next document that has all
+  // of its words, however far that is. Otherwise the phrase is read, led by the rarer neighbor.
+  CountedSplit besideNeighbor(const Spellings::Initials& of, const Spelling& s, size_t f) {
+    for (auto* known = *of.beside; known; known = known->next) {
+      if (known->field == f && known->neighbor.before == s.beside.before
+          && std::ranges::equal(known->neighbor.forms, s.beside.forms)) return known->counted;
+    }
+    const CountedSplit& row = of.counted[f];
+    auto guard = scratch.rewindScopeGuard();
+    const auto field = typed.fields[f].name;
+    CachedFieldInfo& info = *context.getCachedFieldInfo(field);
+    std::vector<CachedTermInfo*> forms;
+    for (auto form : s.beside.forms) {
+      if (auto* term = context.getCachedTerminfo(info, form, TERM_STATS | TERM_DOCS)) forms.push_back(term);
+    }
+    KeptDocs found(context, pool.copy_span(row.upper));
+    auto candidates = [&](int32_t ord) {
+      int64_t docs = 0;
+      for (auto* form : forms) docs += form->docFreq(ord);
+      return std::min<int64_t>(docs, row.upper[(size_t)ord]);
+    };
+    int64_t most = 0;
+    for (auto& segment : context.topReader.segments()) most += candidates(segment.ord);
+    auto& query = s.query(context, field);
+    // A few are found faster than they are looked up.
+    auto* use = most > splitParts() * PairCount::BLOCK ? found.use(query) : nullptr;
+    Query::Weight* phrase = nullptr;
+    std::vector<int32_t> both;
+    for (auto& segment : context.topReader.segments()) {
+      if (row.upper[(size_t)segment.ord] == 0) {
+        if (auto* none = row.docs(segment.ord)) found.know((size_t)segment.ord, none);
+        continue;
+      }
+      pollReadRequest();
+      const double price = (double)candidates(segment.ord) * KeptDocs::NANOS_PER_DOC;
+      found.find(segment, use, price, 0, true, [&]() -> std::unique_ptr<DocSet> {
+        if (!phrase) phrase = query.createWeight(context, 0);
+        auto* known = row.docs(segment.ord);
+        if (!known) return QueryPrep::materializeRawFilter(*phrase, nullptr, segment);
+        both.clear();
+        for (auto* form : forms) {
+          if (form->docFreq(segment.ord) == 0) continue;
+          QueryPrep::DocSetScorer rows(known, segment.maxDoc());
+          DocsOnlyEnum list(*form->docsState((size_t)segment.ord));
+          int32_t at = list.nextDoc();
+          for (int32_t doc = rows.next(); doc != PostingsReader::END;) {
+            if (at < doc) at = list.advance(doc);
+            if (at == doc) both.push_back(doc);
+            doc = at == doc ? rows.next() : at == PostingsReader::END ? at : rows.advance(at);
+          }
+        }
+        std::ranges::sort(both);
+        both.erase(std::ranges::unique(both).begin(), both.end());
+        DocSetBuilder beside(segment.maxDoc());
+        if (!both.empty()) {
+          auto& pairs = *(PhraseQuery::AnyScorer*)phrase->createScorer(scratch, segment);
+          for (int32_t doc : both) {
+            int32_t at = pairs.approximationDocId();
+            if (at < doc) at = pairs.approximationAdvance(doc);
+            if (at == doc && pairs.matches()) beside.add(doc);
+          }
+        }
+        return beside.build();
+      });
+    }
+    auto* counted = pool.make<CountedSplit>(CountedSplit{found.upper, found.segments});
+    if (found.all) *of.beside = pool.make<const Spellings::Initials::Beside>(s.beside, f, *counted, *of.beside);
+    return *counted;
   }
 
   // Puts the rows of a place behind the marks of their group, beside what `edges` has for the
@@ -1481,7 +1662,8 @@ class Chooser {
     const bool lone = typed.places.size() == 1;
     const int64_t limit = ROW_LEADS * splittable;
     for (const auto& initials : edge.initials) {
-      const auto& [row, rarest, _, _] = initials;
+      const auto& row = initials.row;
+      const auto& rarest = initials.rarest;
       const InText& at = *std::ranges::find_if(words, [&](const InText& at) { return at.word->group == row.group; });
       const bool open = lone || std::ranges::any_of(at.behind, [](const InText* next) { return next->word->unfinished; });
       const auto last = std::ranges::find_last(edge.spellings, row.group, &Spelling::group).begin();
@@ -1517,15 +1699,23 @@ class Chooser {
       for (const InText* neighbor : at.before) findForms(*neighbor, true);
       for (const InText* neighbor : at.behind) findForms(*neighbor, false);
       for (size_t f = 0; f < rarest.size(); f++) {
-        auto frequent = [&](const Beside& beside) { return beside.docs[f] >= LETTERS_LEAD * rarest[f]; };
-        countRow(initials, f, anywhere(f) || std::ranges::any_of(besides, frequent));
+        int64_t asked = anywhere(f) ? rarest[f] : 0;
+        for (const Beside& beside : besides) {
+          int64_t docs = std::min(rarest[f], beside.docs[f]);
+          if (!anywhere(f) && docs <= limit) asked += docs;
+        }
+        countRow(initials, f, asked);
       }
-      // A later step may count more, so this one has its own copy.
-      auto counted = pool.copy_span(initials.counted);
       auto add = [&](Spelling s, auto&& frequency) {
-        s.counted = counted;
+        // A later step may find more, so this one has its own copy.
+        auto counted = pool.copy_span(initials.counted);
         auto docFreq = pool.make_span_zeroed<int64_t>(row.docFreq.size());
-        for (size_t f = 0; f < docFreq.size(); f++) if (row.docFreq[f] > 0) docFreq[f] = frequency(f);
+        for (size_t f = 0; f < docFreq.size(); f++) {
+          if (row.docFreq[f] == 0 || (docFreq[f] = frequency(f)) == 0 || s.beside.forms.empty()) continue;
+          counted[f] = besideNeighbor(initials, s, f);
+          if (std::ranges::max(counted[f].upper) == 0) docFreq[f] = 0;
+        }
+        s.counted = counted;
         s.docFreq = docFreq;
         s.count = most(docFreq);
         if (s.count > 0) spellings.push_back(s);
@@ -1895,7 +2085,7 @@ Spelling::Slots Spelling::slots(MemPool& pool) const {
   return slots;
 }
 
-Query::Weight& Spelling::phrase(Query::Context& context, std::string_view field) const {
+Query& Spelling::query(Query::Context& context, std::string_view field) const {
   auto& pool = context.pool;
   auto words = pool.copy_span(slots(pool).all());
   auto positions = std::span(Slots::POSITIONS).first(words.size());
@@ -1910,7 +2100,11 @@ Query::Weight& Spelling::phrase(Query::Context& context, std::string_view field)
 #ifndef NDEBUG
   if (context.logicalValidationActive()) phrase.validateLogical(context.planningContext());
 #endif
-  return *phrase.createWeight(context, 0);
+  return phrase;
+}
+
+Query::Weight& Spelling::phrase(Query::Context& context, std::string_view field) const {
+  return *query(context, field).createWeight(context, 0);
 }
 
 bool SpellingChoice::isFor(const TypedWords& words) const {

@@ -142,6 +142,9 @@ protected:
   std::shared_ptr<IndexReader> reader;
   size_t matched = 0, corrected = 0, joined = 0, lacking = 0;  // by checkScorers
   size_t counted = 0;  // documents that lack words or have changed letters, by checkCounts
+  // The checks leave out deleted documents. A completion that comes from the filter cache does not
+  // have them, but everything else does.
+  bool livingOnly = false;
 
   void checkScorers(const Oracle::Query& q);
   void checkCounts(Query::Context& context, const TypedPart& typed, int64_t places,
@@ -215,11 +218,15 @@ protected:
   }
 
   // The direct scorer APIs expose raw postings, and a cached prefix or filter live sets.
+  void setFilterCache(FilterCacheConfig config) {
+    auto& readers = helper.getIndexWriter()->snapshots.readers;
+    readers.testSetFilterCache(std::make_shared<FilterCache>(config));
+    reader = readers.getReader();
+  }
+
   void indexUncached(size_t segmentSize, bool withHoles = false) {
     indexDocs(segmentSize, withHoles);
-    auto& readers = helper.getIndexWriter()->snapshots.readers;
-    readers.testSetFilterCache(std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0}));
-    reader = readers.getReader();
+    setFilterCache({.maxBytes = 0});
   }
 
   void indexProximityScorers(size_t segmentSize) { indexUncached(segmentSize, true); }
@@ -483,9 +490,11 @@ void expectSame(const Oracle::Unit& expected, const Spellings::Edge& actual, Rea
     EXPECT_EQ(expected.spellings.front().rawCount, writtenCount(actual));
   }
   EXPECT_EQ(expected.candidates, actual.candidates);
-  ASSERT_EQ(expected.spellings.size(), actual.spellings.size());
+  // Rows that stand nowhere beside their neighbor may be left out, field by field.
+  size_t absent = 0;
   for (const Oracle::Spelling& e : expected.spellings) {
     SCOPED_TRACE(e.word);
+    auto nowhere = [&](size_t f) { return !e.nowhere.empty() && e.nowhere[f]; };
     auto kind = e.kind == Oracle::Kind::TYPED ? Spelling::Kind::TYPED
         : e.kind == Oracle::Kind::SPLIT ? Spelling::Kind::SPLIT
         : e.kind == Oracle::Kind::MARK ? Spelling::Kind::MARK : Spelling::Kind::CORRECTION;
@@ -494,12 +503,18 @@ void expectSame(const Oracle::Unit& expected, const Spellings::Edge& actual, Rea
           && std::ranges::is_permutation(s.beside.forms, e.neighbors) && s.beside.before == e.neighborFirst
           && s.begun == e.beginning && (e.neighbors.empty() || (int)s.from == (int)e.from);
     });
-    ASSERT_NE(at, actual.spellings.end());
+    if (at == actual.spellings.end()) {
+      for (size_t f = 0; f < e.docFreq.size(); f++) ASSERT_TRUE(e.docFreq[f] == 0 || nowhere(f)) << f;
+      absent++;
+      continue;
+    }
     const Spelling& a = *at;
     EXPECT_EQ(e.edits, a.edits);
     EXPECT_EQ(e.discount, a.discount);
     if (e.join || e.kind == Oracle::Kind::MARK) {
       EXPECT_EQ(e.count > 0, a.count > 0);
+    } else if (!e.neighbors.empty()) {
+      EXPECT_EQ(std::ranges::max(a.docFreq), a.count);
     } else if (e.kind == Oracle::Kind::SPLIT) {
       EXPECT_EQ(e.count, a.count);
     } else {
@@ -507,12 +522,14 @@ void expectSame(const Oracle::Unit& expected, const Spellings::Edge& actual, Rea
     }
     for (size_t f = 0; f < e.docFreq.size(); f++) {
       SCOPED_TRACE(std::format("kind {}, field {}", (int)kind, f));
+      if (nowhere(f) && a.in(f) == Spelling::Presence::ABSENT) continue;
       if (e.docFreq[f] == 0) EXPECT_EQ(Spelling::Presence::ABSENT, a.in(f));
       else EXPECT_EQ(e.docFreq[f], actual.scoredDocFreq(a, f));
     }
     EXPECT_EQ((int)e.from, (int)a.from);
     EXPECT_LE(a.from, loosest);
   }
+  EXPECT_EQ(expected.spellings.size(), actual.spellings.size() + absent);
 }
 
 // The reference's units in the order of the engine's edges.
@@ -536,7 +553,38 @@ void expectSame(const Oracle& expected, size_t places, const Spellings& actual, 
   EXPECT_EQ(edge, actual.edges.end());
 }
 
-void expectSame(const Spellings& expected, const Spellings& actual) {
+// By field the documents of a spelling, but none for a row that is nowhere. Whether that is known,
+// and it is left out, depends on what the filter cache has.
+std::vector<int64_t> docFreqOf(Query::Context& context, const TypedWords& typed, const Spelling& s) {
+  std::vector<int64_t> docFreq(s.docFreq.begin(), s.docFreq.end());
+  if (s.kind != Spelling::Kind::SPLIT || s.begun) return docFreq;
+  for (size_t f = 0; f < docFreq.size(); f++) {
+    if (docFreq[f] == 0) continue;
+    auto& phrase = s.phrase(context, typed.fields[f].name);
+    bool found = false;
+    for (auto& segment : context.topReader.segments()) {
+      auto* scorer = phrase.createScorer(context.pool, segment);
+      auto* live = segment.liveDocSet();
+      if (!scorer) continue;
+      for (int32_t doc; !found && (doc = scorer->next()) != PostingsReader::END;) found = !live || live->get(doc);
+    }
+    if (!found) docFreq[f] = 0;
+  }
+  return docFreq;
+}
+
+void expectSame(IndexReader& reader, const TypedWords& typed, const Spellings& expected, const Spellings& actual) {
+  MemPool pool;
+  Query::Context context(pool, reader);
+  auto spellingsOf = [&](const Spellings::Edge& edge) {
+    std::vector<std::pair<Spelling, std::vector<int64_t>>> all;
+    for (const Spelling& s : edge.spellings) {
+      auto docFreq = docFreqOf(context, typed, s);
+      const bool nowhere = std::ranges::max(docFreq) == 0 && std::ranges::max(s.docFreq) > 0;
+      if (!nowhere) all.emplace_back(s, docFreq);
+    }
+    return all;
+  };
   ASSERT_EQ(expected.edges.size(), actual.edges.size());
   for (size_t i = 0; i < expected.edges.size(); i++) {
     const auto& e = expected.edges[i];
@@ -546,17 +594,21 @@ void expectSame(const Spellings& expected, const Spellings& actual) {
     EXPECT_EQ(e.places, a.places);
     EXPECT_EQ(e.candidates, a.candidates);
     EXPECT_TRUE(std::ranges::equal(e.correctionDocFreq, a.correctionDocFreq));
-    ASSERT_EQ(e.spellings.size(), a.spellings.size());
-    for (size_t j = 0; j < e.spellings.size(); j++) {
-      const Spelling& s = e.spellings[j];
-      const Spelling& t = a.spellings[j];
+    const auto left = spellingsOf(e), right = spellingsOf(a);
+    ASSERT_EQ(left.size(), right.size());
+    for (size_t j = 0; j < left.size(); j++) {
+      const auto& [s, docs] = left[j];
+      const auto& [t, sameDocs] = right[j];
       SCOPED_TRACE(s.term);
       EXPECT_TRUE(std::ranges::equal(s.beside.forms, t.beside.forms));
       EXPECT_EQ(std::tie(s.term, s.second, s.middle, s.beside.before, s.group, s.kind, s.from, s.edits,
-                         s.spacing, s.atCaret, s.discount, s.count),
+                         s.spacing, s.atCaret, s.discount),
                 std::tie(t.term, t.second, t.middle, t.beside.before, t.group, t.kind, t.from, t.edits,
-                         t.spacing, t.atCaret, t.discount, t.count));
-      EXPECT_TRUE(std::ranges::equal(s.docFreq, t.docFreq));
+                         t.spacing, t.atCaret, t.discount));
+      EXPECT_EQ(docs, sameDocs);
+      if (std::ranges::equal(s.docFreq, t.docFreq)) {
+        EXPECT_EQ(s.count, t.count);
+      }
     }
   }
 }
@@ -600,7 +652,7 @@ void expectSameSteps(IndexReader& reader, const TypedWords& typed) {
   SpellingSteps shared(reader), fresh(reader);
   for (int32_t step = 0; step < 3; step++) {
     SCOPED_TRACE(step);
-    expectSame(fresh.next(typed, false), shared.next(typed));
+    expectSame(reader, typed, fresh.next(typed, false), shared.next(typed));
   }
 }
 
@@ -667,12 +719,12 @@ TEST_F(TypoToleranceTest, sharedSpellings) {
     }
     SpellingSteps shared(*reader), fresh(*reader);
     const auto& first = shared.next(typed.words);
-    expectSame(fresh.next(typed.words, false), first);
+    expectSame(*reader, typed.words, fresh.next(typed.words, false), first);
     const auto& second = shared.next(typed.words);
-    expectSame(fresh.next(typed.words, false), second);
+    expectSame(*reader, typed.words, fresh.next(typed.words, false), second);
     const auto& third = shared.next(typed.words);
     EXPECT_EQ(&second, &third);
-    expectSame(fresh.next(typed.words, false), third);
+    expectSame(*reader, typed.words, fresh.next(typed.words, false), third);
     if (variant >= 2) {
       auto over = std::ranges::find(second.edges, typed.written.back().form, [](const auto& e) { return e.spellings[0].term; });
       ASSERT_NE(second.edges.end(), over);
@@ -689,7 +741,7 @@ TEST_F(TypoToleranceTest, sharedSpellings) {
   changed.next(typed.words);
   fresh.next(typed.words, false);
   typed.words.rules.replaceMissing = false;
-  expectSame(fresh.next(typed.words, false), changed.next(typed.words));
+  expectSame(*reader, typed.words, fresh.next(typed.words, false), changed.next(typed.words));
 }
 
 TEST_F(TypoToleranceTest, sharedSpellingAllowance) {
@@ -712,11 +764,11 @@ TEST_F(TypoToleranceTest, sharedSpellingAllowance) {
       firstCost = SkipStats::typoTermsExamined - examined;
       ASSERT_GT(firstCost, 1);
     }
-    expectSame(fresh.next(typed.words, false), first);
+    expectSame(*reader, typed.words, fresh.next(typed.words, false), first);
     EXPECT_EQ((size_t)(limitedStep == 1), shared.warnings.all.size());
     examined = shared.budget.termsExamined();
     const auto& second = shared.next(typed.words);
-    if (limitedStep != 2) expectSame(fresh.next(typed.words, false), second);
+    if (limitedStep != 2) expectSame(*reader, typed.words, fresh.next(typed.words, false), second);
     EXPECT_EQ(limitedStep == 2, shared.budget.termsExamined() > examined);
     if (limitedStep == 0) {
       expectSame(Oracle(docs, q, rules()), q.places.size(), second);
@@ -1779,6 +1831,7 @@ void TypoToleranceTest::checkCounts(Query::Context& context, const TypedPart& ty
       uint32_t apart = rng() % 2 ? 3 : 40;
       size_t batch = 1 + rng() % 200;
       for (int32_t doc = (int32_t)(rng() % 5); doc < segment.maxDoc(); doc += 1 + (int32_t)(rng() % apart)) {
+        if (livingOnly && docs[(size_t)(base + doc)].deleted) continue;
         auto of = expected(base + doc);
         if (!of && matched) continue;
         asked.push_back(doc);
@@ -1845,6 +1898,7 @@ void TypoToleranceTest::checkScorers(const Oracle::Query& q) {
     std::vector<int32_t> expected;
     std::vector<Oracle::Match> matches;
     for (int32_t doc = 0; doc < maxDoc; doc++) {
+      if (livingOnly && docs[(size_t)(base + doc)].deleted) continue;
       auto m = oracle.match(base + doc, Oracle::Paths::TEXT_WINNERS, true, true);
       if (!m) continue;
       expected.push_back(doc);
@@ -1866,27 +1920,34 @@ void TypoToleranceTest::checkScorers(const Oracle::Query& q) {
       return s;
     };
 
+    auto next = [&](Query::Scorer* s) {
+      int32_t doc = s->next();
+      while (livingOnly && doc != PostingsReader::END && docs[(size_t)(base - maxDoc + doc)].deleted) doc = s->next();
+      return doc;
+    };
+
     auto* pulled = (TypoQuery::Scorer*)scorer(scoring);
     if (pulled == nullptr) continue;
     auto* whole = (TypoQuery::Scorer*)scorer(matching);
     whole->onlyComplete();
     for (const auto& m : matches) {
       if (m.lacks > 0) continue;
-      ASSERT_EQ(m.doc - (base - maxDoc), whole->next()) << describe(m);
+      ASSERT_EQ(m.doc - (base - maxDoc), next(whole)) << describe(m);
       if (q.omissions > 0) {
         EXPECT_EQ(0, whole->lacks()) << describe(m);
       }
     }
-    EXPECT_EQ(PostingsReader::END, whole->next());
+    EXPECT_EQ(PostingsReader::END, next(whole));
     for (size_t m = 0; m < expected.size(); m++) {
-      ASSERT_EQ(expected[m], pulled->next()) << describe(matches[m]);
+      ASSERT_EQ(expected[m], next(pulled)) << describe(matches[m]);
       sameScore(m, pulled->score());
       EXPECT_EQ(matches[m].lacks, pulled->lacks()) << describe(matches[m]);
       if (typed.places.size() == (size_t)query.requiredPlaces() && matches[m].lacks == 0) {
         EXPECT_EQ((int)matches[m].parts[0].reading, (int)*pulled->reading()) << describe(matches[m]);
       }
     }
-    EXPECT_EQ(PostingsReader::END, pulled->next());
+    EXPECT_EQ(PostingsReader::END, next(pulled));
+    if (livingOnly && segment.hasDeletes()) continue;
 
     auto* skipped = scorer(scoring);
     for (int32_t target = (int32_t)(rng() % 9); target < maxDoc;) {
@@ -3634,9 +3695,11 @@ TEST_F(TypoToleranceTest, rowsOfLetters) {
   size_t beside = 0, anywhere = 0, alone = 0, joined = 0, besideFree = 0;
   for (int round = 0; round < 16; round++) {
     const bool likelyRound = round % 4 == 3;
+    const bool cached = round % 8 > 3;
+    const uint32_t deletes = cached && rng() % 2 ? 1000 : 9;
     docs.assign(60 + rng() % 200, {});
     for (auto& doc : docs) {
-      doc.deleted = rng() % 9 == 0;
+      doc.deleted = rng() % deletes == 0;
       for (auto field : {"title_w", "body_w"}) {
         if (rng() % 4 == 0) continue;
         auto& value = doc.fields[field].emplace_back();
@@ -3648,9 +3711,29 @@ TEST_F(TypoToleranceTest, rowsOfLetters) {
       }
     }
     ASSERT_NO_FATAL_FAILURE(indexProximityScorers(docs.size() / (1 + rng() % 3) + 1));
+    // Another reader has more deleted documents, and both use what either has put in the cache.
+    auto other = std::pair(docs, reader);
+    auto swapReaders = [&] { std::swap(docs, other.first), std::swap(reader, other.second); };
+    if (cached) {
+      setFilterCache({.minSegmentDocs = 0, .admissionThreshold = 1});
+      other.second = reader;
+      std::vector<std::string> deleted;
+      for (size_t d = 0; d < docs.size(); d++) {
+        if (docs[d].deleted || (!deleted.empty() && rng() % 9)) continue;
+        docs[d].deleted = true;
+        deleted.push_back(std::to_string(d));
+      }
+      helper.deleteByIds(deleted, UpdateMessage::COMMIT);
+      reader = helper.getIndexWriter()->snapshots.readers.getReader();
+      ASSERT_NE(other.second, reader);
+      ASSERT_EQ(other.second->filterCache(), reader->filterCache());
+      ASSERT_EQ(other.second->segments().size(), reader->segments().size());
+    }
     for (int i = 0; i < 24; i++) {
       ClosenessSource::routeForTests = ROUTES[rng() % std::size(ROUTES)];
       PrefixPair::docsForTests = rng() % 4 ? Docs::AUTO : Docs::WINDOWS;
+      if (rng() % 8 == 0) reader->filterCache()->clear();
+      if (cached && rng() % 2) swapReaders();
       Oracle::Query q{.fields = {{.name = "title_w"}, {.name = "body_w", .weight = 0.7f}}, .tie = rng() % 2 ? 0.0f : 0.3f,
                       .foundNone = rng() % 4 == 0};
       if (rng() % 3 == 0) q.fields.pop_back();
@@ -3682,6 +3765,7 @@ TEST_F(TypoToleranceTest, rowsOfLetters) {
         q.loosest = Oracle::Reading::CORRECTED;
         q.foundNone = true;
       }
+      livingOnly = cached && q.places.back().unfinished;
       if (rng() % 3 == 0) q.minMatch = 1;
       else q.omissions = (int32_t)(rng() % 2);
       SCOPED_TRACE(std::format("round {}: {}", round, describe(q)));
@@ -3707,8 +3791,12 @@ TEST_F(TypoToleranceTest, rowsOfLetters) {
       if (closeness) proximityFields(q);
       if (rng() % 2) randomFactors(q);
       SCOPED_TRACE(describe(q));
-      checkScorers(q);
-      ASSERT_FALSE(HasFailure());
+      for (int n = cached ? 2 : 1; n > 0; n--) {
+        if (cached) swapReaders();
+        SCOPED_TRACE(std::format("{} living documents", reader->liveDocs()));
+        checkScorers(q);
+        ASSERT_FALSE(HasFailure());
+      }
     }
   }
   EXPECT_GT(beside, 50u);
@@ -3739,37 +3827,31 @@ TEST_F(TypoToleranceTest, rowsFromSamples) {
   }
 }
 
-// A row that no document has is left out if all that have its letters can be read.
+// A row that no document has is left out, beside a neighbor of more or fewer documents, too, as
+// long as its documents are read.
 TEST_F(TypoToleranceTest, rowsThatAreNowhere) {
-  docs.assign(6000, {});
-  for (auto& doc : docs) doc.fields["title_w"] = {{{"c", 0}, {"other", 1}, {"s", 2}}};
-  indexUncached(docs.size() / 2);
-  Oracle::Query q{.places = {{"cs", 0}}, .fields = {{.name = "title_w"}}};
-  for (int64_t sample : {2048, 32768}) {
+  SearchOverridesGuard overrides(PrefixPair::docsForTests);
+  auto hasRow = [&](std::vector<Oracle::Place> places) {
+    Oracle::Query q{.places = std::move(places), .fields = {{.name = "title_w"}}};
     Typed typed(q, rules());
-    typed.words.rules.splitSample = sample;
+    typed.words.rules.splitSample = 2048;
     MemPool pool;
     Query::Context context(pool, *reader);
-    const auto& cs = Spellings::choose(context, typed.words).edges.front().spellings;
-    EXPECT_EQ(sample == 2048, std::ranges::contains(cs, Spelling::Kind::SPLIT, &Spelling::kind)) << sample;
+    return std::ranges::contains(Spellings::choose(context, typed.words).edges.front().spellings, Spelling::Kind::SPLIT, &Spelling::kind);
+  };
+  docs.assign(6000, {});
+  for (size_t i = 0; i < docs.size(); i++) {
+    docs[i].fields["title_w"] = {{{"c", 0}, {"other", 1}, {"s", 2}, {"lewis", 3}}};
+    if (i % 4 == 0) docs[i].fields["title_w"].front().push_back({"carroll", 4});
   }
-  // So is one beside a neighbor of many more, as it is typed or corrected.
-  docs.assign(12000, {});
-  for (size_t every : {4, 6}) {
-    for (size_t i = 0; i < docs.size(); i++) {
-      docs[i].fields["title_w"] = {{{"lewis", 3}}};
-      if (i % every == 0) docs[i].fields["title_w"] = {{{"c", 0}, {"other", 1}, {"s", 2}, {"lewis", 3}}};
-    }
-    indexUncached(docs.size() / 2);
-    for (const char* neighbor : {"lewis", "lewiss"}) {
-      Oracle::Query beside{.places = {{"cs", 0}, {neighbor, 1}}, .fields = {{.name = "title_w"}}};
-      Typed typed(beside, rules());
-      typed.words.rules.splitSample = 2048;
-      MemPool pool;
-      Query::Context context(pool, *reader);
-      const auto& cs = Spellings::choose(context, typed.words).edges.front().spellings;
-      EXPECT_EQ(every == 4, std::ranges::contains(cs, Spelling::Kind::SPLIT, &Spelling::kind)) << every << " " << neighbor;
-    }
+  indexUncached(docs.size() / 2);
+  EXPECT_FALSE(hasRow({{"cs", 0}}));
+  for (const char* neighbor : {"lewis", "lewiss", "carroll", "carrolll"}) {
+    SCOPED_TRACE(neighbor);
+    PrefixPair::docsForTests = PrefixPair::Docs::AUTO;
+    EXPECT_FALSE(hasRow({{"cs", 0}, {neighbor, 1}}));
+    PrefixPair::docsForTests = PrefixPair::Docs::WINDOWS;
+    EXPECT_TRUE(hasRow({{"cs", 0}, {neighbor, 1}}));
   }
 }
 

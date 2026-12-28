@@ -195,6 +195,7 @@ public:
     // A split into single letters, and the words of which it has to touch one, if any.
     std::vector<std::string> letters = {};
     std::set<std::string> neighbors = {};
+    std::vector<bool> nowhere = {};  // by field, whether no document has them beside one of those
     bool neighborFirst = false;
     size_t bestField = 0;               // a split's best field, before choosing in each group
   };
@@ -810,6 +811,9 @@ private:
             }
           }
           // Of all that has to stand there, something must not be in very many documents.
+          for (const Field& field : query.fields) {
+            s.nowhere.push_back(std::ranges::none_of(documents, [&](const Document& doc) { return besideNeighbor(doc, field, s); }));
+          }
           add(s, [&](size_t f) { return !anywhere(f) && docs[f] > 0 && std::min(rarestLetter(f), docs[f]) <= many; });
         }
       }

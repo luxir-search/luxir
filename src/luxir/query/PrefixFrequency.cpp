@@ -298,11 +298,11 @@ int64_t PrefixFrequency::estimate() const {
       largest = std::max(largest, term->df);
     }
   } else {
-    if (auto cached = use.loadPrefixEstimate()) return owned.estimate = *cached;
+    if (auto cached = use.loadEstimate()) return owned.estimate = *cached;
     auto& field = *context.getCachedFieldInfo(query.getField());
     largest = largestPrefixTerm(context, query, field, owned, largest);
     owned.estimate = price(largest);
-    use.storePrefixEstimate(owned.estimate);
+    use.storeEstimate(owned.estimate);
     return owned.estimate;
   }
   return owned.estimate = price(largest);
