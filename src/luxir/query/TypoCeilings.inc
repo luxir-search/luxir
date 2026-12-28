@@ -161,10 +161,6 @@ class TextCeilings {
       const TypoWeight::Alternative* a;
       const Similarity::BM25Scorer* bm25;
       Frequencies tf;
-
-      void raise(int32_t norm, int32_t past, int32_t most) {
-        for (auto& frequency : std::span(tf).subspan((size_t)norm, (size_t)(past - norm))) frequency = std::max(frequency, most);
-      }
     };
     std::vector<Alike> alike;
     for (const auto* a : to.group->alternatives) {
@@ -196,34 +192,35 @@ class TextCeilings {
         to.wholeDocs = pool.make<Matches::Bits>();
         continue;
       }
-      auto state = [&](const CachedTermInfo& term) -> const TermsEnum::PostingsState& { return *term.docsState((size_t)segment.ord); };
       if (!norms) {
         same->tf.fill(INT32_MAX);
-      } else if (!a->phrase) {
-        int32_t last = 0, most = 0;
-        JointTerm(state(*a->info), *norms, maxDoc).visitSegment([&](int32_t tf, int32_t norm) {
-          same->raise(last, norm, most);
-          last = norm;
-          most = tf;
-        });
-        same->raise(last, CODES, most);
-      } else {
-        JointTerm first(state(*a->halves[0]), *norms, maxDoc), second(state(*a->halves[1]), *norms, maxDoc);
-        const auto& one = first.at(true, 0).tf;
-        const auto& other = second.at(true, 0).tf;
-        for (size_t n = 0; n < CODES; n++) same->tf[n] = std::max(same->tf[n], std::min(one[n], other[n]));
+        continue;
       }
+      // Of a phrase its halves are known, and it is not there more often than any of them.
+      Frequencies tf;
+      tf.fill(INT32_MAX);
+      for (const auto* term : a->phrase ? std::span(a->halves) : std::span(&a->info, 1)) {
+        JointTerm joint(*term->docsState((size_t)segment.ord), *norms, maxDoc);
+        const auto& most = joint.at(true, 0).tf;
+        for (size_t n = 0; n < CODES; n++) tf[n] = std::min(tf[n], most[n]);
+      }
+      for (size_t n = 0; n < CODES; n++) same->tf[n] = std::max(same->tf[n], tf[n]);
     }
     Frequencies once;
     once.fill(1);
     for (auto& [a, bm25, tf] : alike) {
-      Prices256 price, one;
-      bm25->scoreCodes(tf, price);
-      bm25->scoreCodes(once, one);
-      double weight = lane * a->weight;
-      raise(text, price, weight * a->textPrice(1.0f));
-      if (a->completion) raise(wholeText, price, weight * a->textPrice(1.0f, true));
-      if (closeness > 0.0) raise(unit, one, weight * closeness);
+      // A document has a float of the weighted price, too, and what enlarges it enlarges
+      // its rounding.
+      auto weighted = [&](const Frequencies& frequencies) {
+        Prices256 price, out{};
+        bm25->scoreCodes(frequencies, price);
+        raise(out, price, a->weight);
+        return out;
+      };
+      const Prices256 price = weighted(tf);
+      raise(text, price, lane * a->textPrice(1.0f));
+      if (a->completion) raise(wholeText, price, lane * a->textPrice(1.0f, true));
+      if (closeness > 0.0) raise(unit, weighted(once), lane * closeness);
     }
     // Of one word it is known who has it whole. With several, anyone may.
     if (severalWhole) {
@@ -572,14 +569,14 @@ private:
   }
 
   // Which ones have the whole word among completions. If they are few, each is looked up,
-  // as the list of a short word is long.
+  // as the list of a short word is long. That reads a block for each at most, and one to get
+  // to the window is read in any case.
   void findWhole(const Class& from, std::span<const uint64_t> bits, int32_t start, int32_t end) const {
-    constexpr int64_t LOOKUP = 32;  // documents of the list that are read in the same time
     DocsOnlyEnum& docs = *from.whole;
     std::fill_n(from.wholeDocs->begin(), bits.size(), 0);
     int64_t many = 0;
     for (size_t w = 0; w < bits.size(); w++) many += std::popcount(bits[w] & (*from.bits)[w]);
-    if (many * LOOKUP * maxDoc >= (int64_t)docs.numDocs() * (end - start)) {
+    if ((many - 1) * Postings::DOCS_BLOCK_SIZE * maxDoc >= (int64_t)docs.numDocs() * (end - start)) {
       if (docs.docId() < start) docs.advance(start);
       if (docs.docId() < end) docs.intoBitSet(*from.wholeDocs, start, end);
       return;

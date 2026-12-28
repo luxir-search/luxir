@@ -274,12 +274,13 @@ TEST_F(ColumnCodesTest, typedTextRankedByColumns) {
   };
   // What the ceilings of the text follow from, up to factors that hardly any float can have.
   const std::string always = R"(,"relax":{"typos_below":"always","missing_below":"always","max_missing":2})";
-  const std::array<std::string, 11> boxes{
+  const std::array<std::string, 12> boxes{
       "", R"(,"relax":{"typos_below":100000,"missing_below":100000,"max_missing":1})", R"(,"typos":true,"operator":"or")",
       R"(,"factors":{"typos":1,"spacing":1,"missing":1,"whole_word":1})" + always,
       R"(,"factors":{"typos":0.8,"spacing":0.9,"missing":0.7,"whole_word":40})" + always,
       R"(,"factors":{"typos":1e-44,"spacing":1e-38,"missing":3e-22,"whole_word":2})" + always,
       R"(,"factors":{"spacing":1e-42,"typos":1e-42,"whole_word":1e30})",
+      R"(,"fields":[{"field":"title_un","weight":1e-44},{"field":"body_un","weight":3e-45}],"factors":{"whole_word":1e30})",
       R"(,"factors":{"whole_word":1000000},"prefix":{"typos":"whole"},"typos":[2,4])" + always,
       R"(,"factors":{"missing":1},"prefix":{"typos":false})" + always,
       R"(,"fields":[{"field":"title_un","typos":false},{"field":"body_un","weight":2,"spacing":false}],"factors":{"typos":1,"spacing":1})" + always,
