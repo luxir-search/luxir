@@ -7,6 +7,8 @@
 #include <latch>
 #include <thread>
 
+#include "luxir/query/MatchNoDocsQuery.h"
+#include "luxir/query/PhrasePrefixQuery.h"
 #include "luxir/query/PrefixPair.h"
 #include "luxir/query/PrefixQuery.h"
 #include "luxir/query/TypoQuery.h"
@@ -119,6 +121,57 @@ TEST_F(PrefixPairTest, ranges) {
             EXPECT_EQ(wanted, found) << "round " << round << ", ranges " << ranges.size() << ", positions " << positions
                                      << ", ends " << ends << ", domain " << &domain - domains.data();
           }
+        }
+      }
+    }
+  }
+}
+
+// Behind an open quote, whoever goes on gets documents that were read before he asked for them.
+// This guards the answers, which are the same however far is read. It says nothing about the speed.
+TEST_F(PrefixPairTest, quotesReadAhead) {
+  SearchOverridesGuard guard(PrefixPair::mostPositions);
+  for (int round = 0; round < 8; round++) {
+    index(1 + rng() % 2);
+    if (HasFatalFailure()) return;
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    std::array terms{std::string_view("left")};
+    std::array<int32_t, 2> positions{0, 1};
+    MatchNoDocsQuery none;
+    PhrasePrefixQuery query("body_w", terms, positions, "ri", 0, 0, {}, {}, &none);
+    // Without pruning a span grows whatever its positions cost.
+    auto* weight = query.createWeight(context, Query::NEED_SCORES | (round % 2 ? 0 : Query::ALLOW_PRUNING));
+    for (auto& segment : reader->segments()) {
+      const auto& having = expected[(size_t)segment.ord];
+      std::vector<float> scores((size_t)segment.maxDoc(), -1);
+      auto scorer = [&](size_t most) {
+        PrefixPair::mostPositions = most;
+        return weight->createScorer(pool, segment);
+      };
+      std::vector<int32_t> found;
+      if (auto* windows = scorer(1)) {  // nothing is read ahead
+        for (int32_t doc = windows->next(); doc != END; doc = windows->next()) {
+          found.push_back(doc);
+          scores[(size_t)doc] = windows->score();
+        }
+      }
+      ASSERT_EQ(having, found);
+      for (int walk = 0; walk < 20 && !having.empty(); walk++) {
+        auto* ahead = scorer(rng() % 4 ? 1 << 18 : 1 + rng() % 1000);
+        float floor = 0;
+        int32_t far = 1 << rng() % 14;
+        for (int32_t target = 0; target < END;) {
+          int32_t doc = rng() % 2 && target ? ahead->next() : ahead->advance(target += (int32_t)(rng() % (uint32_t)far));
+          for (int32_t passed : having) {
+            if (target <= passed && passed < doc) {
+              ASSERT_LT(scores[(size_t)passed], floor) << passed;
+            }
+          }
+          if (doc == END) break;
+          ASSERT_EQ(scores[(size_t)doc], ahead->score());
+          if (rng() % 16 == 0) ahead->setMinCompetitiveScore(floor = std::max(floor, scores[rng() % scores.size()]));
+          target = doc + 1;
         }
       }
     }

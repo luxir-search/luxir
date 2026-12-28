@@ -166,12 +166,16 @@ public:
     return doc;
   }
 
-  // The documents to which a list has supplied a position, and how many were.
+  // The documents of [from, to) to which a list has supplied a position, and how many were.
+  // Returns the first one behind them.
   template<class Emit>
-  void supplied(Emit&& emit) const {
-    for (size_t i = 0; i < docs.size(); i++) {
-      if (counts[i]) emit(docs[i], counts[i]);
+  int32_t supplied(int32_t from, int32_t to, Emit&& emit) const {
+    for (auto i = (size_t)(std::ranges::lower_bound(docs, from) - docs.begin()); i < docs.size(); i++) {
+      if (counts[i] == 0) continue;
+      if (docs[i] >= to) return docs[i];
+      emit(docs[i], counts[i]);
     }
+    return END;
   }
 };
 
@@ -305,9 +309,9 @@ public:
     }
   }
 
-  // Later candidates come behind these.
-  void read(Candidates& candidates) {
-    if (candidates.empty()) return;
+  // Later candidates come behind these. Returns how many lists it read.
+  size_t read(Candidates& candidates) {
+    if (candidates.empty()) return 0;
     if (buckets.empty()) init();
     candidates.finish();
     int32_t last = candidates.last();
@@ -334,10 +338,19 @@ public:
       if (firstBucket == lastBucket || bucket != NO_LIST) break;
       firstBucket++;
     }
+    return visits;
   }
 };
 
 constexpr auto everyDoc = [](int32_t doc) { return doc; };
+
+// All prices are in postings, like those of UnionGatherer: these are of a position of the left
+// word when all are read, which is the same on titles and on pages of text, and of advancing its
+// list to a document and opening its positions there. With them the side that is read first was
+// the faster one, or lost less than 2 ms, for 9000 pairs on 1M and 28M documents.
+constexpr int64_t POSITION_COST = 15;
+constexpr int64_t SEEK_COST = 75;
+constexpr double OPEN_COST = UnionGatherer::LIST_COST + UnionGatherer::BLOCK_COST;
 
 class PairScorer final : public WindowScorer<PairScorer, Query::Scorer> {
   friend class WindowScorer<PairScorer, Query::Scorer>;
@@ -351,32 +364,56 @@ class PairScorer final : public WindowScorer<PairScorer, Query::Scorer> {
   ImpactsIndex impacts;
   float floor = 0.0f;
   int32_t impactGroup = -1;
+  int32_t readTo = 0;  // The candidates before it were read.
+  int32_t span = 0;    // So many documents were read at once.
+  int64_t passed = 0;  // The reader has jumped over so many since.
+  double listsCost = 0, positionsCost = 0;  // of the last read
 
   int32_t norm(int32_t doc) const { return norms ? norms->value(doc) : 0; }
 
-  void fillWindow(int32_t from, int32_t to) {
-    startWindow(from, to);
-    if (floor > 0 && !impacts.empty()) {
-      int64_t skipped = 0;
-      auto block = impacts.firstCompetitiveTarget(from, floor, skipped, impactGroup);
-      impactGroup = block.group;
-      if (block.doc >= windowEnd) {
-        nextWindowTarget = block.doc;
-        return;
-      }
-      from = block.doc;
-      // Keep the verifier's full window. Inside it, term frequency and
-      // the actual length reject candidates before their positions are read.
-    }
+  // Every read opens the suffix lists again, so it takes twice as many documents as the last one
+  // if that costs more than the positions that the reader will not ask for: those that he jumps
+  // over, and if he can raise the floor, all that were read ahead of it. Otherwise half as many.
+  void readFrom(int32_t from) {
+    double lost = impacts.empty() ? (double)passed / std::max(span, 1) : 1;
+    if (passed >= span) span = WINDOW;
+    else if (listsCost >= lost * positionsCost) span = (int32_t)std::min((int64_t)2 * span, (int64_t)maxDoc);
+    else span = std::max(WINDOW, span / 2);
+    passed = 0;
+    const auto to = (int32_t)std::min((int64_t)from + span, (int64_t)maxDoc);
+    // Term frequency and the actual length reject others before their positions are read.
+    auto eligible = [&](int32_t doc) {
+      return floor == 0 || bm25->score((float)literals.leadingDocs().termFreq(), norm(doc)) >= floor;
+    };
     candidates.clear();
-    nextWindowTarget = std::max(windowEnd, literals.collect(candidates, from, windowEnd, everyDoc,
-        [&](int32_t doc) { return floor == 0 || bm25->score((float)literals.leadingDocs().termFreq(), norm(doc)) >= floor; }));
-    suffix.read(candidates);
-    candidates.supplied([&](int32_t doc, int32_t tf) {
+    while (from < to && candidates.positions() < PrefixPair::mostPositions) {
+      auto end = std::min((int64_t)from + WINDOW, (int64_t)to);
+      if (floor > 0 && !impacts.empty()) {
+        int64_t skipped = 0;
+        auto block = impacts.firstCompetitiveTarget(from, floor, skipped, impactGroup);
+        impactGroup = block.group;
+        from = block.doc;
+        if (from >= to) break;
+        end = std::min((int64_t)to, (int64_t)block.lastDoc + 1);
+      }
+      from = literals.collect(candidates, from, (int32_t)end, everyDoc, eligible);
+    }
+    readTo = from;
+    listsCost = (double)suffix.read(candidates) * OPEN_COST;
+    positionsCost = (double)(candidates.positions() * POSITION_COST);
+  }
+
+  void fillWindow(int32_t from, int32_t to) {
+    passed += from - std::min(from, std::max(nextWindowTarget, 0));
+    startWindow(from, to);
+    if (from >= readTo) readFrom(from);
+    windowEnd = std::min(windowEnd, readTo);
+    auto next = candidates.supplied(from, windowEnd, [&](int32_t doc, int32_t tf) {
       int32_t bit = doc - windowStart;
       windowBits[(size_t)(bit >> 6)] |= 1ULL << (bit & 63);
       if (bm25) scores[(size_t)bit] = bm25->score((float)tf, norm(doc));
     });
+    nextWindowTarget = next != END ? next : std::max(windowEnd, readTo);
   }
 
 public:
@@ -394,13 +431,6 @@ public:
   }
 };
 
-// All prices are in postings, like those of UnionGatherer: these are of a position of the left
-// word when all are read, which is the same on titles and on pages of text, and of advancing its
-// list to a document and opening its positions there. With them the side that is read first was
-// the faster one, or lost less than 2 ms, for 9000 pairs on 1M and 28M documents.
-constexpr int64_t POSITION_COST = 15;
-constexpr int64_t SEEK_COST = 75;
-
 int64_t suffixCost(const PairSize& pair) {
   return pair.ends.sum + pair.ends.terms * UnionGatherer::LIST_COST;
 }
@@ -410,7 +440,6 @@ int64_t suffixCost(const PairSize& pair) {
 double openedLists(const PairSize& pair, double parts) {
   return pair.ends.terms * -std::expm1(-(double)pair.ends.sum / std::max(pair.ends.terms, 1) / parts);
 }
-constexpr double OPEN_COST = UnionGatherer::LIST_COST + UnionGatherer::BLOCK_COST;
 
 // The most positions of the left word to hold at a time. The lists are read faster against a part
 // of them, but two or three parts do not make up for opening the lists again.
@@ -703,7 +732,7 @@ public:
       spent += LIST_ENTRY * pair.size.ends.terms;
     }
     if (from < passed) {
-      candidates->supplied([&](int32_t doc, int32_t) { if (from <= doc && doc < to && possible(doc) == doc) found(doc); });
+      candidates->supplied(from, to, [&](int32_t doc, int32_t) { if (possible(doc) == doc) found(doc); });
       from = passed;
     }
     if (from >= to) return;
@@ -713,7 +742,7 @@ public:
     if (candidates->empty()) return;
     spent += windowRead(pair.size, segment.maxDoc(), to - from, candidates->positions());
     suffix->read(*candidates);
-    candidates->supplied([&](int32_t doc, int32_t) { found(doc); });
+    candidates->supplied(from, to, [&](int32_t doc, int32_t) { found(doc); });
   }
 };
 
@@ -783,7 +812,7 @@ std::unique_ptr<DocSet> PrefixPair::read(IndexReader::Segment& segment, const De
       if (!parts) parts.emplace(pool, segment, field, right);
       parts->read(candidates);
     }
-    candidates.supplied([&](int32_t doc, int32_t) { result.add(doc); });
+    candidates.supplied(0, maxDoc, [&](int32_t doc, int32_t) { result.add(doc); });
     candidates.clear();
   };
   auto collect = [&](auto&& following) {
