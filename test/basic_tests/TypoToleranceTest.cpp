@@ -380,7 +380,8 @@ protected:
         }
       }
       words = {places, fields, written, {.corrections = {.lengths = q.lengths}, .common = rules.common, .splitCount = rules.splitCount,
-                                         .splitShare = rules.splitShare, .loosest = (Reading)q.loosest,
+                                         .splitShare = rules.splitShare, .begunSplitCount = rules.begunSplitCount,
+                                         .begunSplitShare = rules.begunSplitShare, .loosest = (Reading)q.loosest,
                                          .replaceMissing = q.replaceMissing, .likelyFree = q.foundNone,
                                          .factors = {q.factors.readings, q.factors.lacking, q.factors.wholeWord}}, corrections};
     }
@@ -483,7 +484,7 @@ protected:
   }
 
   // Low enough that some words are too common to be split.
-  static Oracle::Rules rules() { return {.common = 3, .splitCount = 10, .splitShare = 8}; }
+  static Oracle::Rules rules() { return {.common = 3, .splitCount = 10, .splitShare = 8, .begunSplitCount = 2, .begunSplitShare = 25}; }
 };
 
 namespace {

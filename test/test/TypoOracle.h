@@ -172,6 +172,9 @@ public:
     // Do not split a word above this document count.
     int64_t splitCount = 1000;
     int64_t splitShare = 800;
+    // The same for a word and the beginning of the next one.
+    int64_t begunSplitCount = 10;
+    int64_t begunSplitShare = 20000;
   };
 
   enum class Kind : uint8_t { TYPED, SPLIT, MARK, CORRECTION };
@@ -493,7 +496,8 @@ private:
   // Each group takes its most frequent supported pair, with counts shared
   // over all fields that offer the pair. The leftmost of equal pairs wins.
   void addSplit(Unit& unit, Reading from, int64_t present, bool begun = false) const {
-    if (present > std::max(rules.splitCount, liveDocuments / rules.splitShare)) return;
+    if (present > (begun ? std::max(rules.begunSplitCount, liveDocuments / rules.begunSplitShare)
+                         : std::max(rules.splitCount, liveDocuments / rules.splitShare))) return;
     std::u32string word = codePoints(unit.word);
     std::vector<Spelling> pairs;
     auto divide = [&](const std::u32string& first, const std::u32string& second) {

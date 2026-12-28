@@ -885,6 +885,18 @@ TEST(TypoOracleTest, splitAtTheCaret) {
   auto s = scores({doc({"new yo new yo"}), doc({"new york x x"}), doc({"newyo x x x"}), doc({"newyo x x x"})}, q);
   EXPECT_FLOAT_EQ(s[0], 0.5f * idf(2, 4) / 2.2f);
   EXPECT_EQ(s[0], s[1]);
+  // Not if more documents have a word that begins with it. Finished it is split.
+  std::vector docs{doc({"new york"}), doc({"newyo"}), doc({"new yo"}), doc({"newyou"})};
+  auto split = [&](std::string_view typed, Oracle::Rules rules) {
+    auto spellings = Oracle(docs, query(typed), rules).word(0).spellings;
+    return std::ranges::any_of(spellings, [](const auto& spelling) { return spelling.kind == Kind::SPLIT; });
+  };
+  docs.push_back(doc({"new york"}));
+  EXPECT_TRUE(split("newyo*", {.begunSplitCount = 2, .begunSplitShare = 6}));
+  EXPECT_FALSE(split("newyo*", {.begunSplitCount = 1, .begunSplitShare = 6}));
+  EXPECT_TRUE(split("newyo*", {.begunSplitCount = 0, .begunSplitShare = 2}));
+  EXPECT_FALSE(split("newyo*", {.begunSplitCount = 0, .begunSplitShare = 3}));
+  EXPECT_TRUE(split("newyo", {.begunSplitCount = 1, .begunSplitShare = 6}));
 }
 
 TEST(TypoOracleTest, explanation) {

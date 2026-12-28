@@ -122,6 +122,10 @@ struct TypedWords {
     // not split: that costs most, and changes nothing.
     int64_t splitCount = 1000;
     int64_t splitShare = 800;
+    // The same for the first word and the beginning of the second. There all documents count
+    // that have a word beginning with what was typed.
+    int64_t begunSplitCount = 10;
+    int64_t begunSplitShare = 20000;
     // Of the documents with the rarer half of a split at most about as many are
     // read, evenly spread: a sixteenth of them first, then a quarter, then all, until
     // it is certain which split most documents have, and that chance does not explain
@@ -269,6 +273,10 @@ struct Spelling {
 // the documents of the first word are sampled, even if it is the more frequent one. If the
 // completions, added up with deleted documents, are in no more than splitSample, all of them are
 // read, and n and E are of all documents.
+// Letters that begin the words of more than a few documents are hardly the first ones of two
+// words: "hasan" is not the beginning of "has an...". It costs too much to count and read
+// all completions of the second half for that. At some later letter two words written together
+// begin nothing anymore, and once finished they are split by the rule above alone.
 // A word that is nowhere has to be something else, however rarely the two stand next to
 // each other. Its split is free if it either beats every kept one-edit correction or has the
 // pair in its best field at least ten times as often as chance predicts. One that beats them is

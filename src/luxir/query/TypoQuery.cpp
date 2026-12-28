@@ -1424,7 +1424,7 @@ TypoQuery::TypoQuery(const TypedWords& typed, float tie, int32_t minMatch, int32
       needed((int32_t)std::ranges::count_if(typed.places, [](const auto& place) { return place.needed; })),
       choice(choice), layout(layout), proximity(proximity) {
   assert(!typed.places.empty());
-  assert(typed.rules.splitShare > 0 && typed.rules.splitSample > 0);
+  assert(typed.rules.splitShare > 0 && typed.rules.begunSplitShare > 0 && typed.rules.splitSample > 0);
   assert(std::ranges::all_of(typed.words, [&](const TypedWords::Word& word) {
     return 0 <= word.first && 1 <= word.places && (size_t)word.end() <= typed.places.size()
         && std::ranges::contains(typed.fields, word.group, &TypedWords::Field::group);
@@ -1579,6 +1579,8 @@ FilterKeyScope TypoQuery::appendFilterKey(FilterKeyBuilder& out, const FilterKey
   out.appendInt64(typed.rules.common);
   out.appendInt64(typed.rules.splitCount);
   out.appendInt64(typed.rules.splitShare);
+  out.appendInt64(typed.rules.begunSplitCount);
+  out.appendInt64(typed.rules.begunSplitShare);
   out.appendInt64(typed.rules.splitSample);
   out.appendByte((uint8_t)typed.rules.loosest);
   out.appendBool(typed.rules.replaceMissing);

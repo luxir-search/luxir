@@ -698,6 +698,7 @@ class Chooser {
   MemPool scratch;  // for one word
   Reading allowed;
   int64_t splittable;  // a word in more documents is not
+  int64_t begunSplittable;  // the same for a beginning, into a word and a beginning
   int64_t likelyReads = 0;  // see TypedWords::Rules
   std::vector<Group> groups;
   MultiTermBudget& budget;
@@ -992,7 +993,6 @@ class Chooser {
       std::optional<Spelling> chosen = {};
     };
 
-    bool checkedCutoff = false;
     std::vector<Site> sites = {};  // in the order of each group's spellings
     std::vector<Split> pairs = {};
   };
@@ -1006,7 +1006,8 @@ class Chooser {
     const auto group = (size_t)word.group;
     const auto site = splits.sites.size();
     const auto last = 16 * splitParts();
-    auto canSplit = [&] { return splits.checkedCutoff || (splits.checkedCutoff = atMost(splittable)); };
+    const int64_t limit = begun ? begunSplittable : splittable;
+    if (lower > limit) return;
     int64_t order = 0;
     for (auto [before, behind] : halvesOf(copy(word.form))) {
       --order;
@@ -1019,7 +1020,7 @@ class Chooser {
                                .spacing = 1},
                   .counts = {}, .prefixes = {}, .uses = {}, .begun = begun};
       if (begun) {
-        if (!canSplit()) return;
+        if (!atMost(limit)) return;
         for (size_t f = 0; f < left.docFreq.size(); f++) {
           if (left.docFreq[f] == 0) continue;
           split.counts.push_back({f, PairCount(scratch, left.docFreq[f], last, present)});
@@ -1027,7 +1028,7 @@ class Chooser {
       } else {
         Spelling right = lookUp(group, behind, false);
         if (right.count == 0) continue;
-        if (!canSplit()) return;
+        if (!atMost(limit)) return;
         for (size_t f = 0; f < left.docFreq.size(); f++) {
           int64_t docs = std::min(left.docFreq[f], right.docFreq[f]);
           if (docs > 0) split.counts.push_back({f, PairCount(scratch, docs, last, present)});
@@ -1908,6 +1909,7 @@ public:
       : context(context), typed(typed), choice(choice), pool(context.pool),
         allowed(typed.rules.loosest),
         splittable(std::max(typed.rules.splitCount, context.topReader.liveDocs() / typed.rules.splitShare)),
+        begunSplittable(std::max(typed.rules.begunSplitCount, context.topReader.liveDocs() / typed.rules.begunSplitShare)),
         groups(groupsOf(typed)),
         budget(choice ? choice->budget : context.multiTermBudget()),
         examined(budget.scanAllowance()),
@@ -1986,7 +1988,7 @@ public:
       return word.kind == Kind::TYPED && whole(word) && spaced <= allowed && word.form.size() > 1
           && !typed.corrections((size_t)word.group).spacingOff;
     };
-    bool allowBegun = !completionLimited && (absent ? !earlier : allowed == Reading::CORRECTED);
+    const bool allowBegun = !completionLimited && (absent ? !earlier : allowed == Reading::CORRECTED);
     std::vector<std::pair<size_t, std::span<const SimilarTerm>>> replacements;
     for (size_t i = 0; i < words.size(); ++i) {
       const Word& word = *words[i];
@@ -2018,12 +2020,8 @@ public:
       bool begun = allowBegun && word.unfinished;
       if ((!earlier || begun) && canSplit(word)) {
         int64_t lower = lowerBound();
-        if (!earlier && lower <= splittable) {
-          collectSplits(splits, word, spellings.size(), lower, !absent, spaced, fits, words.size() > 1, false);
-        }
-        if (begun && lower <= splittable) {
-          collectSplits(splits, word, spellings.size(), lower, !absent, spaced, fits, words.size() > 1, true);
-        }
+        if (!earlier) collectSplits(splits, word, spellings.size(), lower, !absent, spaced, fits, words.size() > 1, false);
+        if (begun) collectSplits(splits, word, spellings.size(), lower, !absent, spaced, fits, words.size() > 1, true);
       }
       if (earlier) spellings.append_range(marks);
       else if (!typed.corrections(group).spacingOff) {

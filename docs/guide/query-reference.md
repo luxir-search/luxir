@@ -1075,7 +1075,10 @@ counts as no rarer than the beginning itself: `th` does not put *T.H. Kelly* bef
 *The Hobbit* because initials are rare. A split can complete its second half when that half
 has at least two typed letters, as in `bladeru` finding `Blade Runner`. When the
 unfinished word already matches, `relax.typos_below` decides whether to offer
-such a split, even with letter corrections off.
+such a split, even with letter corrections off. It is not offered if
+words that begin with what was typed so far are in more than 10 documents that are
+also more than 1 in 20,000: `hasan` is not the beginning of *has an*. Once the word is
+finished, only the limit for [every split](typo-tolerance.md#what-is-found) counts.
 
 A split must match at least as many documents as the word or its completions.
 If nothing starts the way someone typed, corrected whole words and corrected

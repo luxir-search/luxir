@@ -244,6 +244,22 @@ TEST_F(InstantQueryTest, anUnfinishedWordCanSplitOrJoin) {
   EXPECT_EQ(scores(type("blade ", first)), scores(type("bladeru ", first, true)));
 }
 
+// What begins words of more than a few documents is not the beginning of two, but can be two as it is.
+TEST_F(InstantQueryTest, beginningsOfKnownWordsAreNotSplit) {
+  for (int known : {10, 11}) {
+    helper.clear();
+    std::vector<Doc> docs;
+    for (int i = 0; i < 45; i++) {
+      docs.push_back(flatdoc("id", std::to_string(i), "title_un", i < 6 ? "hasan" : i < known ? "hasanlu" : i < 24 ? "has ant" : i < 40 ? "has an" : "other"));
+    }
+    docs.push_back(flatdoc("id", "gone", "title_un", "hasani"));
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 3).success);
+    helper.deleteByIds({"gone"}, UpdateMessage::COMMIT);
+    EXPECT_EQ(known == 10 ? 40 : known + 16, scores(type("hasan", R"(,"relax":{"typos_below":100,"max_missing":0})", true)).size()) << known;
+    EXPECT_EQ(6 + 16, scores(type("hasan ", R"(,"relax":{"typos_below":100,"max_missing":0})")).size()) << known;
+  }
+}
+
 TEST_F(InstantQueryTest, correctionLimitUsesIndexedCounts) {
   helper.clear();
   std::vector<std::string> terms;
