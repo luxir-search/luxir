@@ -24,8 +24,8 @@ TEST(TextCeilingsKernelTest, everyLevelKeepsTheSame) {
   TestIndex index;
   TestField body(index, "body_w");
   body.startIndexing();
-  const std::string_view words = "a b c d e f g h";
-  for (int32_t doc = 0; doc < 2 * 4096; doc++) body.add(doc, words.substr(0, 1 + 2 * below(8)));
+  const std::string_view text = "a b c d e f g h";
+  for (int32_t doc = 0; doc < 2 * 4096; doc++) body.add(doc, text.substr(0, 1 + 2 * below(8)));
   index.flush();
   index.initReader();
   auto& postings = index.reader->segments()[0].postingsReader();
@@ -40,8 +40,10 @@ TEST(TextCeilingsKernelTest, everyLevelKeepsTheSame) {
       std::ranges::generate(to, [&] { return (uint8_t)below(n); });
     };
     ceilings::State state;
-    const int32_t start = (int32_t)below(2) * 4096;
-    state.maxDoc = start + 1 + (int32_t)below(4096);
+    // A window begins anywhere, and may be short.
+    const int32_t start = (int32_t)below(2) * (int32_t)(1 + below(4096));
+    const size_t words = below(2) ? 64 : 1 + below(64);
+    state.maxDoc = start + 1 + (int32_t)below(64 * words);
     state.places = 1 + below(4);
     state.tie = std::array{0.0f, 0.4f, 1.0f}[below(3)];
     state.close = below(2) != 0;
@@ -109,8 +111,9 @@ TEST(TextCeilingsKernelTest, everyLevelKeepsTheSame) {
     state.found = found;
     state.count = found.size();
 
+    auto window = [words](Bits& bits) { return std::span(bits).first(words); };
     Bits all = docs();
-    for (int32_t doc = state.maxDoc; doc < start + 4096; doc++) all[(size_t)(doc - start) / 64] &= ~(1ull << doc % 64);
+    for (int32_t doc = state.maxDoc; doc < start + 4096; doc++) all[(size_t)(doc - start) / 64] &= ~(1ull << (doc - start) % 64);
     std::array<Bits, OMISSIONS> lacking;
     state.omitted = below(OMISSIONS + 1);
     Bits rest = all;
@@ -134,15 +137,15 @@ TEST(TextCeilingsKernelTest, everyLevelKeepsTheSame) {
     state.literal = std::span(places).last(places.size() / 2);
 
     Bits want = all;
-    uint64_t wantCut = levels[0].keep(state, want, start);
+    uint64_t wantCut = levels[0].keep(state, window(want), start);
     for (const auto& level : levels) {
       SCOPED_TRACE(level.name);
       Bits got = all;
-      ASSERT_EQ(wantCut, level.keep(state, got, start));
+      ASSERT_EQ(wantCut, level.keep(state, window(got), start));
       ASSERT_EQ(want, got);
       Bits some = docs(), others = all;
       for (size_t w = 0; w < all.size(); w++) others[w] &= ~(some[w] &= all[w]);
-      ASSERT_EQ(wantCut, level.keep(state, some, start) + level.keep(state, others, start));
+      ASSERT_EQ(wantCut, level.keep(state, window(some), start) + level.keep(state, window(others), start));
       for (size_t w = 0; w < all.size(); w++) ASSERT_EQ(want[w], some[w] | others[w]) << w;
     }
     for (size_t w = 0; w < all.size(); w++) {

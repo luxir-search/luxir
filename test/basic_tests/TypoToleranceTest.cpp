@@ -137,7 +137,9 @@ protected:
   static constexpr std::string_view FIELDS[] = {"title_w", "body_w", "note_w"};
 
   CollectionHelper helper{"main"};
-  std::mt19937 rng{(uint32_t)rng_seed};  // --gtest_random_seed gives others
+  // --gtest_random_seed gives others. What is drawn by what a scorer returns, as in checkScorers,
+  // has a generator of its own, so that a test goes on with the same numbers.
+  std::mt19937 rng{(uint32_t)rng_seed};
   std::optional<Words> words;
   std::vector<Oracle::Document> docs;
   size_t perSegment = 0;  // documents, by indexDocs
@@ -149,6 +151,7 @@ protected:
   bool livingOnly = false;
 
   void checkScorers(const Oracle::Query& q);
+  void checkHitsAbove(const Oracle::Query& q, const std::vector<Oracle::Match>& ranked, float floor);
   void checkCounts(Query::Context& context, const TypedPart& typed, int64_t places,
                    const std::function<std::optional<Oracle::Count>(int32_t)>& expected);
   void checkDecimalScorers(bool proximity);
@@ -1810,6 +1813,7 @@ std::string describe(const Oracle::Match& m) {
 // missing or scored differently, asked for in blocks and one by one.
 void TypoToleranceTest::checkFloors(Query::Weight& weight, IndexReader::Segment& segment,
                                     const std::vector<int32_t>& docs, const std::vector<float>& scores) {
+  std::mt19937 rng((uint32_t)this->rng());
   if (docs.empty()) return;
   int32_t maxDoc = segment.maxDoc();
   auto sorted = scores;
@@ -1911,6 +1915,7 @@ void TypoToleranceTest::checkFloors(Query::Weight& weight, IndexReader::Segment&
 // all, whatever is passed over.
 void TypoToleranceTest::checkTally(Query::Weight& weight, IndexReader::Segment& segment,
                                    const std::vector<int32_t>& docs, const std::vector<float>& scores) {
+  std::mt19937 rng((uint32_t)this->rng());
   int32_t maxDoc = segment.maxDoc();
   if (docs.empty()) return;
   for (int n = 0; n < 12; n++) {
@@ -1971,6 +1976,7 @@ void TypoToleranceTest::checkTally(Query::Weight& weight, IndexReader::Segment& 
 // that reaches the floor of the parent is given, and all are counted.
 void TypoToleranceTest::checkFactors(Query::Weight& weight, IndexReader::Segment& segment,
                                      const std::vector<int32_t>& docs, const std::vector<float>& scores) {
+  std::mt19937 rng((uint32_t)this->rng());
   struct Factors final : ScoreFloorProvider {
     std::vector<std::vector<uint8_t>> codes;
     std::vector<Coded> coded;
@@ -2119,6 +2125,7 @@ void TypoToleranceTest::checkCounts(Query::Context& context, const TypedPart& ty
 // Every way to ask a scorer, against the reference's documents, scores and
 // readings of each segment.
 void TypoToleranceTest::checkScorers(const Oracle::Query& q) {
+  std::mt19937 rng((uint32_t)this->rng());
   Oracle oracle(docs, q, rules());
   Typed typed(q, rules());
   std::optional<Geometry> geometry;
@@ -3382,6 +3389,28 @@ TEST_F(TypoToleranceTest, proximityPrunedTies) {
   }
 }
 
+// The hits of a scorer that is given the floor from the start.
+void TypoToleranceTest::checkHitsAbove(const Oracle::Query& q, const std::vector<Oracle::Match>& ranked, float floor) {
+  Typed typed(q, rules());
+  Geometry geometry(q, typed.written);
+  TypedProximity proximity;
+  TypoQuery query(typed.words, q.tie, q.minMatch, q.omissions, nullptr, &geometry.layout, &proximity);
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  query.validateLogical(context.planningContext());
+  auto* weight = query.createWeight(context, Query::NEED_SCORES);
+  auto* scorer = weight->createScorer(pool, reader->segments().front());
+  ASSERT_NE(scorer, nullptr);
+  scorer->setMinCompetitiveScore(floor);
+  std::map<int32_t, float> expected, got;
+  for (const auto& hit : ranked) if (hit.score >= floor) expected[hit.doc] = hit.score;
+  for (int32_t doc = scorer->next(); doc != PostingsReader::END; doc = scorer->next()) {
+    if (scorer->score() >= floor) got[doc] = scorer->score();
+  }
+  EXPECT_FALSE(expected.empty());
+  EXPECT_EQ(expected, got);
+}
+
 TEST_F(TypoToleranceTest, proximityEssentialKinds) {
   for (int32_t id = 0; id < 2048; ++id) {
     docs.emplace_back().fields["title_w"] = {{{id % 89 == 0 ? "th" : "theme", 0}}};
@@ -3415,31 +3444,30 @@ TEST_F(TypoToleranceTest, proximityEssentialKinds) {
   }
 
   TypoQuery::exhaustiveProximityForTests = false;
-  Typed typed(q, rules());
-  Geometry geometry(q, typed.written);
-  TypedProximity proximity;
-  TypoQuery query(typed.words, q.tie, q.minMatch, q.omissions, nullptr, &geometry.layout, &proximity);
-  MemPool pool;
-  Query::Context context(pool, *reader);
-  query.validateLogical(context.planningContext());
-  auto* weight = query.createWeight(context, Query::NEED_SCORES);
-  auto* scorer = weight->createScorer(pool, reader->segments().front());
-  ASSERT_NE(scorer, nullptr);
-  float floor = std::midpoint(expected.front().score, expected.back().score);
   SkipStatsScope stats;
-  scorer->setMinCompetitiveScore(floor);
-  size_t kept = 0;
-  for (int32_t doc = scorer->next(); doc != PostingsReader::END; doc = scorer->next()) {
-    float score = scorer->score();
-    if (score < floor) continue;
-    ASSERT_LT(kept, expected.size());
-    EXPECT_EQ(doc, expected[kept].doc);
-    EXPECT_EQ(std::bit_cast<uint32_t>(score), std::bit_cast<uint32_t>(expected[kept++].score));
-  }
-  auto competitive = std::ranges::count_if(expected, [&](const auto& hit) { return hit.score >= floor; });
-  EXPECT_EQ(kept, (size_t)competitive);
+  ASSERT_NO_FATAL_FAILURE(checkHitsAbove(q, expected, std::midpoint(expected.front().score, expected.back().score)));
   EXPECT_GT(SkipStats::proximityEssentialCuts, 0);
   ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+}
+
+// Most values go on with stop words. By their lengths and words they could be whole, by their ends not, even
+// if a frequent word came first. Of 64 in a row one is whole.
+TEST_F(TypoToleranceTest, proximityEssentialEnds) {
+  for (int32_t id = 0; id < 2048; ++id) {
+    auto& doc = docs.emplace_back();
+    doc.fields["title_w"] = {{{"th", 0}}};
+    doc.intervals["title_w"] = {{0, id % 50 == 0 ? 1 : 3}};
+  }
+  indexProximityScorers(docs.size());
+  SearchOverridesGuard guard(TypoQuery::lookAheadForTests);
+  TypoQuery::lookAheadForTests = true;
+  Oracle::Query q{.places = {{.word = "th", .unfinished = true}}, .fields = {{.name = "title_w"}},
+                  .loosest = Oracle::Reading::TYPED, .replaceMissing = false};
+  proximityFields(q);
+  const auto expected = Oracle(docs, q, rules()).ranked();
+  SkipStatsScope stats;
+  ASSERT_NO_FATAL_FAILURE(checkHitsAbove(q, expected, std::nextafter(expected.back().score, 1000.0f)));
+  EXPECT_GT(SkipStats::proximityEssentialCuts, 1900);
 }
 
 TEST_F(TypoToleranceTest, proximityDenseShareBounds) {

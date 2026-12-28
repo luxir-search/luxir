@@ -222,6 +222,14 @@ TEST_F(ColumnCodesTest, typedTextRankedByColumns) {
   constexpr int64_t now = 1800000000000, day = 86400000;
   SearchOverridesGuard clock(forcedDateMathNowEpochMillis);
   forcedDateMathNowEpochMillis = now;
+  // Titles know where they end, and so do the names, of which a book can have several.
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef def;
+  ASSERT_TRUE(api::read_json(def, R"({"fields":{
+    "title_un":{"type":"text","endpos":true,"analyzer":{"tokenizer":"unicode_word","filters":["nfkc_cf"]}},
+    "names_un":{"type":"text","endpos":true,"multi":"array","analyzer":{"tokenizer":"unicode_word","filters":["nfkc_cf"]}}
+  }})", arena));
+  helper.collection().updateSchema(def, api::SchemaRequest_::Mode::SET);
   int id = 0;
   auto make = [&](bool columns) {
     Doc doc = flatdoc("id", std::to_string(id++));
@@ -232,6 +240,7 @@ TEST_F(ColumnCodesTest, typedTextRankedByColumns) {
     };
     doc.push_back({"title_un", text(5)});
     if (rng() % 3) doc.push_back({"body_un", text(20)});
+    if (rng() % 3) doc.push_back({"names_un", std::vector<std::string>{text(2), text(3)}});
     doc.push_back({"keep_i", (int64_t)(rng() % 3)});
     if (!columns) return doc;
     doc.push_back({"same_dt", now});
@@ -269,12 +278,12 @@ TEST_F(ColumnCodesTest, typedTextRankedByColumns) {
   const std::string several = R"("popularity":{"field":"votes_is","reference":100,"strength":0.3},"recency":[
       {"field":"released_dt","half_life":"1y","strength":3},{"field":"released_dt","half_life":"7d"}])";
   auto run = [&](std::string_view q, std::string_view factors, std::string_view box, std::string_view more, int32_t maxParallel) {
-    std::string_view fields = box.contains("\"fields\"") ? "" : R"(,"fields":["title_un",{"field":"body_un","weight":0.5}])";
+    std::string_view fields = box.contains("\"fields\"") ? "" : R"(,"fields":["title_un","names_un",{"field":"body_un","weight":0.5}])";
     return instant(q, std::format("{}{}{}{}", fields, factors.empty() ? "" : ",", factors, box).substr(1), more, maxParallel);
   };
   // What the ceilings of the text follow from, up to factors that hardly any float can have.
   const std::string always = R"(,"relax":{"typos_below":"always","missing_below":"always","max_missing":2})";
-  const std::array<std::string, 12> boxes{
+  const std::array<std::string, 13> boxes{
       "", R"(,"relax":{"typos_below":100000,"missing_below":100000,"max_missing":1})", R"(,"typos":true,"operator":"or")",
       R"(,"factors":{"typos":1,"spacing":1,"missing":1,"whole_word":1})" + always,
       R"(,"factors":{"typos":0.8,"spacing":0.9,"missing":0.7,"whole_word":40})" + always,
@@ -284,12 +293,14 @@ TEST_F(ColumnCodesTest, typedTextRankedByColumns) {
       R"(,"factors":{"whole_word":1000000},"prefix":{"typos":"whole"},"typos":[2,4])" + always,
       R"(,"factors":{"missing":1},"prefix":{"typos":false})" + always,
       R"(,"fields":[{"field":"title_un","typos":false},{"field":"body_un","weight":2,"spacing":false}],"factors":{"typos":1,"spacing":1})" + always,
-      R"(,"fields":[{"field":"title_un","prefix":false},{"field":"body_un","typos":[1,3]}],"tie":0.4)" + always};
+      R"(,"fields":[{"field":"title_un","prefix":false},{"field":"body_un","typos":[1,3]}],"tie":0.4)" + always,
+      R"(,"fields":["title_un"],"proximity":{"weight":3,"start":0.1,"whole":1})"};
   SearchOverridesGuard checks(TypoQuery::checkDropsForTests, TypoQuery::lookAheadForTests);
   TypoQuery::checkDropsForTests = true;
   std::map<std::string_view, std::array<size_t, 2>> asked;  // and how many of them were cut
   for (std::string_view q : {"s", "t", "th", "the", "sto", "the s", "a st", "stone t", "stone ", "st the a", "nigh storn",
-                             "thesea s", "thestars", "ni ght s", "seastone t", "cs", "cs t", "tale cs", "s c s", "st -ash"}) {
+                             "thesea s", "thestars", "ni ght s", "seastone t", "cs", "cs t", "tale cs", "s c s", "st -ash",
+                             "stone ash sea", "the ash th", "stone ash sea ash", "s ash sea a", "sea ash stroy ash the"}) {
     for (std::string_view factors : {std::string(), popular, recent, both, several}) {
       for (std::string_view more : {"", R"(,"count_limit":-1)", R"(,"filter":["keep_i:1"],"count_limit":-1)",
                                     R"(,"filter":["votes_i:[5 TO *]"],"count_limit":50)", R"(,"filter":["votes_i:[5 TO *]"])",
