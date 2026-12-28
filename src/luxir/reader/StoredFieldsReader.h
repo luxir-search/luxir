@@ -6,6 +6,7 @@
 #include "luxir/reader/SegmentCore.h"
 #include <cstring>
 #include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadAdvice.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/screaming.h"
 #include <memory>
@@ -503,8 +504,14 @@ private:
     auto [start, end] = directory.extent(route.number);
     cachedRoute = {};
     std::optional<OperationReadScope> input;
-    auto frame = chunks ? chunks + start
-        : input.emplace().scope.pin(core.part(stored->chunks(), PartKind::STORED).subrange(start, end - start)).data();
+    auto frame = chunks ? chunks + start : nullptr;
+    if (!frame) {
+      auto range = core.part(stored->chunks(), PartKind::STORED).subrange(start, end - start);
+      auto& scope = input.emplace().scope;
+      // On a cold mapping, bring in the chunk without page-fault readahead around it.
+      if (ReadAdvice::isDirect(range.file()) && scope.takeAdvice(range.extent().length())) ReadAdvice::direct(range);
+      frame = scope.pin(range).data();
+    }
     decoded = DecodedStoredChunk::decode({frame, (size_t)(end - start)}, route, *stored,
                                         dictionaryDecoder, decompressor, scratch);
     Signal::emit("storedChunkDecoded", &core, (void*)metadata, &route.number);

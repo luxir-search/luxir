@@ -71,6 +71,15 @@ ReadScope::~ReadScope() noexcept {
   else delete owned;
 }
 
+bool ReadScope::takeAdvice(uint64_t bytes) const noexcept {
+  auto* budget = adviceBudget;
+  // An operation opened under a request charges that request's budget.
+  if (!budget) {
+    if (auto* ambient = currentReadScope()) budget = ambient->adviceBudget;
+  }
+  return !budget || budget->take(bytes);
+}
+
 const char* ReadScope::protection() const {
   auto* state = impl.load(std::memory_order_acquire);
   // Request profiles are read after joined work, not during first-entry publication.
