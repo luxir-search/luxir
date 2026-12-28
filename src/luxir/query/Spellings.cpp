@@ -684,6 +684,10 @@ class Chooser {
   struct Repairs {
     Search whole, beginning;
     SimilarTerms found;
+
+    // What is similar as a whole is so as a beginning, too, so with the same edits one search
+    // finds both. It does not add terms that begin with the word as it was typed.
+    bool together() const { return whole.reach > 0 && whole.reach <= beginning.reach; }
   };
 
   Query::Context& context;
@@ -1195,6 +1199,11 @@ class Chooser {
     return result;
   }
 
+  static std::optional<int> editsOf(const SimilarPattern& pattern, bool protectDigits, std::string_view term) {
+    return protectDigits && (hasDecimalDigit(pattern.getText()) || hasDecimalDigit(term))
+        ? digitPreservingEdits(pattern, term) : pattern.edits(term);
+  }
+
   template<class Visit>
   bool visitDictionary(Dictionary& d, const SimilarPattern& pattern, bool protectDigits, Visit&& visit) {
     auto table = context.termHeads().find(context.topReader, d.segment, d.record, *d.terms, pattern);
@@ -1224,13 +1233,23 @@ class Chooser {
   }
 
   // Finds all terms within reach, or returns false.
-  template<bool Beginning = false>
-  bool run(const Search& search, size_t group, SimilarTerms& found) {
+  bool run(Repairs& repairs, size_t group) {
+    const bool together = repairs.together();
+    return (together || run<false>(repairs.whole, group, repairs.found, nullptr))
+        && run<true>(repairs.beginning, group, repairs.found, together ? &repairs.whole : nullptr);
+  }
+
+  template<bool Beginning>
+  bool run(const Search& search, size_t group, SimilarTerms& found, const Search* whole) {
     if (search.reach == 0) return true;
+    auto editsOfAll = [&](std::string_view term) {
+      return editsOf(*whole->pattern, whole->protectDigits, term).value_or(SimilarTerm::NO_EDITS);
+    };
+    const std::function_ref<int(std::string_view)> edits = editsOfAll;
     for (Dictionary& d : groups[group].dictionaries) {
       if (!d.words) continue;
       if (!visitDictionary(d, *search.pattern, search.protectDigits, [&](const SimilarRange& range) {
-            if (range.edits != 0) found.add<Beginning>(*d.terms, range, d.field, d.deletes);
+            if (range.edits != 0) found.add<Beginning>(*d.terms, range, d.field, d.deletes, whole ? &edits : nullptr);
           })) {
         return false;
       }
@@ -1247,7 +1266,8 @@ class Chooser {
       // Most forms are one edit away, so a search has already met them.
       const auto& search = repairs.whole;
       const SimilarTerm* near = repairs.found.find(form);
-      if (near == nullptr && search.pattern && !search.protectDigits && search.pattern->edits(form)) continue;
+      if (near == nullptr && search.pattern && !search.protectDigits && search.pattern->edits(form)
+          && !(repairs.together() && form.starts_with(word.form))) continue;
       Spelling s = near != nullptr ? spell(group, *near) : lookUp(group, form, false);
       if (s.count == 0 || (hasDeletes && near && near->leastLive() == 0 && !hasLiveTerm(group, form))) continue;
       s.kind = Spelling::Kind::MARK;
@@ -1940,7 +1960,7 @@ public:
       auto& repairs = searches.emplace_back(search(*word, false, corrected <= allowed, fits),
           search(*word, true, correctPrefix, fits), SimilarTerms(scratch, typed.fields.size(), hasDeletes));
       auto group = (size_t)word->group;
-      complete = complete && run(repairs.whole, group, repairs.found) && run<true>(repairs.beginning, group, repairs.found);
+      complete = complete && run(repairs, group);
     }
     if (!complete) {
       for (auto& repairs : searches) {

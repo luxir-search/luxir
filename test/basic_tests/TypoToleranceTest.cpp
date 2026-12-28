@@ -42,6 +42,8 @@
 #include "luxir/query/TypedProximity.h"
 #include "luxir/query/ValueIntervals.h"
 #include "luxir/reader/NormsReader.h"
+#include "luxir/reader/SimilarRanges.h"
+#include "luxir/reader/TermsEnum.h"
 #include "luxir/search/FilterCache.h"
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/search/ops/RootOp.h"
@@ -856,6 +858,37 @@ TEST_F(TypoToleranceTest, sampledSplitBesideKeptWord) {
   split("other", true);
   EXPECT_EQ(expected, split("greenblue", true));
   EXPECT_LT(examined, all);
+}
+
+// What is similar to an unfinished word as a whole is found by the search for how terms begin.
+TEST_F(TypoToleranceTest, oneSearchForAnUnfinishedWord) {
+  for (auto term : {"summer", "summers", "summery", "summerhouse", "sommerhouse", "sumner", "simmer", "sum", "winter", "red"}) {
+    docs.push_back({.fields = {{"body_w", {{{term, 0}}}}}});
+  }
+  indexDocs(docs.size());
+  struct Count final : ScanAllowance {
+    int64_t terms = 0;
+    int64_t charge(int64_t visited) override {
+      terms += visited;
+      return std::numeric_limits<int64_t>::max();
+    }
+  };
+  for (const char* typed : {"sumer", "summe"}) {
+    SCOPED_TRACE(typed);
+    Oracle::Query q{.places = {{typed, 0}}, .fields = {{.name = "body_w"}}, .lengths = std::pair(5, 9)};
+    q.places[0].unfinished = true;
+    Typed words(q, rules());
+    SkipStatsScope stats;
+    SpellingSteps steps(*reader);
+    for (int step = 0; step < 2; step++) steps.next(words.words);
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    auto& segment = reader->segments()[0];
+    TermsEnum terms(pool, segment.postingsReader(), *context.getCachedFieldInfo("body_w")->segInfos.at(segment));
+    Count once;
+    visitSimilar(pool, terms, nullptr, SimilarPattern(typed, 1, true), &once, [](const SimilarRange&) {});
+    EXPECT_EQ(once.terms, SkipStats::typoTermsExamined);
+  }
 }
 
 TEST_F(TypoToleranceTest, sharedSpellingAllowance) {
