@@ -152,7 +152,9 @@ away.
 Titles, names, brands and categories belong in `_name` fields, or in `_un` fields
 if accents should count. For long text, stemming is often worth more than
 corrections. Then have both: a [variant](schema.md#field-variants) indexes the same
-value a second time.
+value a second time. That is not meant for a box that searches while people type, where
+only [the title](instant-search.md#find-other-endings-of-a-word) should have such a
+variant.
 
 **String and id fields match as typed**, as a whole value. List them beside the text
 fields to let people paste a part number into the same box. With

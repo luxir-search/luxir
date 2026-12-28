@@ -172,6 +172,115 @@ those just released:
 ]
 ```
 
+### Find other endings of a word
+
+Somebody types `aa batteries`, and the title is *Rechargeable AA Battery*. Corrections
+are of little help here. They are for words that are spelled wrong, so they stop once
+there are enough results, and `batteries` is too many letters away from `battery`
+anyway. What helps is a second index of the title with the stems of its words, as both
+words have the stem `battery`.
+
+It is worth having where people describe what they look for, as with products, help
+pages and articles. Leave it out where they know the titles word for word, such as those
+of books, films and songs. There it adds little, and it can do harm: `earing` has the
+stem `ear`, so it counts as a word that is there, and *Silver Earring* comes behind
+*Ear Plugs*.
+
+The second index is a [variant](schema.md#field-variants) of the title:
+
+```http
+POST /collections/_create
+
+{
+  "name": "products",
+  "schema": {
+    "fields": {
+      "title_name": {
+        "parent": "_name",
+        "variants": {
+          "s": {"parent": "_s"},
+          "stem": {"parent": "_t","endpos": true}
+        }
+      }
+    }
+  }
+}
+```
+
+`s` is the variant that `_name` has anyway, for facets and sorting. It has to be named
+again, as `variants` replaces those of the parent. Documents need no new field:
+
+```http
+POST /collections/products/_update
+
+{
+  "docs": [
+    {"id":"1","title_name":"Rechargeable AA Battery","description_un":"Four cells for toys and remote controls"},
+    {"id":"2","title_name":"Wall Charger","description_un":"Fills four AA batteries overnight"},
+    {"id":"3","title_name":"LED Flashlight","description_un":"Runs a night on two AA batteries"}
+  ],
+  "commit": {}
+}
+```
+
+The search asks the variant last, with a quarter of the title's weight:
+
+```http
+POST /collections/products/_search
+
+{
+  "query": {
+    "instant_query": {
+      "q": "aa batteries",
+      "fields": [
+        {"field": "title_name","weight": 1},
+        {"field": "description_un","weight": 0.33},
+        {"field": "title_name__stem","weight": 0.25,"prefix": false,"typos": false}
+      ]
+    }
+  },
+  "fields": ["title_name"],
+  "highlight": {"fields": ["title_name"],"max_fragments": 0}
+}
+```
+
+```json
+{
+  "docs": [
+    {
+      "title_name": "Rechargeable AA Battery",
+      "_highlight_": {
+        "title_name": [
+          "Rechargeable <em>AA</em> <em>Battery</em>"
+        ]
+      }
+    },
+    {
+      "title_name": "Wall Charger"
+    },
+    {
+      "title_name": "LED Flashlight"
+    }
+  ]
+}
+```
+
+**Write out all the weights.** As soon as one field has a weight, those without one count
+`1`, and no longer 1/3 or 1/5. With a weight for the variant alone, the description would
+count as much as the title, and the battery would come last here.
+
+- **The low weight** keeps a title that has the word as typed before one that has another
+  form of it.
+- **`prefix` and `typos` are off** in the variant because the title itself completes and
+  corrects words already. Stems are often shorter than what people type, so doing it
+  there again would mostly take time.
+- **The price** is an index that grows by a few percent, and somewhat more work for each
+  search.
+
+Do this for the title only. In a long text, the stem of a misspelled word is often
+there by accident, and then the word is no longer corrected. `_t` has stems for English.
+Documents that are in the collection before it has the variant need to be indexed again.
+
 ## The box in the browser
 
 Send one request per key. Waiting for a pause in the typing only makes the page feel
@@ -372,6 +481,7 @@ can contain names or other private things.
 | Popularity decides between results that are equally close to the text | a [`sort`](searching.md#sorting) by that field |
 | Popularity decides alone | a sort by that field and then `_missing_` |
 | Recent dates matter more, or for longer | `"strength"` or `"half_life"` in `recency` |
+| `batteries` also finds titles with *Battery* | a [second index of the title](#find-other-endings-of-a-word) with word stems |
 | Matches in several fields count together | `"tie": 0.3` |
 | Give a whole word at the caret no extra credit | `"factors": {"whole_word": 1}` |
 | Where the words stand does not matter | `"proximity": false` |
