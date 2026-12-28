@@ -2641,8 +2641,8 @@ TEST_F(TypoToleranceTest, rescoreWithPartialWordRows) {
   ASSERT_NO_FATAL_FAILURE(indexDocs(segmentSize, true));
   auto* tables = reader->wordRows();
   auto peak = [&](auto& segment) {
-    auto* record = segment.segmentCore().spaceReader(reader->path())->fieldInfo("title_w");
-    return WordRowsPolicy::estimatedBytes(*record, segment.maxDoc()).peak;
+    auto* postings = segment.segmentCore().spaceReader(reader->path());
+    return WordRowsPolicy::measure(*postings, *postings->fieldInfo("title_w"), [] { return false; })->peak;
   };
   auto segments = reader->segments();
   auto small = peak(segments.back());

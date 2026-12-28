@@ -255,13 +255,12 @@ std::shared_ptr<const typename SegmentTableField<Policy>::Tables> SegmentTableFi
 }
 
 template <class Policy>
-auto SegmentTableField<Policy>::slotFor(SegmentId id, const DecodedFieldRecord& record, int32_t maxDoc) -> Slot& {
+auto SegmentTableField<Policy>::slotFor(SegmentId id, const DecodedFieldRecord& record) -> Slot& {
   auto [at, inserted] = slots.try_emplace(id);
   auto& slot = at->second;
   if (inserted) {
     slot.work = Policy::work(record);
     slot.buildCost = Policy::buildCost(record);
-    slot.size = Policy::estimatedBytes(record, maxDoc);
     if (slot.work > 0) openingDemand = std::min(openingDemand, WORK_BEFORE_BUILD * slot.buildCost / slot.work);
   }
   return slot;
@@ -333,7 +332,7 @@ void SegmentTableFields<Policy>::opened(IndexReader& reader) noexcept try {
         std::lock_guard lock(field->mutex);
         if (isOld(reader)) return;
         if (field->find(id)) continue;
-        auto& slot = field->slotFor(id, *record, postings->maxDoc());
+        auto& slot = field->slotFor(id, *record);
         // Recent field traffic predicts how much a new segment will save.
         slot.avoided = field->saving(slot, now);
         build = field->ask(slot, now);
@@ -408,10 +407,15 @@ auto SegmentTableCache<Policy>::BuildContext::reserve(SegmentTableSize size) -> 
 }
 
 template <class Policy>
-SegmentTableSize SegmentTableCache<Policy>::BuildContext::estimate() const {
-  std::lock_guard lock(field.mutex);
-  const auto* slot = field.find(id);
-  return slot ? slot->size : SegmentTableSize{};
+bool SegmentTableCache<Policy>::BuildContext::grow(Share& share, uint64_t bytes) {
+  if (bytes <= share.n) return true;
+  std::lock_guard lock(cache.mutex);
+  auto more = bytes - share.n;
+  if (!cache.fits(more)) return false;
+  auto taken = share.total->fetch_add(more, std::memory_order_relaxed) + more;
+  share.n = bytes;
+  cache.peak.store(std::max(cache.peak.load(std::memory_order_relaxed), taken), std::memory_order_relaxed);
+  return true;
 }
 
 template <class Policy>
@@ -467,7 +471,7 @@ const typename Policy::Data* SegmentTableSearch<Policy>::find(
         take();
       }
       if (!table && !old) {
-        auto& slot = use->field->slotFor(id, field, segment.maxDoc());
+        auto& slot = use->field->slotFor(id, field);
         if (!slot.table) {
           auto at = std::ranges::find(use->walks, id, [](const auto& entry) { return entry.first; });
           if (at == use->walks.end()) {

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <functional>
 #include <span>
 
 #include "luxir/reader/WordOccurrence.h"
@@ -69,7 +70,7 @@ struct WordRowsPolicy {
   };
 
   using Data = WordRows;
-  struct BuildInfo {};
+  using BuildInfo = SegmentTableSize;
   static constexpr MetricStage stage = MetricStage::WORD_ROWS_BUILD;
   static constexpr std::string_view limitOption = "search.word-rows-max-bytes";
 
@@ -78,10 +79,17 @@ struct WordRowsPolicy {
   static double avoided(double postings, double) { return postings; }
   static double admissionWork(double misses, double) { return misses; }
   static bool paysFor(double lost, double saving) { return lost < saving || lost == 0; }
-  static SegmentTableSize estimatedBytes(const DecodedFieldRecord& field, int32_t maxDoc);
+  // The largest table, and the most memory for its build, by the lengths of the documents. Holes that no
+  // value end tells and words at one position can take more. Empty if cancelled.
+  static std::optional<SegmentTableSize> measure(PostingsReader&, const DecodedFieldRecord&,
+                                                 std::function_ref<bool()> cancelled);
   static auto build(SegmentTableCache<WordRowsPolicy>::BuildContext&, PostingsReader&,
                     const DecodedFieldRecord&, int64_t width)
       -> SegmentTableCache<WordRowsPolicy>::BuildContext::Result;
+
+private:
+  static bool visitLengths(PostingsReader&, const DecodedFieldRecord&, std::function_ref<bool()> cancelled,
+                           auto&& visit);
 };
 
 extern template class SegmentTableCache<WordRowsPolicy>;

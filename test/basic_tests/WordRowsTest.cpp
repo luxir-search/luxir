@@ -30,6 +30,11 @@ void setWordRowsSchema(CollectionHelper& helper) {
   helper.collection().updateSchema(def, api::SchemaRequest_::Mode::SET);
 }
 
+SegmentTableSize measured(const Segment& segment, const DecodedFieldRecord& field) {
+  TestReadScope reads;
+  return *WordRowsPolicy::measure(segment.postingsReader(), field, [] { return false; });
+}
+
 } // namespace
 
 TEST(WordRowsTest, configuredBudget) {
@@ -137,7 +142,7 @@ TEST(WordRowsTest, pinnedTinyTableYieldsToLargerSegment) {
   auto& large = reader->segments().back();
   const auto& smallField = *tiny.postingsReader().fieldInfo("title");
   const auto& bigField = *large.postingsReader().fieldInfo("title");
-  auto big = WordRowsPolicy::estimatedBytes(bigField, large.maxDoc());
+  auto big = measured(large, bigField);
   auto request = [&](const Segment& segment, const DecodedFieldRecord& field, double work) {
     WordRowsSearch search;
     bool hit = search.find(*reader, segment, field, work) != nullptr;
@@ -176,6 +181,143 @@ TEST(WordRowsTest, pinnedTinyTableYieldsToLargerSegment) {
   EXPECT_FALSE(request(large, bigField, 0));
   EXPECT_TRUE(request(large, bigField, 0));
   EXPECT_LE(cache.stats().bytes, cache.limit());
+}
+
+TEST(WordRowsTest, fewLongTextsNeedLittleRoom) {
+  CollectionHelper helper("word_rows_few_long");
+  setWordRowsSchema(helper);
+  auto& cache = LuxirTest::luxirNode->getWordRows();
+  auto reset = scope_guard([&, limit = cache.limit()] { cache.setMaxBytes(limit); });
+  std::vector<Doc> batch;
+  for (int i = 0; i < 2000; ++i) {
+    std::string text;
+    for (int n = i % 1000 ? 100 : 2000; n--;) text += std::format("w{} ", (i + n) % 3000);
+    batch.push_back(flatdoc("id", std::to_string(i), "title", text, "scalar", text));
+  }
+  ASSERT_TRUE(helper.indexAll(batch, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto& segment = reader->segments().front();
+  auto& field = *segment.postingsReader().fieldInfo("title");
+  auto words = (uint64_t)field.indexedTotals().sumTotalTermFreq;
+  auto size = measured(segment, field);
+  // A build that holds every word as it is read takes 8 bytes for each. It does so without value
+  // ends, as a norm tells the length of short texts only.
+  EXPECT_LT(size.peak, 3 * words);
+  EXPECT_GT(measured(segment, *segment.postingsReader().fieldInfo("scalar")).peak, 8 * words);
+  cache.setMaxBytes(0);
+  cache.setMaxBytes(size.peak);
+  {
+    WordRowsSearch miss;
+    EXPECT_EQ(nullptr, miss.find(*reader, segment, field, 2 * (double)words));
+  }
+  cache.waitIdle();
+  WordRowsSearch ready;
+  EXPECT_NE(nullptr, ready.find(*reader, segment, field, 0));
+  EXPECT_LE(cache.stats().bytes, size.ready);
+}
+
+// Rows of an array are held word by word, but few have so many words that they need an entry for their length.
+TEST(WordRowsTest, shortArraysNeedLittleRoom) {
+  CollectionHelper helper("word_rows_short_arrays");
+  setWordRowsSchema(helper);
+  auto& cache = LuxirTest::luxirNode->getWordRows();
+  auto reset = scope_guard([&, limit = cache.limit()] { cache.setMaxBytes(limit); });
+  std::vector<Doc> batch;
+  for (int i = 0; i < 4000; ++i) {
+    batch.push_back(flatdoc("id", std::to_string(i), "plain", std::vector<std::string>{std::format("w{}", i % 500), "end"}));
+  }
+  ASSERT_TRUE(helper.indexAll(batch, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto& segment = reader->segments().front();
+  auto& field = *segment.postingsReader().fieldInfo("plain");
+  auto size = measured(segment, field);
+  EXPECT_LT(size.ready, 10 * batch.size());
+  cache.setMaxBytes(0);
+  cache.setMaxBytes(size.peak);
+  {
+    WordRowsSearch miss;
+    EXPECT_EQ(nullptr, miss.find(*reader, segment, field, 2 * WordRowsPolicy::buildCost(field)));
+  }
+  cache.waitIdle();
+  WordRowsSearch ready;
+  EXPECT_NE(nullptr, ready.find(*reader, segment, field, 0));
+  EXPECT_LE(cache.stats().bytes, size.ready);
+}
+
+// Words that stand at the same position are not in the lengths, so a build finds out on the way how much it needs.
+TEST(WordRowsTest, asksAgainForWhatWasMissing) {
+  CollectionHelper helper("word_rows_again");
+  setWordRowsSchema(helper);
+  auto& cache = LuxirTest::luxirNode->getWordRows();
+  auto reset = scope_guard([&, limit = cache.limit()] { cache.setMaxBytes(limit); });
+  auto writer = helper.getIndexWriter();
+  writer->setAutomaticMerges(false);
+  for (int segment = 0; segment < 2; ++segment) {
+    std::vector<Doc> batch;
+    for (int i = 0; i < 1000; ++i) {
+      std::string words;
+      for (int n = 0; n < 200; ++n) words += std::format("w{} ", (i * 200 + n) % 30000);
+      batch.push_back(flatdoc("id", std::format("{}-{}", segment, i), "title", "x x x x x x x x", "plain", std::vector<std::string>{words}));
+    }
+    ASSERT_TRUE(helper.indexAll(batch, UpdateMessage::COMMIT).success);
+  }
+  ASSERT_TRUE(helper.index(flatdoc("id", "tiny", "title", "word"), UpdateMessage::COMMIT).success);
+  auto reader = writer->snapshots.readers.getReader();
+  ASSERT_EQ(3u, reader->segments().size());
+  auto ask = [&](WordRowsSearch& search, size_t segment, std::string_view name) {
+    auto& in = reader->segments()[segment];
+    auto& field = *in.postingsReader().fieldInfo(name);
+    auto* table = search.find(*reader, in, field, 2 * WordRowsPolicy::buildCost(field));
+    cache.waitIdle();
+    return table != nullptr;
+  };
+  auto build = [&](size_t segment, std::string_view name) {
+    WordRowsSearch search;
+    ask(search, segment, name);
+  };
+  auto evict = [&](uint64_t keep, uint64_t limit) {
+    cache.setMaxBytes(keep);
+    cache.setMaxBytes(limit);
+    EXPECT_EQ(keep, cache.stats().bytes);
+  };
+  evict(0, 64 << 20);
+  WordRowsSearch keepsTiny;
+  build(2, "title");
+  ASSERT_TRUE(ask(keepsTiny, 2, "title"));
+  const auto tiny = cache.stats().bytes;
+  const auto estimate = measured(reader->segments()[0], *reader->segments()[0].postingsReader().fieldInfo("title")).peak;
+
+  // After a build the peak is known. Nothing is read if that does not fit.
+  build(0, "title");
+  {
+    WordRowsSearch ready;
+    ASSERT_TRUE(ask(ready, 0, "title"));
+  }
+  evict(tiny, tiny + estimate);
+  std::atomic<int> scans = 0;
+  Signal::listen("wordRowsBuild", [&](void*, void*, void*) -> void* { ++scans; return nullptr; });
+  auto unlisten = scope_guard([&] { Signal::unlisten("wordRowsBuild"); });
+  build(0, "title");
+  EXPECT_EQ(0, scans.load());
+
+  // The estimate fits beside another table, but what the build needs does not.
+  cache.setMaxBytes(64 << 20);
+  uint64_t limit;
+  {
+    WordRowsSearch keepsOther;
+    build(1, "plain");
+    ASSERT_TRUE(ask(keepsOther, 1, "plain"));
+    limit = cache.stats().bytes + estimate;
+    cache.setMaxBytes(limit);
+    auto before = cache.stats();
+    build(1, "title");
+    EXPECT_EQ(before.refused + 1, cache.stats().refused);
+    EXPECT_EQ(before.built, cache.stats().built);
+  }
+  evict(tiny, limit);
+  build(1, "title");
+  WordRowsSearch ready;
+  EXPECT_TRUE(ask(ready, 1, "title"));
 }
 
 TEST(WordRowsTest, positionAndNormEdges) {
