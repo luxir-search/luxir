@@ -867,34 +867,39 @@ TEST_F(InstantQueryTest, begunSplitChanceUsesTheSuffixRange) {
 }
 
 TEST_F(InstantQueryTest, onlyTheLargestFieldCanMakeASplitFree) {
-  helper.clear();
-  std::vector<Doc> docs;
-  auto add = [&](const char* field, const char* value, int copies) {
-    for (int i = 0; i < copies; ++i) {
-      docs.push_back(flatdoc("id", std::to_string(docs.size()), field, value));
-    }
-  };
-  // The 900 adjacent pairs in body fall short of chance. Title's 12 pass.
-  add("body_un", "the thud witness", 900);
-  add("body_un", "the apart thud", 9100);
-  add("title_un", "the thud witness", 12);
-  add("title_un", "the apart thud", 4);
-  add("body_un", "thetx marker", 5);
-  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  for (int corrections : {5, 900}) {
+    SCOPED_TRACE(corrections);
+    helper.clear();
+    std::vector<Doc> docs;
+    auto add = [&](const char* field, const char* value, int copies) {
+      for (int i = 0; i < copies; ++i) {
+        docs.push_back(flatdoc("id", std::to_string(docs.size()), field, value));
+      }
+    };
+    // The 900 adjacent pairs in body are fewer than by chance. Title's 12 are ten times as many.
+    add("body_un", "the thud witness", 900);
+    add("body_un", "the apart thud", 9100);
+    add("title_un", "the thud witness", 12);
+    add("title_un", "words of other titles", 40);
+    add("body_un", "thetx marker", corrections);
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
 
-  auto found = [&](std::string_view text) {
-    return scores(run(R"({"instant_query":{"fields":[{"field":"title_un","typos":false},"body_un"],
-                          "relax":false,"proximity":false}})", text, true, 1024));
-  };
-  auto actual = found("theth");
-  auto witness = found("witn");
-  auto correction = found("marker ");
-  for (auto id : {"0", "10000"}) {
-    ASSERT_TRUE(actual.contains(id)) << id;
-    EXPECT_FLOAT_EQ(witness.at(id) * 0.5f, actual.at(id));
+    auto found = [&](std::string_view text) {
+      return scores(run(R"({"instant_query":{"fields":[{"field":"title_un","typos":false},"body_un"],
+                            "relax":false,"proximity":false}})", text, true, 2048));
+    };
+    auto actual = found("theth");
+    auto witness = found("witn");
+    auto correction = found("marker ");
+    for (auto id : {"0", "10000"}) {
+      ASSERT_TRUE(actual.contains(id)) << id;
+      // Free if it is more frequent than the correction.
+      EXPECT_FLOAT_EQ(witness.at(id) * (corrections < 900 ? 1.0f : 0.5f), actual.at(id));
+    }
+    ASSERT_TRUE(actual.contains("10052"));
+    // The two are often together only because both are frequent, so the correction keeps its price.
+    EXPECT_FLOAT_EQ(correction.at("10052") * 1.1f, actual.at("10052"));
   }
-  ASSERT_TRUE(actual.contains("10016"));
-  EXPECT_FLOAT_EQ(correction.at("10016") * 1.1f, actual.at("10016"));
 }
 
 TEST_F(InstantQueryTest, wholeAlternativesAtTheCaretEarnATenth) {

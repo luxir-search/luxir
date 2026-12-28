@@ -872,11 +872,11 @@ private:
     for (Spelling& s : unit.spellings) {
       if (s.kind != Kind::SPLIT || s.from != Reading::TYPED) continue;
       int64_t n = s.count;
-      double expected = expectedPair(s, query.fields[s.bestField]);
-      bool passesChance = std::sqrt((double)n + 1) + 3 >= std::sqrt(expected);
-      if (passesChance && n > oneEditCount) {
-        baseline = 0;
-      } else if (!passesChance || (double)n < 10 * expected) {
+      const double expected = expectedPair(s, query.fields[s.bestField]);
+      if (n > oneEditCount) {
+        const bool byAccident = std::sqrt((double)n + 1) + 3 < std::sqrt(expected);
+        if (!byAccident) baseline = 0;
+      } else if ((double)n < 10 * expected) {
         s.from = Reading::SPACING;
         for (size_t f = 0; f < correctionFreq.size(); f++) {
           if (s.docFreq[f] > 0) s.docFreq[f] = std::max(s.docFreq[f], correctionFreq[f]);

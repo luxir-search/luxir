@@ -1307,13 +1307,14 @@ TEST_F(TypoToleranceTest, begunSplitReadWholeAgainstOneSampled) {
 }
 
 // The same against the reference, which counts all documents. The pairs are in a part of them, many or
-// too few, and some have two completions.
+// too few, and some have two completions. If the word is nowhere, one with another letter is in up to 1 of 20.
 TEST_F(TypoToleranceTest, begunSplitsAgainstChance) {
-  size_t splits = 0, refused = 0;
-  for (int round = 0; round < 16; round++) {
+  size_t splits = 0, refused = 0, nearest = 0, beside = 0;
+  for (int round = 0; round < 32; round++) {
     docs.assign(3000 + rng() % 3000, {});
     const size_t from = rng() % 1500, upTo = from + (round % 2 ? 50 + rng() % 100 : 800 + rng() % 700);
-    const bool present = round % 4 != 0;
+    const bool present = round % 8 > 1;
+    const size_t corrected = 20 << round / 8 * 2;
     for (size_t i = 0; i < docs.size(); i++) {
       docs[i].deleted = round % 3 == 0 && rng() % 9 == 0;
       for (auto field : FIELDS) {
@@ -1322,7 +1323,7 @@ TEST_F(TypoToleranceTest, begunSplitsAgainstChance) {
         const std::string end = "cd" + std::string(rng() % 3, 'e');
         if (i >= from && i < upTo && kind < 5) value = {{"ab", 0}, {end, 1}, {kind == 0 ? "cd" : "x", 2}};
         else if (kind < 4) value = {{end, 0}, {"ab", 1}, {"x", 2}};
-        else value = {{"ab", 0}, {"x", 1}, {present && i % 1000 == 7 ? "abcde" : "y", 2}};
+        else value = {{"ab", 0}, {!present && i % corrected == 0 ? "abzd" : "x", 1}, {present && i % 1000 == 7 ? "abcde" : "y", 2}};
       }
     }
     indexDocs(docs.size() / (1 + rng() % 4) + 1);
@@ -1350,9 +1351,17 @@ TEST_F(TypoToleranceTest, begunSplitsAgainstChance) {
     EXPECT_EQ(expected->count, split->count);
     EXPECT_EQ((int)expected->from, (int)split->from);
     EXPECT_TRUE(std::ranges::equal(expected->docFreq, split->docFreq));
+    auto other = std::ranges::find(reference, std::string("abzd"), &Oracle::Spelling::word);
+    auto correction = std::ranges::find(spellings, std::string_view("abzd"), &Spelling::term);
+    ASSERT_EQ(other == reference.end(), correction == spellings.end());
+    if (correction == spellings.end()) continue;
+    EXPECT_EQ(other->discount, correction->discount);
+    if (split->count > correction->count) (correction->discount < 1 ? nearest : beside)++;
   }
   EXPECT_GT(splits, 0u);
   EXPECT_GT(refused, 0u);
+  EXPECT_GT(nearest, 0u);
+  EXPECT_GT(beside, 0u);
 }
 
 // The same against the reference, with halves in several fields and few or many

@@ -269,9 +269,11 @@ struct Spelling {
 // the documents of the first word are sampled, even if it is the more frequent one. If the
 // completions, added up with deleted documents, are in no more than splitSample, all of them are
 // read, and n and E are of all documents.
-// For a word that is nowhere, a finished split is free if it passes the chance
-// test and either beats every kept one-edit correction or has the pair in its
-// best field at least ten times as often as chance predicts.
+// A word that is nowhere has to be something else, however rarely the two stand next to
+// each other. Its split is free if it either beats every kept one-edit correction or has the
+// pair in its best field at least ten times as often as chance predicts. One that beats them is
+// the nearest spelling, and they cost an edit more. Not if that field has no such split by the test
+// above: "inand" is "in and" or "inland", both free, and the documents decide.
 //
 // Rules::likelyFree is about words that are somewhere and still wrong, as in "harry poter".
 // The correction of such a word is likely if some field has it beside a neighbor, as that

@@ -423,15 +423,15 @@ public:
   }
 
   struct Evidence {
-    int64_t count = 0;  // zero when the pair fails the chance test
+    int64_t count = 0;
+    bool byAccident = true;  // clearly fewer have the two than chance predicts
     bool tenfold = false;
 
     bool operator==(const Evidence&) const = default;
   };
 
   static Evidence evidence(int64_t count, int64_t observed, double expected) {
-    if (observed == 0 || tooFew(observed, expected)) return {};
-    return {count, (double)observed >= 10 * expected};
+    return {count, observed == 0 || tooFew(observed, expected), observed > 0 && (double)observed >= 10 * expected};
   }
 
   Evidence lowerEvidence() const { return evidence(least(), least(), byChance.second); }
@@ -847,8 +847,10 @@ class Chooser {
       });
     }
 
+    // With more documents than each word one edit away it is the nearest spelling, and they cost more
+    // than it. If its words meet by accident, it is free as they are.
     static SplitPrice priceWith(PairCount::Evidence evidence, SplitCompetition beatsCorrections) {
-      if (beatsCorrections(evidence.count)) return SplitPrice::BEATS_CORRECTIONS;
+      if (beatsCorrections(evidence.count)) return evidence.byAccident ? SplitPrice::FREE : SplitPrice::BEATS_CORRECTIONS;
       return evidence.tenfold ? SplitPrice::FREE : SplitPrice::SPACING;
     }
 

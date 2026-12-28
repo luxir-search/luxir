@@ -876,7 +876,8 @@ full score. Each edit more than the nearest correction has leaves a quarter. If 
 a word is split in two, the pair counts a half, or in full
 
 - if it is in more documents than every word one edit away. It is then the nearest
-  spelling, with no edit at all.
+  spelling, with no edit at all, unless the two words are together clearly less
+  often than chance would have it. Then the words one edit away count in full, too.
 - if the two words are together at least ten times as often as chance would have
   it.
 
