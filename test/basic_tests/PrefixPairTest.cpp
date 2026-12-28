@@ -316,6 +316,39 @@ TEST_F(PrefixPairTest, waitsForTheFloor) {
   EXPECT_EQ(1, some);
 }
 
+// Where ceilings leave one match in a window, the floor is asked for again after some windows.
+TEST_F(PrefixPairTest, batchesWithCeilings) {
+  constexpr int32_t WINDOW = DocsEnumMeta::L1_DOCS;
+  std::vector<Doc> docs(28 * WINDOW);
+  for (size_t i = 0; i < docs.size(); i++) {
+    docs[i] = flatdoc("id", std::to_string(i), "body_w", i % WINDOW == 0 ? "red fox" : "red one two three four five six fox");
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1).success);
+  reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  SearchOverridesGuard guard(TypoQuery::lookAheadForTests);
+  TypoQuery::lookAheadForTests = true;
+  std::vector<TypedWords::Place> places(2);
+  std::vector<TypedWords::Field> fields{{"body_w"}};
+  std::vector<TypedWords::Word> words{{.form = "red"}, {.form = "fox", .first = 1}};
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  TypoQuery query({places, fields, words, {}}, 0.0f, 0);
+  query.validateLogical(context.planningContext());
+  auto* supplier = query.createWeight(context, Query::NEED_SCORES)->scorerSupplier(pool, reader->segments().front());
+  auto* bulk = supplier->buildBulk(pool, supplier->planBulk(Query::ScorerSupplier::BulkUse::SCORED_WINDOWS, {}));
+  ScoreWindow window;
+  float floor = 0.0f;
+  int32_t best = 0;
+  for (int32_t from = 0; from != END; ) {
+    int32_t next = bulk->scoreNextWindow(window, nullptr, from, (int32_t)docs.size(), floor);
+    EXPECT_LE(window.max - from, 14 * WINDOW);
+    for (int32_t i = 0; i < window.size; i++) floor = std::max(floor, window.scores[(size_t)i]);
+    for (int32_t i = 0; i < window.size; i++) best += window.scores[(size_t)i] == floor;
+    from = next;
+  }
+  EXPECT_EQ(28, best);
+}
+
 // Beside a rare word a pair is read in the documents of that word only, and in all of them if that
 // word may lack. A text that finds little is read with both.
 TEST_F(PrefixPairTest, readsWhatMayMatch) {

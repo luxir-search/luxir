@@ -614,6 +614,8 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
   // The parent whose factors the ceilings know.
   ScoreFloorProvider* factors() const { return provider && provider->hasCeilings() ? provider : nullptr; }
 
+  static constexpr int32_t CEILING_WINDOWS = 12;  // of a batch
+
   // What ceilings take to make, in documents to price.
   struct CeilingCost {
     static constexpr double TERM = 16;
@@ -946,6 +948,7 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
       done = filled;
       gathered = limits;
     };
+    int32_t windows = 0;  // with ceilings, from the first match on
     while ((filled < count || (whole && from < windowEnd)) && from < upTo) {
       if (from >= windowEnd) {
         from = domain.next(filter, std::max(from, nextWindowTarget));
@@ -954,6 +957,12 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
         if (filled > done && std::ranges::any_of(expansions, &CompletionState::inWindows)) score();
         fillWindow(from, upTo);
         Look::raise(gathered, limits);
+        // Once documents are dropped by their ceilings, few matches can take many windows. A caller
+        // that raises the floor in between has less to read and to score.
+        if (whole && ceilings != nullptr) {
+          if (filled > 0 || findInWindow(from) < windowEnd) windows++;
+          count = windows < CEILING_WINDOWS ? std::min(count, Postings::DOCS_BLOCK_SIZE) : 0;
+        }
       }
       int32_t doc = findInWindow(from);
       if (doc >= upTo) {
@@ -1027,10 +1036,6 @@ public:
       if (prices != nullptr && pays && to->hasCeilings()) provider = to;
     }
   }
-
-  // While documents are dropped by their ceilings, a caller that raises the floor often
-  // has less to score.
-  bool dropsByFloor() const { return ceilings != nullptr; }
 
   // Of any document. Windows are only looked at for a floor of the scorer's own,
   // which a parent can derive from this.
@@ -1276,7 +1281,7 @@ public:
     scorer.setMinCompetitiveScore(minCompetitiveScore);
     int32_t next = min;
     int32_t found = scorer.fillWindows(docs.data(), scores.data(), wanted, next, max, filter);
-    wanted = scorer.dropsByFloor() ? Postings::DOCS_BLOCK_SIZE : std::min(wanted * 2, MOST);
+    wanted = std::min(wanted * 2, MOST);
     float floor = std::max(0.0f, minCompetitiveScore);
     for (int32_t i = 0; i < found; i++) {
       if (!(scores[(size_t)i] >= floor)) continue;
