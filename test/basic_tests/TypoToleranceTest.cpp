@@ -52,6 +52,7 @@
 #include "test/LuxirTest.h"
 #include "test/MembershipAsks.h"
 #include "test/SchemaBuilder.h"
+#include "test/TaskSpawnCounter.h"
 #include "test/TestTermHeads.h"
 #include "test/TypoOracle.h"
 
@@ -235,9 +236,10 @@ protected:
     indexDocs(3);
   }
 
+  // The last segment is the smallest, as the newest one mostly is.
   void indexRandom(size_t segments, size_t perSegment) {
     words.emplace(rng);
-    docs.assign(segments * perSegment, {});
+    docs.assign(segments * perSegment - (segments > 1 ? perSegment / 3 : 0), {});
     for (size_t i = 0; i < docs.size(); i++) {
       docs[i].deleted = rng() % 6 == 0;
       for (size_t f = 0; f < (i < perSegment ? 2 : 3); f++) {
@@ -4624,7 +4626,9 @@ TEST_F(TypoToleranceTest, completionLists) {
 // That a scorer is asked for documents before the last ones it passed over hardly ever
 // comes up here, where the floor follows from the hits: scorers draws its floors for that.
 TEST_F(TypoToleranceTest, listsWithSteps) {
+  FanoutGrainGuard grain(1);  // of the adaptive ones, which else are serial here
   size_t moved = 0;  // lists that are not just by score
+  size_t tied = 0;  // those that end between equal scores of two segments
   size_t cutShort = 0;  // counts
   size_t entered = 0;  // lists that get documents which ranking has not kept
   std::array<size_t, 3> settled = {};  // lists by their last step
@@ -4822,6 +4826,10 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
         list.omits = list.step > 0 && mayLack > 0;
         settled[(size_t)list.step]++;
         moved += !sort && !std::ranges::is_sorted(list.hits, std::greater<>(), &Hit::score);
+        if (size_t end = list.offset + list.limit; !sort && list.limit > 0 && end < list.hits.size()) {
+          const Hit &last = list.hits[end - 1], &next = list.hits[end];
+          tied += last.score == next.score && last.lacks == next.lacks && last.doc / perSegment != next.doc / perSegment;
+        }
 
         auto byScore = ranked;
         std::ranges::sort(byScore, [](const Hit& a, const Hit& b) { return a.score == b.score ? a.doc < b.doc : a.score > b.score; });
@@ -4939,11 +4947,14 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
             ops += std::format(R"({}"q{}":{{"top_docs":{}}})", ops.empty() ? "" : ",", lists.size() - 1, lists.back().body);
           }
           SCOPED_TRACE(std::format("round {} query {} ({}): {}", round, i, describe(q), ops));
-          SkipStatsScope stats;
+          // One after the other, side by side, or as there are cores, which changes the order.
+          int32_t maxParallel = std::array{1, -1, 0}[(size_t)n % 3];
+          std::optional<SkipStatsScope> stats;
+          if (maxParallel != 0) stats.emplace();  // they would keep it from that
           auto req = localReq(helper.getSearchEngine());
           req->testForcePrepare = prepared;
           ASSERT_TRUE(api::read_json(req->rawRequest(), build::arenaStr(req->mr, std::format(R"({{"ops":{{{}}}}})", ops)), req->mr));
-          req->collection("main").execute(n % 2 == 0);
+          req->collection("main").execute(maxParallel);
           ASSERT_OK(req);
           for (size_t l = 0; l < lists.size(); l++) {
             SCOPED_TRACE(l);
@@ -4952,7 +4963,7 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
           }
           if (lists.size() == 2) {
             for (const auto& list : lists) apart[(size_t)list.step] += lists[0].step != lists[1].step;
-          } else if (lists[0].asksRows) {
+          } else if (lists[0].asksRows && stats) {
             EXPECT_EQ(lists[0].enters, SkipStats::typoFrontDocsScored > 0);
             entered += lists[0].enters;
           }
@@ -4964,6 +4975,7 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
   for (size_t of : settled) EXPECT_GT(of, 0u);
   if (effort < 3) return;  // too few lists to be sure of the rare ones
   EXPECT_GT(moved, 5u);
+  EXPECT_GT(tied, 5u);
   EXPECT_GT(entered, 0u);
   EXPECT_GT(cutShort, 5u);
   for (size_t of : settled) EXPECT_GT(of, 50u);

@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <functional>
 #include "SearchOp.h"
 #include "luxir/util/Once.h"
@@ -1686,6 +1687,16 @@ public:
 #ifndef NDEBUG
       prunedFanout = kind == FanoutKind::PRUNED;
 #endif
+      // Typed text reads all of its matches, and a floor saves only their prices, so its large
+      // segments may as well run at once. If there are cores for that the small ones go first,
+      // which soon have a floor. Any order is right for a pruned list, as its segments may run
+      // side by side: what ties with the floor of another one is kept, matches are counted by
+      // segment whatever the floor is, and a collapsed list that is counted is not pruned.
+      if (kind == FanoutKind::PRUNED && n > 2 && op.weight->tallies() && canPublishFanout(tg)) {
+        order.resize(n);
+        std::iota(order.begin(), order.end(), 0);
+        std::ranges::stable_sort(order, {}, [&](int32_t s) { return op.view->segments()[(size_t)s].maxDoc(); });
+      }
       bool back = fanoutCallerStartsAtBack(tg);
       auto segmentAt = [&](size_t i) {
         size_t visit = ranked && back ? n - 1 - i : i;

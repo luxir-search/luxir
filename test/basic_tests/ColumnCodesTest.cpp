@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <map>
+#include <optional>
 #include <random>
 
 #include "luxir/reader/IntColReader.h"
@@ -13,6 +14,7 @@
 #include "luxir/server/JsonRequest.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
+#include "test/TaskSpawnCounter.h"
 #include "test/TestReadScope.h"
 
 namespace luxir::test {
@@ -44,11 +46,11 @@ protected:
     cache.waitIdle();
   }
 
-  auto instant(std::string_view q, std::string_view options, std::string_view more, bool parallel = false) {
+  auto instant(std::string_view q, std::string_view options, std::string_view more, int32_t maxParallel = 1) {
     auto req = localReq(helper.getSearchEngine());
     parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"{}",{}}}}},"get_scores":true,"fields":["id"],"limit":10{}}})",
                                   q, options, more), req->rawRequest(), req->mr);
-    req->collection("column_codes").execute(parallel);
+    req->collection("column_codes").execute(maxParallel);
     return req;
   }
 };
@@ -215,6 +217,7 @@ TEST_F(ColumnCodesTest, windowsReadInRuns) {
 // The hits, scores, their order and the counts of typed text do not depend on the codes,
 // and most of its matches are passed over by them.
 TEST_F(ColumnCodesTest, typedTextRankedByColumns) {
+  FanoutGrainGuard grain(1);  // 0 hands out what it can
   const std::array words{"stone", "story", "stars", "sea", "the", "tale", "thorn", "ash", "arch", "night", "cs", "c", "s"};
   constexpr int64_t now = 1800000000000, day = 86400000;
   SearchOverridesGuard clock(forcedDateMathNowEpochMillis);
@@ -265,9 +268,9 @@ TEST_F(ColumnCodesTest, typedTextRankedByColumns) {
   const std::string both = popular + "," + recent;
   const std::string several = R"("popularity":{"field":"votes_is","reference":100,"strength":0.3},"recency":[
       {"field":"released_dt","half_life":"1y","strength":3},{"field":"released_dt","half_life":"7d"}])";
-  auto run = [&](std::string_view q, std::string_view factors, std::string_view box, std::string_view more, bool parallel) {
+  auto run = [&](std::string_view q, std::string_view factors, std::string_view box, std::string_view more, int32_t maxParallel) {
     std::string_view fields = box.contains("\"fields\"") ? "" : R"("fields":["title_un",{"field":"body_un","weight":0.5}],)";
-    return instant(q, std::format("{}{}{}", fields, factors, box), more, parallel);
+    return instant(q, std::format("{}{}{}", fields, factors, box), more, maxParallel);
   };
   // What the ceilings of the text follow from, up to factors that hardly any float can have.
   const std::string always = R"(,"relax":{"typos_below":"always","missing_below":"always","max_missing":2})";
@@ -297,19 +300,21 @@ TEST_F(ColumnCodesTest, typedTextRankedByColumns) {
           auto want = [&] {
             SearchOverridesGuard guard(TypoQuery::exhaustiveProximityForTests);
             TypoQuery::exhaustiveProximityForTests = true;
-            return run(q, factors, box, more, false);
+            return run(q, factors, box, more, 1);
           }();
           ASSERT_OK(want);
-          for (bool parallel : {false, true}) {
-            SkipStatsScope stats;
-            auto got = run(q, factors, box, more, parallel);
+          for (int32_t maxParallel : {1, 0, -1}) {
+            SCOPED_TRACE(maxParallel);
+            std::optional<SkipStatsScope> stats;  // with it, 0 is the same as 1
+            if (maxParallel == 1) stats.emplace();
+            auto got = run(q, factors, box, more, maxParallel);
             ASSERT_OK(got);
             EXPECT_EQ(hits(*want->docList()), hits(*got->docList()));
             if (more.find("count_limit\":-1") != more.npos) {
               EXPECT_EQ(want->docList()->found, got->docList()->found);
               EXPECT_EQ(want->docList()->found_complete, got->docList()->found_complete);
             }
-            if (parallel) continue;
+            if (maxParallel != 1) continue;
             asked[more][0]++;
             asked[more][1] += SkipStats::typoCeilingCuts > 0;
           }
@@ -339,7 +344,7 @@ TEST_F(ColumnCodesTest, typedTextRankedByColumns) {
           auto answer = [&](bool exhaustive) {
             SearchOverridesGuard guard(TypoQuery::exhaustiveProximityForTests);
             TypoQuery::exhaustiveProximityForTests = exhaustive;
-            return run(q, popular, box, std::format(R"(,"filter":["{}"]{})", filter, more), false);
+            return run(q, popular, box, std::format(R"(,"filter":["{}"]{})", filter, more), 1);
           };
           auto exhaustive = answer(true), pruned = answer(false);
           ASSERT_OK(exhaustive);
@@ -359,7 +364,7 @@ TEST_F(ColumnCodesTest, typedTextRankedByColumns) {
   TypoQuery::lookAheadForTests = true;
   auto priced = [&](std::string_view factors) {
     SkipStatsScope stats;
-    auto got = run("s", factors, "", R"(,"count_limit":-1)", false);
+    auto got = run("s", factors, "", R"(,"count_limit":-1)", 1);
     EXPECT_TRUE(got->ok());
     return got->docList()->found.value() - SkipStats::typoCeilingCuts;
   };

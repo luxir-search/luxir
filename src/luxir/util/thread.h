@@ -246,6 +246,12 @@ inline bool fanoutCallerStartsAtBack(const FanoutScope* tg) {
   return tg && (tg->publishesEvery() || tg->grainNs() != FANOUT_GRAIN_NEVER);
 }
 
+// Whether an adaptive fan-out would find a core for another share now.
+inline bool canPublishFanout(const FanoutScope* tg) {
+  return tg && !tg->publishesEvery() && tg->grainNs() != FANOUT_GRAIN_NEVER
+      && LoadRegistry::fanoutBudget(tg->grainNs()).maxPublished > 0;
+}
+
 /// Children are listed so the LAST is what the caller should run first.
 /// sizeOf(i) supplies relative work and extra steal cost in site-local units,
 /// only after credit is earned. makeTask runs on the caller, may read borrowed
