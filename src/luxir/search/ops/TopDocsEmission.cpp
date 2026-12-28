@@ -503,8 +503,14 @@ bool TopDocsReq::endStep(CalcBase& calc) {
     if (preparation.withoutSelections) return false;
     return *threshold == step->enough ? few : fewerThan(calc, *threshold);
   };
+  // If the documents of step 0 fill the page, and only the page is asked for, nothing
+  // from behind them gets there.
+  bool full = step->step == 0 && pageEnd > 0 && !sortPlan.useFieldSort && !collapse && !diversify
+      && !requirements.needsCount() && !requirements.needExactDomain && !preparation.withoutSelections
+      && !fewerThan(calc, pageEnd);
   bool again = false, counted = false;
   for (size_t gate = 0; gate < step->gates.size(); ++gate) {
+    if (full && step->gates[gate].behindFirst) continue;
     auto below = step->gates[gate].below;
     if (!opens(below)) continue;
     ++step->advances[gate];

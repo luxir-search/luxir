@@ -4942,6 +4942,7 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
   size_t tied = 0;  // those that end between equal scores of two segments
   size_t cutShort = 0;  // counts
   size_t entered = 0;  // lists that get documents which ranking has not kept
+  size_t spared = 0;   // lists whose page is full, so that no word may be missing
   std::array<size_t, 3> settled = {};  // lists by their last step
   std::array<size_t, 3> apart = {};  // those with another list in the request that ended elsewhere
   SearchOverridesGuard guard(TypoQuery::lookAheadForTests, disableTopDocsFilterFold, TopDocsReq::forgetFirstDocsForTests);
@@ -5070,8 +5071,8 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
       };
       auto draw = [&](const Form& form, bool prepared) {
         const auto& [json, change, isBox] = form;
-        const bool goesOn[] = {q.loosest == Oracle::Reading::CORRECTED || mayLack > 0
-                                   || (isBox && beside.loosest == Oracle::Reading::CORRECTED), mayLack > 1, false};
+        const bool corrects = q.loosest == Oracle::Reading::CORRECTED || (isBox && beside.loosest == Oracle::Reading::CORRECTED);
+        const bool goesOn[] = {corrects || mayLack > 0, mayLack > 1, false};
         Listed list;
         const auto* sort = rng() % 3 == 0 ? &sorts[rng() % std::size(sorts)] : nullptr;
         bool filtered = rng() % 4 == 0;
@@ -5126,6 +5127,10 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
         };
         std::vector<Hit> ranked;
         size_t first = of(0, ranked, false).size();
+        // If the page is full, and nothing but the page is asked for, it is the same without the
+        // steps in which more words may be missing.
+        const bool full = !isBox && list.limit > 0 && first >= list.offset + list.limit && !sort && groups == NONE
+            && list.countLimit == 0 && !list.facet;
         // Around the edge too.
         int64_t below = std::array<int64_t, 6>{1, 3, 20, 100, (int64_t)first + 1, std::max<int64_t>((int64_t)first, 1)}[rng() % 6];
         for (list.step = 0;; list.step++) {
@@ -5134,7 +5139,9 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
           size_t unselected = facetOfAll && list.categories.contains("x") ? list.categories.at("x") : 0;
           if (!goesOn[list.step] || (list.found > 0 && (int64_t)(list.found + unselected) >= below)) break;
         }
-        list.omits = list.step > 0 && mayLack > 0;
+        if (full) list.step = std::min(list.step, corrects ? 1 : 0);
+        list.omits = list.step > 0 && mayLack > 0 && !full;
+        spared += full && mayLack > 0 && (int64_t)first < below;
         settled[(size_t)list.step]++;
         moved += !sort && !std::ranges::is_sorted(list.hits, std::greater<>(), &Hit::score);
         if (size_t end = list.offset + list.limit; !sort && list.limit > 0 && end < list.hits.size()) {
@@ -5288,6 +5295,7 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
   EXPECT_GT(moved, 5u);
   EXPECT_GT(tied, 5u);
   EXPECT_GT(entered, 0u);
+  EXPECT_GT(spared, 5u);
   EXPECT_GT(cutShort, 5u);
   for (size_t of : settled) EXPECT_GT(of, 50u);
   for (size_t of : apart) EXPECT_GT(of, 10u);

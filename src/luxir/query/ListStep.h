@@ -32,6 +32,9 @@ struct ListStep {
   struct Gate {
     Threshold below = 0;
     std::string_view setting = {};  // that the threshold is from, if there are several
+    // Behind the documents of step 0 come all that it adds, and the others keep their scores to
+    // the last bit.
+    bool behindFirst = false;
 
     bool mayOpen() const { return below.value_or(1) > 0; }
   };
@@ -83,6 +86,11 @@ struct ListStep {
     gates = next;
     enough = 0;
     for (const auto& gate : gates) enough = std::max(enough, gate.below.value_or(0));
+  }
+  // After each parse, how many scores the query of the list adds up. A sum of more than two
+  // depends on their order, which follows from what each of them costs in a step.
+  void addsUp(size_t scores) {
+    if (scores > 2) for (auto& gate : gates) gate.behindFirst = false;
   }
   bool mayAdvance() const { return mayOpen(gates); }
   // False for the query that has only one form.

@@ -2916,6 +2916,7 @@ Query* peelBoost(Query* query, float& boost);
 bool sameScoringClause(const Query* a, const Query* b);
 uint64_t scoringClauseHash(const Query* query);
 Query::ScoreProfile scoreProfile(const Query& query);
+size_t scoresAdded(const Query& query);
 bool scoresUniformly(Query& query);
 enum class DomainConsumer { ANY, POSITIVE_KNN };
 bool logicalConsumesDomain(const Query& query, DomainConsumer match = DomainConsumer::ANY);

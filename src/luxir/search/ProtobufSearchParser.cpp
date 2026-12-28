@@ -2754,6 +2754,7 @@ public:
       query = parser.parse(*topDocsReq.query, {.fixed = "the list requires more than one query with steps", .required = true});
     }
     parseContext.boxes = nullptr;
+    if (list) list->addsUp(scoresAdded(*query));
     auto* matchKeys = luxir::arenaCreate<MatchKeys>(req.arena, req, name, boxes);
     if (placement == TopDocsPlacement::ROW_OP) refuseMatchKeys(topDocsReq.fields, "row_ops lists");
     else if (placement != TopDocsPlacement::FUSION_SOURCE) matchKeys->useIn(topDocsReq.fields);

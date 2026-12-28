@@ -637,9 +637,9 @@ void TopDocsReq::materialize() {
                 : weight->isConstantScoring());
   }
 
-  // The first step needs a hit threshold independently of the size
+  // A step that another may follow needs a hit threshold independently of the size
   // of its score heap. Use the ranking stream to certify enough hits.
-  if (step && step->step == 0 && pageEnd > 0 && topCount > pageEnd
+  if (step && pageEnd > 0 && topCount > pageEnd
       && !requirements.needsCount() && !requirements.needExactDomain
       && !sortPlan.useFieldSort && collapse == nullptr && diversify == nullptr
       && filters.empty() && !preparation.routedFilters && !topDocsProto.min_score

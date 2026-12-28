@@ -2157,40 +2157,50 @@ TEST_F(InstantQueryTest, shortRelaxStepKeepsAllHits) {
     std::vector<Doc> docs;
     for (int i = segment; i < 24; i += 4) {
       std::string title = "computer";
-      for (auto [word, hits] : cases) if (i < hits) title.append(" ").append(word);
-      docs.push_back(flatdoc("id", std::to_string(i), "title_name", std::move(title)));
+      std::string body;
+      for (auto [word, hits] : cases) {
+        if (i < hits) title.append(" ").append(word);
+        // For three words: all of them, two and one with a typo, or one alone.
+        body += std::vformat(i < 3 ? "{0}one {0}two {0}six " : i < hits ? "{0}one {0}twos " : "{0}one ", std::make_format_args(word));
+      }
+      docs.push_back(flatdoc("id", std::to_string(i), "title_name", std::move(title), "body_w", std::move(body)));
     }
     ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
   }
   for (bool merged : {false, true}) {
     if (merged) writer->mergeSegments();
     ASSERT_EQ(writer->snapshots.readers.getReader()->segments().size(), merged ? 1u : 4u);
-    for (int parallel : {-2, -1}) {
+    for (int parallel : {-2, -1}) for (bool further : {false, true}) {
       for (auto [word, hits] : cases) {
-        SCOPED_TRACE(std::format("{} hits, merged={}, max_parallel={}", hits, merged, parallel));
+        SCOPED_TRACE(std::format("{} hits, merged={}, max_parallel={}, further={}", hits, merged, parallel, further));
         auto run = [&](int limit) {
-          return runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{"q":"computer {} ",
-            "fields":["title_name"],"typos":false,"relax":{{"typos_below":20,"missing_below":20,"max_missing":1}}}}}},
-            "limit":{},"count_limit":0,"get_scores":true,"fields":["id"]}})", word, limit), parallel);
+          auto text = further ? std::format(R"("q":"{0}one {0}two {0}six ","fields":["body_w"])", word)
+              : std::format(R"("q":"computer {} ","fields":["title_name"],"typos":false)", word);
+          return runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{{},
+            "relax":{{"typos_below":20,"missing_below":20,"max_missing":{}}}}}}},
+            "limit":{},"count_limit":0,"get_scores":true,"fields":["id"]}})", text, 1 + further, limit), parallel);
         };
         auto compact = run(10);
         auto full = run(24);
         ASSERT_OK(compact);
         ASSERT_OK(full);
-        EXPECT_EQ(selectionStep(*compact) > 0, hits < 20);
-        EXPECT_EQ(selectionStep(*compact), selectionStep(*full));
-        auto step = [](const LocalReq& req) -> const ListStep& {
+        // Ten documents with all words fill the page.
+        EXPECT_EQ(selectionStep(*compact), further + (hits < (further ? 20 : 10)));
+        EXPECT_EQ(selectionStep(*full), further + (hits < 20));
+        auto list = [](const LocalReq& req) -> const TopDocsReq& {
           auto& root = static_cast<RootOp::Calc*>(req.rootCalc.get())->getOp();
-          return *static_cast<const TopDocsReq&>(*root.subOps.at("q")).step;
+          return static_cast<const TopDocsReq&>(*root.subOps.at("q"));
         };
-        if (hits < 20) {
-          ASSERT_TRUE(step(*compact).first);
-          ASSERT_TRUE(step(*full).first);
-          EXPECT_EQ(step(*compact).first->size(), (size_t)hits);
-          EXPECT_TRUE(std::ranges::equal(*step(*compact).first, *step(*full).first));
-          EXPECT_EQ(step(*compact).firstSource, nullptr);
-        } else {
-          EXPECT_FALSE(step(*compact).first);
+        auto step = [&](const LocalReq& req) -> const ListStep& { return *list(req).step; };
+        EXPECT_EQ(10, list(*compact).topCount);
+        std::vector<segdoc> first;
+        for (auto* req : {&*compact, &*full}) {
+          ASSERT_EQ(selectionStep(*req) > 0, step(*req).first.has_value());
+          if (!step(*req).first) continue;
+          EXPECT_EQ(step(*req).first->size(), (size_t)(further ? 3 : hits));
+          EXPECT_EQ(step(*req).firstSource, nullptr);
+          if (first.empty()) first.assign_range(*step(*req).first);
+          EXPECT_TRUE(std::ranges::equal(*step(*req).first, first));
         }
         const auto& want = *full->docList();
         const auto& got = *compact->docList();
@@ -2204,6 +2214,83 @@ TEST_F(InstantQueryTest, shortRelaxStepKeepsAllHits) {
       }
     }
   }
+}
+
+// Documents that lack a word are not looked for if they cannot get into the page. A list that
+// counts always has them, and it has the same page.
+TEST_F(InstantQueryTest, fullPageNeedsNoMissingWords) {
+  auto& rng = LuxirTest::rng;
+  auto any = [&](auto&& from) { return std::string(from[rng() % std::size(from)]); };
+  const std::array words{"garden", "gardens", "gardem", "summer", "sumer", "winter", "winters", "market", "markte", "red"};
+  const std::array typed{"garden", "summer", "winter", "market", "gardn", "red", "markte"};
+  size_t spared = 0, further = 0, second = 0, rescored = 0, beside = 0, summed = 0;
+  for (int round = 0; round < 4; round++) {
+    helper.clear();
+    std::vector<Doc> docs;
+    for (int i = 0; i < 240; i++) {
+      std::string title = any(words), body = any(words);
+      for (size_t n = rng() % 3; n > 0; n--) title += " " + any(words);
+      for (size_t n = rng() % 5; n > 0; n--) body += " " + any(words);
+      docs.push_back(flatdoc("id", std::to_string(i), "title_un", title, "body_un", body, "views_i", (int64_t)(rng() % 40),
+                             "tag_s", any(words), "more_un", any(std::array{"x y", "x x y", "x y y z z", "y x x x"})));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1 + round % 3).success);
+    for (int i = 0; i < 150; i++) {
+      std::string q = any(typed);
+      for (size_t n = 1 + rng() % 2; n > 0; n--) {
+        // Beside the last three, a document can lack all other words.
+        const auto word = any(typed);
+        switch (rng() % 7) {
+          case 0: q += " | " + word; break;
+          case 1: q = std::format("({} {}) {}", word, any(typed), q); break;
+          case 2: q += std::format(" \\\"{}\\\"", word); break;
+          default: q += " " + word;
+        }
+      }
+      if (rng() % 2) q += " ";
+      const int offset = rng() % 3 ? 0 : 1 + (int)(rng() % 12), limit = 1 + (int)(rng() % 12);
+      std::string query = std::format(
+          R"({{"instant_query":{{"q":"{}","fields":["title_un^2","body_un"],"relax":{{"typos_below":{},"missing_below":{},"max_missing":{},"drop":"{}"}},
+              "factors":{{"missing":{},"typos":{}}}{}}}}})", q, any(std::array{"0", "5", "20", "\"always\""}), any(std::array{"5", "20", "60", "\"always\""}),
+          1 + rng() % 2, any(std::array{"any", "last", "first"}), any(std::array{"0.1", "0.5", "1"}), any(std::array{"0.2", "0.5"}),
+          any(std::array{"", R"(,"typos":false)", R"(,"popularity":{"field":"views_i","reference":10})"}));
+      // The clauses of a required Boolean may be scored as one with those around it.
+      std::string around = any(std::array{"Q", "Q", "Q", "Q", R"({"boolean":{"required":[Q],"optional":["tag_s:red"]}})",
+                                          R"({"boolean":{"required":[Q,"more_un:x"]}})", R"({"boolean":{"required":[Q,"more_un:x"]}})",
+                                          R"({"boolean":{"required":[Q,"more_un:x"]}})", R"({"boolean":{"required":["more_un:x",Q,"more_un:y"]}})",
+                                          R"({"boolean":{"required":[{"boolean":{"required":["more_un:x","more_un:y"]}},Q]}})",
+                                          R"({"boolean":{"required":[{"boost":{"query":{"boolean":{"required":["more_un:x",Q]}},"boost":1.7}},"more_un:y"]}})"});
+      query = around.replace(around.find('Q'), 1, query);
+      if (rng() % 4 == 0) query = std::format(R"({{"rescore":{{"query":{},"expr":"(1 + views_i) * score"}}}})", query);
+      const std::string more = any(std::array{"", "", "", R"("collapse":"tag_s",)", R"("sort":"views_i desc",)", R"("sort":["views_i desc","_missing_"],)",
+                                              R"("sort":["_typos_","_missing_","score desc"],)", R"("filter":["tag_s:garden"],)"});
+      auto run = [&](std::string_view count) {
+        return runSelectionList(helper, std::format(R"({{"query":{},{}{}"offset":{},"limit":{},"get_scores":true,"fields":["id"]}})",
+                                                    query, more, count, offset, limit), rng() % 2 ? -2 : -1);
+      };
+      SCOPED_TRACE(std::format("{} {} offset {} limit {}", query, more, offset, limit));
+      auto page = run(""), counted = run(R"("count_limit":-1,)");
+      ASSERT_OK(page);
+      ASSERT_OK(counted);
+      expectSameRows(*counted->docList(), *page->docList(), "unused");
+      ASSERT_FALSE(HasFailure());
+      const bool sparing = selectionStep(*page) < selectionStep(*counted);
+      EXPECT_FALSE(sparing && (more.contains("sort") || more.contains("collapse")));
+      spared += sparing;
+      second += sparing && offset > 0;
+      rescored += sparing && query.contains("rescore");
+      beside += sparing && q.find_first_of("(|\\") != std::string::npos;
+      summed += sparing && query.contains("more_un");
+      EXPECT_FALSE(sparing && query.contains("more_un:y"));
+      further += selectionStep(*page) > 0;
+    }
+  }
+  EXPECT_GT(spared, 20u);
+  EXPECT_GT(second, 0u);
+  EXPECT_GT(rescored, 0u);
+  EXPECT_GT(beside, 0u);
+  EXPECT_GT(summed, 0u);
+  EXPECT_GT(further, 100u);
 }
 
 TEST_F(InstantQueryTest, caretAndRemainingMatchContract) {
@@ -2904,7 +2991,7 @@ static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool ra
     auto request = std::format(R"({{"query":{{"instant_query":{{"q":"kind:yes blade b",
         "fields":["title_name"],"qualifiers":{{"kind":{{"fields":["wide_s"],"filter":true}}}},
         "proximity":true,"typos":false,"relax":{{"typos_below":20000,"missing_below":20000,"max_missing":1}},
-        "popularity":{{"field":"front_i","reference":1,"strength":20}}}}}},"limit":10,"count_limit":0,
+        "popularity":{{"field":"front_i","reference":1,"strength":20}}}}}},"limit":10,"count_limit":-1,
         "get_scores":true,"fields":["id"],"max_parallel":-2{}}})", sort);
     SkipStatsScope stats;
     auto ranked = compare(request);
@@ -2925,7 +3012,8 @@ static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool ra
            factor(std::format(R"({{"dis_max":{{"queries":[{},{}]}}}})", close, blade)),
            factor(std::format(R"({{"boolean":{{"optional":[{},"title_name:extra"]}}}})", close)),
            std::format(R"({{"boolean":{{"required":[{}],"prohibited":["wide_s:no"]}}}})", factor(close, R"(,"min_score":2)")),
-           std::string(R"({"instant_query":{"q":"blade b","fields":["title_name"],"proximity":true,"typos":false,
+           // no title has all of these
+           std::string(R"({"instant_query":{"q":"blade bword3 rword4 b","fields":["title_name"],"proximity":true,"typos":false,
                "relax":{"typos_below":20000,"missing_below":20000,"max_missing":1},
                "popularity":{"field":"front_i","reference":1,"strength":20}}})")}) {
     SCOPED_TRACE(query);
@@ -2933,6 +3021,22 @@ static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool ra
     ASSERT_OK(ranked);
     EXPECT_EQ(10, ranked->docList()->row_count);
     EXPECT_EQ(query.contains(R"("relax":{)"), selectionStep(*ranked) > 0);
+  }
+  {
+    // Some titles have all words, but fewer than the page takes.
+    SkipStatsScope stats;
+    auto ranked = compare(R"({"query":{"instant_query":{"q":"reunion bword3 rword3 b","fields":["title_name"],
+        "proximity":true,"typos":false,"relax":{"typos_below":20000,"missing_below":20000,"max_missing":1},
+        "popularity":{"field":"views_i","reference":19}}},"filter":["wide_s:no"],"limit":100,"count_limit":0,
+        "get_scores":true,"fields":["id"],"max_parallel":-2})");
+    ASSERT_OK(ranked);
+    EXPECT_EQ(100, ranked->docList()->row_count);
+    EXPECT_GT(selectionStep(*ranked), 0);
+    auto* root = static_cast<RootOp::Calc*>(ranked->rootCalc.get());
+    const auto& top = static_cast<const TopDocsReq&>(*root->getOp().subOps.at("q"));
+    EXPECT_TRUE(top.followsFirstStep());
+    ASSERT_TRUE(top.step->first.has_value());
+    EXPECT_FALSE(top.step->first->empty());
   }
   // Beside another scoring clause only dear scores wait for what all clauses match.
   for (const auto& [query, dear, phrase] : {std::tuple(words, false, "the blade"), std::tuple(close, true, "of the")}) {

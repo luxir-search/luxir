@@ -128,7 +128,7 @@ class TypoSteps {
   int32_t omissions;  // the most that a document may lack in this step
   SpellingChoice** choice;  // of the next query
   static constexpr size_t TYPOS = 0, MISSING = 1;
-  ListStep::Gates gates{{{0, "typos_below"}, {0, "missing_below"}}};
+  ListStep::Gates gates{{{0, "typos_below"}, {0, "missing_below", true}}};
 
   TypoSteps(ParseContext& context, const TypoQuery::Relax& relax, ListStep* list, bool expanded);
 

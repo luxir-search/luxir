@@ -1221,6 +1221,15 @@ public:
         || anyLogicalConsumer(filter, match) || (match == DomainConsumer::ANY && anyLogicalConsumer(prohibited));
   }
 
+  size_t shapeScoresAdded() const {
+    size_t scores = 0;
+    for (Query* clause : mandatory) {
+      if (luxir::scoreProfile(*clause).kind != ScoreProfile::Kind::AUTO_UNIFORM) scores += luxir::scoresAdded(*clause);
+    }
+    for (Query* clause : optional) scores += luxir::scoresAdded(*clause);
+    return scores;
+  }
+
   // Visits the clauses a match must satisfy; false when it stops early or
   // when the query is not exactly their conjunction.
   template <typename Visit>

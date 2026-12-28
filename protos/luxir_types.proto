@@ -1446,6 +1446,10 @@ message Relax {
   // "always" in JSON to allow max_missing words at once after the first
   // step, whatever its count. Both counts are before facet selections and
   // filters excluded from facet counts. An empty selected list also relaxes.
+  // Not used if the first step fills the page of a list by score without a
+  // count, facets, facet selections, collapse or diversify: nothing that
+  // lacks a word would be on that page. It is used if more than two scores
+  // are added up, such as beside two other scoring clauses.
   RelaxThreshold missing_below = 3;
 
   // Maximum missing words, 0 to 2. Unset = 2. The parts of a word that its

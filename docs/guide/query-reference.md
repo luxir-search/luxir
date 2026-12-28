@@ -1145,8 +1145,16 @@ corrected when `typos_below` is 0. `"always"` does not wait for a count:
 - With `"typos_below": "always"` the first results already have every correction.
   `missing_below` counts them all, and documents that lack a word stand behind
   them all.
-- With `"missing_below": "always"` the list always goes on after the first
-  results, and a document may then lack up to `max_missing` words at once.
+- With `"missing_below": "always"` the list goes on after the first results
+  whatever their number, and a document may then lack up to `max_missing` words
+  at once.
+
+If the first results fill the page, documents that lack a word are not looked for,
+whatever `missing_below` says: they would all stand behind. This holds for a list by
+score that asks for no more than the page. With a count, facets, facet selections,
+`collapse`, `diversify` or a sort by a field, the thresholds alone decide, and so they
+do if the text and what is around it have more than two scores to add up, such as two
+other scoring clauses in a `boolean`.
 
 If there are no first results at all, although every word is somewhere, one of the
 words is often wrong. `harry poter` finds nothing where *Poter* is only in other

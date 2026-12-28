@@ -150,9 +150,9 @@ private:
   bool mayRerouteMainWeight() const;
   bool mayComposeExactCountTopK() const;
   // Materialization can give a score heap just the page and hold score
-  // pruning until it has seen enough matches for the first step.
+  // pruning until it has seen enough matches to know whether another step follows.
   bool countsStepHits() const {
-    return step && step->step == 0 && topCount == pageEnd && topCount > 0
+    return step && topCount == pageEnd && topCount > 0
         && topCount < std::min<int64_t>(step->enough, view->maxDoc());
   }
   bool mayLackWords() const;
