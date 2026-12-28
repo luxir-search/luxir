@@ -369,13 +369,13 @@ public:
   }
 
   // The one that fewest documents have comes first.
-  std::vector<int32_t> placesByCost(IndexReader::Segment& segment) const {
-    auto docs = placeCosts(segment);
+  static std::vector<int32_t> byCost(std::span<const int64_t> docs) {
     std::vector<int32_t> places(docs.size());
     std::iota(places.begin(), places.end(), 0);
     std::ranges::stable_sort(places, {}, [&](int32_t p) { return docs[(size_t)p]; });
     return places;
   }
+  std::vector<int32_t> placesByCost(IndexReader::Segment& segment) const { return byCost(placeCosts(segment)); }
 
   // Of each edge the first of its places in such an order.
   std::vector<size_t> ranksOfEdges(std::span<const int32_t> order) const {
@@ -390,14 +390,7 @@ public:
   // How many documents may match in a segment: those of the places that fewest
   // have, of which each match has at least one, or those of a needed one.
   int64_t mostMatches(IndexReader::Segment& segment) const {
-    auto docs = placeCosts(segment);
-    int64_t most = segment.maxDoc();
-    Paths paths(query);
-    for (size_t p = 0; p < docs.size(); p++) {
-      if (!paths.mayMiss(p)) most = std::min(most, docs[p]);
-    }
-    std::ranges::sort(docs);
-    return std::min(most, std::accumulate(docs.begin(), docs.begin() + (ptrdiff_t)paths.omissible() + 1, (int64_t)0));
+    return leadsBeside(segment, 0, 0, Paths(query).omissible() + 1).docs;
   }
 
   // Places beside those of an edge of which every match with it has one. None if there are not
@@ -417,7 +410,7 @@ public:
       for (int32_t p : places) sum += docs[(size_t)p];
       if (sum < leads.docs) leads = {{places.begin(), places.end()}, sum};
     };
-    auto others = placesByCost(segment);
+    auto others = byCost(docs);
     std::erase_if(others, [&](int32_t p) { return first <= p && p < end; });
     if (count > 0 && count <= others.size()) offer(std::span(others).first(count));
     for (const int32_t& p : others) if (!paths.mayMiss((size_t)p)) offer({&p, 1});

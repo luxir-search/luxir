@@ -16,11 +16,12 @@ int32_t nextIn(const WindowBits& bits, int32_t base, int32_t doc, int32_t to) {
 // use the finished bits even though its cursor has never visited that range.
 struct CompletionWindow {
   WindowBits bits;
-  int32_t start = -1, end = -1;
+  int32_t base = -1;             // of the bits
+  int32_t start = -1, end = -1;  // that were read
 
   bool covers(int32_t first, int32_t last) const { return first >= start && last < end; }
   bool has(int32_t doc) const {
-    size_t bit = (size_t)(doc - start);
+    size_t bit = (size_t)(doc - base);
     return (bits[bit >> 6] >> (bit & 63)) & 1;
   }
 };
@@ -64,7 +65,7 @@ public:
       std::ranges::fill(prefixBits, 0);
       scorer->fillWindowBits(prefixBits, from, to);
       if (saved) {
-        saved->start = from;
+        saved->base = saved->start = from;
         saved->end = to;
       }
       size_t word = (size_t)(from - base) >> 6;
@@ -104,8 +105,11 @@ class CompletionState {
   // The runs of a window add up.
   void readWindow(MemPool& pool, std::span<uint64_t> bits, int32_t base, int32_t from, int32_t to, const WindowBits* possible) {
     if (!last) last = pool.make<CompletionWindow>();
-    if (last->start != base) last->bits.fill(0);
-    last->start = base;
+    if (last->base != base) {
+      last->bits.fill(0);
+      last->base = base;
+      last->start = from;
+    }
     last->end = to;
     windows->read(from, to, [&](int32_t doc) { return possible ? nextIn(*possible, base, doc, to) : doc; }, [&](int32_t doc) {
       size_t bit = (size_t)(doc - base);

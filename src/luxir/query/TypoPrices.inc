@@ -453,7 +453,7 @@ private:
         auto& mask = candidates ? *candidates : set;
         NormMask prefix = bitSet ? set : mask;
         if (!bitSet && snapshot && snapshot->covers(std::max(from, mask.start), end - 1)) {
-          prefix = {snapshot->bits, snapshot->start, snapshot->end};
+          prefix = {snapshot->bits, snapshot->base, snapshot->end};
         }
         base = unitBound(a.weight, *lengths, mask, prefix, from, end, minNorm);
         if constexpr (Separate) {
@@ -1285,6 +1285,7 @@ public:
       : pool(pool), weight(weight), omissionFactors(weight.getFactors().omissions), segment(segment),
         demand(demand), mode(mode), paths(weight.getQuery()),
         states(paths), tie(weight.getQuery().getTie()), expansions(expansions) {
+    highest.fill(std::numeric_limits<float>::infinity());
     using Alternative = TypoWeight::Alternative;
     auto allows = [](const Alternative& a, Reading reading) { return a.from <= reading; };
     std::vector<std::vector<const Alternative*>> present;  // by edge
