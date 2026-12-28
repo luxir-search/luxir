@@ -110,6 +110,8 @@ struct Words {
   }
 
   const std::string& any(std::mt19937& rng) const { return all[rng() % all.size()]; }
+  // One that some segments do not have, or none has.
+  const std::string& rare(std::mt19937& rng) const { return all[40 + rng() % 20]; }
 
   // The most frequent one that can be cut in two.
   std::u32string frequent() const {
@@ -150,7 +152,7 @@ protected:
   // have them, but everything else does.
   bool livingOnly = false;
 
-  void checkScorers(const Oracle::Query& q);
+  void checkScorers(const Oracle::Query& q, const Oracle::Rules& limits = rules());
   void checkHitsAbove(const Oracle::Query& q, const std::vector<Oracle::Match>& ranked, float floor);
   void checkCounts(Query::Context& context, const TypedPart& typed, int64_t places,
                    const std::function<std::optional<Oracle::Count>(int32_t)>& expected);
@@ -319,6 +321,11 @@ protected:
     if (rng() % 4 == 0) q.loosest = (Oracle::Reading)(rng() % 3);
     q.replaceMissing = rng() % 8 != 0;
     for (auto& place : q.places) place.needed = rng() % 8 == 0;
+    for (size_t i = 1; i + 1 < places; i++) {
+      bool inside = q.places[i - 1].next != Oracle::Link::BARRIER && q.places[i].next != Oracle::Link::BARRIER;
+      q.places[i].between = inside && !q.places[i - 1].between && rng() % 3 == 0;
+      if (q.places[i].between && rng() % 2) q.places[i].word = words->rare(rng);
+    }
     if (rng() % 3 == 0) q.minMatch = 1 + (int32_t)(rng() % places);
     else if (rng() % 2) q.omissions = 1 + (int32_t)(rng() % 2);
     return q;
@@ -359,6 +366,7 @@ protected:
         auto& place = places.emplace_back();
         place.next = (TypedWords::Link)p.next;
         place.needed = p.needed;
+        place.between = p.between;
         for (size_t g = 0; g < groups.size(); ++g) {
           const auto& field = q.fields[groups[g].front()];
           bool unfinished = p.unfinished && field.complete;
@@ -510,17 +518,34 @@ void expectSame(const Oracle::Unit& expected, const Spellings::Edge& actual, Rea
     EXPECT_EQ(expected.spellings.front().rawCount, writtenCount(actual));
   }
   EXPECT_EQ(expected.candidates, actual.candidates);
+  // Neighbors that nowhere stand side by side may be there.
+  auto isMissing = [](const Spelling& s) { return s.kind == Spelling::Kind::NEIGHBORS; };
+  size_t more = (size_t)std::ranges::count_if(actual.spellings, isMissing);
   // Rows that stand nowhere beside their neighbor may be left out, field by field.
   size_t absent = 0;
   for (const Oracle::Spelling& e : expected.spellings) {
     SCOPED_TRACE(e.word);
+    if (e.kind == Oracle::Kind::NEIGHBORS) {
+      auto at = std::ranges::find_if(actual.spellings, [&](const Spelling& s) {
+        if (!isMissing(s) || s.begun == e.begun.empty() || (int)s.from != (int)e.from) return false;
+        if (s.begun) return s.term == *e.before.begin() && s.second == e.begun;
+        return std::ranges::is_permutation(s.beside.before, e.before) && std::ranges::is_permutation(s.beside.behind, e.behind);
+      });
+      ASSERT_NE(at, actual.spellings.end());
+      EXPECT_EQ(1, at->spacing);
+      EXPECT_LE(at->from, loosest);
+      for (size_t f = 0; f < e.docFreq.size(); f++) EXPECT_TRUE(e.docFreq[f] == 0 || at->docFreq[f] > 0) << f;
+      more--;
+      continue;
+    }
     auto nowhere = [&](size_t f) { return !e.nowhere.empty() && e.nowhere[f]; };
     auto kind = e.kind == Oracle::Kind::TYPED ? Spelling::Kind::TYPED
         : e.kind == Oracle::Kind::SPLIT ? Spelling::Kind::SPLIT
         : e.kind == Oracle::Kind::MARK ? Spelling::Kind::MARK : Spelling::Kind::CORRECTION;
     auto at = std::ranges::find_if(actual.spellings, [&](const Spelling& s) {
       return s.term == e.word && s.second == e.second && s.kind == kind && s.middle.empty() == (e.letters.size() < 3)
-          && std::ranges::is_permutation(s.beside.forms, e.neighbors) && s.beside.before == e.neighborFirst
+          && std::ranges::is_permutation(e.neighborFirst ? s.beside.before : s.beside.behind, e.neighbors)
+          && (e.neighborFirst ? s.beside.behind : s.beside.before).empty()
           && s.begun == e.beginning && (e.neighbors.empty() || (int)s.from == (int)e.from);
     });
     if (at == actual.spellings.end()) {
@@ -549,7 +574,7 @@ void expectSame(const Oracle::Unit& expected, const Spellings::Edge& actual, Rea
     EXPECT_EQ((int)e.from, (int)a.from);
     EXPECT_LE(a.from, loosest);
   }
-  EXPECT_EQ(expected.spellings.size(), actual.spellings.size() + absent);
+  EXPECT_EQ(expected.spellings.size(), actual.spellings.size() - more + absent);
 }
 
 // The reference's units in the order of the engine's edges.
@@ -620,10 +645,10 @@ void expectSame(IndexReader& reader, const TypedWords& typed, const Spellings& e
       const auto& [s, docs] = left[j];
       const auto& [t, sameDocs] = right[j];
       SCOPED_TRACE(s.term);
-      EXPECT_TRUE(std::ranges::equal(s.beside.forms, t.beside.forms));
-      EXPECT_EQ(std::tie(s.term, s.second, s.middle, s.beside.before, s.group, s.kind, s.from, s.edits,
+      EXPECT_TRUE(s.beside == t.beside);
+      EXPECT_EQ(std::tie(s.term, s.second, s.middle, s.group, s.kind, s.from, s.edits,
                          s.spacing, s.atCaret, s.discount),
-                std::tie(t.term, t.second, t.middle, t.beside.before, t.group, t.kind, t.from, t.edits,
+                std::tie(t.term, t.second, t.middle, t.group, t.kind, t.from, t.edits,
                          t.spacing, t.atCaret, t.discount));
       EXPECT_EQ(docs, sameDocs);
       if (std::ranges::equal(s.docFreq, t.docFreq)) {
@@ -2124,10 +2149,10 @@ void TypoToleranceTest::checkCounts(Query::Context& context, const TypedPart& ty
 
 // Every way to ask a scorer, against the reference's documents, scores and
 // readings of each segment.
-void TypoToleranceTest::checkScorers(const Oracle::Query& q) {
+void TypoToleranceTest::checkScorers(const Oracle::Query& q, const Oracle::Rules& limits) {
   std::mt19937 rng((uint32_t)this->rng());
-  Oracle oracle(docs, q, rules());
-  Typed typed(q, rules());
+  Oracle oracle(docs, q, limits);
+  Typed typed(q, limits);
   std::optional<Geometry> geometry;
   if (q.closeness > 0.0f) geometry.emplace(q, typed.written);
   std::vector<api::FieldProximity> settings;
@@ -2151,8 +2176,10 @@ void TypoToleranceTest::checkScorers(const Oracle::Query& q) {
     checkCounts(context, TypedPart::of(pool, query), query.requiredPlaces(), [&](int32_t doc) { return oracle.counts(doc); });
     if (HasFailure()) return;
   }
-  bool splits = std::ranges::any_of(query.spellings(context).edges, [](const auto& edge) {
-    return std::ranges::contains(edge.spellings, Spelling::Kind::SPLIT, &Spelling::kind);
+  bool phrases = std::ranges::any_of(query.spellings(context).edges, [](const auto& edge) {
+    return std::ranges::any_of(edge.spellings, [](const Spelling& s) {
+      return s.kind == Spelling::Kind::SPLIT || s.kind == Spelling::Kind::NEIGHBORS;
+    });
   });
   int32_t base = 0;
   for (auto& segment : reader->segments()) {
@@ -2304,7 +2331,7 @@ void TypoToleranceTest::checkScorers(const Oracle::Query& q) {
     auto* asked = scorer(matching);
     auto* supplier = matching->scorerSupplier(pool, segment);
     bool resets = supplier->resolve(pool, supplier->makePlanContext(Query::Demand::fromLeadCost(maxDoc)))->supportsReset();
-    EXPECT_NE(splits, resets);
+    EXPECT_NE(phrases, resets);
     using Bulk = Query::ScorerSupplier;
     EXPECT_EQ(resets, supplier->planBulk(Bulk::BulkUse::MATCH_WINDOWS, {}).supportsReposition() == Bulk::BulkAnswer::YES);
     for (uint32_t n = 0; n < 4; n++) {
@@ -4098,10 +4125,10 @@ TEST_F(TypoToleranceTest, rowsOfLetters) {
         for (const auto& edge : spellings.edges) {
           joined += edge.places > 2 && writtenCount(edge) > 0;
           for (const auto& s : edge.spellings) {
-            beside += !s.beside.forms.empty();
-            besideFree += s.from == Reading::SPACING && q.places.back().word == "lewim" && std::ranges::contains(s.beside.forms, std::string_view("lewin"));
+            beside += s.beside.any();
+            besideFree += s.from == Reading::SPACING && q.places.back().word == "lewim" && std::ranges::contains(s.beside.behind, std::string_view("lewin"));
             alone += s.kind == Spelling::Kind::SPLIT && q.places.size() == 1;
-            anywhere += !s.middle.empty() && s.beside.forms.empty() && q.places.size() > 1;
+            anywhere += !s.middle.empty() && !s.beside.any() && q.places.size() > 1;
           }
         }
       }
@@ -4214,6 +4241,188 @@ TEST_F(TypoToleranceTest, frequentWordsAreNoInitials) {
   EXPECT_FALSE(found({{"the", 0}}, Spelling::Kind::MARK));
   EXPECT_EQ(Notes{"'the': not read as initials, more than 10 documents have it"}, notes);
   EXPECT_TRUE(found({{"aaa", 0}}, Spelling::Kind::MARK));
+}
+
+int64_t notesOnFrequentNeighbors(const std::vector<std::string>& notes) {
+  return std::ranges::count_if(notes, [](const auto& note) { return note.contains("not optional between"); });
+}
+
+// Where both neighbors of a word are in very many documents, it is needed.
+TEST_F(TypoToleranceTest, frequentNeighborsNeedTheWordBetween) {
+  const Oracle::Rules limits{.splitCount = 1, .splitShare = 1000};
+  for (size_t many : {80, 81}) {
+    SCOPED_TRACE(many);
+    docs.assign(100, {});
+    for (size_t i = 0; i < docs.size(); i++) {
+      auto add = [&](const char* field, std::initializer_list<const char*> words) {
+        auto& value = docs[i].fields[field].emplace_back();
+        for (auto word : words) value.push_back({word, (int32_t)value.size()});
+      };
+      if (i >= many) add("title_w", {"one", "and"});
+      else if (i % 3 == 0) add("title_w", {"often", "and", "one"});
+      else add("title_w", {"one", "often"});
+      if (i % 40 == 0) add("note_w", {"one", "often"});
+    }
+    indexProximityScorers(40);
+    for (bool unfinished : {false, true}) {
+      Oracle::Query q{.places = {{"one", 0}, {.word = "and", .position = 1, .between = true},
+                                 {.word = unfinished ? "oft" : "often", .position = 2, .unfinished = unfinished}},
+                      .fields = {{.name = "title_w"}, {.name = "note_w"}}};
+      proximityFields(q);
+      Typed typed(q, limits);
+      MemPool pool;
+      Query::Context context(pool, *reader);
+      std::vector<std::string> notes;
+      context.planningContext().proofNotes = &notes;
+      const auto& spellings = Spellings::choose(context, typed.words).edges[1].spellings;
+      auto pair = std::ranges::find(spellings, Spelling::Kind::NEIGHBORS, &Spelling::kind);
+      ASSERT_NE(pair, spellings.end());
+      EXPECT_EQ(many == 80, pair->docFreq[0] > 0);
+      EXPECT_GT(pair->docFreq[1], 0);
+      EXPECT_EQ(many == 80, notesOnFrequentNeighbors(notes) == 0) << testing::PrintToString(notes);
+      checkScorers(q, limits);
+    }
+  }
+}
+
+// The limit is for the words that a reading allows: with the corrected ones there can be too many.
+TEST_F(TypoToleranceTest, frequentCorrectionsNeedTheWordBetween) {
+  const Oracle::Rules limits{.splitCount = 1, .splitShare = 1000};
+  const std::pair<const char*, const char*> titles[] = {{"garden", "summer"}, {"gardens", "summers"}, {"gardens", "summer"}};
+  docs.assign(100, {});
+  for (size_t i = 0; i < docs.size(); i++) {
+    auto [first, second] = titles[i % 3];
+    docs[i].fields["title_w"] = {{{first, 0}, {second, 1}}};
+    if (i % 10 == 0) docs[i].fields["title_w"][0].push_back({"and", 2});
+  }
+  indexProximityScorers(40);
+  Oracle::Query q{.places = {{"garden", 0}, {.word = "and", .position = 1, .between = true}, {"summer", 2}},
+                  .fields = {{.name = "title_w"}}};
+  proximityFields(q);
+  Typed typed(q, limits);
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  std::vector<std::string> notes;
+  context.planningContext().proofNotes = &notes;
+  auto spellings = Spellings::choose(context, typed.words).edges[1].spellings;
+  auto neighbors = spellings | std::views::filter([](const Spelling& s) { return s.kind == Spelling::Kind::NEIGHBORS; });
+  ASSERT_EQ(1, std::ranges::distance(neighbors));
+  EXPECT_EQ(Reading::TYPED, neighbors.begin()->from);
+  EXPECT_EQ(1, notesOnFrequentNeighbors(notes)) << testing::PrintToString(notes);
+  EXPECT_TRUE(std::ranges::any_of(notes, [](const auto& note) { return note.contains("'summer' with corrections in"); }));
+  checkScorers(q, limits);
+}
+
+// A document can have the word written together with a neighbor, and the neighbors side by side.
+TEST_F(TypoToleranceTest, wordBetweenNeighborsInAJoin) {
+  constexpr std::string_view WORDS[] = {"red", "and", "blue", "blue", "redand", "andblue", "bluer", "end"};
+  docs.assign(400, {});
+  for (auto& doc : docs) {
+    for (auto field : {"title_w", "body_w"}) {
+      auto& value = doc.fields[field].emplace_back();
+      for (size_t n = 1 + rng() % 5; n > 0; n--) value.push_back({std::string(WORDS[rng() % std::size(WORDS)]), (int32_t)value.size()});
+    }
+  }
+  docs.push_back({.fields = {{"title_w", {{{"red", 0}, {"blue", 1}, {"andblue", 2}}}}}});
+  indexProximityScorers(150);
+  bool joins = false;
+  for (int i = 0; i < 16; i++) {
+    Oracle::Query q{.places = {{"red", 0}, {.word = "and", .position = 1, .between = true},
+                               {.word = i % 4 == 3 ? "blu" : "blue", .position = 2, .unfinished = i % 4 == 3}},
+                    .fields = {{.name = "title_w"}, {.name = "body_w", .weight = 0.7f}}, .omissions = i % 3};
+    if (rng() % 3 == 0) q.fields.pop_back();
+    if (i % 2) proximityFields(q);
+    if (i % 4 == 0) q.factors.readings = {1.0f, 1.0f, 1.0f};  // the join is the better path, if it costs nothing
+    else if (rng() % 2) randomFactors(q);
+    SCOPED_TRACE(describe(q));
+    Oracle oracle(docs, q, rules());
+    auto match = oracle.match((int32_t)docs.size() - 1);
+    joins |= match && std::ranges::any_of(match->parts, [](const auto& part) { return part.unit->places == 2; });
+    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+  }
+  EXPECT_TRUE(joins);
+}
+
+// A segment may have the listed word nowhere, or only in another field. If no document has all of
+// the words, no reading has to be looked at for one, but the factor of the last one still counts.
+TEST_F(TypoToleranceTest, neighborsInASegmentWithoutTheWordBetween) {
+  constexpr std::string_view TITLES[] = {"red blue", "red blue", "red gren", "blu green", "blue", "gren",
+                                         "red and blue", "red blue green"};  // the last two only in the first segment
+  constexpr std::string_view BODIES[] = {"and", "red", "other"};
+  docs.assign(240, {});
+  for (size_t i = 0; i < docs.size(); i++) {
+    auto write = [&](const char* field, std::string_view text) {
+      auto& value = docs[i].fields[field].emplace_back();
+      for (auto word : text | std::views::split(' ')) value.push_back({std::string(word.begin(), word.end()), (int32_t)value.size()});
+    };
+    write("title_w", TITLES[rng() % (i < 80 ? 8 : 6)]);
+    if (i >= 160) write("body_w", BODIES[rng() % 3]);
+  }
+  indexProximityScorers(80);
+  for (int i = 0; i < 12; i++) {
+    Oracle::Query q{.places = {{"red", 0}, {.word = "and", .position = 1, .between = true}, {"blue", 2}, {"green", 3}},
+                    .fields = {{.name = "title_w"}, {.name = "body_w", .weight = 0.7f}},
+                    .tie = i % 3 ? 0.0f : 0.3f, .omissions = 1 + i / 2 % 2};
+    if (i % 2) proximityFields(q);
+    if (i >= 6) randomFactors(q);
+    SCOPED_TRACE(describe(q));
+    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+  }
+}
+
+// How many documents the neighbors may have depends on those that are not deleted. So the query
+// cache does not keep a segment's documents for a reader with others.
+TEST_F(TypoToleranceTest, frequentNeighborsAfterDeletes) {
+  docs.assign(200, {});
+  for (size_t i = 0; i < docs.size(); i++) {
+    auto& value = docs[i].fields["title_w"].emplace_back();
+    value.push_back({i < 160 ? "the" : "and", 0});
+    if (i < 160) value.push_back({"often", 1});
+  }
+  Oracle::Query q{.places = {{"the", 0}, {.word = "and", .position = 1, .between = true}, {"often", 2}},
+                  .fields = {{.name = "title_w"}}, .loosest = Oracle::Reading::TYPED, .replaceMissing = false};
+  Typed typed(q, {.splitCount = 1, .splitShare = 100});
+  auto found = [&] {
+    MemPool pool;
+    TypoQuery query(typed.words, q.tie, q.minMatch);
+    Query::Context context(pool, *reader);
+    auto* use = context.getFilterUse(query);
+    auto* weight = query.createWeight(context, 0);
+    int64_t count = 0;
+    for (auto& segment : reader->segments()) {
+      auto docs = QueryPrep::materializeEffectiveFilter(*weight, use, *reader, segment, nullptr);
+      count += docs.get() ? docs.get()->card() : 0;
+    }
+    return count;
+  };
+  indexDocs(docs.size());
+  setFilterCache({.minSegmentDocs = 0, .admissionThreshold = 1});
+  EXPECT_EQ(160, found());
+  EXPECT_EQ(160, found());
+  helper.deleteByIds({"199"}, UpdateMessage::COMMIT);
+  reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  EXPECT_EQ(0, found());
+}
+
+// Closeness can leave out the first "and" of "red and blue and", and then "red blue and" is all
+// that was typed. So the only occurrence of the word can be that of the last place.
+TEST_F(TypoToleranceTest, wordBetweenNeighborsTakesNoOccurrence) {
+  SearchOverridesGuard guard(TypoQuery::lookAheadForTests);
+  TypoQuery::lookAheadForTests = true;
+  for (int i = 0; i < 300; i++) {
+    auto& value = docs.emplace_back().fields["title_w"].emplace_back();
+    for (size_t n = 1 + rng() % 5; n > 0; n--) {
+      value.push_back({std::array{"red", "and", "blue", "andes"}[rng() % 4], (int32_t)value.size()});
+    }
+  }
+  indexProximityScorers(150);
+  for (bool unfinished : {false, true}) {
+    Oracle::Query q{.places = {{"red", 0}, {.word = "and", .position = 1, .between = true}, {"blue", 2},
+                               {.word = unfinished ? "an" : "and", .position = 3, .unfinished = unfinished}},
+                    .fields = {{.name = "title_w"}}};
+    proximityFields(q);
+    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+  }
 }
 
 TEST_F(TypoToleranceTest, caretCorrectionDistanceAndCounts) {

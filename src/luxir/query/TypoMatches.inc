@@ -12,12 +12,13 @@ struct SpellingDocs {
   PhraseQuery::AnyScorer* pairs = nullptr;
   QueryPrep::DocSetScorer* known = nullptr;
   CompletionState* expansion;
+  bool free;
 
   SpellingDocs() = default;
   SpellingDocs(const TypoWeight::Alternative& a, IndexReader::Segment& segment, CompletionStates states)
       : state(a.phrase == nullptr && !a.completion ? a.info->docsState((size_t)segment.ord) : nullptr),
         phrase(a.phrase), counted(a.phrase ? a.docs(segment.ord) : nullptr),
-        expansion(a.completion ? &states[a.completion->slot] : nullptr) {}
+        expansion(a.completion ? &states[a.completion->slot] : nullptr), free(a.free) {}
 
   int32_t firstUnread() const { return state != nullptr ? DocsOnlyEnum::firstDocLowerBound(*state) : 0; }
 
@@ -47,6 +48,17 @@ struct SpellingDocs {
     list.intoBitSet(bits, base, to);
     // It stops on the last document before to.
     return list.docId() == END ? END : list.nextDoc();
+  }
+
+  // Of a free one only the documents matter that have nothing else in its place, and positions are
+  // read. Takes what the groups up to its own already have of a window out of what is possible.
+  // Those before it are allowed, or cost less, wherever its own does.
+  template<class Groups, class Group>
+  static void leaveOthers(const Groups& groups, const Group& own, size_t words, Bits& possible) {
+    for (const Group& group : groups) {
+      if (group.any) for (size_t w = 0; w < words; w++) possible[w] &= ~(*group.bits)[w];
+      if (&group == &own) break;
+    }
   }
 
 private:
@@ -167,7 +179,10 @@ private:
   std::span<const Place> ordered;
   bool none = false;    // no document of it can match
 
-  static auto pricedLike(const TypoWeight::Alternative& a) { return std::pair(a.field, a.completion != nullptr); }
+  // Free ones are the last.
+  static auto pricedLike(const TypoWeight::Alternative& a) {
+    return a.free ? std::tuple(true, 0, false) : std::tuple(false, a.field, a.completion != nullptr);
+  }
   static auto pricedAlike(const Group& group) {
     return group.alternatives | std::views::chunk_by([](const auto* a, const auto* b) { return pricedLike(*a) == pricedLike(*b); });
   }
@@ -179,6 +194,13 @@ private:
   [[gnu::noinline]] void read(size_t term, const Edge& edge, Group& group, int32_t from, int32_t to, const Bits* possible) {
     if (!group.any) std::fill_n(group.bits->begin(), words, 0);
     group.any = true;
+    Bits left;
+    if (terms[term].free) {
+      if (possible) std::copy_n(possible->begin(), words, left.begin());
+      else std::fill_n(left.begin(), words, ~0ULL);
+      SpellingDocs::leaveOthers(edge.groups, group, words, left);
+      possible = &left;
+    }
     next[term] = terms[term].read(pool, weight, segment, demand, mode, *group.bits, base, from, to, possible, leadsBeside(edge));
   }
 

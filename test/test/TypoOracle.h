@@ -33,7 +33,8 @@ namespace luxir::test {
 // and with joins, two neighbors written as one word. A word may be spelled in
 // several ways: as typed, as two words (a split), with or without a mark,
 // corrected, or as a row of single letters; a join only with or without marks. Single
-// letters in a row may be one word as well. A field takes its best
+// letters in a row may be one word as well. Some words may also be missing between
+// their neighbors, where these stand side by side. A field takes its best
 // spelling. A reading says which spellings are allowed and has a factor. If all
 // words are required, a document scores the best of
 //
@@ -93,6 +94,7 @@ public:
     bool runBreak = false;  // syntax break after this place
     int32_t leading = 0;    // before the first token of a run
     int32_t trailing = 0;   // after the last token of a run
+    bool between = false;   // may be missing between its neighbors
   };
 
   struct SourceWord {
@@ -177,7 +179,7 @@ public:
     int64_t begunSplitShare = 20000;
   };
 
-  enum class Kind : uint8_t { TYPED, SPLIT, MARK, CORRECTION };
+  enum class Kind : uint8_t { TYPED, SPLIT, MARK, CORRECTION, NEIGHBORS };
 
   // One way to write a unit.
   struct Spelling {
@@ -200,6 +202,10 @@ public:
     std::set<std::string> neighbors = {};
     std::vector<bool> nowhere = {};  // by field, whether no document has them beside one of those
     bool neighborFirst = false;
+    // Of a word that is missing: what stands before and behind the place, and the letters with
+    // which what stands behind may begin as well, if any.
+    std::set<std::string> before = {}, behind = {};
+    std::string begun = {};
     size_t bestField = 0;               // a split's best field, before choosing in each group
   };
 
@@ -229,6 +235,7 @@ public:
     float score = 0.0f;   // times the factor if words may be missing
     int32_t changes = 0;  // edits, moved spaces and marks of the best field's spelling
     size_t field = 0;     // the best field
+    bool onlyNeighbors = true;  // in no field is there any other spelling
   };
 
   struct Match {
@@ -346,6 +353,13 @@ private:
     std::vector<Span> found;
     bool beginning = s.beginning && complete;
     for (const Token& a : value) {
+      if (s.kind == Kind::NEIGHBORS) {
+        if (s.before.contains(a.text) && std::ranges::any_of(value, [&](const Token& b) {
+              return b.position == a.position + 1
+                  && (s.behind.contains(b.text) || (!s.begun.empty() && complete && b.text.starts_with(s.begun)));
+            })) found.push_back({a.position, a.position + 1, true});
+        continue;
+      }
       if (!s.letters.empty()) {
         int32_t next = a.position;
         if (std::ranges::all_of(s.letters, [&](const auto& letter) { return has(value, next++, letter); })
@@ -390,13 +404,14 @@ private:
     });
   }
 
+  static int64_t frequency(const auto& counts, std::string_view word) {
+    auto at = counts.find(word);
+    return at == counts.end() ? 0 : at->second;
+  }
+
   // The document frequencies of a spelling, and its count for decisions: the
   // largest of them.
   void countDocuments(Spelling& s, bool textOnly = false, std::span<const size_t> group = {}) const {
-    auto frequency = [](const auto& counts, std::string_view word) {
-      auto at = counts.find(word);
-      return at == counts.end() ? 0 : at->second;
-    };
     for (size_t f = 0; f < query.fields.size(); f++) {
       const auto& field = query.fields[f];
       bool pair = s.kind == Kind::SPLIT;
@@ -825,6 +840,63 @@ private:
     return rows;
   }
 
+  // A word that may be missing between its neighbors is met, at a price of 0, where a form of the
+  // word before stands directly in front of a form of the word behind. A reading has the forms
+  // that it allows. Where only the beginning of the word behind is typed yet, it goes with the
+  // word before as typed, and one letter is too little. In no field are both in very many
+  // documents, all forms added up.
+  std::vector<Spelling> neighborsOf(const Unit& unit) const {
+    std::vector<Spelling> found;
+    if (!query.places[(size_t)unit.place].between) return found;
+    const Unit& before = singles[(size_t)unit.place - 1];
+    const Unit& behind = singles[(size_t)unit.place + 1];
+    const int64_t many = 80 * std::max(rules.splitCount, liveDocuments / rules.splitShare);
+    auto occurs = [&](size_t f, const std::string& word) { return docFreq[f].contains(word); };
+    for (const auto& group : groups) {
+      const Field& settings = query.fields[group.front()];
+      if (settings.value) continue;
+      using Docs = std::vector<int64_t>;
+      auto formsOf = [&](const Unit& neighbor, Reading reading, Docs& docs) {
+        std::set<std::string> forms;
+        docs.assign(query.fields.size(), 0);
+        for (const Spelling& form : neighbor.spellings) {
+          if (form.kind == Kind::SPLIT || (form.kind == Kind::CORRECTION && form.once) || !allowed(form, reading)) continue;
+          if (std::ranges::any_of(group, [&](size_t f) { return form.docFreq[f] > 0 && occurs(f, form.word); })) {
+            forms.insert(form.word);
+            for (size_t f : group) docs[f] += form.docFreq[f] > 0 ? frequency(docFreq[f], form.word) : 0;
+          }
+        }
+        return forms;
+      };
+      auto add = [&](Spelling s, const Docs& firstDocs, const Docs& secondDocs) {
+        for (size_t f = 0; f < query.fields.size(); f++) {
+          s.docFreq.push_back(std::ranges::contains(group, f) && query.fields[f].positions && std::min(firstDocs[f], secondDocs[f]) <= many
+              && std::ranges::any_of(documents, [&](const Document& doc) { return isIn(doc, query.fields[f], s); }));
+        }
+        if (std::ranges::max(s.docFreq) > 0) found.push_back(std::move(s));
+      };
+      std::set<std::string> first, second;
+      Docs firstDocs, secondDocs;
+      for (Reading reading : READINGS) {
+        if (reading > query.loosest) break;
+        // One that allows no more forms than the one before says nothing new.
+        const size_t known = first.size() + second.size();
+        first = formsOf(before, reading, firstDocs);
+        second = formsOf(behind, reading, secondDocs);
+        if (first.size() + second.size() == known) continue;
+        add({.kind = Kind::NEIGHBORS, .from = reading, .before = first, .behind = second}, firstDocs, secondDocs);
+      }
+      if (behind.unfinished && settings.complete && codePoints(behind.word).size() > 1) {
+        for (size_t f = 0; f < query.fields.size(); f++) {
+          firstDocs[f] = frequency(docFreq[f], before.word);
+          secondDocs[f] = beginningFrequency(query.fields[f], behind.word);
+        }
+        add({.kind = Kind::NEIGHBORS, .before = {before.word}, .begun = behind.word}, firstDocs, secondDocs);
+      }
+    }
+    return found;
+  }
+
   Unit makeUnit(int32_t place, int32_t places) const {
     bool join = places > 1;
     Unit unit{.place = place, .places = places};
@@ -964,6 +1036,7 @@ private:
   }
 
   float price(const Document& doc, size_t field, const Spelling& s, int32_t tf, bool whole) const {
+    if (s.kind == Kind::NEIGHBORS) return 0.0f;
     int64_t length = 0;
     for (const Value& value : valuesOf(doc, query.fields[field])) length += (int64_t)value.size();
     float score = times(query.fields[field].weight * s.discount,
@@ -972,8 +1045,13 @@ private:
         ? times(score, query.factors.wholeWord) : score;
   }
 
+  // Whether it differs from the typed word in spaces or marks.
+  static bool moves(const Spelling& s) {
+    return s.kind == Kind::SPLIT || s.kind == Kind::MARK || s.kind == Kind::NEIGHBORS;
+  }
+
   static int32_t changes(const Spelling& s) {
-    return s.edits + (s.kind == Kind::SPLIT || s.kind == Kind::MARK ? 1 : 0);
+    return s.edits + (moves(s) ? 1 : 0);
   }
 
   // Which of two spellings with equal scores explains the match.
@@ -1007,6 +1085,7 @@ private:
           }
         }
         if (tf == 0) continue;
+        part.onlyNeighbors &= s.kind == Kind::NEIGHBORS;
         float score = price(doc, f, s, s.once && query.fields[f].complete ? 1 : tf, whole);
         if (part.spellings[f] == nullptr || score > fieldBest
             || (score == fieldBest && explainsBetter(s, *part.spellings[f]))) {
@@ -1214,13 +1293,19 @@ private:
           if (!eligible(parts[j])) continue;
           while (i < parts.size() && continues(parts[i - 1], parts[i])) i++;
           Slots slots(i - j);
+          std::vector<Pass> passes(i - j);
           std::vector<int32_t> gaps;
           for (size_t k = j; k < i; k++) {
             if (k > j) gaps.push_back(firstPosition(parts[k], field) - lastPosition(parts[k - 1], field));
             const auto& unit = *parts[k].unit;
             if (!edgeInField(unit, field)) continue;
             auto literalForm = originalForm(unit, field);
+            if (k > j && k + 1 < i && unit.places == 1 && literalForm && query.places[(size_t)unit.place].between) {
+              const auto& behind = query.places[(size_t)unit.place + 1];
+              passes[k - j] = behind.unfinished && codePoints(behind.word).size() == 1 ? Pass::FINISHED : Pass::ANY;
+            }
             for (const Spelling& s : unit.spellings) {
+              if (s.kind == Kind::NEIGHBORS) continue;
               if (!allowed(s, reading) || s.docFreq[f] == 0 || !besideNeighbor(doc, field, s)) continue;
               bool written = false;
               if (s.kind == Kind::TYPED) {
@@ -1242,7 +1327,7 @@ private:
           }
           int32_t leading = query.places[(size_t)parts[j].unit->place].leading;
           int32_t trailing = query.places[(size_t)end(parts[i - 1]) - 1].trailing;
-          inField = std::max(inField, occurrenceProduct(slots, gaps, interval, lead, leading, trailing, field));
+          inField = std::max(inField, occurrenceProduct(slots, gaps, interval, lead, leading, trailing, field, passes));
         }
       }
       best = std::max(best, times(field.closeness, inField));
@@ -1284,6 +1369,18 @@ private:
     return query.minMatch == 0 || query.minMatch >= (int32_t)query.places.size();
   }
 
+  // If all words are asked for, each one that a document only has by its neighbors takes a little
+  // of the whole score of a reading, whatever path is the best one, even if that has the word in a join.
+  float remaining(const Document& doc, Reading reading, float score) const {
+    float remains = 1.0f;
+    for (const Unit& unit : singles) {
+      Part part{.unit = &unit};
+      if (!allRequired() || !query.places[(size_t)unit.place].between) continue;
+      if (scorePart(doc, reading, part) && part.onlyNeighbors) remains = times(0.96f, remains);
+    }
+    return times(remains, score);
+  }
+
   // One reading for the document, its factor on the whole.
   void factorOnDocument(const Document& doc, Reading reading, std::vector<Part> parts,
                         std::optional<Match>& best) const {
@@ -1292,7 +1389,8 @@ private:
       if (!scorePart(doc, reading, part)) return;
       text += part.score;
     }
-    keepBest({.score = times(times(query.boost, query.factors.readings[(size_t)reading]), text), .parts = parts,
+    float score = times(times(query.boost, query.factors.readings[(size_t)reading]), text);
+    keepBest({.score = remaining(doc, reading, score), .parts = parts,
               .text = text, .guarded = query.omissions > 0 && reading != Reading::CORRECTED}, best);
   }
 
@@ -1318,7 +1416,8 @@ private:
       text += part.score;
     }
     if (query.omissions == 0) lacks = 0;
-    keepBest({.score = times(query.factors.lacking[(size_t)lacks], text), .parts = parts, .text = text, .lacks = lacks}, best);
+    float score = remaining(doc, Reading::CORRECTED, times(query.factors.lacking[(size_t)lacks], text));
+    keepBest({.score = score, .parts = parts, .text = text, .lacks = lacks}, best);
   }
 
   struct TextPath {
@@ -1354,7 +1453,8 @@ private:
       if (field.value || !field.positions) continue;
       if (std::ranges::all_of(path.parts, [&](const Part& p) {
             auto original = originalForm(*p.unit, field);
-            return original && isIn(doc, field, Spelling{.word = std::string(*original)});
+            return original && ((p.unit->places == 1 && query.places[(size_t)p.unit->place].between)
+                                || isIn(doc, field, Spelling{.word = std::string(*original)}));
           })) return true;
     }
     return false;
@@ -1364,7 +1464,7 @@ private:
                          std::optional<Match>& best) const {
     float bonus = closeness(doc, reading, path.parts);
     float factor = times(query.boost, query.factors.readings[(size_t)reading]);
-    float score = times(factor, roundedClauseScore(path.text + bonus));
+    float score = remaining(doc, reading, times(factor, roundedClauseScore(path.text + bonus)));
     if (!allRequired()) {
       float mixed = 0.0f;
       for (const Part& p : path.parts) {
@@ -1471,7 +1571,7 @@ private:
           has = has || (s.docFreq[f] != 0 && edgeInField(unit, query.fields[f]) && isIn(doc, query.fields[f], s)
                         && besideNeighbor(doc, query.fields[f], s));
         }
-        bool spaced = s.join || s.kind == Kind::SPLIT || s.kind == Kind::MARK;
+        bool spaced = s.join || moves(s);
         if (has) {
           count(doc, place + (size_t)unit.places, covered + unit.places, {0, so.typos + s.edits, so.spacing + spaced}, least);
         }
@@ -1536,7 +1636,9 @@ public:
     for (size_t i = 0; i < n; i++) singles.push_back(makeUnit((int32_t)i, 1));
     // What the words around tell. What a correction costs tells what one beside it does.
     if (this->query.foundNone) for (Unit& unit : singles) freeLikely(unit);
-    for (Unit& unit : singles) unit.spellings.append_range(rowsOf(unit));
+    std::vector<std::vector<Spelling>> placed;
+    for (Unit& unit : singles) placed.push_back(rowsOf(unit)), placed.back().append_range(neighborsOf(unit));
+    for (size_t i = 0; i < n; i++) singles[i].spellings.append_range(std::move(placed[i]));
     for (size_t i = 0; i < n; i++) {
       bool neighbors = joinsNext(i);
       joins.push_back(neighbors ? std::optional(makeUnit((int32_t)i, 2)) : std::nullopt);

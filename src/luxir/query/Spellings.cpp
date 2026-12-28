@@ -236,29 +236,6 @@ class PairCount {
     byChance = {low, high};
   }
 
-  void openPrefix(Query::Context& context, const Spelling& split, std::string_view field,
-                  const PrefixFrequency& prefix) {
-    CachedFieldInfo& info = *context.getCachedFieldInfo(field);
-    if (!judged) boundPrefixChance(context, split, field, prefix);
-    docs = possible = 0;
-    auto frequencies = prefix.segments();
-    for (auto& segment : context.topReader.segments()) {
-      auto ord = (size_t)segment.ord;
-      const auto* record = info.segInfos.at(segment);
-      const auto& suffix = frequencies[ord];
-      if (!record || !FieldType::hasPositions(record->flags) || suffix.upper() == 0) continue;
-      TermsEnum terms(*pool, segment.postingsReader(), *record);
-      if (!terms.seek(split.term)) continue;
-      auto* left = pool->make<TermsEnum::PostingsState>(terms.docsState());
-      halves.push_back({&segment, left, blocks, record, {suffix.terms, left->docFreq, left->totalTermFreq}});
-      docs += left->docFreq;
-      blocks += (left->docFreq + BLOCK - 1) / BLOCK;
-      possible += std::min(left->docFreq, suffix.upper());
-    }
-    byCompletions = !fits(lastParts) && prefix.statistics().sum <= lastParts * BLOCK;
-    if (byCompletions) docs = possible;
-  }
-
   double expectedIn(double expected, int64_t documents) const { return expected * ((double)documents / (double)docs); }
 
   static bool tooFew(int64_t seen, double expected) {
@@ -478,6 +455,29 @@ public:
     possible = docs;
   }
 
+  // Of a whole word and a beginning.
+  void open(Query::Context& context, const Spelling& split, std::string_view field, const PrefixFrequency& prefix) {
+    CachedFieldInfo& info = *context.getCachedFieldInfo(field);
+    if (!judged) boundPrefixChance(context, split, field, prefix);
+    docs = possible = 0;
+    auto frequencies = prefix.segments();
+    for (auto& segment : context.topReader.segments()) {
+      auto ord = (size_t)segment.ord;
+      const auto* record = info.segInfos.at(segment);
+      const auto& suffix = frequencies[ord];
+      if (!record || !FieldType::hasPositions(record->flags) || suffix.upper() == 0) continue;
+      TermsEnum terms(*pool, segment.postingsReader(), *record);
+      if (!terms.seek(split.term)) continue;
+      auto* left = pool->make<TermsEnum::PostingsState>(terms.docsState());
+      halves.push_back({&segment, left, blocks, record, {suffix.terms, left->docFreq, left->totalTermFreq}});
+      docs += left->docFreq;
+      blocks += (left->docFreq + BLOCK - 1) / BLOCK;
+      possible += std::min(left->docFreq, suffix.upper());
+    }
+    byCompletions = !fits(lastParts) && prefix.statistics().sum <= lastParts * BLOCK;
+    if (byCompletions) docs = possible;
+  }
+
   bool readsAll() const { return read == docs; }
   // Whether the largest sample can have all documents.
   bool countsAll() const { return fits(lastParts); }
@@ -488,7 +488,7 @@ public:
   void readSample(Query::Context& context, const Spelling& split, std::string_view field, int64_t parts,
                   const PrefixFrequency* prefix) {
     if (blocks == 0) {
-      if (prefix) openPrefix(context, split, field, *prefix);
+      if (prefix) open(context, split, field, *prefix);
       else open(context, split, field);
     }
     if (blocks == 0 || readsAll()) return;
@@ -565,7 +565,7 @@ class ChosenWord final : public FilterCache::Fact {
     splits.clear();
     for (size_t i = 0; i < spellings.size(); i++) {
       Spelling& s = spellings[i];
-      assert(s.prefixes.empty() && s.beside.forms.empty());
+      assert(s.prefixes.empty() && !s.beside.any());
       s.term = text(s.term);
       s.second = text(s.second);
       s.middle = text(s.middle);
@@ -1565,6 +1565,9 @@ class Chooser {
   // not in more than so many: "a a" is in too many places, "a a milne" is not.
   static constexpr int64_t INITIALS = 10;
   static constexpr int64_t ROW_LEADS = 25;
+  // The rarer neighbor of a word that may be missing is in no more than so many: "the and of" is
+  // hardly a name, and the positions of both would be read in a good part of all documents.
+  static constexpr int64_t PAIR_LEADS = 80;
 
   bool rareForInitials(const Word& word, std::function_ref<bool(int64_t)> atMost) const {
     if (atMost(INITIALS * splittable)) return true;
@@ -1750,15 +1753,14 @@ class Chooser {
   // of its words, however far that is. Otherwise the phrase is read, led by the rarer neighbor.
   CountedSplit besideNeighbor(const Spellings::Initials& of, const Spelling& s, size_t f) {
     for (auto* known = *of.beside; known; known = known->next) {
-      if (known->field == f && known->neighbor.before == s.beside.before
-          && std::ranges::equal(known->neighbor.forms, s.beside.forms)) return known->counted;
+      if (known->field == f && known->neighbor == s.beside) return known->counted;
     }
     const CountedSplit& row = of.counted[f];
     auto guard = scratch.rewindScopeGuard();
     const auto field = typed.fields[f].name;
     CachedFieldInfo& info = *context.getCachedFieldInfo(field);
     std::vector<CachedTermInfo*> forms;
-    for (auto form : s.beside.forms) {
+    for (auto form : s.beside.before.empty() ? s.beside.behind : s.beside.before) {
       if (auto* term = context.getCachedTerminfo(info, form, TERM_STATS | TERM_DOCS)) forms.push_back(term);
     }
     KeptDocs found(context, pool.copy_span(row.upper));
@@ -1816,6 +1818,108 @@ class Chooser {
     return *counted;
   }
 
+  // Words that can stand beside a place, and the documents that have them, added up by field.
+  struct Forms {
+    std::vector<std::string_view> terms;
+    std::vector<int64_t> docs;
+
+    explicit Forms(size_t fields) : docs(fields) {}
+
+    void add(std::string_view term, std::span<const int64_t> docFreq) {
+      if (most(docFreq) == 0) return;
+      terms.push_back(term);
+      for (size_t f = 0; f < docFreq.size(); f++) docs[f] += docFreq[f];
+    }
+  };
+
+  // Calls with every whole word that can stand for a neighbor, and the first reading that allows it.
+  template<class Visit>
+  void eachForm(const InText& neighbor, std::span<const Edge> edges, Visit&& visit) {
+    for (const Spelling& s : edges[neighbor.edge].spellings) {
+      if (s.group != neighbor.word->group) continue;
+      using enum Spelling::Kind;
+      if (s.kind == COMPLETION) {
+        if (s.edits == 0) visit(s.from, copy(neighbor.word->form), neighbor.docFreq);
+      } else if (s.kind == TYPED || s.kind == MARK || s.kind == CORRECTION) {
+        visit(s.from, s.term, s.docFreq);
+      }
+    }
+  }
+
+  // Behind all else that the place of a word can be, its neighbors without it (see Spellings).
+  // What costs nothing is not counted: that they are somewhere is enough.
+  void addNeighbors(const InText& at, std::span<const Edge> edges, Edge& edge) {
+    std::vector<Spelling> found;
+    const Spelling neighbors{.term = {}, .group = at.word->group, .kind = Spelling::Kind::NEIGHBORS, .spacing = 1};
+    auto formsOf = [&](std::span<const InText* const> words, Reading reading) {
+      Forms forms(typed.fields.size());
+      for (const InText* word : words) {
+        eachForm(*word, edges, [&](Reading from, std::string_view form, std::span<const int64_t> docFreq) {
+          if (from <= reading) forms.add(form, docFreq);
+        });
+      }
+      return forms;
+    };
+    // Zero for two that are too frequent in a field.
+    auto rarer = [&](size_t f, int64_t before, int64_t behind, Reading reading) {
+      const int64_t docs = std::min(before, behind), limit = PAIR_LEADS * splittable;
+      if (docs <= limit) return docs;
+      note("'{}': not optional between '{}' and '{}'{} in '{}', more than {} documents have each of them", at.word->form,
+           at.before.front()->word->form, at.behind.front()->word->form,
+           reading == Reading::CORRECTED ? " with corrections" : "", typed.fields[f].name, limit);
+      return int64_t{0};
+    };
+    size_t known = 0;
+    for (Reading reading : READINGS) {
+      if (reading > allowed) break;
+      Forms before = formsOf(at.before, reading), behind = formsOf(at.behind, reading);
+      const size_t count = before.terms.size() + behind.terms.size();
+      if (before.terms.empty() || behind.terms.empty() || count == known) continue;
+      known = count;
+      auto docFreq = pool.make_span<int64_t>(typed.fields.size());
+      for (size_t f = 0; f < docFreq.size(); f++) docFreq[f] = rarer(f, before.docs[f], behind.docs[f], reading);
+      Spelling s = neighbors;
+      s.from = reading;
+      s.docFreq = docFreq;
+      s.count = most(docFreq);
+      s.beside = {pool.copy_span(std::span<const std::string_view>(before.terms)),
+                  pool.copy_span(std::span<const std::string_view>(behind.terms))};
+      if (s.count > 0) found.push_back(s);
+    }
+    for (const InText* behind : at.behind) {
+      if (fuzzy_units::count(behind->word->form) < 2) continue;
+      for (const Spelling& beginning : edges[behind->edge].spellings) {
+        if (beginning.group != at.word->group || beginning.kind != Spelling::Kind::COMPLETION || beginning.edits > 0) continue;
+        for (const InText* before : at.before) {
+          Spelling s = neighbors;
+          s.term = before->word->form;
+          s.second = beginning.term;
+          s.begun = true;
+          auto docFreq = pool.make_span_zeroed<int64_t>(typed.fields.size());
+          auto counted = pool.make_span_zeroed<CountedSplit>(typed.fields.size());
+          for (size_t f = 0; f < docFreq.size(); f++) {
+            if (rarer(f, before->docFreq[f], beginning.docFreq[f], Reading::TYPED) == 0) continue;
+            auto guard = scratch.rewindScopeGuard();
+            auto prefix = beginning.prefixes[f]->declareFrequency(context);
+            PairCount count(scratch, before->docFreq[f], 1, false);
+            count.open(context, s, typed.fields[f].name, prefix);
+            counted[f] = count.counted(context, &prefix);
+            docFreq[f] = std::ranges::max(counted[f].upper);
+          }
+          s.docFreq = docFreq;
+          s.counted = counted;
+          s.count = most(docFreq);
+          if (s.count > 0) found.push_back(s);
+        }
+      }
+    }
+    if (found.empty()) return;
+    std::vector<Spelling> spellings(std::from_range, edge.spellings);
+    const auto last = std::ranges::find_last(spellings, at.word->group, &Spelling::group).begin();
+    spellings.insert(last + 1, found.begin(), found.end());
+    edge.spellings = pool.copy_span(std::span(spellings));
+  }
+
   // Puts the rows of a place behind the marks of their group, beside what `edges` has for the
   // neighbors. To look for the beginning of the next word behind a row, every word that begins
   // so would be read, so until that is finished the row can stand anywhere.
@@ -1831,30 +1935,21 @@ class Chooser {
       const auto& written = *std::ranges::find(edge.spellings, row.group, &Spelling::group);
       std::vector<Spelling> spellings(edge.spellings.begin(), last + 1);
       auto anywhere = [&](size_t f) { return open && rarest[f] <= limit; };
-      // A neighbor by its forms of one reading, and the documents of all of them.
+      // A neighbor by its forms of one reading.
       struct Beside {
         const InText& neighbor;
         bool before;
         Reading from;
-        std::vector<std::string_view> forms;
-        std::vector<int64_t> docs;
+        Forms forms;
       };
       std::vector<Beside> besides;
       auto findForms = [&](const InText& neighbor, bool before) {
         for (Reading from : {Reading::SPACING, Reading::CORRECTED}) {
-          Beside beside{neighbor, before, from, {}, std::vector<int64_t>(rarest.size())};
-          auto take = [&](std::string_view form, std::span<const int64_t> docFreq) {
-            if (most(docFreq) == 0) return;
-            beside.forms.push_back(form);
-            for (size_t f = 0; f < docFreq.size(); f++) beside.docs[f] += docFreq[f];
-          };
-          for (const Spelling& s : edges[neighbor.edge].spellings) {
-            if (s.group != row.group || std::max(s.from, Reading::SPACING) != from) continue;
-            if (s.kind == Spelling::Kind::COMPLETION) {
-              if (s.edits == 0) take(copy(neighbor.word->form), neighbor.docFreq);
-            } else if (s.kind != Spelling::Kind::SPLIT) take(s.term, s.docFreq);
-          }
-          if (!beside.forms.empty()) besides.push_back(std::move(beside));
+          Beside beside{neighbor, before, from, Forms(rarest.size())};
+          eachForm(neighbor, edges, [&](Reading allowed, std::string_view form, std::span<const int64_t> docFreq) {
+            if (std::max(allowed, Reading::SPACING) == from) beside.forms.add(form, docFreq);
+          });
+          if (!beside.forms.terms.empty()) besides.push_back(std::move(beside));
         }
       };
       for (const InText* neighbor : at.before) findForms(*neighbor, true);
@@ -1862,7 +1957,7 @@ class Chooser {
       for (size_t f = 0; f < rarest.size(); f++) {
         int64_t asked = anywhere(f) ? rarest[f] : 0;
         for (const Beside& beside : besides) {
-          int64_t docs = std::min(rarest[f], beside.docs[f]);
+          int64_t docs = std::min(rarest[f], beside.forms.docs[f]);
           if (!anywhere(f) && docs <= limit) asked += docs;
         }
         countRow(initials, f, asked);
@@ -1872,7 +1967,7 @@ class Chooser {
         auto counted = pool.copy_span(initials.counted);
         auto docFreq = pool.make_span_zeroed<int64_t>(row.docFreq.size());
         for (size_t f = 0; f < docFreq.size(); f++) {
-          if (row.docFreq[f] == 0 || (docFreq[f] = frequency(f)) == 0 || s.beside.forms.empty()) continue;
+          if (row.docFreq[f] == 0 || (docFreq[f] = frequency(f)) == 0 || !s.beside.any()) continue;
           counted[f] = besideNeighbor(initials, s, f);
           if (std::ranges::max(counted[f].upper) == 0) docFreq[f] = 0;
         }
@@ -1890,10 +1985,10 @@ class Chooser {
       for (const Beside& beside : besides) {
         Spelling s = row;
         s.from = beside.from;
-        s.beside = {pool.copy_span(std::span<const std::string_view>(beside.forms)), beside.before};
+        (beside.before ? s.beside.before : s.beside.behind) = pool.copy_span(std::span<const std::string_view>(beside.forms.terms));
         add(s, [&](size_t f) -> int64_t {
-          if (beside.docs[f] == 0 || anywhere(f)) return 0;
-          if (std::min(rarest[f], beside.docs[f]) <= limit) return row.docFreq[f];
+          if (beside.forms.docs[f] == 0 || anywhere(f)) return 0;
+          if (std::min(rarest[f], beside.forms.docs[f]) <= limit) return row.docFreq[f];
           note("'{}': not read as initials beside '{}' in '{}', more than {} documents have each of them",
                at.word->form, beside.neighbor.word->form, typed.fields[f].name, limit);
           return 0;
@@ -2287,12 +2382,16 @@ public:
     }
     // The rest depends on the words around, so it is found anew for every place and in every step.
     auto ofWords = pool.copy_span(std::span(edges));
-    if (typed.rules.likelyFree || std::ranges::any_of(edges, [](const Edge& edge) { return !edge.initials.empty(); })) {
+    const bool between = std::ranges::any_of(typed.places, [](const auto& place) { return place.between; });
+    if (typed.rules.likelyFree || between || std::ranges::any_of(edges, [](const Edge& edge) { return !edge.initials.empty(); })) {
       const auto texts = inText(words, edges);
       auto byPlace = texts | std::views::chunk_by([](const auto& a, const auto& b) { return a.edge == b.edge; });
       // A row beside a correction costs no more than that does.
       if (typed.rules.likelyFree) for (auto here : byPlace) freeLikely(here, edges[here.front().edge]);
       for (auto here : byPlace) addRows(here, edges, edges[here.front().edge]);
+      for (const InText& at : texts) {
+        if (at.word->places == 1 && typed.places[(size_t)at.word->first].between) addNeighbors(at, edges, edges[at.edge]);
+      }
     }
     if (SkipStats::enabled) SkipStats::typoTermsExamined += examined.total;
     return *pool.make<Spellings>(Spellings{.edges = pool.copy_span(std::span(edges)), .ofWords = ofWords, .present = present,
@@ -2331,9 +2430,9 @@ std::vector<std::string_view> TypedWords::casedLetters(std::string_view word) {
 Spelling::Slots Spelling::slots(MemPool& pool) const {
   Row row = this->row();
   Slots slots;
-  if (beside.before) slots.words[slots.count++] = beside.forms;
+  if (!beside.before.empty()) slots.words[slots.count++] = beside.before;
   for (auto& word : pool.copy_span(std::span(row.words).first(row.count))) slots.words[slots.count++] = {&word, 1};
-  if (!beside.before && !beside.forms.empty()) slots.words[slots.count++] = beside.forms;
+  if (!beside.behind.empty()) slots.words[slots.count++] = beside.behind;
   return slots;
 }
 
@@ -2342,7 +2441,7 @@ Query& Spelling::query(Query::Context& context, std::string_view field) const {
   auto words = pool.copy_span(slots(pool).all());
   auto positions = std::span(Slots::POSITIONS).first(words.size());
   PhraseQuery* made;
-  if (beside.forms.size() > 1) made = pool.make<PhraseQuery>(pool, field, words, positions);
+  if (std::ranges::any_of(words, [](auto slot) { return slot.size() > 1; })) made = pool.make<PhraseQuery>(pool, field, words, positions);
   else {
     auto terms = pool.make_span<std::string_view>(words.size());
     std::ranges::transform(words, terms.begin(), [](auto slot) { return slot.front(); });
@@ -2366,7 +2465,9 @@ bool SpellingChoice::isFor(const TypedWords& words) const {
   before.rules.likelyFree = words.rules.likelyFree;
   return before.rules == words.rules && std::ranges::equal(before.groupCorrections, words.groupCorrections)
       && std::ranges::equal(before.fields, words.fields) && std::ranges::equal(before.words, words.words)
-      && std::ranges::equal(before.places, words.places, {}, &TypedWords::Place::next, &TypedWords::Place::next);
+      && std::ranges::equal(before.places, words.places, [](const auto& a, const auto& b) {
+        return a.next == b.next && a.between == b.between;
+      });
 }
 
 const Spellings& Spellings::choose(Query::Context& context, const TypedWords& typed, SpellingChoice* choice) {

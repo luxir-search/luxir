@@ -47,6 +47,7 @@ struct TypedLayout {
         case Spelling::Kind::CORRECTION:
           return s.allowedIn(Reading::TYPED) ? Origin::FREE_CORRECTION : Origin::CORRECTION;
         case Spelling::Kind::COMPLETION: return Origin::COMPLETION;
+        case Spelling::Kind::NEIGHBORS: return Origin::EXCLUDED;  // no text of its own
       }
       std::unreachable();
     }

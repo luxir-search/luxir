@@ -52,6 +52,9 @@ struct TypedWords {
   struct Place {
     Link next = Link::SPACE;
     bool needed : 1 = false;  // must match even in a query that allows places to be missing
+    // Not needed where its neighbors stand side by side: "romeo and juliet" is also met by
+    // "romeo juliet". It has two, and they are not such places themselves.
+    bool between : 1 = false;
 
     bool operator==(const Place&) const = default;
   };
@@ -108,6 +111,9 @@ struct TypedWords {
     static constexpr double DEFAULT_TYPOS = 0.2;
     static constexpr double DEFAULT_MISSING = 0.2;
     static constexpr float DEFAULT_WHOLE_WORD = 1.1f;
+    // For each word that a document lacks between its neighbors (see Place::between), if all words are
+    // asked for. Without the word a text is shorter, and that must not make it the better one.
+    static constexpr float ONLY_NEIGHBORS = 0.96f;
 
     std::array<float, std::size(READINGS)> readings{1.0f, (float)DEFAULT_SPACING, (float)DEFAULT_TYPOS};
     std::array<float, 3> omissions{1.0f, (float)DEFAULT_MISSING, (float)(DEFAULT_MISSING * DEFAULT_MISSING)};
@@ -182,6 +188,7 @@ struct Spelling {
     MARK,        // with one more hyphen, apostrophe or point, or without any
     CORRECTION,  // with other letters
     COMPLETION,  // every term starting with the written form
+    NEIGHBORS,   // nothing, where the word before stands directly in front of the one behind
   };
 
   // What is known of the documents of a field.
@@ -191,34 +198,41 @@ struct Spelling {
     UNSEEN,  // SPLIT: some may, but none of those that were read
   };
 
-  // Words of which the text has one directly in front of a row or behind it: another typed word,
+  // Words of which the text has one directly in front, or directly behind: another typed word,
   // and what else can stand for that.
-  struct Neighbor {
-    std::span<const std::string_view> forms = {};
-    bool before = false;
+  struct Neighbors {
+    std::span<const std::string_view> before = {}, behind = {};
+
+    bool any() const { return !before.empty() || !behind.empty(); }
+    bool operator==(const Neighbors& other) const {
+      return std::ranges::equal(before, other.before) && std::ranges::equal(behind, other.behind);
+    }
   };
 
-  std::string_view term;
-  std::string_view second = {};  // SPLIT: the other half
+  std::string_view term;         // begun NEIGHBORS: the word before
+  std::string_view second = {};  // SPLIT: the other half, begun NEIGHBORS: how the word behind begins
   std::string_view middle = {};  // SPLIT: between the halves, in a row of three letters
-  Neighbor beside = {};          // SPLIT: found only where the two touch, if there is any
+  // SPLIT: found only where it touches them, if there are any. NEIGHBORS: that touch each other.
+  Neighbors beside = {};
   int32_t group = 0;
   Kind kind = Kind::TYPED;
   Reading from = Reading::TYPED;  // The strongest reading that allows it.
   int32_t edits = 0;    // of letters
-  int32_t spacing = 0;  // spaces and marks that differ: 1 for a split, a mark, or two words written together
+  // Spaces and marks that differ: 1 for a split, a mark, two words written together, or a word
+  // that is missing between its neighbors.
+  int32_t spacing = 0;
   bool atCaret = false;
   float discount = 1.0f;  // for being further away than the closest replacement
   int64_t count = 0;      // for choosing: documents in the field that has it in most
   // By field, 0 for those of other groups. Where it is not 0, what the score takes as
   // the frequency can be raised: that of a split, and of the forms of a lone beginning
-  // with a mark.
+  // with a mark. Of NEIGHBORS, which have no price, no more than how many it can be.
   std::span<const int64_t> docFreq = {};
   std::span<const bool> unseen = {};  // SPLIT: by field
   std::span<MultiTermQuery* const> prefixes = {};  // COMPLETION: admitted unions by field
 
-  bool begun = false;  // SPLIT: the second half is unfinished
-  // SPLIT: what was found, by field, for a row only beside its neighbor.
+  bool begun = false;  // SPLIT, NEIGHBORS: the second word is unfinished
+  // SPLIT, begun NEIGHBORS: what was found, by field, for a row only beside its neighbor.
   std::span<const CountedSplit> counted = {};
 
   Presence in(size_t field) const {
@@ -227,7 +241,7 @@ struct Spelling {
   }
   bool allowedIn(Reading reading) const { return from <= reading; }
 
-  // SPLIT: what stands in a row, without a neighbor.
+  // SPLIT: what stands in a row, without a neighbor. Otherwise empty.
   struct Row {
     static constexpr size_t MAX = 3;
     std::array<std::string_view, MAX> words = {};
@@ -235,8 +249,11 @@ struct Spelling {
 
     std::span<const std::string_view> all() const { return std::span(words).first(count); }
   };
-  Row row() const { return middle.empty() ? Row{{term, second}, 2} : Row{{term, middle, second}, 3}; }
-  // SPLIT: what may stand at each position of the text, with the neighbor.
+  Row row() const {
+    if (kind != Kind::SPLIT) return {};
+    return middle.empty() ? Row{{term, second}, 2} : Row{{term, middle, second}, 3};
+  }
+  // SPLIT, NEIGHBORS: what may stand at each position of the text, with the neighbors.
   struct Slots {
     static constexpr int32_t POSITIONS[] = {0, 1, 2, 3};
     std::array<std::span<const std::string_view>, std::size(POSITIONS)> words = {};
@@ -245,7 +262,8 @@ struct Spelling {
     std::span<std::span<const std::string_view>> all() { return std::span(words).first(count); }
   };
   Slots slots(MemPool& pool) const;
-  // SPLIT: finds the documents. The scorers of its weight are of the class PhraseQuery::AnyScorer.
+  // SPLIT, NEIGHBORS: finds the documents, if it is not begun. The scorers of its weight are of
+  // the class PhraseQuery::AnyScorer.
   Query& query(Query::Context& context, std::string_view field) const;
   Query::Weight& phrase(Query::Context& context, std::string_view field) const;
 };
@@ -307,7 +325,13 @@ struct Spelling {
 // filter cache keeps them for other requests, too. A row that is not beside its neighbor in any is
 // left out. That only saves time: what it matches and its price are the same without them.
 //
-// Rows and likely corrections depend on the text around a word. The rest depends on
+// A word that may be missing between its neighbors (TypedWords::Place::between) is met where a
+// form of the word before stands directly in front of one of the word behind, in one field. The
+// forms are the typed ones, those with other marks and the corrections, each in the readings that
+// allow it. If only the beginning of the word behind is typed yet, what begins so counts behind the
+// word before as that was typed, from two letters on: with one, nearly any word would do.
+//
+// Rows, neighbors and likely corrections depend on the text around a word. The rest depends on
 // the word alone, so a word that is repeated, and the next step of a list, take it over.
 //
 // Known loss: "thename", which is in 2 documents, is not split into "the name",
@@ -356,7 +380,7 @@ struct Spellings {
     std::span<bool> found;  // all documents
     // Beside a neighbor in a field, where all documents are known. For all steps, too.
     struct Beside {
-      Spelling::Neighbor neighbor;
+      Spelling::Neighbors neighbor;
       size_t field;
       CountedSplit& counted;
       const Beside* next;
@@ -370,8 +394,8 @@ struct Spellings {
     int32_t places = 1;
     int64_t candidates = 0;  // corrections there were before the best were kept
     // Group by group the word as written, also if it is nowhere, then its split,
-    // then marks, the kept corrections, and rows of its letters. All of the others are
-    // somewhere.
+    // then marks, the kept corrections, rows of its letters, and its neighbors without it. All
+    // of the others are somewhere.
     std::span<const Spelling> spellings = {};
     // The shared price per field for whole corrections, including corrected
     // beginnings when the place was absent.

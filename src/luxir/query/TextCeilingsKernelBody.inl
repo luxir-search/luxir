@@ -177,6 +177,7 @@ class Keeper {
     if (close) {
       std::ranges::fill(state.present, 0);
       std::ranges::fill(state.literal, 0);
+      for (size_t at : state.optional) state.literal[at] = ~0ull;
       for (Bytes& unit : state.units) ByteBlock::fill(0).store(unit.data());
     }
     auto sum = ByteBlock::fill(0);

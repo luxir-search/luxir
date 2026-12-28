@@ -138,6 +138,9 @@ TEST(TextCeilingsKernelTest, everyLevelKeepsTheSame) {
     state.units = units;
     state.present = std::span(places).first(places.size() / 2);
     state.literal = std::span(places).last(places.size() / 2);
+    std::vector<size_t> optional;
+    for (size_t i = 0; i < state.literal.size(); i++) if (below(4) == 0) optional.push_back(i);
+    state.optional = optional;
 
     Bits want = all;
     uint64_t wantCut = levels[0].keep(state, window(want), start);

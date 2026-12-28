@@ -25,6 +25,7 @@ struct Paths {
 // A term can pay for several places, and one edge can cover a run of
 // places. Group either sort of overlap before counting distinct tokens.
 // Connected components deliberately overestimate what one token can cover.
+// A word that is missing between its neighbors has no token of its own.
 class MatchLengths {
   struct Word {
     std::string_view bytes;
@@ -35,6 +36,7 @@ class MatchLengths {
   std::vector<std::pair<int32_t, int32_t>> ranges;
   std::vector<int32_t> groups;
   std::vector<int32_t> sizes;
+  std::vector<int32_t> missing;  // places without a word, as the text can have their neighbors alone
   int32_t required = 0;
   bool joined = false;
 
@@ -68,7 +70,9 @@ public:
 
   void add(const Spelling& spelling, const Spellings::Edge& edge, size_t field) {
     size_t e = ranges.size();
-    if (spelling.kind == Spelling::Kind::COMPLETION && spelling.edits > 0) {
+    if (spelling.kind == Spelling::Kind::NEIGHBORS) {
+      if (missing.empty() || missing.back() != edge.first) missing.push_back(edge.first);
+    } else if (spelling.kind == Spelling::Kind::COMPLETION && spelling.edits > 0) {
       for (auto term : static_cast<const TermInSetQuery&>(*spelling.prefixes[field]).getTerms()) {
         words.push_back({term, e, false});
       }
@@ -97,6 +101,7 @@ public:
       auto [first, end] = ranges[e];
       for (int32_t p = first + 1; p < end; ++p) connect(first, p);
     }
+    for (int32_t place : missing) connect(place - 1, place);
     const Word* cover = nullptr;
     for (const auto& word : words) {
       if (!eligible(word.edge)) continue;

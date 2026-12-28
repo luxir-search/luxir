@@ -81,8 +81,13 @@ class WordsReader final : public MatchCounts::Reader {
           if (next[t] < windowEnd) {
             if (!group.any) std::fill_n(group.bits->begin(), words, 0);
             group.any = true;
+            Matches::Bits left;
+            if (terms[t].free) {
+              std::fill_n(left.begin(), words, ~0ULL);
+              SpellingDocs::leaveOthers(edge.groups, group, words, left);
+            }
             next[t] = terms[t].read(pool, weight, segment, demand, Query::SupplierExecutionMode::ORDINARY,
-                                    *group.bits, windowStart, windowStart, windowEnd);
+                                    *group.bits, windowStart, windowStart, windowEnd, terms[t].free ? &left : nullptr);
           }
           group.next = std::min(group.next, next[t]);
         }
@@ -167,7 +172,7 @@ public:
         if (a.docFreq(segment) > 0) alternatives.emplace_back(a.cost(finest), &a);
       }
       if (alternatives.empty()) continue;
-      std::ranges::stable_sort(alternatives, {}, [](const auto& a) { return a.first; });
+      std::ranges::stable_sort(alternatives, {}, [](const auto& a) { return std::pair(a.first, a.second->free); });
       bool implied = implies && edge.places == 1 && !isRead[(size_t)edge.first];
       groups.clear();
       for (const auto& [cost, a] : alternatives) {

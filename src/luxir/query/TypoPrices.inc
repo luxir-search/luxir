@@ -342,6 +342,10 @@ public:
   void raise(const TypoWeight::Alternative& a, MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment,
              const Windows& windows, Distance distance, int64_t mostBlocks, float* to,
              CompletionStates expansions, const NormMask* candidates, uint8_t minNorm) {
+    if (a.free) {
+      for (float& most : std::span(to, windows.count())) most = std::max(most, 0.0f);
+      return;
+    }
     if (a.completion) {
       raiseCompletion(a, pool, weight, segment, windows, distance, mostBlocks, to, expansions[a.completion->slot],
                       candidates, minNorm);
@@ -544,6 +548,7 @@ private:
     int32_t places;
     size_t begin;  // of its rows, field by field
     size_t end;
+    size_t free;   // the rows from here on have what is free
     size_t rank;   // of its places, by how few documents have them: the first one
     std::array<float, std::size(READINGS)> highest = {};  // by this lane or a later one
   };
@@ -664,6 +669,7 @@ private:
 
     void addCost(Row& row, IndexReader::Segment& segment) const {
       const auto& a = *alternative;
+      if (a.free) return;  // few documents are left for it
       if (a.phrase != nullptr) {
         row.pairs += a.docFreq(segment);
         for (auto* half : a.halves) row.blocks += half->docsState((size_t)segment.ord)->docFreq / Postings::DOCS_BLOCK_SIZE + 1;
@@ -681,6 +687,7 @@ private:
 
     float highest(IndexReader::Segment& segment, const TypoWeight& weight, uint8_t minNorm) const {
       const auto& a = *alternative;
+      if (a.free) return 0.0f;
       if (a.completion || minNorm != 0) {
         const auto* field = weight.getField(a.field).segInfos.at(segment.ord);
         auto* bm25 = CachedFieldInfo::normFree(*field) ? a.bm25.normFree : a.bm25.scorer;
@@ -807,6 +814,12 @@ private:
   std::array<int64_t, 1 << std::size(READINGS)> pairsByLanes = {};
   std::span<Floats> cells;  // of the paths
   std::span<Floats> parts;  // by edge, the best of all lanes, for documents that lack places
+  // By lane, what is left of a score where words are missing between their neighbors. Empty if none may
+  // be. It is one number for the document, whatever path is the best: one that has the word only written
+  // together with a neighbor, and the neighbors side by side elsewhere, lacks it by itself all the same.
+  // The limits do without. That scores are lower does not change the order of the documents that
+  // have all places and those that lack some: a list has them in two steps (see ListStep::Gate).
+  std::span<Floats> remains;
   // For the scores of one edge.
   Floats price;  // of one field
   Floats best;   // of the fields
@@ -871,16 +884,43 @@ private:
     }
   }
 
+  // Adds a row of what is free to the best scores of an edge, if there are any. Only the documents
+  // are looked up that have nothing there yet.
+  template<class Capture>
+  LUXIR_NOINLINE bool scoreFree(size_t r, size_t lane, const Wanted* wanted, size_t size, bool any, Capture& capture) {
+    Row& row = rows[r];
+    if (!any) {
+      std::fill_n(best.begin(), size, NO_MATCH);
+      std::fill_n(sum.begin(), size, 0.0f);
+    }
+    if (wanted != nullptr && std::countr_zero(row.lanes) == (int)lane) {
+      Wanted left = *wanted;
+      left.narrow(best.data(), std::numeric_limits<float>::lowest());
+      row.found = false;
+      if (left.count > 0) lookUp(row, left, size, capture);
+    }
+    if (!row.found) return false;
+    for (size_t i = 0; i < size; i++) {
+      float value = (*row.scores)[i];
+      capture.seen(r, i, value);
+      if (!remains.empty() && best[i] == NO_MATCH && value != NO_MATCH) {
+        remains[lane][i] = times(TypedWords::Factors::ONLY_NEIGHBORS, remains[lane][i]);
+      }
+      best[i] = std::max(best[i], value);
+    }
+    return true;
+  }
+
   // Scores an edge by one reading into part. False if no document has it. Without
   // wanted documents the rows are taken as they are.
   template<class Capture = TextOnly>
   bool scoreEdge(const Edge& edge, size_t lane, const Wanted* wanted, size_t size, Capture&& capture = {}) {
     capture.begin(edge, size);
     bool any = false;
-    for (size_t r = edge.begin; r < edge.end;) {
+    for (size_t r = edge.begin; r < edge.free;) {
       int32_t field = rows[r].field;
       bool here = false;
-      for (; r < edge.end && rows[r].field == field; r++) {
+      for (; r < edge.free && rows[r].field == field; r++) {
         Row& row = rows[r];
         if (!(row.lanes >> lane & 1)) continue;
         if (wanted != nullptr && std::countr_zero(row.lanes) == (int)lane) lookUp(row, *wanted, size, capture);
@@ -908,6 +948,9 @@ private:
         sum[i] += price[i] > NO_MATCH ? price[i] : 0.0f;
       }
     }
+    for (size_t r = edge.free; r < edge.end; r++) {
+      if (rows[r].lanes >> lane & 1) any |= scoreFree(r, lane, wanted, size, any, capture);
+    }
     if (!any) return false;
     if (tie == 0.0f) std::copy_n(best.begin(), size, part.begin());
     else TypedScoreBatch::mix(part.data(), best.data(), sum.data(), size, tie);
@@ -916,6 +959,19 @@ private:
 
   static float times(float factor, float score) {
     return score > NO_MATCH ? roundedClauseScore(factor * score) : NO_MATCH;
+  }
+
+  // Before the edges are scored for other documents.
+  void resetRemains(size_t size) {
+    for (Floats& lane : remains) std::fill_n(lane.begin(), size, 1.0f);
+  }
+  float remaining(size_t lane, size_t at, float score) const {
+    return remains.empty() ? score : times(remains[lane][at], score);
+  }
+  // The score of a document that lacks some places and has the text for the others. The last lane
+  // has whatever a document can have.
+  float scoreLacking(size_t lacks, size_t at, float text) const {
+    return remaining(lanes.size() - 1, at, times(omissionFactors[lacks], text));
   }
 
   // Raises what an edge gives to documents that lack places by its part by a lane.
@@ -1059,6 +1115,8 @@ private:
 
   // The documents that an edge has to be looked up for by a lane: those with all
   // places that may still have more by it, and of the others those whose part may.
+  // A part of zero is what neighbors give, and the last lane has to know of them
+  // even if it cannot give more (see remains).
   const Wanted& wantedFor(size_t edge, size_t lane) {
     if (lacking.count == 0) return complete;
     wanted.count = 0;
@@ -1068,7 +1126,9 @@ private:
       int32_t nextLacking = l < lacking.count ? lacking.at[(size_t)l] : BATCH;
       int32_t at = std::min(nextComplete, nextLacking);
       if (nextComplete == at) wanted.add(complete.docs[(size_t)c], at);
-      else if (lane == 0 || parts[edge][(size_t)at] < most) wanted.add(lacking.docs[(size_t)l], at);
+      else if (float has = parts[edge][(size_t)at]; lane == 0 || has < most || has == 0.0f) {
+        wanted.add(lacking.docs[(size_t)l], at);
+      }
       c += nextComplete == at;
       l += nextLacking == at;
     }
@@ -1186,6 +1246,10 @@ private:
           const auto& bound = j.alternatives[t];
           const auto* first = bound.first ? &bound.first->at(whole, doc).tf : nullptr;
           const auto* second = bound.second ? &bound.second->at(whole, doc).tf : nullptr;
+          if (a.free) {
+            for (float& most : std::span(*row.scores).first(codes.size())) most = std::max(most, 0.0f);
+            continue;
+          }
           const bool completion = a.completion != nullptr;
           const bool pair = completion && !a.completion->pairUpper.empty();
           std::array<int32_t, BATCH> frequencies;
@@ -1295,7 +1359,7 @@ public:
       for (const auto& a : edge.alternatives) {
         if (a.docFreq(segment) > 0) here.push_back(&a);
       }
-      std::ranges::stable_sort(here, {}, &Alternative::priceOrder);
+      std::ranges::stable_sort(here, {}, [](const Alternative* a) { return std::pair(a->free, a->priceOrder()); });
     }
     // A reading that allows no more than one with a larger factor is never the
     // best one, or not the first one.
@@ -1326,8 +1390,12 @@ public:
       const auto& from = weight.getEdges()[e];
       size_t begin = allRows.size();
       Reading fromReading = Reading::TYPED;
+      bool free = false;
+      size_t priced = 0;  // of its rows
       for (const Alternative* a : present[e]) {
-        if (allRows.size() == begin || allRows.back().field != a->field || fromReading != a->from) {
+        if (allRows.size() == begin || allRows.back().field != a->field || fromReading != a->from || free != a->free) {
+          free = a->free;
+          priced += !free;
           fromReading = a->from;
           uint8_t in = 0;
           for (size_t l = 0; l < kept; l++) in |= (uint8_t)((int)allows(*a, lanes[l].reading) << l);
@@ -1339,7 +1407,8 @@ public:
         allTerms.back().most = allTerms.back().highest(segment, weight, from.minNorm);
         allRows.back().end++;
       }
-      edges[e] = {.first = from.first, .places = from.places, .begin = begin, .end = allRows.size(), .rank = ranks[e]};
+      edges[e] = {.first = from.first, .places = from.places, .begin = begin, .end = allRows.size(),
+                  .free = begin + priced, .rank = ranks[e]};
       paths.reachBack(from.places);
     }
     terms = pool.copy_span(std::span(allTerms));
@@ -1349,7 +1418,7 @@ public:
     outlines = pool.make_span<Outline>(terms.size());
     for (uint32_t wantedLanes = 1; wantedLanes < termsByLanes.size(); wantedLanes++) {
       for (const Row& row : rows) {
-        if (!(row.lanes & wantedLanes)) continue;
+        if (!(row.lanes & wantedLanes) || terms[row.begin].alternative->free) continue;
         termsByLanes[wantedLanes] += (int64_t)(row.end - row.begin);
         blocksByLanes[wantedLanes] += row.blocks;
         pairsByLanes[wantedLanes] += row.pairs;
@@ -1357,6 +1426,9 @@ public:
     }
     if (paths.joins() || paths.omissions > 0 || paths.needs()) cells = pool.make_span<Floats>(paths.rows * states.count);
     if (paths.omissible() > 0) parts = pool.make_span<Floats>(edges.size());
+    if (paths.all() && std::ranges::any_of(edges, [](const Edge& edge) { return edge.free < edge.end; })) {
+      remains = pool.make_span<Floats>(lanes.size());
+    }
     imagine();
     if (!withProximity && paths.places() > 1) enableJoint();
   }
@@ -1522,6 +1594,7 @@ public:
       for (Floats& part : parts) std::fill_n(part.begin(), size, NO_MATCH);
     }
     std::fill_n(scores, size, NO_MATCH);
+    resetRemains(size);
     if (asks && omitted != nullptr) std::fill_n(omitted, size, 0);
     for (size_t l = 0; l < lanes.size(); l++) {
       if (complete.count > 0) {
@@ -1544,7 +1617,7 @@ public:
       }
       scoreComplete(read.data(), size, openPart);
       for (size_t i = 0; i < size; i++) {
-        float score = times(lanes[l].factor, read[i]);
+        float score = remaining(l, i, times(lanes[l].factor, read[i]));
         if (readings != nullptr && score > scores[i]) readings[i] = lanes[l].reading;
         scores[i] = std::max(scores[i], score);
       }
@@ -1557,7 +1630,7 @@ public:
       size_t at = (size_t)lacking.at[(size_t)i];
       size_t lacks = known ? omitted[at] : 1;
       while (asks && lacks < paths.omissions && last[lacks][at] == NO_MATCH) lacks++;
-      scores[at] = times(omissionFactors[lacks], last[lacks][at]);
+      scores[at] = scoreLacking(lacks, at, last[lacks][at]);
       if (omitted != nullptr) omitted[at] = (uint8_t)lacks;
     }
   }

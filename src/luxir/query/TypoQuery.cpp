@@ -37,6 +37,7 @@
 #include "TypedLayout.h"
 #include "TypedProximity.h"
 #include "WindowFillBulkScorer.h"
+#include "luxir/reader/LevenshteinAutomaton.h"
 #include "luxir/search/OpRecord.h"
 #include "luxir/search/OwnershipRelation.h"
 #include "luxir/util/ApiError.h"
@@ -77,7 +78,7 @@ public:
   // A term, phrase or completion of one field that stands for an edge.
   struct Alternative {
     CachedTermInfo* info;   // also the whole term of a completion
-    Query::Weight* phrase;
+    Query::Weight* phrase;  // of a split, or of the neighbors of a missing word
     int32_t field;
     Reading from;
     uint8_t typos;    // letters that differ, and spaces and marks (see MatchCounts)
@@ -88,6 +89,10 @@ public:
     FieldBm25 bm25 = {};  // one for all corrections in a field
     Completion* completion = nullptr;
     const CountedSplit* counted = nullptr;  // of a split
+    // The word is missing between its neighbors, which has no price. Whatever else a document has
+    // in its place is worth as much or more, so this is asked for last, and only where nothing is.
+    // Its weight is 0, and it has no halves.
+    bool free = false;
 
     // The documents of a split if they are known.
     DocSet* docs(int32_t segmentOrd) const { return counted ? counted->docs(segmentOrd) : nullptr; }
@@ -223,7 +228,8 @@ public:
         for (const Spelling& s : edge.spellings) {
           if (s.in(f) == Spelling::Presence::ABSENT) continue;
           if (lengths.enabled()) lengths.add(s, edge, f);
-          bool split = s.kind == Spelling::Kind::SPLIT && !s.begun;
+          bool free = s.kind == Spelling::Kind::NEIGHBORS;
+          bool split = (s.kind == Spelling::Kind::SPLIT || free) && !s.begun;
           bool completes = s.kind == Spelling::Kind::COMPLETION;
           bool correctedBeginning = completes && s.edits > 0;
           if ((split || completes || s.begun) && scored) context.bindDeferredFieldNorms(query, *fields[f]);
@@ -236,8 +242,8 @@ public:
               .info = info,
               .phrase = split ? &s.phrase(context, typedFields[f].name) : nullptr,
               .field = (int32_t)f, .from = s.from, .typos = (uint8_t)s.edits,
-              .spacing = (uint8_t)(s.spacing + dividesPoint), .weight = typedFields[f].weight * s.discount,
-              .wholeBoost = s.atCaret ? getFactors().wholeWord : 0.0f});
+              .spacing = (uint8_t)(s.spacing + dividesPoint), .weight = free ? 0.0f : typedFields[f].weight * s.discount,
+              .wholeBoost = s.atCaret ? getFactors().wholeWord : 0.0f, .free = free});
           if (!s.counted.empty()) a.counted = &s.counted[f];
           if (completes) {
             auto& prefixQuery = *s.prefixes[f];
@@ -257,7 +263,9 @@ public:
           }
           if (!scored) continue;
           std::array<CachedTermInfo*, 2> ends = {};  // the terms of a pair, or of a row's first and last letter
-          if (s.begun) {
+          if (free) {
+            // Nothing is known of its documents before they are read.
+          } else if (s.begun) {
             a.halves[0] = ends[0] = context.getDeferredTermInfo(query, *fields[f], s.term,
                                                                TERM_STATS | TERM_DOCS | (positions ? TERM_POSITIONS : 0));
           } else if (split) {
@@ -269,11 +277,14 @@ public:
             std::array<CachedTermInfo*, 4> all = {ends[0], ends[1]};
             size_t count = 2;
             if (!s.middle.empty()) all[count++] = get(s.middle);
-            if (s.beside.forms.size() == 1) all[count++] = get(s.beside.forms.front());
+            for (auto forms : {s.beside.before, s.beside.behind}) if (forms.size() == 1) all[count++] = get(forms.front());
             auto documents = [](const CachedTermInfo* term) { return term ? term->termStats.docFreq : 0; };
             std::ranges::partial_sort_copy(std::span(all).first(count), a.halves, {}, documents, documents);
           }
-          if (proximity) {
+          if (proximity && free) {
+            static constexpr Spelling NOTHING{.term = {}, .kind = Spelling::Kind::NEIGHBORS};
+            proximityAlternatives.push_back({&NOTHING, {}, 1, false});
+          } else if (proximity) {
             proximity->fields[f].hasBegun |= completes || s.begun;
             using Shape = ClosenessLabel::Shape;
             Shape shape = s.begun ? Shape::BEGUN_SPLIT : split ? Shape::SPLIT :
@@ -1548,6 +1559,7 @@ FilterKeyScope TypoQuery::appendFilterKey(FilterKeyBuilder& out, const FilterKey
   for (const auto& place : typed.places) {
     out.appendByte((uint8_t)place.next);
     out.appendBool(place.needed);
+    out.appendBool(place.between);
   }
   out.appendSize(typed.fields.size());
   for (const auto& field : typed.fields) {
@@ -1590,8 +1602,10 @@ FilterKeyScope TypoQuery::appendFilterKey(FilterKeyBuilder& out, const FilterKey
   }
   // What is left of the request's allowance may decide as well.
   if (ctx.limitedScans) return FilterKeyScope::REQUEST_STABLE;
-  if ((typed.rules.replaceMissing || typed.rules.loosest != Reading::TYPED)
-      && std::ranges::any_of(typed.words, [](const auto& word) { return word.kind == TypedWords::Word::Kind::TYPED; })) {
+  // How frequent the neighbors of a word that may be missing can be depends on the living documents.
+  if (std::ranges::any_of(typed.places, [](const auto& place) { return place.between; })
+      || ((typed.rules.replaceMissing || typed.rules.loosest != Reading::TYPED)
+          && std::ranges::any_of(typed.words, [](const auto& word) { return word.kind == TypedWords::Word::Kind::TYPED; }))) {
     return FilterKeyScope::READER_STABLE;
   }
   return FilterKeyScope::CORE_STABLE;
@@ -1611,7 +1625,7 @@ void TypoQuery::visitImpl(QueryVisitor& visitor, Context& context, float boost) 
   for (const auto& edge : spellings(context).edges) {
     for (const Spelling& s : edge.spellings) {
       for (size_t f = 0; f < typed.fields.size(); f++) {
-        if (s.in(f) == Spelling::Presence::ABSENT) continue;
+        if (s.kind == Spelling::Kind::NEIGHBORS || s.in(f) == Spelling::Presence::ABSENT) continue;
         float weight = checkedBoostProduct(boost, typed.fields[f].weight * s.discount);
         if (s.kind == Spelling::Kind::COMPLETION) {
           s.prefixes[f]->visit(visitor, context, weight);

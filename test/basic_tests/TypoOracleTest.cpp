@@ -978,6 +978,32 @@ TEST(TypoOracleTest, onlyCompletionsHalveLengthNormalization) {
   EXPECT_FLOAT_EQ(actual[2], price(0.75f, 2, 2, 7) + price(0.375f, 2, 1, 7));
 }
 
+TEST(TypoOracleTest, missingBetweenNeighbors) {
+  std::vector docs{doc({"romeo juliet"}), doc({"romeo and juliet"}), doc({"juliet romeo"}), doc({"romeo x juliet"}),
+                   doc({"romeo"}, {"juliet"})};
+  auto between = [](std::string_view text) {
+    auto q = query(text);
+    q.places[1].between = true;
+    return q;
+  };
+  float romeo = idf(5, 5), juliet = idf(4, 5);
+  auto q = between("romeo and juliet");
+  EXPECT_EQ(scores(docs, q), (Scores{0.96f * (romeo + juliet), romeo + idf(1, 5) + juliet, 0, 0, 0}));
+  EXPECT_EQ(Oracle(docs, q).counts(0), (Oracle::Count{0, 0, 1}));
+  // The neighbors are as close as if nothing stood between them.
+  q.closeness = 1.0f;
+  auto direct = query("romeo juliet");
+  direct.closeness = 1.0f;
+  EXPECT_EQ(scores(docs, q)[0], 0.96f * scores(docs, direct)[0]);
+  // Of the last word one letter is too little, unless it is the word.
+  EXPECT_EQ(scores(docs, between("romeo and j*"))[0], 0);
+  EXPECT_GT(scores(docs, between("romeo and ju*"))[0], 0);
+  EXPECT_GT(scores({doc({"romeo j"})}, between("romeo and j*"))[0], 0);
+  // Corrected neighbors cost what they do elsewhere.
+  docs.push_back(doc({"romoe"}));
+  EXPECT_EQ(scores(docs, between("romoe and juliet"))[0], 0.96f * (0.2f * (idf(5, 6) + idf(4, 6))));
+}
+
 TEST(TypoOracleTest, popularity) {
   // 1 + 2 ln(1 + v) / ln(1 + 99)
   Oracle::Popularity p{2.0, 99.0};

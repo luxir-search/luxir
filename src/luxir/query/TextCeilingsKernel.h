@@ -89,6 +89,7 @@ struct State {
   Word side;                    // of those from several words, side by side
   std::span<uint64_t> present;  // by place and field, of the word
   std::span<uint64_t> literal;
+  std::span<const size_t> optional;  // the ones of literal where closeness does not need the word
   std::span<Bytes> units;       // by field
 };
 

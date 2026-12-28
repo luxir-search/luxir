@@ -109,6 +109,7 @@ class TextCeilings : ceilings::State {
     };
     std::vector<Alike> alike;
     for (const auto* a : to.group->alternatives) {
+      if (a->free) continue;
       auto [norms, bm25] = a->bm25.at(pool, segment, weight.getField(a->field));
       if (norms && !field.used) {
         if (norms->isFlat()) field.flat = norms->flatBase();
@@ -216,6 +217,12 @@ public:
       to->here = pool.make_span<uint64_t>(classes.size());
       to->whole = pool.make_span<uint64_t>(classes.size());
     }
+
+    std::vector<size_t> passed;
+    for (size_t p = 0; close && p < places; p++) {
+      for (size_t f = 0; prices.paths.typed[p].between && f < fields.size(); f++) passed.push_back(p * fields.size() + f);
+    }
+    optional = pool.copy_span(std::span<const size_t>(passed));
 
     exact = pool.make_span<Exact>(from.size());
     std::vector<float> texts(places * fields.size()), once(places * fields.size());
