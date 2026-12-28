@@ -33,6 +33,20 @@ class TextCeilings : ceilings::State {
 
   MemPool& pool;
   std::span<Class> classes;  // by place, and there by field
+  struct Exact {
+    Prices256 text, wholeText, unit;
+  };
+  std::span<Exact> exact;  // by class, what its tables are made of
+  struct Near {
+    double most = 0.0;                  // that one occurrence at each place gives
+    double start = 0.0, whole = 0.0;    // of that, how much at most
+  };
+  std::span<Near> near;   // by field
+  double total = 0.0;     // the most that a document can have
+  std::array<double, 1 + TypoQuery::MAX_OMISSIONS> reach;  // the same by the places that it lacks
+  double margin = 1.0;
+  float scaledFor = 0.0f;        // the floor that the tables were made for
+  uint8_t enough = IMPOSSIBLE;   // as much as is ever asked for
   double scale = 0.0;
   std::array<double, ceilings::READINGS> read{};  // the highest factor of each reading and the freer ones
   std::span<const float> omissions;  // the factors of documents that lack places
@@ -203,22 +217,20 @@ public:
       to->whole = pool.make_span<uint64_t>(classes.size());
     }
 
-    struct Made { Prices256 text, wholeText, unit; };
-    std::vector<Made> made(from.size());
+    exact = pool.make_span<Exact>(from.size());
     std::vector<float> texts(places * fields.size()), once(places * fields.size());
     for (size_t c = 0; c < from.size(); c++) {
       classes[c].group = from[c].group;
       classes[c].place = from[c].place;
       classes[c].places = from[c].places;
       classes[c].field = from[c].field;
-      auto& to = made[c];
+      auto& to = exact[c];
       makeClass(classes[c], to.text, to.wholeText, to.unit, prices, positions, weight, segment, from[c].edge);
       size_t at = (size_t)classes[c].place * fields.size() + (size_t)classes[c].field;
       texts[at] = std::max({texts[at], to.text[0], to.wholeText[0]});
       once[at] = std::max(once[at], to.unit[0]);
     }
 
-    double total = 0.0;
     std::vector<double> byPlace(places);
     for (size_t p = 0; p < places; p++) {
       double most = 0.0, sum = 0.0;
@@ -231,58 +243,75 @@ public:
     }
     const bool many = places > 1;
     double closest = 0.0;
-    std::vector<double> unitTotals(fields.size());
-    auto share = [&](size_t f, bool whole) {
-      const auto& shares = positions->fields[f].shares.forRun(many);
-      float share = whole ? std::max(shares.start, shares.whole) : shares.start;
-      return (double)(many ? std::max(1.0f, share) : share);
-    };
-    for (size_t f = 0; close && f < fields.size(); f++) {
-      for (size_t p = 0; p < places; p++) unitTotals[f] += once[p * fields.size() + f];
-      closest = std::max(closest, unitTotals[f] * share(f, true));
-    }
-    const double margin = 1.0 + 1e-5 + 1e-7 * (double)(places * fields.size());
-    total = (total + closest) * margin;
-    scale = total > 0.0 ? (IMPOSSIBLE - 1) / total : 0.0;
-    for (size_t c = 0; c < classes.size(); c++) {
-      double unitScale = UNITS / std::max(unitTotals[(size_t)classes[c].field], (double)std::numeric_limits<float>::min());
-      Class& to = classes[c];
-      for (size_t r = to.reading; r < (byReading ? ceilings::READINGS : to.reading + (size_t)1); r++) {
-        const double less = read[r] < read[to.reading] ? read[r] / read[to.reading] : 1.0;
-        to.text[r] = up(made[c].text, margin * scale * less);
-        if (to.whole) to.wholeText[r] = up(made[c].wholeText, margin * scale * less);
-        if (close) to.unit[r] = up(made[c].unit, unitScale * less);
-      }
-    }
-    Prices256 steps;
-    std::iota(steps.begin(), steps.end(), 0.0f);
-    best = up(steps, 1.0 - tie);
-    others = up(steps, tie);
+    near = pool.make_span<Near>(fields.size());
     for (size_t f = 0; close && f < fields.size(); f++) {
       const auto& plan = positions->plan;
       int32_t run = plan.edges.empty() ? -1 : plan.edges.front().geometry[f].run;
       fields[f].together = many && run >= 0 && std::ranges::all_of(plan.edges, [&](const ProximityPlan::Edge& edge) {
         return edge.geometry[f].run == run;
       });
-      Prices256 units;
-      for (size_t s = 0; s < CODES; s++) units[s] = (float)std::min(s, (size_t)UNITS);
-      double unit = unitTotals[f] / UNITS * margin * scale;
+      const auto& shares = positions->fields[f].shares.forRun(many);
+      const float least = many ? 1.0f : 0.0f;
+      Near& to = near[f];
+      for (size_t p = 0; p < places; p++) to.most += once[p * fields.size() + f];
+      to.whole = std::max({least, shares.start, shares.whole});
       // Of several runs, any may be whole.
-      fields[f].start = up(units, unit * share(f, many && !fields[f].together));
-      fields[f].whole = up(units, unit * share(f, true));
+      to.start = many && !fields[f].together ? to.whole : std::max(least, shares.start);
+      closest = std::max(closest, to.most * to.whole);
     }
-    needs = pool.make_span<Table>(1 + TypoQuery::MAX_OMISSIONS);
+    margin = 1.0 + 1e-5 + 1e-7 * (double)(places * fields.size());
+    total = (total + closest) * margin;
     // Of a document that lacks places nothing begins at as many or more of them, and
     // closeness does not count for it.
     std::ranges::sort(byPlace, std::ranges::greater());
     for (size_t k = 0; k < reach.size(); k++) {
       double most = std::accumulate(byPlace.begin(), byPlace.end() - (ptrdiff_t)std::min(k, places), k == 0 ? closest : 0.0);
-      reach[k] = std::min(up(most * margin * scale), (uint8_t)(IMPOSSIBLE - 1));
+      reach[k] = most * margin;
     }
+    Prices256 steps;
+    std::iota(steps.begin(), steps.end(), 0.0f);
+    best = up(steps, 1.0 - tie);
+    others = up(steps, tie);
+    best[IMPOSSIBLE] = others[IMPOSSIBLE] = IMPOSSIBLE;  // it stands for more, too
+    needs = pool.make_span<Table>(1 + TypoQuery::MAX_OMISSIONS);
+    hopeless = pool.make_span<Table>(needs.size());
     prepareFactors();
   }
 
 private:
+  // Makes the tables for what is up to range, and what is above it counts as enough. A rare
+  // word gives far more than most hits have, and in steps of that the documents next to
+  // the floor look all the same.
+  void scaleTo(double range) {
+    enough = range < total ? IMPOSSIBLE - 1 : IMPOSSIBLE;
+    range = std::min(range, total);
+    scale = range > 0.0 ? (IMPOSSIBLE - 1) / range : 0.0;
+    const double by = margin * scale;
+    auto unitScales = std::vector<double>(fields.size());
+    for (size_t f = 0; close && f < fields.size(); f++) {
+      const Near& from = near[f];
+      // The last step stands for all above it.
+      const double span = std::min(from.most, range / std::clamp(from.start, 1.0 / 16, 1.0));
+      unitScales[f] = UNITS / std::max(span, (double)std::numeric_limits<float>::min());
+      auto table = [&](double share) {
+        Prices256 prices;
+        for (size_t s = 0; s < CODES; s++) prices[s] = (float)((double)s < UNITS ? (double)s / UNITS * span : from.most);
+        return up(prices, share * by * (1.0 + 1e-7));
+      };
+      fields[f].start = table(from.start);
+      fields[f].whole = table(from.whole);
+    }
+    for (size_t c = 0; c < classes.size(); c++) {
+      Class& to = classes[c];
+      for (size_t r = to.reading; r < (byReading ? ceilings::READINGS : to.reading + (size_t)1); r++) {
+        const double less = read[r] < read[to.reading] ? read[r] / read[to.reading] : 1.0;
+        to.text[r] = up(exact[c].text, by * less);
+        if (to.whole) to.wholeText[r] = up(exact[c].wholeText, by * less);
+        if (close) to.unit[r] = up(exact[c].unit, unitScales[(size_t)to.field] * less);
+      }
+    }
+  }
+
   // One factor is looked up by its code. For several, how far each is below its
   // highest is added up in steps, and the sum is the code.
   void prepareFactors() {
@@ -315,17 +344,35 @@ private:
     for (size_t s = 0; s < CODES; s++) highest[s] = top * std::exp2(-(double)s / steps) * (1.0 + 1e-6);
   }
 
-  void setFloor(float to) {
+  // Documents lack at most so many places.
+  void setFloor(float to, size_t lacked) {
     if (to == floor) return;
     floor = to;
+    // As it rises the tables are made again, each time that it has by a quarter.
+    constexpr double RISE = 1.25;
+    if (scaledFor == 0.0f || (enough < IMPOSSIBLE && floor > RISE * scaledFor)) {
+      scaledFor = floor;
+      // Of factors down to a quarter of the highest one the tables tell what they need. Documents
+      // that lack places need more, at most all that they can have.
+      const double top = *std::ranges::max_element(highest);
+      double least = top;
+      for (double factor : highest) if (factor > 0.0) least = std::min(least, factor);
+      const double need = (double)floor * (RISE + 0.01) / std::max(least, top / 4);
+      double range = 0.0;
+      for (size_t k = 0; k <= lacked; k++) range = std::max(range, std::min(reach[k], need / omissions[k]));
+      scaleTo(range);
+    }
     const double most = (double)floor - STEP;
     for (size_t k = 0; k < needs.size(); k++) {
       const double by = scale / omissions[k];
-      Table need = needs[k];
+      Table need = needs[k], never = hopeless[k];
       for (size_t c = 0; c < (coded.empty() ? 1 : CODES); c++) {
-        need[c] = (uint8_t)(int32_t)std::min(255.0, std::max(0.0, (most / highest[c] - STEP) * by));
+        const double text = most / highest[c] - STEP;
+        need[c] = (uint8_t)(int32_t)std::min((double)enough, std::max(0.0, text * by));
+        never[c] = text / omissions[k] > reach[k];
       }
       needs[k] = need;
+      hopeless[k] = never;
     }
   }
 
@@ -358,7 +405,7 @@ public:
             std::span<const Matches::Bits> lacking, float own) {
     float to = factors ? factors->floor() : own;
     if (!(to > 0.0f)) return;
-    setFloor(to);
+    setFloor(to, lacking.size());
     count = 0;
     for (Class& from : classes) {
       const Matches::Bits* its = matches.bitsOf(*from.group);

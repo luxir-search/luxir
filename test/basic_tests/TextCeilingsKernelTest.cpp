@@ -69,12 +69,13 @@ TEST(TextCeilingsKernelTest, everyLevelKeepsTheSame) {
     for (size_t i = 0; i < coded.size(); i++) coded[i].byDoc = columns[fields.size() + i].data();
     std::array<ByteTable, 2> deficits;
     for (auto& table : deficits) bytes(table, 140);
-    std::array<ByteTable, 1 + OMISSIONS> needs;
+    std::array<ByteTable, 1 + OMISSIONS> needs, hopeless;
     for (auto& table : needs) bytes(table, 256);
+    for (auto& table : hopeless) bytes(table, 2);
     state.coded = coded;
     state.deficits = deficits;
     state.needs = needs;
-    for (auto& most : state.reach) most = (uint8_t)(150 + below(105));
+    state.hopeless = hopeless;
     state.byReading = below(2) != 0;
 
     // From next to none up to all of them.

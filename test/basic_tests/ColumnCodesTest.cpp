@@ -215,7 +215,7 @@ TEST_F(ColumnCodesTest, windowsReadInRuns) {
 }
 
 // Documents are passed over by what all of their words can give together. The floor is that of 20 hits,
-// as corrections are looked for if there are fewer.
+// as corrections are looked for if there are fewer. Each text has words of its own.
 TEST_F(ColumnCodesTest, ceilingsOfTypedText) {
   std::vector<Doc> docs;
   auto add = [&](int times, const std::string& title, const std::string& body) {
@@ -225,6 +225,10 @@ TEST_F(ColumnCodesTest, ceilingsOfTypedText) {
   add(10, "one ther two", "one two pen four five six");
   add(40, "the", "one two pen four five six");
   add(6000, "one two the four five six", "one two pen four five six");
+  // Few documents have far more than the hits, and most have a little less.
+  add(10, "stone sea", "one");
+  add(40, "one two stone four five", "one two sea four five");
+  add(6000, "one two stone four five six", "one two sea four five six");
   ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
   SearchOverridesGuard guard(TypoQuery::lookAheadForTests, TypoQuery::exhaustiveProximityForTests);
   TypoQuery::lookAheadForTests = true;
@@ -242,6 +246,7 @@ TEST_F(ColumnCodesTest, ceilingsOfTypedText) {
     return SkipStats::typoDocsScored;
   };
   EXPECT_LT(priced("ther pe"), 2000);
+  EXPECT_LT(priced("stone se"), 2000);
 }
 
 // The hits, scores, their order and the counts of typed text do not depend on the codes,

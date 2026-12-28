@@ -74,7 +74,7 @@ struct State {
   std::span<const ScoreFloorProvider::Coded> coded;
   std::span<ByteTable> deficits;
   std::span<ByteTable> needs;  // by the places that are lacked, and there by the code
-  std::array<uint8_t, 1 + TypoQuery::MAX_OMISSIONS> reach;  // the most that such a document can have
+  std::span<ByteTable> hopeless;  // the same: 1 where even the most that such a document can have is too little
 
   bool byReading = false;      // whether their factors differ
 

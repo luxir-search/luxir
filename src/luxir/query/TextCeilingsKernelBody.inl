@@ -80,7 +80,7 @@ class Keeper {
   }
 
   // Of a word those that can reach the floor by their factors, whose codes of `needs` it
-  // gives, with the most that a document has that lacks as many places.
+  // gives, if they had the most that a document can have that lacks as many places.
   uint64_t keepByFactor(uint64_t docs, size_t w, int32_t first) {
     const auto coded = state.coded;
     auto to = codes(coded[0].byDoc, first);
@@ -96,7 +96,7 @@ class Keeper {
       uint64_t of = k == 0 ? complete : state.lacking[k - 1][w] & docs;
       if (of == 0) continue;
       complete &= ~of;
-      drops |= of & atLeast(ByteBlock::look(state.needs[k], to, of), ByteBlock::fill((uint8_t)(state.reach[k] + 1)));
+      drops |= of & atLeast(ByteBlock::look(state.hopeless[k], to, of), ByteBlock::fill(1));
     }
     return docs & ~drops;
   }
