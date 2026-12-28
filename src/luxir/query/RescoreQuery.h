@@ -644,6 +644,7 @@ public:
     }
 
     bool tallies() const noexcept override { return tallying; }
+    bool readsEveryMatch() const noexcept override { return childWeight->readsEveryMatch(); }
 
     std::unique_ptr<Query::Weight::PreparedWeight> prepareImpl(
         Query::Weight::PrepareContext& ctx) override {

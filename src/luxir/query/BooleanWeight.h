@@ -13911,6 +13911,12 @@ public:
     return false;
   }
 
+  // Filters only leave less to read for the one clause that scores.
+  bool readsEveryMatch() const noexcept override {
+    if (!optionalWeights.empty() || std::ranges::count(mandatoryScores, 1) != 1) return false;
+    return mandatoryWeights[(size_t)(std::ranges::find(mandatoryScores, 1) - mandatoryScores.begin())]->readsEveryMatch();
+  }
+
   bool mayRankScoresExactly(IndexReader::Segment& segment) override {
     if (isConstantScoring()) return true;
     if (scorePolicy.kind != ScorePolicy::SUM) return false;

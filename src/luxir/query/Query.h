@@ -2237,6 +2237,9 @@ public:
     /// Whether scored windows count the matches that they pass over, so that a count
     /// or a domain costs no exhaustive ranking: see BulkScorer::attachTally().
     virtual bool tallies() const noexcept { return false; }
+    /// Whether every match is read whatever the floor is, which saves only the prices of
+    /// matches. Large segments may then be ranked at the same time.
+    virtual bool readsEveryMatch() const noexcept { return tallies(); }
 
     /// Metadata-only: no supplier, index walks, locks or cardinality counts.
     /// Levels name the work a count still needs; within a request a level only
