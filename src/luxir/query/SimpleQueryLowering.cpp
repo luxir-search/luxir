@@ -277,7 +277,7 @@ private:
   Binding bind(std::string_view name, const api::Qualifier& qualifier) {
     if (!typeableName(name)) {
       throw std::runtime_error("a name with 'fields' must not be empty, start with '+', '-' or '|', or "
-                               "contain a space, '*', ':', '\"', '(', ')' or '\\'");
+                               "contain a space, a double quote, '*', ':', '(', ')' or '\\'");
     }
     return {name, list(qualifier.filter ? filterFields(qualifier.fields) : textFields(qualifier.fields)), qualifier.filter};
   }

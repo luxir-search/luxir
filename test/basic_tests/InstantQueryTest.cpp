@@ -1726,6 +1726,14 @@ TEST_F(InstantQueryTest, openQuoteIsAPhraseToTheEnd) {
   EXPECT_EQ("1", ids("runner\" blade"));  // as in simple_query no quote can open there
 }
 
+TEST_F(InstantQueryTest, unicodePhraseDelimiters) {
+  EXPECT_EQ("1", ids("title_un:\u201Dblade runner\u201C", R"(,"qualifiers":["title_un"])"));
+  EXPECT_EQ("23", ids("-\uFF02blade runner\""));
+  EXPECT_TRUE(scores(type("\u201Cblade run", R"(,"caret":10)", true)).contains("1"));
+  EXPECT_TRUE(scores(type("\u201Cblade run\u201D", R"(,"caret":11)", true)).empty());
+  constexpr auto exact = R"(,"caret":19,"typos":false,"spacing":false)";
+  EXPECT_TRUE(scores(type("\u00ABblade runner\u00BB repl", exact, true)).contains("1"));
+}
 
 TEST_F(InstantQueryTest, theLastWordOfAnOpenQuoteCanComplete) {
   helper.indexAll({flatdoc("id", "4", "title_un", "blade red runner"),

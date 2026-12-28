@@ -154,6 +154,23 @@ TEST_F(SimpleQueryTest, phraseAndPrefix) {
   EXPECT_EQ(2u, docs.size());  // d1 (runner), d2 (running, runs)
 }
 
+TEST_F(SimpleQueryTest, unicodePhraseDelimiters) {
+  auto req = localReq(helper.getSearchEngine());
+  req->collection("main").topDocs("q")
+      .simpleQuery("title_un:\u201Eblade runner\u201C~bad", {"body_un"}, {"title_un"})
+      .fields({"id"}).limit(-1);
+  req->execute();
+  ASSERT_TRUE(req->ok()) << req->errorMsg();
+  auto docs = req->getDocs();
+  ASSERT_EQ(1u, docs.size());
+  EXPECT_TRUE(hasId(docs, "d1"));
+  EXPECT_TRUE(req->hasWarning("phrase_slop_malformed"));
+
+  docs = search("-\u00BBblade runner\"", {"title_un"});
+  EXPECT_EQ(2u, docs.size());
+  EXPECT_FALSE(hasId(docs, "d1"));
+}
+
 TEST_F(SimpleQueryTest, fuzzyTerm) {
   // "bladee" is one edit from both "blade" (deletion) and "bladed" (substitution)
   auto docs = search("bladee~1", {"title_un"});

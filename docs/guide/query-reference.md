@@ -710,9 +710,12 @@ What can be typed:
 or after `(`, so `rock-n-roll`, `c++` and `dune|messiah` are words, and `|` needs
 a space before it. A quote opens a phrase only there too, or after a sign or a
 name. `*` and `~` count at the end of a word. A `\` makes the next character text;
-the characters that can need one are `+ - | " ( ) * ~ :` and `\` itself. Input
-with every one of them escaped is searched as words: `\*:\*` is not every
-document.
+the characters that can need one are `+ - | ( ) * ~ :`, the quote delimiters and
+`\` itself. Input with every one of them escaped is searched as words: `\*:\*`
+is not every document.
+
+`U+201C`, `U+201D`, `U+201E`, `U+201F`, `U+00AB`, `U+00BB` and `U+FF02` act
+just like `"` and can open or close a phrase in any combination.
 
 What has no word in any of the text fields it searches, such as `&`, is no clause
 beside others: with `"operator": "and"`, `rock & roll` needs two words. Nor is a
@@ -1128,6 +1131,8 @@ If a quote is still open and the caret is at the end of its last word,
 the phrase completes that word. `"blade run` finds `blade runner` with the
 words in order and adjacent. `"blade ` is the phrase of the finished words
 typed so far. A closed quote always matches as a regular phrase.
+`U+201C`, `U+201D`, `U+201E`, `U+201F`, `U+00AB`, `U+00BB` and `U+FF02` can
+also open or close a phrase in any combination with each other or `"`.
 
 Prefer `simple_query` where people know the syntax and expect it to do exactly
 what it says, where a page shows warnings about it, where any of the words is
