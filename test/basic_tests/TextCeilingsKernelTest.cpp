@@ -4,6 +4,8 @@
 #include <random>
 
 #include "test/LuxirTest.h"
+#include "test/TestIndex.h"
+#include "test/TestUtils.h"
 #include "luxir/query/TextCeilingsKernel.h"
 
 namespace luxir::test {
@@ -18,6 +20,17 @@ TEST(TextCeilingsKernelTest, everyLevelKeepsTheSame) {
   auto levels = ceilings::supported();
   std::mt19937_64 rng((uint64_t)testing::UnitTest::GetInstance()->random_seed());
   auto below = [&](uint64_t n) { return (size_t)(rng() % n); };
+  // Lengths in less than a byte.
+  TestIndex index;
+  TestField body(index, "body_w");
+  body.startIndexing();
+  const std::string_view words = "a b c d e f g h";
+  for (int32_t doc = 0; doc < 2 * 4096; doc++) body.add(doc, words.substr(0, 1 + 2 * below(8)));
+  index.flush();
+  index.initReader();
+  auto& postings = index.reader->segments()[0].postingsReader();
+  const NormsReader packed(postings, *postings.fieldInfo("body_w"));
+  ASSERT_TRUE(packed.isPackedByDoc());
   int64_t asked = 0, kept = 0, cut = 0;
   for (int round = 0; round < 600; round++) {
     SCOPED_TRACE(round);
@@ -39,7 +52,11 @@ TEST(TextCeilingsKernelTest, everyLevelKeepsTheSame) {
     std::vector<std::vector<uint8_t>> columns(fields.size() + 2, std::vector<uint8_t>((size_t)state.maxDoc));
     for (auto& column : columns) bytes(column, 256);
     for (size_t f = 0; f < fields.size(); f++) {
-      if (below(4) != 0) fields[f].flat = columns[f].data();
+      switch (below(4)) {
+        case 0: break;
+        case 1: fields[f].packed = &packed; break;
+        default: fields[f].flat = columns[f].data();
+      }
       fields[f].together = below(2) != 0;
       bytes(fields[f].start, 60);
       bytes(fields[f].whole, 60);

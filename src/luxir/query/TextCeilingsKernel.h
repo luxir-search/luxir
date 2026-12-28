@@ -92,8 +92,8 @@ struct Kernel {
   KeepFn keep;
 };
 
-// Kernels that this CPU can run, the fastest last. On x86 the portable one is the first, and
-// on ARM there is only the one for NEON. They all keep the same documents.
+// Kernels that this CPU can run, from the portable one to the fastest. They all keep the same
+// documents.
 std::span<const Kernel> supported();
 
 } // namespace luxir::ceilings

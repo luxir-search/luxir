@@ -93,21 +93,24 @@ struct Avx2ByteBlock {
   static LUXIR_INLINE inline void gather(const uint8_t* from, uint64_t mask, uint8_t* to) {
     PortableByteBlock::gather(from, mask, to);
   }
-  // A row of 16 entries at a time, up to the row of the highest code, as lengths have low ones.
-  // Codes of other rows get their top bit set, and with that 0.
+  // A row of 16 entries at a time, up to the row of the highest code that is asked for, as
+  // lengths have low ones. Codes of other rows get their top bit set, and with that 0.
   static LUXIR_INLINE inline Avx2ByteBlock look(const ByteTable& table, const Avx2ByteBlock& codes, uint64_t mask) {
+    const __m256i wanted[2] = {spread((uint32_t)mask), spread((uint32_t)(mask >> 32))};
+    auto known = codes;
+    for (size_t i = 0; i < 2; i++) known.bytes[i] = _mm256_and_si256(known.bytes[i], wanted[i]);
     auto to = fill(0);
     const auto others = _mm256_set1_epi8(0x70);
-    const int last = highestOf(codes) >> 4;
+    const int last = highestOf(known) >> 4;
     for (int r = 0; r <= last; r++) {
       auto row = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)(table.data() + r * 16)));
       auto here = _mm256_set1_epi8((char)(r << 4));
       for (size_t i = 0; i < 2; i++) {
-        auto at = _mm256_adds_epu8(_mm256_xor_si256(codes.bytes[i], here), others);
+        auto at = _mm256_adds_epu8(_mm256_xor_si256(known.bytes[i], here), others);
         to.bytes[i] = _mm256_or_si256(to.bytes[i], _mm256_shuffle_epi8(row, at));
       }
     }
-    for (size_t i = 0; i < 2; i++) to.bytes[i] = _mm256_and_si256(to.bytes[i], spread((uint32_t)(mask >> (i * 32))));
+    for (size_t i = 0; i < 2; i++) to.bytes[i] = _mm256_and_si256(to.bytes[i], wanted[i]);
     return to;
   }
   friend LUXIR_INLINE inline Avx2ByteBlock most(Avx2ByteBlock a, const Avx2ByteBlock& b) {

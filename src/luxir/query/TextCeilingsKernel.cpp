@@ -13,6 +13,13 @@
 namespace luxir::ceilings {
 namespace {
 
+namespace portable {
+
+using ByteBlock = PortableByteBlock;
+#include "TextCeilingsKernelBody.inl"
+
+} // namespace portable
+
 #ifdef LUXIR_BYTES_NEON
 // Every CPU of the target has it.
 namespace neon {
@@ -21,13 +28,6 @@ using ByteBlock = NeonByteBlock;
 #include "TextCeilingsKernelBody.inl"
 
 } // namespace neon
-#else
-namespace portable {
-
-using ByteBlock = PortableByteBlock;
-#include "TextCeilingsKernelBody.inl"
-
-} // namespace portable
 #endif
 
 #ifdef LUXIR_BYTES_X86
@@ -53,10 +53,9 @@ using ByteBlock = VbmiByteBlock;
 #endif
 
 constexpr Kernel levels[] = {
+  {"portable", portable::keep},
 #ifdef LUXIR_BYTES_NEON
   {"neon", neon::keep},
-#else
-  {"portable", portable::keep},
 #endif
 #ifdef LUXIR_BYTES_X86
   {"avx2", avx2::keep},
