@@ -1235,7 +1235,8 @@ message SimpleQuery {
   // With true, a list of fields cannot mix nested paths, as with typos.
   optional bool spacing = 9;
 
-  // As InstantQuery.optional_between.
+  // As InstantQuery.optional_between, but unset = ["and"] only if letter
+  // corrections are on, for the query or for any of its fields.
   ArrStr optional_between = 10;
 }
 
@@ -1354,7 +1355,7 @@ message InstantQuery {
   // letters where corrections allow it. An unfinished word behind counts from its
   // second letter on. A word stays as it is if it is quoted, excluded, or typed
   // with '+' or a name, and beside another one of the list. Each entry is one
-  // word, analyzed for each field, such as "and". A list in JSON.
+  // word, analyzed for each field. A list in JSON. Unset = ["and"], empty = none.
   ArrStr optional_between = 16;
 }
 

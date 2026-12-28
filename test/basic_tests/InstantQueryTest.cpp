@@ -173,6 +173,25 @@ TEST_F(InstantQueryTest, optionalBetweenItsNeighbors) {
   EXPECT_TRUE(simple(R"(,"optional_between":["and"])"));
 }
 
+TEST_F(InstantQueryTest, andIsOptionalByDefault) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_un", "procter & gamble")}, UpdateMessage::COMMIT).success);
+  auto found = [&](std::string_view box, std::string_view settings) {
+    return !scores(run(std::format(R"({{"{}":{{"q":"procter and gamble","fields":["title_un","body_un"],"operator":"and"{}}}}})",
+                                   box, settings))).empty();
+  };
+  EXPECT_TRUE(found("instant_query", ""));
+  EXPECT_TRUE(found("instant_query", R"(,"typos":false,"spacing":false)"));
+  EXPECT_FALSE(found("instant_query", R"(,"optional_between":[])"));
+  EXPECT_FALSE(found("instant_query", R"(,"optional_between":["or"])"));
+  // It comes with corrections.
+  EXPECT_FALSE(found("simple_query", ""));
+  EXPECT_FALSE(found("simple_query", R"(,"spacing":true)"));
+  EXPECT_TRUE(found("simple_query", R"(,"typos":true)"));
+  EXPECT_TRUE(found("simple_query", R"(,"fields":["body_un",{"field":"title_un","typos":true}])"));
+  EXPECT_FALSE(found("simple_query", R"(,"typos":true,"optional_between":[])"));
+}
+
 // Where a word is very frequent, a text is worth more without it, as it is shorter then.
 TEST_F(InstantQueryTest, titleWithTheOptionalWordIsFirst) {
   helper.clear();

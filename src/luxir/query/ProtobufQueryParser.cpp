@@ -548,8 +548,9 @@ static float tieOf(std::optional<float> tie, std::string_view label, float defau
 
 // The words that are optional between their neighbors.
 static std::span<const std::string_view> optionalBetween(const std::optional<api::ArrStr>& settings,
-                                                         std::string_view query) {
-  if (!settings) return {};
+                                                         std::string_view query, bool usual) {
+  static constexpr std::string_view USUAL[] = {"and"};
+  if (!settings) return usual ? std::span<const std::string_view>(USUAL) : std::span<const std::string_view>{};
   for (auto entry : settings->v) {
     if (entry.empty() || entry.find_first_of(" \t\r\n") != std::string_view::npos) {
       throw RequestError(std::format("{} 'optional_between' got '{}'. Write each entry as one word, such as 'and'.", query, entry));
@@ -578,7 +579,7 @@ bool setTypoOptions(SimpleQueryOptions& options, const Request& request, bool de
     }
   }
   if (overrides && (corrects || spaces)) options.fieldTypos = fields;
-  options.optionalBetween = optionalBetween(request.optional_between, options.query);
+  options.optionalBetween = optionalBetween(request.optional_between, options.query, defaultsOn || corrects);
   if (defaultsOn || corrects || spaces) {
     auto& rules = options.words.emplace();
     rules.loosest = corrects ? Reading::CORRECTED : spaces ? Reading::SPACING : Reading::TYPED;

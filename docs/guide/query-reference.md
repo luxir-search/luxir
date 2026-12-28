@@ -688,7 +688,7 @@ applies when the rescore is a non-scoring filter. In the expression form:
 | `analyzer` | Optional [registered analyzer name](#query-time-analyzer) for term and phrase clauses on text fields. Other fields and prefix and fuzzy clauses are unaffected. |
 | `typos` | `true` also finds [other spellings](#typos) of plain words. Off by default. |
 | `spacing` | Allows splits, joins and changes to marks. Unset follows the letter corrections enabled in each field. |
-| `optional_between` | [Words that may be missing between their neighbors](#optional-between-its-neighbors), as a list. Unset is none. |
+| `optional_between` | [Words that may be missing between their neighbors](#optional-between-its-neighbors), as a list. Unset is `["and"]` if letter corrections are on, for the query or in any of its fields, and otherwise none. |
 
 What can be typed:
 
@@ -976,12 +976,13 @@ field, including fields that offer no corrections.
 ### Optional between its neighbors
 
 Most analyzers make no word of a `&` that stands alone, so *Procter & Gamble* is indexed
-as two words side by side. With `"optional_between": ["and"]`, `procter and gamble` finds
-it all the same: a typed `and` is then also met where the word before it stands directly in
-front of the word behind it, in one field that indexes positions. No word is missing, and
-the two count as standing together. If all words are asked for, the score is 4 percent
-lower for each word that is only met like this. So a title with the word normally comes
-before one without it if they are equal otherwise, and `popularity` can turn it round.
+as two words side by side. `procter and gamble` finds it all the same: with
+`"optional_between": ["and"]`, the default of `instant_query`, a typed `and` is also met
+where the word before it stands directly in front of the word behind it, in one field that
+indexes positions. No word is missing, and the two count as standing together. If all words
+are asked for, the score is 4 percent lower for each word that is only met like this. So a
+title with the word normally comes before one without it if they are equal otherwise, and
+`popularity` can turn it round.
 
 - The neighbors can have other letters and marks where the query allows it: `proctor and
   gamble`. Neighbors that would have to be split or joined do not count: `bladerunner and
@@ -997,7 +998,8 @@ before one without it if they are equal otherwise, and `popularity` can turn it 
   another word of the list. If the text begins or ends with it, it is a word as any other.
 - The list can have other words, such as `["and", "und"]`. Each entry is one word and
   is analyzed for each field. It has no effect in a field that has no such word, as it
-  drops `and` as a stop word, or that has several for it. Explain names these as well.
+  drops `and` as a stop word, or that has several for it. Explain names these as well. An
+  empty list turns all of this off.
 
 A typed `&` does not stand for `and`: `law & order` finds *Law and Order* because that
 has both words, but no closer than any other text with a word between them.
@@ -1077,7 +1079,7 @@ group, a word with `*` or `~`, or `name:` with a name that `qualifiers` has.
 | `caret` | An offset in Unicode code points from the start of `q`. Unset or past the end uses the end. Negative offsets are an error. With `prefix:false` the caret has no effect. |
 | `typos` | Letter corrections. `true` (default), `false`, or [length and protection settings](#typos). |
 | `spacing` | Splits, joins and changes to marks. `true` by default. Accepts a boolean on the query or in a field entry. |
-| `optional_between` | [Words that may be missing between their neighbors](#optional-between-its-neighbors), as a list. Unset is none. |
+| `optional_between` | [Words that may be missing between their neighbors](#optional-between-its-neighbors), as a list. `["and"]` by default, `[]` for none. |
 | `relax` | What a list with [few results](#few-results) does: `true`, `false`, or `{"typos_below": 20, "missing_below": 20, "max_missing": 2, "drop": "any"}`. |
 | `factors` | [Score factors](#score-factors) for letter corrections, spacing, missing words, and whole words at the caret. |
 | `tie` | Adds this share of the scores of the other fields to the best one. In `[0, 1]`, default `0`. |
