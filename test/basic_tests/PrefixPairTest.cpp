@@ -178,6 +178,76 @@ TEST_F(PrefixPairTest, quotesReadAhead) {
   }
 }
 
+// Every window has all words that can end the open quote. The texts are equally long and have i % 4 pairs.
+TEST_F(PrefixPairTest, quotesOverManyWindows) {
+  constexpr int32_t WINDOWS = 12, WORDS = 8;
+  std::vector<Doc> docs(WINDOWS * DocsEnumMeta::L1_DOCS);
+  std::vector<int> having;
+  std::map<std::string, int64_t> kinds;
+  for (size_t i = 0; i < docs.size(); i++) {
+    auto word = [&](size_t n) { return std::format("ri{}", (i / 4 + n) % WORDS); };
+    std::string texts[] = {"ri0 left other ri0 left other", "left " + word(0) + " other ri0 left other",
+                           "left " + word(0) + " left " + word(1) + " other left",
+                           "left " + word(0) + " left " + word(1) + " left " + word(2)};
+    std::string kind = i % 5 ? "x" : "y";
+    docs[i] = flatdoc("id", std::to_string(i), "body_w", texts[i % 4], "kind_s", kind, "num_i", (int64_t)(i * 7919 % 100003));
+    if (i % 4) having.push_back((int)i), kinds[kind]++;
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1).success);
+  reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  std::array terms{std::string_view("left")};
+  std::array<int32_t, 2> positions{0, 1};
+  MatchNoDocsQuery none;
+  PhrasePrefixQuery query("body_w", terms, positions, "ri", 0, 0, {}, {}, &none);
+  auto listsRead = [&](size_t most) {
+    SearchOverridesGuard guard(PrefixPair::mostPositions);
+    PrefixPair::mostPositions = most;
+    SkipStatsScope stats;
+    auto* scorer = query.createWeight(context, Query::NEED_SCORES)->createScorer(pool, reader->segments().front());
+    std::vector<int> found;
+    for (int32_t doc = scorer->next(); doc != END; doc = scorer->next()) found.push_back(doc);
+    EXPECT_EQ(having, found);
+    return SkipStats::quoteListsRead;
+  };
+  EXPECT_LT(listsRead(PrefixPair::mostPositions), WORDS * WINDOWS / 2);
+  EXPECT_EQ(WORDS * WINDOWS, listsRead(1));  // each span is one window
+
+  auto run = [&](std::string_view more) {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"\"left r","fields":["body_w"]}}}},"fields":["id"],{}}})", more),
+                      req->rawRequest(), req->mr);
+    req->collection("main").execute(false);
+    return req;
+  };
+  auto ids = [](auto& req) {
+    std::vector<int> result;
+    for (auto id : std::get<api::ColStr>(req->docList()->columns.at("id").kind).v) result.push_back(std::stoi(std::string(id)));
+    return result;
+  };
+  auto page = [](const std::vector<int>& all, int from) { return std::vector<int>(all.begin() + from, all.begin() + from + 20); };
+  auto best = having, byNumber = having;
+  std::ranges::stable_sort(best, std::greater{}, [](int i) { return i % 4; });
+  std::ranges::sort(byNumber, {}, [](int i) { return (int64_t)i * 7919 % 100003; });
+  for (int from : {0, 20, 9000}) {
+    auto req = run(std::format(R"("offset":{},"limit":20,"count_limit":0)", from));
+    ASSERT_OK(req);
+    EXPECT_EQ(page(best, from), ids(req)) << from;
+  }
+  auto req = run(R"("limit":20,"count_limit":-1,"sort":"num_i asc","ops":{"kinds":{"field_facet":{"field":"kind_s"}}})");
+  ASSERT_OK(req);
+  EXPECT_EQ(page(byNumber, 0), ids(req));
+  EXPECT_EQ((int64_t)having.size(), req->docList()->found);
+  const auto& facet = *req->docList()->ops.at("kinds")->facetResult();
+  auto labels = std::get<api::ColStr>(facet.bucket_ids->kind).v;
+  std::map<std::string, int64_t> counted;
+  for (size_t i = 0; i < labels.size(); i++) counted[std::string(labels[i])] = facet.counts[i];
+  EXPECT_EQ(kinds, counted);
+}
+
 // What is possible and the leading places leave few documents of a segment, or many.
 TEST_F(PrefixPairTest, windowsAndSets) {
   using Docs = PrefixPair::Docs;

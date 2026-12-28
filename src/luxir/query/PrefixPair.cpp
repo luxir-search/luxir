@@ -51,6 +51,7 @@ class Candidates {
   // all other documents.
   Vector<uint64_t>& filter;
   size_t remaining = 0;
+  size_t range = 0;  // the first document of the range that was asked for last
   bool frequencies;
 
   size_t find(const int32_t*& at, int32_t doc) const {
@@ -88,6 +89,7 @@ public:
   void clear() {
     pollReadRequest();
     docs.clear();
+    range = 0;
     starts.assign(1, 0);
     owed.clear();
   }
@@ -167,10 +169,13 @@ public:
   }
 
   // The documents of [from, to) to which a list has supplied a position, and how many were.
-  // Returns the first one behind them.
+  // Returns the first one behind them. Ranges come in order, but one can be asked for again.
   template<class Emit>
-  int32_t supplied(int32_t from, int32_t to, Emit&& emit) const {
-    for (auto i = (size_t)(std::ranges::lower_bound(docs, from) - docs.begin()); i < docs.size(); i++) {
+  int32_t supplied(int32_t from, int32_t to, Emit&& emit) {
+    if (range > 0 && docs[range - 1] >= from) range = 0;
+    const auto* data = docs.data();
+    range = (size_t)(screaming::gallopLowerBound(data + range, data + docs.size(), from) - data);
+    for (size_t i = range; i < docs.size(); i++) {
       if (counts[i] == 0) continue;
       if (docs[i] >= to) return docs[i];
       emit(docs[i], counts[i]);
@@ -380,6 +385,7 @@ class PairScorer final : public WindowScorer<PairScorer, Query::Scorer> {
     else if (listsCost >= lost * positionsCost) span = (int32_t)std::min((int64_t)2 * span, (int64_t)maxDoc);
     else span = std::max(WINDOW, span / 2);
     passed = 0;
+    const auto start = from;
     const auto to = (int32_t)std::min((int64_t)from + span, (int64_t)maxDoc);
     // Term frequency and the actual length reject others before their positions are read.
     auto eligible = [&](int32_t doc) {
@@ -399,7 +405,10 @@ class PairScorer final : public WindowScorer<PairScorer, Query::Scorer> {
       from = literals.collect(candidates, from, (int32_t)end, everyDoc, eligible);
     }
     readTo = from;
-    listsCost = (double)suffix.read(candidates) * OPEN_COST;
+    span = std::min(span, from - start);
+    auto lists = suffix.read(candidates);
+    if (SkipStats::enabled) SkipStats::quoteListsRead += (int64_t)lists;
+    listsCost = (double)lists * OPEN_COST;
     positionsCost = (double)(candidates.positions() * POSITION_COST);
   }
 

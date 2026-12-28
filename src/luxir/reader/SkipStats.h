@@ -512,6 +512,7 @@ struct SkipStats {
   // Dictionary terms examined for the corrections of typed words (Spellings).
   static inline int64_t typoTermsExamined = 0;
   static inline int64_t typoPairSampleDocs = 0;  // documents in blocks read to sample neighboring words
+  static inline int64_t quoteListsRead = 0;      // of the words that end an open quote, again for each span
   // Documents scored by each reading of typed words that all have to match.
   static inline std::array<int64_t, 3> typoDocsByReading{};
   static inline int64_t typoDocsPassedOver{};
@@ -532,7 +533,7 @@ struct SkipStats {
   static inline int64_t typoFrontDocsScored{};  // for the front of a list alone
 
   static void reset() {
-    typoTermsExamined = typoPairSampleDocs = 0;
+    typoTermsExamined = typoPairSampleDocs = quoteListsRead = 0;
     typoDocsByReading = {};
     typoDocsPassedOver = typoCeilingCuts = typoFactorCuts = typoCeilingRuns = 0;
     typoDocsScored = typoFrontDocsScored = 0;
