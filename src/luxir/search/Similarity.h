@@ -281,6 +281,13 @@ public:
       }
     }
 
+    // The same for each length code in order, with a frequency of its own.
+    void scoreCodes(const std::array<int32_t, 256>& tf, std::array<float, 256>& out) const {
+      for (size_t norm = 0; norm < out.size(); norm++) {
+        out[norm] = bm25ScoreFromDenominator(weight, bm25Denominator((float) tf[norm], invNorm[norm]), 1.0f);
+      }
+    }
+
     // Keep the vector and reduction loop alignment stable when unrelated cold
     // functions move. Otherwise gcc can add a retired padding instruction on
     // every frontier evaluation, despite generating identical scoring code.

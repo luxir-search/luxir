@@ -239,6 +239,7 @@ class BoundValueProgram {
   // whose per-leaf stats can narrow bounds.
   std::span<uint32_t> windowColumns;
   std::span<ValueBounds> windowScratch;
+  std::span<const ValueBounds*> folded;  // by node, of the last fold
   struct ScalarBatch {
     uint32_t root = UINT32_MAX;
     std::span<uint32_t> order;
@@ -326,9 +327,13 @@ private:
                              std::span<ScalarValueResult> results, bool forward);
   void propagateBounds(const ValueBounds& scoreBounds);
   int32_t narrowColumnToWindow(uint32_t node, int32_t doc);
-  // Bounds of a node from those of the leaves, which leafBounds(index) gives.
-  template <class LeafBounds>
-  const ValueBounds& foldBounds(uint32_t node, LeafBounds&& leafBounds);
+  // Bounds of a node from those that known(index) gives, or null for a node that is to be
+  // folded from its children.
+  template <class Known>
+  const ValueBounds& foldBounds(uint32_t node, Known&& known);
+  bool folds(uint32_t node) const {
+    return program.nodes[node].kind == ValueNodeKind::FUNCTION && program.nodes[node].plugin == nullptr;
+  }
 };
 
 } // namespace luxir

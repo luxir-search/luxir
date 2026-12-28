@@ -1351,18 +1351,6 @@ public:
   // How many documents at most have a pair of words, whose text has to be read.
   int64_t countPairs(uint32_t wantedLanes) const { return pairsByLanes[rowsOf(wantedLanes)]; }
 
-  // Of the documents of its terms, added up, the share of those whose frequency is read. For
-  // a completion there is none.
-  double frequencyShare() const {
-    int64_t read = 0, all = 0;
-    for (const auto& term : terms) {
-      int64_t docs = term.alternative->docFreq(segment);
-      all += docs;
-      if (!term.alternative->completion) read += docs;
-    }
-    return all > 0 ? (double)read / (double)all : 0.0;
-  }
-
   size_t farMasks() const { return (size_t)std::ranges::count_if(expansions, &CompletionState::bitSet); }
   size_t closeMasks() const { return expansions.size(); }
   bool groupTerms() const { return false; }

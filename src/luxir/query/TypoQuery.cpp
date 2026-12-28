@@ -525,11 +525,11 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
 
   // What ceilings take to make, in documents to price.
   struct CeilingCost {
-    static constexpr double TERM = 32;
+    static constexpr double TERM = 16;
     // With factors most documents are dropped by those, so the terms count less.
-    static constexpr double FACTOR = 200;
+    static constexpr double FACTOR = 300;
     static constexpr double GROUP = 40;
-    static constexpr double WORTH = 1024;
+    static constexpr double WORTH = 768;
   };
 
   // Whether to know what each document can have at most before it is priced: once pricing
@@ -542,10 +542,12 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
     if (!by && prices->groupTerms()) return false;
     if (TypoQuery::lookAheadForTests) return true;
     if (matches == nullptr || !((by ? by->floor() : floor) > 0.0f)) return false;
+    auto expect = [&](int32_t end) { return demand.scoredShare * outlook->expect(end - windowStart); };
+    double soon = priced + expect(windowEnd);
+    if (by && soon < CeilingCost::WORTH) return false;
     double cost = by ? CeilingCost::FACTOR + CeilingCost::GROUP * (double)matches->countPricedAlike()
         : CeilingCost::TERM * (double)prices->countTerms((1u << prices->limits()) - 1);
-    auto expect = [&](int32_t end) { return demand.scoredShare * outlook->expectPrice(end - windowStart); };
-    return priced + expect(windowEnd) >= (by ? CeilingCost::WORTH : cost) && expect(maxDoc) >= cost;
+    return (by || soon >= cost) && expect(maxDoc) >= cost;
   }
 
   Matches& open() {
@@ -697,7 +699,7 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
     limits = window.limits;
     if (prices == nullptr || here == 0) return;
     int64_t many = countIn(this->window());
-    outlook->addRead(docs, many, priceOf(many));
+    outlook->addRead(docs, many);
     if (ceilings && many > 0) {
       int32_t last = lastInWindow();
       int64_t left = keepReaching(many);
@@ -716,7 +718,7 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
       if (SkipStats::enabled) SkipStats::typoDocsPassedOver += many - left;
       many = left;
     }
-    if (!ceilings) priced += demand.scoredShare * priceOf(many);
+    if (!ceilings) priced += demand.scoredShare * (double)many;
     if (!looks || many == 0 || narrowed) return;
     GatheredMatches gathered{windowBits.first(words()), windowStart, windowEnd, *matches};
     if (!outlook->narrowDown(window, (double)many, (double)many, floor, &gathered)) return;
@@ -737,28 +739,16 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
     return windowStart + (int32_t)(w * 64) + 63 - std::countl_zero(windowBits[w]);
   }
 
-  // What the window's matches cost, of which there are so many. With a factor it has to be
-  // read for all of them.
-  double priceOf(int64_t many) const {
-    if (!positional || omissions == 0 || factors()) return (double)many;
-    int64_t lacking = 0;
-    if (many > 0) for (size_t k = 0; k < omissions; k++) {
-      for (size_t w = 0; w < words(); w++) lacking += std::popcount(windowBits[w] & found->lacking[k][w]);
-    }
-    return outlook->price(many, lacking);
-  }
-
   // Of the window's matches those that can still reach the floor, of the parent if it has a
   // factor for each. Returns how many are left.
   [[gnu::noinline]] int64_t keepReaching(int64_t many) {
-    double before = priceOf(many);
-    if (!outlook->affordsCeilings(words(), many, before, factors() != nullptr)) return many;
+    if (!outlook->affordsCeilings(words(), many)) return many;
     dropFrom(DroppedBy::CEILING, factors(), [&] {
       ceilings->keep(windowBits.first(words()), windowStart, windowEnd, *matches,
                      omissions > 0 ? std::span<const Bits>(found->lacking).first(omissions) : std::span<const Bits>{}, floor);
     });
     int64_t left = countIn(window());
-    outlook->savedByCeilings(before - priceOf(left));
+    outlook->savedByCeilings(many - left);
     if (SkipStats::enabled) {
       SkipStats::typoDocsPassedOver += many - left;
       SkipStats::typoCeilingCuts += many - left;
