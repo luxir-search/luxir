@@ -513,6 +513,7 @@ struct SkipStats {
   static inline int64_t typoTermsExamined = 0;
   static inline int64_t typoPairSampleDocs = 0;  // documents in blocks read to sample neighboring words
   static inline int64_t quoteListsRead = 0;      // of the words that end an open quote, again for each span
+  static inline size_t pairPositionsHeld = 0;  // the most owed positions held in one batch
   // Documents scored by each reading of typed words that all have to match.
   static inline std::array<int64_t, 3> typoDocsByReading{};
   static inline int64_t typoDocsPassedOver{};
@@ -534,6 +535,7 @@ struct SkipStats {
 
   static void reset() {
     typoTermsExamined = typoPairSampleDocs = quoteListsRead = 0;
+    pairPositionsHeld = 0;
     typoDocsByReading = {};
     typoDocsPassedOver = typoCeilingCuts = typoFactorCuts = typoCeilingRuns = 0;
     typoDocsScored = typoFrontDocsScored = 0;

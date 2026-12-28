@@ -95,13 +95,14 @@ public:
   enum class Docs { AUTO, WINDOWS, WHOLE, DOMAIN };
   static inline Docs docsForTests = Docs::AUTO;
 
-  // So many positions of the left term are held at a time, or four times as many if that is all.
+  // So many positions at a time, or four times as many when that holds the whole pair.
+  // A single document can exceed either bound.
   static inline size_t mostPositions = 1 << 18;
 
   // The left term has the given size in the ranges. With a domain, only its documents.
   static std::unique_ptr<DocSet> read(IndexReader::Segment& segment, const DecodedFieldRecord& field,
       std::string_view left, std::string_view right, std::span<const Range> ranges, const PairSize& size,
-      DocSet* domain = nullptr);
+      RequestMemTracker& tracker, DocSet* domain = nullptr);
 
   // Reads a begun split forward, for one consumer: in windows, or all that he can want at once as
   // soon as that costs less than the windows ahead.

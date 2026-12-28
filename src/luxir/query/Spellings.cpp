@@ -269,7 +269,8 @@ class PairCount {
     }
   };
 
-  std::unique_ptr<DocSet> readRanges(const Half& half, const Spelling& split, std::span<const PrefixPair::Range> ranges) {
+  std::unique_ptr<DocSet> readRanges(const Half& half, const Spelling& split, std::span<const PrefixPair::Range> ranges,
+                                   RequestMemTracker& tracker) {
     if (phrase) {
       DocSetBuilder docs(half.segment->maxDoc());
       auto* scorer = phrase->createScorer(*pool, *half.segment);
@@ -281,14 +282,14 @@ class PairCount {
     auto size = half.size;
     size.leftDocs = (int32_t)std::min<int64_t>(size.leftDocs, (int64_t)ranges.size() * BLOCK);
     size.leftPositions = (int64_t)((double)size.leftPositions * size.leftDocs / half.size.leftDocs);
-    return PrefixPair::read(*half.segment, *half.field, split.term, split.second, ranges, size);
+    return PrefixPair::read(*half.segment, *half.field, split.term, split.second, ranges, size, tracker);
   }
 
-  void readCompletions(const Spelling& split) {
+  void readCompletions(const Spelling& split, RequestMemTracker& tracker) {
     found = 0;
     for (Half& half : halves) {
       const PrefixPair::Range whole{0, half.segment->maxDoc()};
-      half.having = PrefixPair::read(*half.segment, *half.field, split.term, split.second, {&whole, 1}, half.size);
+      half.having = PrefixPair::read(*half.segment, *half.field, split.term, split.second, {&whole, 1}, half.size, tracker);
       half.blocksRead = half.blocks();
       auto* live = half.segment->liveDocSet();
       found += live ? DocSet::intersectionCard(half.having.get(), live) : half.having->card();
@@ -297,7 +298,7 @@ class PairCount {
   }
 
   // Forward only.
-  void readBlocks(std::span<const int64_t> places, const Spelling& split) {
+  void readBlocks(std::span<const int64_t> places, const Spelling& split, RequestMemTracker& tracker) {
     size_t h = 0;
     const size_t before = known.size();
     BlockRanges boundaries;
@@ -305,7 +306,7 @@ class PairCount {
     auto readHalf = [&] {
       if (ranges.empty()) return;
       Half& half = halves[h];
-      auto docs = readRanges(half, split, ranges);
+      auto docs = readRanges(half, split, ranges, tracker);
       // The count chooses the spelling. The set supplies raw membership once all blocks were read.
       auto* live = half.segment->liveDocSet();
       auto range = ranges.begin();
@@ -495,16 +496,17 @@ public:
     if (blocks == 0 || readsAll()) return;
     const bool largest = parts == lastParts || fits(parts);
     const bool firstPair = found == 0;
+    auto& tracker = context.planningContext().memoryTracker;
     if (byCompletions) {
       if (!fits(parts)) return;
-      readCompletions(split);
+      readCompletions(split, tracker);
     } else {
       const std::vector<int64_t> larger = placesOf(parts);
       if (!std::ranges::includes(known, larger, {}, &Block::place)) {
         std::vector<int64_t> more;
         auto places = known | std::views::transform(&Block::place);
         std::ranges::set_difference(readsAhead() ? placesOf(lastParts) : larger, places, std::back_inserter(more));
-        readBlocks(more, split);
+        readBlocks(more, split, tracker);
       }
       read = found = 0;
       auto block = known.begin();
