@@ -1125,7 +1125,7 @@ A larger `k1` lets repeated terms keep adding score; `0` scores presence only.
 where there are no length norms (`norms: false` or `index_options: "docs"`).
 
 ```json
-{"fields": {"title": {"type": "text", "k1": 0.9, "b": 0.3}}}
+{"fields": {"body": {"type": "text", "k1": 0.9, "b": 0.4}}}
 ```
 
 Both are inherited like other properties and are read at query time, so a
