@@ -126,7 +126,8 @@ struct TypedWords {
     // read, evenly spread: a sixteenth of them first, then a quarter, then all, until
     // it is certain which split most documents have, and that chance does not explain
     // it. If it never is, the estimates decide. So a split is exact unless both halves
-    // are in more documents.
+    // are in more documents. If the second one is unfinished, those with the first are
+    // read like that, or once all with a completion if these are not more (see Spellings).
     int64_t splitSample = 32768;
     // To find likely corrections, about as many documents of pairs are read for all words
     // together. Those of the words behind keep their price then. Texts that people type
@@ -263,7 +264,11 @@ struct Spelling {
 //   sqrt(n + 1) + 3 < sqrt(E),
 // a distance that small numbers do not reach by accident. If the rarer word is in
 // more than splitSample documents, that is decided by the largest sample and not by
-// all of them: n is of it, and E in proportion. A merge can change the sample.
+// all of them: n is of it, and E in proportion. A merge can change the sample. How many
+// documents have a completion of an unfinished second word is not known without reading them, so
+// the documents of the first word are sampled, even if it is the more frequent one. If the
+// completions, added up with deleted documents, are in no more than splitSample, all of them are
+// read, and n and E are of all documents.
 // For a word that is nowhere, a finished split is free if it passes the chance
 // test and either beats every kept one-edit correction or has the pair in its
 // best field at least ten times as often as chance predicts.
@@ -298,6 +303,9 @@ struct Spelling {
 // which is in 59,109, because by chance it would be in 76,440. Letting a split
 // pass that is in many times the documents of the word would not tell such cases
 // apart: some that are meant are in 30 times as many, some that are not in 150.
+// So it is with an unfinished second word if all documents with a completion are read. If
+// these are a few more than splitSample, a sample of the first word decides, which is often too
+// small to see that chance would give more. The same pair is then a split.
 //
 // Plain data that points only into the pool it was made in. It depends on the
 // terms, raw frequencies and live documents of the reader and on everything

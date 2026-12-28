@@ -466,6 +466,20 @@ protected:
     return std::string(split->term) + " " + std::string(split->second);
   }
 
+  // An unfinished word as a word and a beginning: the first one, and by field the documents that have
+  // them together. The largest sample has 16 blocks.
+  std::pair<std::string, std::vector<int64_t>> begunSplitOf(std::string_view word, std::vector<Oracle::Field> fields) {
+    Oracle::Query q{.places = {{.word = std::string(word), .unfinished = true}}, .fields = std::move(fields)};
+    Typed typed(q, {.splitCount = 5000});
+    typed.words.rules.splitSample = 16 * Postings::DOCS_BLOCK_SIZE;
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    const auto& spellings = Spellings::choose(context, typed.words).edges.front().spellings;
+    auto split = std::ranges::find(spellings, Spelling::Kind::SPLIT, &Spelling::kind);
+    if (split == spellings.end()) return {};
+    return {std::string(split->term), {split->docFreq.begin(), split->docFreq.end()}};
+  }
+
   // Low enough that some words are too common to be split.
   static Oracle::Rules rules() { return {.common = 3, .splitCount = 10, .splitShare = 8}; }
 };
@@ -1240,6 +1254,105 @@ TEST_F(TypoToleranceTest, repartitioningCanChangeASplitSample) {
   reader = helper.getIndexWriter()->snapshots.readers.getReader();
   ASSERT_EQ(2u, reader->segments().size());
   EXPECT_EQ("", splitOf("alphabeta", 16 * block));
+}
+
+// The title has as many words that begin with "ran" as the largest sample has documents, so all of them
+// are read, wherever they are. The body has one more: there a sample decides. The first one is block 21.
+TEST_F(TypoToleranceTest, begunSplitsOfFewCompletionsNeedNoSample) {
+  constexpr int block = Postings::DOCS_BLOCK_SIZE;
+  // By chance 408 documents would have the pair. 295 may be that few by accident, 294 not.
+  for (int pairs : {100, 294, 295, 380}) {
+    for (int from : {21, 22}) {
+      SCOPED_TRACE(std::format("{} pairs from block {}", pairs, from));
+      std::vector<Doc> texts;
+      for (int i = 0; i < 64 * block; i++) {
+        bool pair = i >= from * block && i < from * block + pairs;
+        std::string title = pair ? "the ranch of" : i < 16 * block - pairs ? "ranger the of" : "the other of";
+        texts.push_back(flatdoc("title_w", title, "body_w", i == 64 * block - 1 ? "ranger the of" : title));
+      }
+      texts.push_back(flatdoc("title_w", "theran", "body_w", "theran"));
+      helper.clear();
+      ASSERT_TRUE(helper.indexAll(texts, UpdateMessage::COMMIT).success);
+      reader = helper.getIndexWriter()->snapshots.readers.getReader();
+      using Counts = std::vector<int64_t>;
+      const int title = pairs < 295 ? 0 : pairs;
+      EXPECT_EQ(title == 0 ? Counts{} : Counts{title}, begunSplitOf("theran", {{.name = "title_w"}}).second);
+      // The sample of the body is block 21. If that has pairs, they seem to be in as many documents as have a
+      // completion. It is too small to see that chance would give more.
+      const int body = from == 21 ? 16 * block + 1 : 0;
+      EXPECT_EQ(title + body == 0 ? Counts{} : (Counts{title, body}),
+                begunSplitOf("theran", {{.name = "title_w"}, {.name = "body_w"}}).second);
+    }
+  }
+}
+
+// All documents with "ranch" are read. Those with "angle" are more, so of "ther" it is one block in four.
+TEST_F(TypoToleranceTest, begunSplitReadWholeAgainstOneSampled) {
+  constexpr int block = Postings::DOCS_BLOCK_SIZE;
+  for (int every : {8, 2}) {
+    std::vector<Doc> texts;
+    for (int i = 0; i < 64 * block; i++) {
+      std::string title = i % 4 ? "the of" : "the ranch";
+      title += i % every == 0 ? " ther angle" : i % 2 == 0 ? " angle ther" : " ther of";
+      texts.push_back(flatdoc("title_w", title));
+    }
+    texts.push_back(flatdoc("title_w", "theran"));
+    helper.clear();
+    ASSERT_TRUE(helper.indexAll(texts, UpdateMessage::COMMIT).success);
+    reader = helper.getIndexWriter()->snapshots.readers.getReader();
+    auto [first, documents] = begunSplitOf("theran", {{.name = "title_w"}});
+    EXPECT_EQ(every == 8 ? "the" : "ther", first);
+    EXPECT_EQ((std::vector<int64_t>{every == 8 ? 16 * block : 32 * block}), documents);
+  }
+}
+
+// The same against the reference, which counts all documents. The pairs are in a part of them, many or
+// too few, and some have two completions.
+TEST_F(TypoToleranceTest, begunSplitsAgainstChance) {
+  size_t splits = 0, refused = 0;
+  for (int round = 0; round < 16; round++) {
+    docs.assign(3000 + rng() % 3000, {});
+    const size_t from = rng() % 1500, upTo = from + (round % 2 ? 50 + rng() % 100 : 800 + rng() % 700);
+    const bool present = round % 4 != 0;
+    for (size_t i = 0; i < docs.size(); i++) {
+      docs[i].deleted = round % 3 == 0 && rng() % 9 == 0;
+      for (auto field : FIELDS) {
+        auto& value = docs[i].fields[std::string(field)].emplace_back();
+        const auto kind = rng() % 20;
+        const std::string end = "cd" + std::string(rng() % 3, 'e');
+        if (i >= from && i < upTo && kind < 5) value = {{"ab", 0}, {end, 1}, {kind == 0 ? "cd" : "x", 2}};
+        else if (kind < 4) value = {{end, 0}, {"ab", 1}, {"x", 2}};
+        else value = {{"ab", 0}, {"x", 1}, {present && i % 1000 == 7 ? "abcde" : "y", 2}};
+      }
+    }
+    indexDocs(docs.size() / (1 + rng() % 4) + 1);
+    Oracle::Query q{.places = {{.word = "abcd", .unfinished = true}},
+                    .fields = {{.name = std::string(FIELDS[0])}, {.name = std::string(FIELDS[1])}}};
+    Oracle::Rules often{.splitCount = 5000};
+    Oracle oracle(docs, q, often);
+    Typed typed(q, often);
+    typed.words.rules.splitSample = 16 * Postings::DOCS_BLOCK_SIZE;
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    SCOPED_TRACE(std::format("round {}, pairs from {} to {} of {}", round, from, upTo, docs.size()));
+    const auto& reference = oracle.word(0).spellings;
+    const auto& spellings = Spellings::choose(context, typed.words).edges.front().spellings;
+    auto expected = std::ranges::find_if(reference, [](const Oracle::Spelling& s) { return s.kind == Oracle::Kind::SPLIT && s.beginning; });
+    auto split = std::ranges::find(spellings, true, &Spelling::begun);
+    ASSERT_EQ(expected == reference.end(), split == spellings.end());
+    if (split == spellings.end()) {
+      refused++;
+      continue;
+    }
+    splits++;
+    EXPECT_EQ(expected->word, split->term);
+    EXPECT_EQ(expected->second, split->second);
+    EXPECT_EQ(expected->count, split->count);
+    EXPECT_EQ((int)expected->from, (int)split->from);
+    EXPECT_TRUE(std::ranges::equal(expected->docFreq, split->docFreq));
+  }
+  EXPECT_GT(splits, 0u);
+  EXPECT_GT(refused, 0u);
 }
 
 // The same against the reference, with halves in several fields and few or many

@@ -198,15 +198,18 @@ class PairCount {
     int64_t docs;
     int64_t found = 0;
   };
-  std::vector<Block> known;     // that were read, in their order
-  std::vector<int64_t> sample;  // those of them that count
+  std::vector<Block> known;  // that were read, in their order
   int64_t blocks = 0;
-  int64_t docs;  // that have the rarest word
+  int64_t docs;  // that have the rarest word, or as many as can have it beside a completion
+  int64_t possible;  // no more documents have the split, whatever the sample says
   int64_t read = 0;
   int64_t found = 0;
   int64_t lastParts;    // of the largest sample
   std::pair<double, double> byChance = {};  // bounds on documents that would have the split
   bool judged;          // found counts, whatever the largest sample has besides
+  // Of a begun split: more documents have its first word than the largest sample has, but not more
+  // have a completion. Those are not in blocks, so they are read all at once, and no sample decides.
+  bool byCompletions = false;
 
   static double chance(double first, double second, double docs, const Similarity::FieldStats& field,
                        const IndexReader& reader) {
@@ -237,7 +240,7 @@ class PairCount {
                   const PrefixFrequency& prefix) {
     CachedFieldInfo& info = *context.getCachedFieldInfo(field);
     if (!judged) boundPrefixChance(context, split, field, prefix);
-    docs = 0;
+    docs = possible = 0;
     auto frequencies = prefix.segments();
     for (auto& segment : context.topReader.segments()) {
       auto ord = (size_t)segment.ord;
@@ -250,7 +253,10 @@ class PairCount {
       halves.push_back({&segment, left, blocks, record, {suffix.terms, left->docFreq, left->totalTermFreq}});
       docs += left->docFreq;
       blocks += (left->docFreq + BLOCK - 1) / BLOCK;
+      possible += std::min(left->docFreq, suffix.upper());
     }
+    byCompletions = !fits(lastParts) && prefix.statistics().sum <= lastParts * BLOCK;
+    if (byCompletions) docs = possible;
   }
 
   double expectedIn(double expected, int64_t documents) const { return expected * ((double)documents / (double)docs); }
@@ -299,6 +305,18 @@ class PairCount {
     size.leftDocs = (int32_t)std::min<int64_t>(size.leftDocs, (int64_t)ranges.size() * BLOCK);
     size.leftPositions = (int64_t)((double)size.leftPositions * size.leftDocs / half.size.leftDocs);
     return PrefixPair::read(*half.segment, *half.field, split.term, split.second, ranges, size);
+  }
+
+  void readCompletions(const Spelling& split) {
+    found = 0;
+    for (Half& half : halves) {
+      const PrefixPair::Range whole{0, half.segment->maxDoc()};
+      half.having = PrefixPair::read(*half.segment, *half.field, split.term, split.second, {&whole, 1}, half.size);
+      half.blocksRead = half.blocks();
+      auto* live = half.segment->liveDocSet();
+      found += live ? DocSet::intersectionCard(half.having.get(), live) : half.having->card();
+    }
+    read = docs;
   }
 
   // Forward only.
@@ -367,7 +385,7 @@ public:
   // request. If it is to be proven, the split counts only if the largest sample does
   // not have fewer than by chance.
   PairCount(MemPool& pool, int64_t docs, int64_t lastParts, bool proven)
-      : pool(&pool), docs(docs), lastParts(lastParts), judged(!proven) {}
+      : pool(&pool), docs(docs), possible(docs), lastParts(lastParts), judged(!proven) {}
 
   // The split as it was counted. The documents go with it where all were read. Of one with an
   // unfinished half the prefix is given.
@@ -391,7 +409,7 @@ public:
 
   int64_t docsRead() const { return read; }
   int64_t least() const { return judged ? found : 0; }
-  int64_t most() const { return found + docs - read; }
+  int64_t most() const { return std::min(possible, found + docs - read); }
   // 0 if no document was seen to have it.
   int64_t estimate() const {
     return found == 0 ? 0 : std::clamp((int64_t)((double)found * (double)docs / (double)read), least(), most());
@@ -457,39 +475,45 @@ public:
       docs += rarest->docFreq(segment.ord);
       blocks += (rarest->docFreq(segment.ord) + BLOCK - 1) / BLOCK;
     }
+    possible = docs;
   }
 
   bool readsAll() const { return read == docs; }
   // Whether the largest sample can have all documents.
   bool countsAll() const { return fits(lastParts); }
 
-  // Reads a block of each part, or all blocks if they fit. A later call has the
-  // same number of parts, or a power of four times as many.
+  // Reads a block of each part, or all blocks if they fit. Completions that are to be
+  // read are read once they fit, and nothing before. A later call has the same number
+  // of parts, or a power of four times as many.
   void readSample(Query::Context& context, const Spelling& split, std::string_view field, int64_t parts,
                   const PrefixFrequency* prefix) {
-    if (sample.empty() && blocks == 0) {
+    if (blocks == 0) {
       if (prefix) openPrefix(context, split, field, *prefix);
       else open(context, split, field);
     }
-    if (blocks == 0 || docs == 0) return;
-    bool largest = parts == lastParts || fits(parts);
-    std::vector<int64_t> larger = placesOf(parts);
-    bool firstPair = found == 0;
-    if (!std::ranges::includes(known, larger, {}, &Block::place)) {
-      std::vector<int64_t> more;
-      auto places = known | std::views::transform(&Block::place);
-      std::ranges::set_difference(readsAhead() ? placesOf(lastParts) : larger, places, std::back_inserter(more));
-      readBlocks(more, split);
-    }
-    read = found = 0;
-    auto block = known.begin();
-    for (int64_t place : larger) {
-      while (block->place != place) ++block;
-      read += block->docs;
-      found += block->found;
+    if (blocks == 0 || readsAll()) return;
+    const bool largest = parts == lastParts || fits(parts);
+    const bool firstPair = found == 0;
+    if (byCompletions) {
+      if (!fits(parts)) return;
+      readCompletions(split);
+    } else {
+      const std::vector<int64_t> larger = placesOf(parts);
+      if (!std::ranges::includes(known, larger, {}, &Block::place)) {
+        std::vector<int64_t> more;
+        auto places = known | std::views::transform(&Block::place);
+        std::ranges::set_difference(readsAhead() ? placesOf(lastParts) : larger, places, std::back_inserter(more));
+        readBlocks(more, split);
+      }
+      read = found = 0;
+      auto block = known.begin();
+      for (int64_t place : larger) {
+        while (block->place != place) ++block;
+        read += block->docs;
+        found += block->found;
+      }
     }
     if (prefix && split.from == Reading::TYPED && firstPair && found > 0) boundPrefixChance(context, split, field, *prefix);
-    sample.swap(larger);
     if (judged || docs == 0) return;
     if (largest) {
       if (prefix && !tooFew(found, expectedIn(byChance.first, read)) && tooFew(found, expectedIn(byChance.second, read))) {
