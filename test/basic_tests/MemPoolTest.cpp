@@ -48,6 +48,18 @@ public:
 };
 
 
+#ifndef MEMPOOL_MALLOC
+TEST_F(MemPoolTest, refusesWhatNoBlockCanHold) {
+  MemPool pool;
+  pool.alloc(1000);
+  auto size = pool.allocatedSize();
+  EXPECT_THROW(pool.alloc(1u << 31), std::length_error);  // with a header, 2^32 bytes of block
+  EXPECT_THROW(pool.alloc(1u << 31, 16), std::length_error);
+  EXPECT_EQ(size, pool.allocatedSize());
+  memset(pool.alloc(1000), 0, 1000);
+}
+#endif
+
 // Object-lifecycle / functional test for MemPool with allocator-aware containers:
 // objects construct and destruct correctly and each container operates against
 // the pool allocator. Heap-avoidance (that none of this touches the heap) is
