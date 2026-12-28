@@ -35,12 +35,16 @@ class ListUnion {
   std::unique_ptr<RAMBitDocSet> many;
   int32_t maxDoc;
 
+  static constexpr int64_t SORT_COST = 25;  // of one of some thousand documents
+  static int64_t searchCost(int32_t maxDoc) { return maxDoc / 256; }  // of a bitset with few, and to clear it
+
 public:
   // Of a bitset over the segment, in postings: two cache lines are one.
   static int64_t bitsetCost(int32_t maxDoc) { return maxDoc / 1024; }
+  // Of what is done with so many documents beside reading their lists.
+  static int64_t cost(int32_t maxDoc, int64_t most) { return std::min(most * SORT_COST, searchCost(maxDoc)); }
 
-  // The lists have at most so many documents, added up. If those are few, a bitset of a large
-  // segment costs more to clear and to search than all lists.
+  // The lists have at most so many documents, added up. If those are few, they are sorted.
   ListUnion(int32_t maxDoc, int64_t most);
 
   std::span<uint64_t> bits() const;  // empty if they are few

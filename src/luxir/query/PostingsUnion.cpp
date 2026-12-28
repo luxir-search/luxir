@@ -34,7 +34,7 @@ void gatherUnionPostings(const TermsEnum::PostingsState& state, std::span<uint64
 }
 
 ListUnion::ListUnion(int32_t maxDoc, int64_t most)
-    : many(most > bitsetCost(maxDoc) ? std::make_unique<RAMBitDocSet>(maxDoc) : nullptr), maxDoc(maxDoc) {}
+    : many(most * SORT_COST > searchCost(maxDoc) ? std::make_unique<RAMBitDocSet>(maxDoc) : nullptr), maxDoc(maxDoc) {}
 
 std::span<uint64_t> ListUnion::bits() const {
   return many ? std::span(many->mutableBits().words, FixedBitSet::sizeInWords(maxDoc)) : std::span<uint64_t>{};

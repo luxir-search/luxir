@@ -394,9 +394,11 @@ public:
   }
 };
 
-// All prices are in postings, like those of UnionGatherer: this one is of advancing the left list
-// to a document and opening its positions there. With it the side that is read first was the
-// faster one, or lost less than 3 ms, for 94 texts on 28M documents.
+// All prices are in postings, like those of UnionGatherer: these are of a position of the left
+// word when all are read, which is the same on titles and on pages of text, and of advancing its
+// list to a document and opening its positions there. With them the side that is read first was
+// the faster one, or lost less than 2 ms, for 9000 pairs on 1M and 28M documents.
+constexpr int64_t POSITION_COST = 15;
 constexpr int64_t SEEK_COST = 75;
 
 int64_t suffixCost(const PairSize& pair) {
@@ -424,21 +426,23 @@ double advanceCost(const PairSize& pair, double docs) {
 }
 
 // Of all positions of the left word, or of those in a domain.
+double leftCost(const PairSize& pair, int32_t maxDoc, int64_t domain) {
+  auto all = (double)(pair.leftPositions * POSITION_COST);
+  if (domain >= maxDoc) return all;
+  return std::min(all, advanceCost(pair, (double)domain) + (double)domain * pair.leftDocs / maxDoc * SEEK_COST);
+}
+
 int64_t leftFirstCost(const PairSize& pair, int32_t maxDoc, int64_t domain) {
-  if (domain < maxDoc) {
-    return (int64_t)(advanceCost(pair, (double)domain) + (double)domain * pair.leftDocs / maxDoc * SEEK_COST);
-  }
-  double parts = 1 + (double)(pair.leftPositions / positionsAtOnce(pair));
-  return pair.leftPositions + (int64_t)((parts - 1) * openedLists(pair, parts) * OPEN_COST);
+  double parts = domain < maxDoc ? 1 : 1 + (double)(pair.leftPositions / positionsAtOnce(pair));
+  return (int64_t)(leftCost(pair, maxDoc, domain) + (parts - 1) * openedLists(pair, parts) * OPEN_COST);
 }
 
 // Beside a left word that is frequent, the documents of the suffix are found first, and the
-// positions of the word are read in those only, of which there are so many by chance. If there
-// are more, that costs no more than all positions.
+// positions of the word are read in those only, of which there are so many by chance.
 int64_t suffixFirstCost(const PairSize& pair, int32_t maxDoc, int64_t domain) {
   double ends = (double)domain * -std::expm1(-(double)pair.ends.sum / maxDoc);
   double both = ends * pair.leftDocs / maxDoc;
-  return suffixCost(pair) + (int64_t)(both * SEEK_COST) + std::min(pair.ends.sum, ListUnion::bitsetCost(maxDoc));
+  return suffixCost(pair) + (int64_t)(both * SEEK_COST) + ListUnion::cost(maxDoc, pair.ends.sum);
 }
 
 // Of the suffix's positions in the documents that have both words by chance, of so many. About
@@ -449,14 +453,22 @@ double bothCost(const PairSize& pair, int32_t maxDoc, double docs) {
 }
 
 // Of the suffix lists for candidates in so many documents side by side.
-double endsCost(const PairSize& pair, int32_t maxDoc, int32_t docs) {
+double listsCost(const PairSize& pair, int32_t maxDoc, int32_t docs) {
   double parts = (double)maxDoc / docs;
-  return (double)pair.ends.sum / parts + openedLists(pair, parts) * OPEN_COST + bothCost(pair, maxDoc, docs);
+  return (double)pair.ends.sum / parts + openedLists(pair, parts) * OPEN_COST;
 }
 
-double windowCost(const PairSize& pair, int32_t maxDoc) {
+// Of a window in which only the documents of a domain are looked at.
+double windowCost(const PairSize& pair, int32_t maxDoc, int64_t domain) {
   int32_t docs = std::min(WINDOW, maxDoc);
-  return (double)pair.leftPositions * docs / maxDoc + endsCost(pair, maxDoc, docs);
+  double share = (double)docs / maxDoc;
+  return leftCost(pair, maxDoc, domain) * share + listsCost(pair, maxDoc, docs) + bothCost(pair, maxDoc, (double)domain * share);
+}
+
+// Of one of so many documents where so many positions were read.
+double windowRead(const PairSize& pair, int32_t maxDoc, int32_t docs, size_t positions) {
+  double left = std::min(leftCost(pair, maxDoc, maxDoc) * docs / maxDoc, (double)(positions * SEEK_COST));
+  return left + listsCost(pair, maxDoc, docs) + bothCost(pair, maxDoc, (double)positions * maxDoc / std::max(pair.leftDocs, 1));
 }
 
 // The windows into which a reader is expected to look.
@@ -613,11 +625,11 @@ class SplitReader final : public PrefixPair::Reader {
   DocSet* set = nullptr;
   bool drains;
   bool refused = false;  // there was no memory for a set
-  double window;
-  double windows;        // of those that are expected
+  double ahead;          // windows that are expected
+  double window = 0;
   double spent = 0;
   double all;            // of all documents at once
-  double some = 0;       // of those in the domain
+  double some = 0;       // of those in the domain, or of all if it does not pay
   double least = 0;      // of those that are left if a match has all places
   size_t priced = (size_t)-1;  // for so many leads
 
@@ -628,11 +640,15 @@ class SplitReader final : public PrefixPair::Reader {
   Candidates* candidates = nullptr;
   int32_t passed = 0;  // the documents before it were read
 
-  double domainCost(size_t leads) const {
-    int64_t most = split.domain && leads > 0 ? split.domain->most(segment, leads) : segment.maxDoc();
-    return most < segment.maxDoc() ? (double)wholeCost(pair.size, segment.maxDoc(), most) : all;
+  // Others can use a set of all documents too, so one in the domain has to save half of it.
+  double domainCost(int64_t most) const {
+    double cost = most < segment.maxDoc() ? (double)wholeCost(pair.size, segment.maxDoc(), most) : all;
+    return cost < all / 2 ? cost : all;
   }
 
+  int64_t mostIn(size_t leads) const {
+    return split.domain && leads > 0 ? split.domain->most(segment, leads) : segment.maxDoc();
+  }
   bool hasDomain(size_t leads) const { return split.domain && leads > 0 && leads <= PrefixPair::Domain::MOST_LEADS; }
   PairDocs& inDomain(size_t leads) { return split.inDomain[(size_t)segment.ord * PrefixPair::Domain::MOST_LEADS + leads - 1]; }
 
@@ -652,7 +668,7 @@ public:
   SplitReader(PrefixPair::Split& split, MemPool& pool, IndexReader::Segment& segment, const DecodedFieldRecord& record,
               const State& state, const Query::Demand& demand)
       : split(split), pool(pool), segment(segment), record(record), pair(split.counted.segments[(size_t)segment.ord]),
-        drains(demand.drains), window(windowCost(pair.size, segment.maxDoc())), windows(windowsAhead(segment.maxDoc(), demand) * window),
+        drains(demand.drains), ahead(windowsAhead(segment.maxDoc(), demand)),
         all((double)wholeCost(pair.size, segment.maxDoc(), segment.maxDoc())), state(state) {}
 
   DocSet* settle(size_t leads) override {
@@ -662,29 +678,29 @@ public:
     if (how == Docs::AUTO) {
       if (hasDomain(leads) && (set = inDomain(leads).get())) return set;
       if (priced != leads) {
-        some = domainCost(leads);
-        if (priced == (size_t)-1) least = domainCost(1);
+        some = domainCost(mostIn(leads));
+        window = windowCost(pair.size, segment.maxDoc(), mostIn(leads));
+        if (priced == (size_t)-1) least = domainCost(mostIn(1));
         priced = leads;
       }
-      double now = std::min(all, some);
       // Who has gone past what was expected of him goes on for as long again.
-      if (now > std::max(windows - spent, spent)) return nullptr;
-      if (!drains && leads != 1 && least < now / 2 && spent + window < now * WAIT) return nullptr;
+      if (some > std::max(ahead * window - spent, spent)) return nullptr;
+      if (!drains && leads != 1 && least < some / 2 && spent + window < some * WAIT) return nullptr;
       how = some < all ? Docs::DOMAIN : Docs::WHOLE;
     }
     if (how == Docs::WINDOWS) return nullptr;
-    bool within = how == Docs::DOMAIN && split.domain && leads > 0 && split.domain->most(segment, leads) < segment.maxDoc();
+    bool within = how == Docs::DOMAIN && mostIn(leads) < segment.maxDoc();
     return set = readSet(within ? leads : 0);
   }
 
   DocSet* within(size_t leads) override {
     if (set || (set = pair.docs.get()) || refused || !hasDomain(leads)) return set;
     if (auto* docs = inDomain(leads).get()) return docs;
-    int64_t most = split.domain->most(segment, leads);
+    int64_t most = mostIn(leads);
     if (most >= segment.maxDoc()) return nullptr;
     using Docs = PrefixPair::Docs;
     auto how = PrefixPair::docsForTests;
-    if (how == Docs::AUTO && most > pair.size.ends.terms && domainCost(leads) < all / 2) how = Docs::DOMAIN;
+    if (how == Docs::AUTO && most > pair.size.ends.terms && domainCost(most) < all) how = Docs::DOMAIN;
     return how == Docs::DOMAIN ? readSet(leads) : nullptr;
   }
 
@@ -706,7 +722,7 @@ public:
     literals->collect(*candidates, from, to, possible, [](int32_t) { return true; });
     passed = to;
     if (candidates->empty()) return;
-    spent += (double)candidates->positions() + endsCost(pair.size, segment.maxDoc(), to - from);
+    spent += windowRead(pair.size, segment.maxDoc(), to - from, candidates->positions());
     suffix->read(*candidates);
     candidates->supplied([&](int32_t doc, int32_t) { found(doc); });
   }
