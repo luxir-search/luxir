@@ -309,20 +309,29 @@ struct Spelling {
 // these are a few more than splitSample, a sample of the first word decides, which is often too
 // small to see that chance would give more. The same pair is then a split.
 //
-// Plain data that points only into the pool it was made in. It depends on the
-// terms, raw frequencies and live documents of the reader and on everything
-// in TypedWords but the weights.
+// Plain data that points into the pool it was made in, and into what the query
+// cache has for the request. It depends on the terms, raw frequencies and live
+// documents of the reader and on everything in TypedWords but the weights.
 struct Spellings {
   // Corrections a word keeps in each group.
   static constexpr size_t MAX_CORRECTIONS = 64;
 
-  struct TermPresence {
-    const TypedWords::Word* word;
+  // How many live documents have something, as far as that is known.
+  struct Bounds {
     int64_t lower = 0, upper = 0;
   };
 
-  struct Presence {
-    int64_t lower = 0, upper = 0;
+  // What has been counted of terms so far depends on the other words of the text, and on what
+  // the query cache had. What the dictionaries say does not, and is what an estimate may go by.
+  struct Known : Bounds {
+    Bounds stated = {};
+  };
+
+  struct TermPresence : Known {
+    const TypedWords::Word* word = nullptr;
+  };
+
+  struct Presence : Known {
     std::span<MultiTermQuery* const> beginnings = {};
     std::span<TermPresence* const> terms = {};
   };

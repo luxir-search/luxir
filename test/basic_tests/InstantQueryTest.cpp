@@ -7,6 +7,7 @@
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <random>
 #include <set>
 
@@ -2291,6 +2292,70 @@ TEST_F(InstantQueryTest, fullPageNeedsNoMissingWords) {
   EXPECT_GT(beside, 0u);
   EXPECT_GT(summed, 0u);
   EXPECT_GT(further, 100u);
+}
+
+// A page has the same scores to the last bit whatever the query cache has for its words and
+// however many threads there are.
+TEST_F(InstantQueryTest, sameScoresColdAndRepeated) {
+  auto& rng = LuxirTest::rng;
+  auto any = [&](auto&& from) { return std::string(from[rng() % std::size(from)]); };
+  const std::array words{"garden", "gardens", "gardem", "summer", "sumer", "summergarden", "winter", "winters", "market", "red"};
+  const std::array typed{"garden", "summer", "winter", "gardn", "sumemr", "red", "markte", "summergarden", "wintermarket"};
+  SkipStatsScope stats;
+  int64_t examined[3] = {};  // by the requests with a new cache
+  size_t early = 0, mixed = 0;
+  for (int round = 0; round < 3; round++) {
+    helper.clear();
+    std::vector<Doc> docs;
+    for (int i = 0; i < 400; i++) {
+      std::string title = any(words), body = any(words);
+      for (size_t n = rng() % 3; n > 0; n--) title += " " + any(words);
+      for (size_t n = rng() % 5; n > 0; n--) body += " " + any(words);
+      docs.push_back(flatdoc("id", std::to_string(i), "title_un", title, "body_un", body, "views_i", (int64_t)(rng() % 40)));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1 + round * 2).success);
+    if (round > 0) {
+      ASSERT_TRUE(helper.deleteById("7", UpdateMessage::COMMIT).success);
+    }
+    for (int i = 0; i < 60; i++) {
+      std::string q;
+      for (size_t n = 1 + rng() % 3; n > 0; n--) {
+        const auto a = any(typed), b = any(typed);
+        switch (rng() % 7) {
+          case 0: q += std::format("({} {}) ", a, b); break;
+          case 1: q += std::format("{} | {} ", a, b); break;
+          case 2: q += std::format("\\\"{} {}\\\" ", a, b); break;
+          default: q += a + " ";
+        }
+      }
+      if (rng() % 2) q.pop_back();
+      const auto body = std::format(R"({{"query":{{"instant_query":{{"q":"{}","fields":["title_un^2","body_un"],
+          "relax":{{"max_missing":{}}}{}}}}},"limit":{},"get_scores":true,"fields":["id"]}})", q, 1 + rng() % 2,
+          any(std::array{"", R"(,"popularity":{"field":"views_i","reference":10})"}), 1 + rng() % 12);
+      SCOPED_TRACE(body);
+      std::optional<LocalReqHandle> first;
+      for (size_t maxBytes : {0, 1 << 24}) for (int parallel : {-2, -1, 1, 0}) {
+        helper.getIndexWriter()->snapshots.readers.testSetFilterCache(std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = maxBytes}));
+        for (int64_t& sum : examined) {
+          int64_t before = SkipStats::typoTermsExamined;
+          auto req = runSelectionList(helper, body, parallel);
+          ASSERT_OK(req);
+          if (parallel == -2 && maxBytes > 0) sum += SkipStats::typoTermsExamined - before;
+          if (!first) first.emplace(std::move(req));
+          else {
+            EXPECT_EQ(selectionStep(**first), selectionStep(*req));
+            expectSameRows(*(*first)->docList(), *req->docList(), "unused");
+          }
+        }
+        ASSERT_FALSE(HasFailure()) << maxBytes << " " << parallel;
+      }
+      early += selectionStep(**first) == 0;
+      mixed += selectionStep(**first) > 0 && q.find_first_of("(|\\") != std::string::npos;
+    }
+  }
+  EXPECT_LT(examined[2], examined[0] / 2);
+  EXPECT_GT(early, 20u);
+  EXPECT_GT(mixed, 20u);
 }
 
 TEST_F(InstantQueryTest, caretAndRemainingMatchContract) {

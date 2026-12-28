@@ -35,6 +35,12 @@ public:
   // Somebody else keeps them for as long as the request lives.
   void borrow(DocSet* pinned) { made.store(pinned, std::memory_order_release); }
 
+  // For somebody who keeps them longer than this request. Null if nobody has read them for it.
+  std::shared_ptr<DocSet> share() {
+    std::lock_guard lock(making);
+    return docs;
+  }
+
   // Both return null if the request has no memory for them.
   DocSet* keep(RequestMemTracker& tracker, std::shared_ptr<DocSet> all);
   DocSet* getOrMake(RequestMemTracker& tracker, int32_t maxDoc, std::function_ref<std::unique_ptr<DocSet>()> make);

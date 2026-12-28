@@ -527,6 +527,118 @@ public:
   }
 };
 
+// What was chosen for a finished word by itself. The query cache keeps it, so that a request
+// which has the word as well, as those for all letters typed behind it do, need not choose again.
+// It holds it as long as it lives, and reads it in place.
+class ChosenWord final : public FilterCache::Fact {
+  // More documents of splits are not kept. They are read again where they are wanted.
+  static constexpr size_t MAX_SPLIT_BYTES = 16 * 1024;
+
+  struct Split {
+    size_t spelling, field;
+    std::span<const int32_t> upper;
+    std::vector<std::shared_ptr<DocSet>> docs = {};
+  };
+
+  std::unique_ptr<std::byte[]> memory;
+  size_t size = 0;
+  Spellings::Edge edge;
+  std::span<const Spellings::Known> bounds;  // of the word as typed, one for each group
+  std::vector<Split> splits;
+
+  // First only adds up the sizes.
+  void copy(const Spellings::Edge& from, std::span<const Spellings::Known> words, bool measures) {
+    size = 0;
+    auto take = [&]<class T>(std::span<const T> values) -> std::span<const T> {
+      static_assert(std::is_trivially_copyable_v<T> && alignof(T) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
+      size_t at = (size + alignof(T) - 1) / alignof(T) * alignof(T);
+      size = at + values.size_bytes();
+      if (measures || values.empty()) return {};
+      std::memcpy(memory.get() + at, values.data(), values.size_bytes());
+      return std::span<const T>((const T*)(memory.get() + at), values.size());
+    };
+    auto text = [&](std::string_view s) {
+      auto copied = take(std::span<const char>(s));
+      return std::string_view(copied.data(), copied.size());
+    };
+    std::vector<Spelling> spellings(from.spellings.begin(), from.spellings.end());
+    splits.clear();
+    for (size_t i = 0; i < spellings.size(); i++) {
+      Spelling& s = spellings[i];
+      assert(s.prefixes.empty() && s.beside.forms.empty());
+      s.term = text(s.term);
+      s.second = text(s.second);
+      s.middle = text(s.middle);
+      s.docFreq = take(s.docFreq);
+      s.unseen = take(s.unseen);
+      for (size_t f = 0; f < s.counted.size(); f++) {
+        if (!s.counted[f].upper.empty()) splits.push_back({i, f, take(s.counted[f].upper)});
+      }
+      s.counted = {};
+    }
+    edge = {.places = from.places, .candidates = from.candidates, .spellings = take(std::span<const Spelling>(spellings)),
+            .correctionDocFreq = take(from.correctionDocFreq)};
+    bounds = take(words);
+  }
+
+public:
+  ChosenWord(const Spellings::Edge& from, std::span<const Spellings::Known> words) {
+    copy(from, words, true);
+    memory = std::make_unique_for_overwrite<std::byte[]>(size);
+    copy(from, words, false);
+    size += sizeof(*this) + splits.capacity() * sizeof(Split);
+    size_t left = MAX_SPLIT_BYTES;
+    for (Split& split : splits) {
+      const auto& segments = from.spellings[split.spelling].counted[split.field].segments;
+      split.docs.resize(segments.size());
+      size += segments.size() * sizeof(split.docs[0]);
+      for (size_t ord = 0; ord < segments.size(); ord++) {
+        auto docs = segments[ord].docs.share();
+        size_t bytes = docs ? docs->ramBytesUsed() : 0;
+        if (!docs || bytes > left) continue;
+        left -= bytes;
+        size += bytes;
+        split.docs[ord] = std::move(docs);
+      }
+    }
+  }
+
+  size_t ramBytesUsed() const override { return size; }
+  std::span<const Spellings::Known> ofWords() const { return bounds; }
+
+  // For a request. What it has read for a split in an earlier step stays with that.
+  Spellings::Edge open(Query::Context& context, const Spellings::Edge* earlier) const {
+    if (splits.empty()) return edge;
+    auto spellings = context.pool.copy_span(edge.spellings);
+    for (auto split = splits.begin(); split != splits.end();) {
+      Spelling& s = spellings[split->spelling];
+      auto next = std::ranges::find_if(split, splits.end(), [&](const Split& other) { return other.spelling != split->spelling; });
+      if (earlier) {
+        auto same = std::ranges::find_if(earlier->spellings, [&](const Spelling& e) {
+          return e.kind == Spelling::Kind::SPLIT && e.group == s.group && e.term == s.term && e.second == s.second;
+        });
+        if (same != earlier->spellings.end()) {
+          s.counted = same->counted;
+          split = next;
+          continue;
+        }
+      }
+      auto counted = context.pool.make_span_zeroed<CountedSplit>(s.docFreq.size());
+      for (; split != next; ++split) {
+        size_t n = split->docs.size();
+        std::span segments(arenaCreate<std::unique_ptr<CountedSplit::Segment[]>>(
+            context.arena(), std::make_unique<CountedSplit::Segment[]>(n))->get(), n);
+        for (size_t ord = 0; ord < n; ord++) if (split->docs[ord]) segments[ord].docs.borrow(split->docs[ord].get());
+        counted[split->field] = {split->upper, segments};
+      }
+      s.counted = counted;
+    }
+    Spellings::Edge opened = edge;
+    opened.spellings = spellings;
+    return opened;
+  }
+};
+
 class Chooser {
   using Edge = Spellings::Edge;
   using Word = TypedWords::Word;
@@ -595,6 +707,8 @@ class Chooser {
   std::vector<PrefixFrequency> frequencies;
   bool hasDeletes;
   bool completionLimited = false;
+  FilterKeyBuilder keyOfRules;  // for all words
+  std::vector<std::pair<int32_t, const Word*>> longer;  // words of several places, by each of them
 
   // For explain.
   template <class... Args>
@@ -729,7 +843,7 @@ class Chooser {
     for (auto* query : count.beginnings) {
       // The step that chose the typed beginning admitted it for this list.
       if (!query->declareFrequency(context).atMost(threshold)) {
-        count.lower = threshold + 1;
+        count.lower = count.stated.lower = threshold + 1;
         return false;
       }
     }
@@ -1599,15 +1713,15 @@ class Chooser {
     const auto field = typed.fields[f].name;
     auto* use = hasDeletes ? nullptr : context.planningContext().getFilterUse(of.row.query(context, field),
         FilterKeyScope::SEGMENT_STABLE, FilterCache::AdmissionLane::EXPANSION);
-    if (auto known = use ? use->loadEstimate() : std::nullopt) {
-      docFreq = *known;
+    if (auto* known = use ? static_cast<const FrequencyEstimate*>(use->loadFact()) : nullptr) {
+      docFreq = known->docFreq;
       return;
     }
     auto guard = scratch.rewindScopeGuard();
     PairCount count(scratch, of.rarest[f], splitParts(), false);
     count.readSample(context, of.row, field, splitParts(), nullptr);
     docFreq = count.most() == 0 ? 0 : std::max({int64_t{1}, count.estimate(), of.rarest[f] / first});
-    if (use) use->storeEstimate(docFreq);
+    if (use && use->takesFact()) use->storeFact(std::make_shared<FrequencyEstimate>(docFreq));
   }
 
   // The documents where a row stands beside its neighbor. Where those of the row are known, only the
@@ -1809,7 +1923,7 @@ public:
       return std::ranges::max(counts | std::views::transform([&](const auto& count) { return count[point].upper; }));
     };
     auto lowerBound = [&] {
-      return std::ranges::max(counts | std::views::transform([&](const auto& count) { return count[point].lower; }));
+      return std::ranges::max(counts | std::views::transform([&](const auto& count) { return count[point].stated.lower; }));
     };
     bool absent = fits(0);
     bool free = absent && typed.rules.replaceMissing;
@@ -1963,9 +2077,66 @@ public:
     }
     edge.correctionDocFreq = correctionDocFreq;
     edge.spellings = pool.copy_span(std::span(spellings));
-    if (earlier) edge.initials = earlier->initials;
-    else if (allowed != Reading::TYPED) edge.initials = initials(words, edge.spellings, fits);
     return edge;
+  }
+
+  // What the query cache has, or could take, for the words of an edge.
+  struct Kept {
+    FilterCache::Use* use = nullptr;
+    const ChosenWord* chosen = nullptr;
+  };
+
+  // Only for finished words in one place, for which nothing depends on the text around. Not where
+  // the request has an allowance, or where it is to be explained.
+  Kept recall(std::span<const Word* const> words, bool further) {
+    const Word& one = *words.front();
+    if (one.places != 1 || examined.limit != nullptr || context.planningContext().proofNotes) return {};
+    if (std::ranges::any_of(words, [](const Word* word) { return word->unfinished || word->kind == Kind::JOIN; })) return {};
+    if (keyOfRules.isEmpty()) {
+      keyOfRules.appendTag(FilterKeyTag::CHOSEN_WORD);
+      const auto& rules = typed.rules;
+      keyOfRules.appendByte((uint8_t)rules.loosest);
+      keyOfRules.appendBool(rules.replaceMissing);
+      for (int64_t n : {rules.common, rules.splitCount, rules.splitShare, rules.splitSample}) keyOfRules.appendInt64(n);
+      keyOfRules.appendSize(typed.fields.size());
+      for (const auto& field : typed.fields) {
+        keyOfRules.appendString(field.name);
+        keyOfRules.appendInt32(field.group);
+      }
+      for (size_t group = 0; group < groups.size(); group++) {
+        const auto& policy = typed.corrections(group);
+        keyOfRules.appendBool(policy.lengths.has_value());
+        if (policy.lengths) {
+          keyOfRules.appendInt32(policy.lengths->first);
+          keyOfRules.appendInt32(policy.lengths->second);
+        }
+        keyOfRules.appendByte((uint8_t)policy.noEdits);
+        keyOfRules.appendBool(policy.off);
+        keyOfRules.appendBool(policy.spacingOff);
+      }
+      for (const Word& word : typed.words) {
+        if (word.places == 1 || word.kind == Kind::JOIN || overPoint(word)) continue;
+        for (int32_t p = word.first; p < word.end(); p++) longer.emplace_back(p, &word);
+      }
+      std::ranges::stable_sort(longer, {}, &std::pair<int32_t, const Word*>::first);
+    }
+    FilterKeyBuilder key = keyOfRules;
+    key.appendBool(further);
+    auto append = [&](const Word& word) {
+      key.appendInt32(word.group);
+      key.appendByte((uint8_t)word.kind);
+      key.appendBool(word.noEdit);
+      key.appendString(word.form);
+    };
+    key.appendSize(words.size());
+    for (const Word* word : words) append(*word);
+    // Another group can have a longer word there, which says how frequent that is as well.
+    for (auto [place, other] : std::ranges::equal_range(longer, one.first, {}, &std::pair<int32_t, const Word*>::first)) {
+      if (other->unfinished) return {};
+      append(*other);
+    }
+    auto* use = context.planningContext().getFactUse(std::move(key), FilterCache::AdmissionLane::EXPANSION);
+    return {use, use ? static_cast<const ChosenWord*>(use->loadFact()) : nullptr};
   }
 
   const Spellings& all(const Spellings* earlier) {
@@ -1984,35 +2155,52 @@ public:
 
     auto present = earlier ? earlier->present : pool.make_span_zeroed<std::array<Spellings::Presence, 2>>(typed.places.size());
     std::vector<Spelling> literal;
+    std::vector<Kept> kept;
+    std::vector<Spellings::TermPresence*> found(words.size());  // for the query cache, or if there are deletes
     if (!earlier) {
       literal.reserve(words.size());
       std::vector<std::array<std::vector<MultiTermQuery*>, 2>> prefixes(frequencies.empty() ? 0 : present.size());
       std::vector<std::array<std::vector<Spellings::TermPresence*>, 2>> terms(hasDeletes ? present.size() : 0);
-      for (const Word* word : words) {
-        bool completes = word->unfinished && !completionLimited;
-        bool join = word->kind == Kind::JOIN;
-        Spellings::TermPresence bounds{word};
-        auto exact = lookUp((size_t)word->group, word->form, word->kind == Kind::VALUE,
-                            join && !completes, hasDeletes && !completes && !join ? &bounds : nullptr);
-        literal.push_back(exact);
-        if (join) continue;
-        if (!hasDeletes) bounds.lower = bounds.upper = exact.count;
-        auto* uncertain = bounds.lower == bounds.upper ? nullptr : pool.make<Spellings::TermPresence>(bounds);
-        const bool point = overPoint(*word);
-        for (int32_t p = word->first; p < word->end(); p++) {
-          auto& count = present[(size_t)p][point];
-          if (completes) {
-            const auto& beginning = beginnings.at({word->group, word->form});
-            for (const auto& prefix : std::span(frequencies).subspan(beginning.first, beginning.past - beginning.first)) {
-              auto [lower, upper] = prefix.liveBounds(hasDeletes);
-              count.lower = std::max(count.lower, lower);
-              count.upper = std::max(count.upper, upper);
-              prefixes[(size_t)p][point].push_back(prefix.source());
-            }
+      for (auto same : byEdge) {
+        const auto& known = kept.emplace_back(recall(std::span(same), false));
+        for (size_t i = 0; i < same.size(); i++) {
+          const Word* word = same[i];
+          bool completes = word->unfinished && !completionLimited;
+          bool join = word->kind == Kind::JOIN;
+          Spellings::TermPresence bounds;
+          bounds.word = word;
+          if (known.chosen) {
+            (Spellings::Known&)bounds = known.chosen->ofWords()[i];
+            literal.emplace_back();
           } else {
-            count.lower = std::max(count.lower, bounds.lower);
-            count.upper = std::max(count.upper, bounds.upper);
-            if (uncertain) terms[(size_t)p][point].push_back(uncertain);
+            literal.push_back(lookUp((size_t)word->group, word->form, word->kind == Kind::VALUE,
+                                     join && !completes, hasDeletes && !completes && !join ? &bounds : nullptr));
+            if (!hasDeletes) bounds.lower = bounds.upper = literal.back().count;
+            bounds.stated = bounds;
+          }
+          if (join) continue;
+          bool uncertain = bounds.lower != bounds.upper;
+          auto* made = uncertain || known.use ? pool.make<Spellings::TermPresence>(bounds) : nullptr;
+          found[literal.size() - 1] = made;
+          const bool point = overPoint(*word);
+          for (int32_t p = word->first; p < word->end(); p++) {
+            auto& count = present[(size_t)p][point];
+            auto widen = [](Spellings::Bounds& all, const Spellings::Bounds& one) {
+              all = {std::max(all.lower, one.lower), std::max(all.upper, one.upper)};
+            };
+            if (completes) {
+              const auto& beginning = beginnings.at({word->group, word->form});
+              for (const auto& prefix : std::span(frequencies).subspan(beginning.first, beginning.past - beginning.first)) {
+                auto [lower, upper] = prefix.liveBounds(hasDeletes);
+                widen(count, {lower, upper});
+                widen(count.stated, {lower, upper});
+                prefixes[(size_t)p][point].push_back(prefix.source());
+              }
+            } else {
+              widen(count, bounds);
+              widen(count.stated, bounds.stated);
+              if (uncertain) terms[(size_t)p][point].push_back(made);
+            }
           }
         }
       }
@@ -2025,16 +2213,19 @@ public:
     }
 
     // A repeated word uses the same dictionary work and allowance.
-    std::map<std::tuple<std::vector<Word>, std::vector<Link>, int64_t, int32_t>, size_t> chosen;
+    std::map<std::tuple<std::vector<Word>, std::vector<Link>, int64_t, int64_t, int32_t>, size_t> chosen;
     std::vector<Edge> edges;
     size_t at = 0;
     for (auto same : byEdge) {
       const Word& one = *same.front();
       int64_t count = 0;
+      Spellings::Bounds stated;
       int32_t withBeginning = -1;
       for (int32_t p = one.first; p < one.end(); p++) {
         const auto& presence = present[(size_t)p][overPoint(one)];
         count = std::max(count, presence.upper);
+        stated.lower = std::max(stated.lower, presence.stated.lower);
+        stated.upper = std::max(stated.upper, presence.stated.upper);
         if (!presence.beginnings.empty()) withBeginning = one.first;
       }
       std::vector<Word> anywhere;
@@ -2042,14 +2233,31 @@ public:
         anywhere.push_back(*word);
         anywhere.back().first = 0;
       }
-      auto [before, fresh] = chosen.try_emplace(
-          {std::move(anywhere), std::ranges::to<std::vector>(links(one)), count, withBeginning}, edges.size());
-      const Edge* kept = earlier ? &earlier->ofWords[edges.size()] : nullptr;
+      auto [repeated, fresh] = chosen.try_emplace(
+          {std::move(anywhere), std::ranges::to<std::vector>(links(one)), stated.lower, stated.upper, withBeginning}, edges.size());
+      const Edge* before = earlier ? &earlier->ofWords[edges.size()] : nullptr;
       if (fresh) {
-        edges.push_back(edge(std::span(same), earlier ? std::span<const Spelling>{}
-            : std::span<const Spelling>(literal).subspan(at, same.size()), present, kept));
+        // A word that is nowhere has all its corrections in the first step.
+        const bool settled = count == 0 && typed.rules.replaceMissing;
+        const auto known = !earlier ? kept[edges.size()] : settled ? Kept{} : recall(std::span(same), true);
+        if (known.chosen) edges.push_back(known.chosen->open(context, before));
+        else {
+          edges.push_back(edge(std::span(same), earlier ? std::span<const Spelling>{}
+              : std::span<const Spelling>(literal).subspan(at, same.size()), present, before));
+          if (known.use && known.use->takesFact()) {
+            std::vector<Spellings::Known> bounds;
+            if (!earlier) for (auto* word : std::span(found).subspan(at, same.size())) bounds.push_back(*word);
+            known.use->storeFact(std::make_shared<ChosenWord>(edges.back(), bounds));
+          }
+        }
+        if (earlier) edges.back().initials = before->initials;
+        else if (allowed != Reading::TYPED) {
+          edges.back().initials = initials(std::span(same), edges.back().spellings, [&](int64_t threshold) {
+            return atMost(present[(size_t)one.first][overPoint(one)], threshold);
+          });
+        }
       } else {
-        const auto reused = edges[before->second];
+        const auto reused = edges[repeated->second];
         if (hasDeletes && one.places == 1 && withBeginning < 0 && same.size() == groups.size()) {
           // All groups read this place as the same word in both occurrences.
           present[(size_t)one.first][0] = present[(size_t)reused.first][0];

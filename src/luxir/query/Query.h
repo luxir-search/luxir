@@ -1635,6 +1635,14 @@ public:
           ? filterUses->get(*identity.key, identity.scope, lane) : nullptr;
     }
 
+    // For facts about one version of the reader that belong to no query. The key begins with a
+    // tag of its own.
+    FilterCache::Use* getFactUse(FilterKeyBuilder key, FilterCache::AdmissionLane lane) {
+      if (filterUses == nullptr) return nullptr;
+      constexpr auto scope = FilterKeyScope::READER_STABLE;
+      return filterUses->get(std::move(key).finishStructural(scope, filterKeyContext), scope, lane);
+    }
+
     std::optional<FilterCache::ExistingCandidate> lookupExistingFilterUse(
         const Query& query, bool allowReaderStable = false, bool countsOnly = false) {
       if (filterUses == nullptr) return std::nullopt;

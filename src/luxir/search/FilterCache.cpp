@@ -565,22 +565,41 @@ void FilterCache::Use::storePrefixTerms(size_t ord, const TermFreqStats& terms) 
   if (!slot->prefixTerms) slot->prefixTerms = terms;
 }
 
-std::optional<int64_t> FilterCache::Use::loadEstimate() const {
-  if (!entry) return {};
+const FilterCache::Fact* FilterCache::Use::loadFact() {
+  if (factPin) return factPin.get();
+  if (scope_ == FilterKeyScope::READER_STABLE && cache != nullptr && cache->enabled()
+      && key.bytes().size() <= cache->maxEntryBytes()) {
+    std::lock_guard lock(readerStateMutex);
+    admitReaderStable();
+  }
+  if (!entry) return nullptr;
   std::lock_guard lock(entry->mutex);
-  if (entry->estimateCoreGen != readerCoreGen || entry->estimate < 0) return {};
+  if (entry->fact == nullptr || entry->factVersion != factVersion()) return nullptr;
   touchEpoch(entry->lastUsed, epoch);
-  return entry->estimate;
+  factPin = entry->fact;
+  return factPin.get();
 }
 
-void FilterCache::Use::storeEstimate(int64_t estimate) {
-  if (!entry) return;
-  std::lock_guard lock(entry->mutex);
-  if (entry->resident && readerCoreGen >= entry->estimateCoreGen) {
-    entry->estimateCoreGen = readerCoreGen;
-    entry->estimate = estimate;
+void FilterCache::Use::storeFact(std::shared_ptr<const Fact> fact) {
+  if (!entry || fact->ramBytesUsed() > cache->maxEntryBytes()) return;
+  {
+    std::lock_guard lock(entry->mutex);
+    // A publication lets go of the facts of older readers after it has set its version.
+    if (!entry->resident || factVersion() < entry->factVersion
+        || readerVersion < cache->publishedReaderVersion.load(std::memory_order_acquire)) return;
+    cache->chargeFact(*entry, fact->ramBytesUsed());
+    entry->fact = fact;
+    entry->factVersion = factVersion();
     touchEpoch(entry->lastUsed, epoch);
   }
+  factPin = std::move(fact);
+  cache->maybeSweep();
+}
+
+void FilterCache::chargeFact(FilterEntry& entry, size_t bytes) {
+  metadataBytes.fetch_add(bytes, std::memory_order_relaxed);
+  metadataBytes.fetch_sub(entry.factCharge, std::memory_order_relaxed);
+  entry.factCharge = bytes;
 }
 
 std::optional<int32_t> FilterCache::Use::cardinality(size_t segmentOrd) const {
@@ -827,6 +846,28 @@ FilterCache::Probe FilterCache::Use::probe(
   return result;
 }
 
+bool FilterCache::Use::admitReaderStable() {
+  uint8_t pendingLanes = observedAdmissionLanes
+      & (uint8_t)~readerAdmissionRecordedLanes;
+  for (AdmissionLane lane : {AdmissionLane::CLAUSE, AdmissionLane::WHOLE,
+                             AdmissionLane::EXPANSION}) {
+    uint8_t laneBit = (uint8_t)(1U << (uint8_t)lane);
+    if ((pendingLanes & laneBit) != 0) {
+      admitted = cache->admissionFor(lane).record(key.hash()) || admitted;
+    }
+  }
+  readerAdmissionRecordedLanes |= pendingLanes;
+  if (entry != nullptr) return false;
+  entry = cache->findEntry(key);
+  if (entry != nullptr) {
+    // Entry existence is proof of prior admission.
+    admitted = true;
+    return false;
+  }
+  if (admitted) entry = cache->findOrCreateEntry(key, scope_);
+  return entry != nullptr;
+}
+
 FilterCache::ReaderProbe FilterCache::Use::probeReaderStable(
     IndexReader& reader, std::span<DocSet* const> domainPerSeg, Work work) {
   if (cache == nullptr || !cache->enabled()
@@ -872,35 +913,18 @@ FilterCache::ReaderProbe FilterCache::Use::probeReaderStable(
   bool staleAfterCreate = false;
   {
     std::unique_lock<std::mutex> stateLock(readerStateMutex);
-    uint8_t pendingLanes = observedAdmissionLanes
-        & (uint8_t)~readerAdmissionRecordedLanes;
-    for (AdmissionLane lane : {AdmissionLane::CLAUSE,
-                               AdmissionLane::WHOLE}) {
-      uint8_t laneBit = (uint8_t)(1U << (uint8_t)lane);
-      if ((pendingLanes & laneBit) != 0) {
-        admitted = cache->admissionFor(lane).record(key.hash()) || admitted;
-      }
+    if (admitReaderStable()) {
+      // A publication can advance after its entry snapshot but before this
+      // reader-lane insertion. Do not let that new entry claim old-reader
+      // work; publish-time validation remains the final backstop.
+      staleAfterCreate = readerVersion
+          != cache->publishedReaderVersion.load(
+              std::memory_order_acquire);
     }
-    readerAdmissionRecordedLanes |= pendingLanes;
     if (entry == nullptr) {
-      entry = cache->findEntry(key);
-      if (entry == nullptr) {
-        if (!admitted) {
-          stateLock.unlock();
-          ordinaryReaderUse(false);
-          return {};
-        }
-        entry = cache->findOrCreateEntry(key, scope_);
-        // A publication can advance after its entry snapshot but before this
-        // reader-lane insertion. Do not let that new entry claim old-reader
-        // work; publish-time validation remains the final backstop.
-        staleAfterCreate = readerVersion
-            != cache->publishedReaderVersion.load(
-                std::memory_order_acquire);
-      } else {
-        // Entry existence is proof of prior admission.
-        admitted = true;
-      }
+      stateLock.unlock();
+      ordinaryReaderUse(false);
+      return {};
     }
     localEntry = entry;
   }
@@ -1660,9 +1684,9 @@ bool FilterCache::eraseEntry(
     return item.second == entry;
   });
   if (erased != 0) {
-    // slotsCharge is frozen once resident is false, and every caller observed
+    // slotsCharge and factCharge are frozen once resident is false, and every caller observed
     // that transition under the entry mutex before erasing.
-    metadataBytes.fetch_sub(entry->metadataCharge + entry->slotsCharge,
+    metadataBytes.fetch_sub(entry->metadataCharge + entry->slotsCharge + entry->factCharge,
                             std::memory_order_relaxed);
     entriesWithoutSet.fetch_sub(1, std::memory_order_relaxed);
     return true;
@@ -2175,6 +2199,10 @@ bool FilterCache::onReaderPublished(
     // A non-resident entry is leaving the map: keep all of its slots
     // inactive and its slot table (and slotsCharge) frozen.
     bool resident = entry->resident;
+    if (resident && entry->fact && entry->factVersion < (entry->scope == FilterKeyScope::READER_STABLE ? readerVersion : coreGen)) {
+      entry->fact = nullptr;
+      chargeFact(*entry, 0);
+    }
     auto slots = entry->slots.load(std::memory_order_acquire);
     std::shared_ptr<SlotVector> kept;
     for (size_t i = 0; i < slots->size(); i++) {
@@ -2443,17 +2471,19 @@ void FilterCache::sweepMetadata() {
   struct Candidate {
     FilterKey key;
     std::shared_ptr<FilterEntry> entry;
+    bool dear;  // what is only there for a fact goes first, as that takes little to find out again
     uint64_t used;
   };
   std::vector<Candidate> candidates;
   entries.cvisit_all([&](const auto& item) {
-    candidates.push_back({item.first, item.second,
+    candidates.push_back({item.first, item.second, true,
                           item.second->lastUsed.load(std::memory_order_relaxed)});
   });
-  std::sort(candidates.begin(), candidates.end(),
-            [](const Candidate& a, const Candidate& b) {
-              return a.used < b.used;
-            });
+  for (auto& candidate : candidates) {
+    std::lock_guard<std::mutex> lock(candidate.entry->mutex);
+    candidate.dear = candidate.entry->factVersion == 0 || candidate.entry->values.load(std::memory_order_relaxed) != 0;
+  }
+  std::ranges::sort(candidates, {}, [](const Candidate& candidate) { return std::pair(candidate.dear, candidate.used); });
   for (const auto& candidate : candidates) {
     bool bytesDue = metadataBytes.load(std::memory_order_relaxed) > bytesLeft;
     if (!bytesDue && entriesWithoutSet.load(std::memory_order_relaxed) <= entriesLeft) break;
@@ -2770,6 +2800,10 @@ void FilterCache::validateForTest() {
           "FilterCache validation: entry slot charge mismatch");
     }
     expectedMetadataBytes += entry.slotsCharge;
+    if (entry.factCharge != (entry.fact ? entry.fact->ramBytesUsed() : 0)) {
+      throw std::logic_error("FilterCache validation: entry fact charge mismatch");
+    }
+    expectedMetadataBytes += entry.factCharge;
     auto readerValue = entry.readerValue.load(std::memory_order_acquire);
     int32_t held = (readerValue != nullptr) + (int32_t) std::ranges::count_if(*slots, [](const auto& slot) {
       return slot->value.load(std::memory_order_acquire) != nullptr;

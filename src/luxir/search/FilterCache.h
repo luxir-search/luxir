@@ -200,6 +200,14 @@ public:
     }
   }
 
+  // Something small that a request found out about the reader, beside any documents. The entry
+  // of its key keeps it as a part of the metadata: with a READER_STABLE key for one version of
+  // the reader, otherwise as long as the reader has the same postings, whatever is deleted.
+  struct Fact {
+    virtual ~Fact() = default;
+    virtual size_t ramBytesUsed() const = 0;
+  };
+
   class SegmentValue {
     friend class FilterCache;
 
@@ -491,6 +499,7 @@ public:
     uint8_t readerAdmissionRecordedLanes = 0;
     // One recency epoch for every hit this Use accepts.
     uint64_t epoch;
+    std::shared_ptr<const Fact> factPin;
 
     std::unique_ptr<PrefixUseStats> prefixStats;
     friend class PrefixFrequency;
@@ -518,6 +527,9 @@ public:
     void pinValue(size_t segmentOrd,
                   std::shared_ptr<const SegmentValue> value,
                   bool requestOwned = false);
+    // Under the reader state mutex. Returns whether it made the entry.
+    bool admitReaderStable();
+    uint64_t factVersion() const { return scope_ == FilterKeyScope::READER_STABLE ? readerVersion : readerCoreGen; }
     void pinReaderValue(
         const std::shared_ptr<const ReaderValue>& value,
         bool requestOwned = false);
@@ -542,8 +554,12 @@ public:
     bool tracksCardinality(size_t segmentOrd) const { return segmentSlot(segmentOrd) != nullptr; }
     std::optional<TermFreqStats> loadPrefixTerms(size_t segmentOrd) const;
     void storePrefixTerms(size_t segmentOrd, const TermFreqStats& terms);
-    std::optional<int64_t> loadEstimate() const;
-    void storeEstimate(int64_t estimate);
+    // What an earlier request has found out, for as long as this Use lives. For the thread
+    // that has the registry.
+    const Fact* loadFact();
+    // Whether a fact can be kept, once it was not there.
+    bool takesFact() const { return entry != nullptr; }
+    void storeFact(std::shared_ptr<const Fact> fact);
 
     // Look only pins existing membership. Acceptance has the same hit and
     // request-local deduplication effects as probe(), including late hits.
@@ -857,10 +873,10 @@ private:
     size_t slotsCharge = 0;
     bool resident = true;
     std::atomic<bool> readerValueEverPublished{false};
-    // Raw prefix statistics, valid for the postings of one reader generation.
-    // Protected by mutex and included in the entry's metadata charge.
-    uint64_t estimateCoreGen = 0;
-    int64_t estimate = -1;
+    // Protected by mutex. factCharge is a share of the metadata like slotsCharge.
+    std::shared_ptr<const Fact> fact;
+    uint64_t factVersion = 0;
+    size_t factCharge = 0;
 
     FilterEntry(FilterKeyScope scope, size_t metadataCharge, uint64_t epoch)
       : scope(scope), slots(std::make_shared<const SlotVector>()),
@@ -987,6 +1003,8 @@ private:
       const SegmentIdentity& identity);
   std::shared_ptr<FilterEntry> findOrCreateEntry(const FilterKey& key,
                                                  FilterKeyScope scope);
+  // Under the entry's mutex, while it is resident.
+  void chargeFact(FilterEntry& entry, size_t bytes);
   bool eraseEntry(const FilterKey& key,
                   const std::shared_ptr<FilterEntry>& entry);
   std::vector<std::shared_ptr<SegmentSlot>> alignSlots(

@@ -758,6 +758,106 @@ TEST_F(TypoToleranceTest, sharedSpellings) {
   expectSame(*reader, typed.words, fresh.next(typed.words, false), changed.next(typed.words));
 }
 
+// The query cache keeps what was chosen for a finished word. Another request with the word takes
+// it over, in any text, but not from a reader that has other documents. An older reader keeps nothing.
+TEST_F(TypoToleranceTest, chosenWordsAreKept) {
+  SkipStatsScope stats;
+  int64_t examined[2] = {};
+  for (int round = 0; round < 12; round++) {
+    SCOPED_TRACE(round);
+    indexRandom(1 + (size_t)round % 4, 60);
+    setFilterCache({.minSegmentDocs = 0, .admissionThreshold = 1});
+    auto other = reader;
+    std::vector<std::string> some;
+    for (size_t d = 0; d < docs.size(); d++) if (rng() % 9 == 0) some.push_back(std::to_string(d));
+    helper.deleteByIds(some, UpdateMessage::COMMIT);
+    reader = helper.getIndexWriter()->snapshots.readers.getReader();
+    ASSERT_EQ(other->filterCache(), reader->filterCache());
+    std::vector<std::string> before;
+    bool newest = true;
+    for (int i = 0; i < 40; i++) {
+      if (rng() % 2) {
+        std::swap(reader, other);
+        newest = !newest;
+      }
+      auto q = randomQuery(1 + rng() % 4);
+      q.foundNone = rng() % 2;
+      for (auto& place : q.places) if (!before.empty() && rng() % 2) place.word = before[rng() % before.size()];
+      for (const auto& place : q.places) before.push_back(place.word);
+      q.places.back().unfinished = rng() % 4 == 0;
+      SCOPED_TRACE(i);
+      Typed typed(q, rules());
+      SpellingSteps fresh(*reader);
+      fresh.uses = std::make_shared<FilterCache::UseRegistry>((FilterCache*)nullptr, *reader);
+      std::vector<const Spellings*> expected;
+      for (int step = 0; step < 3; step++) expected.push_back(&fresh.next(typed.words));
+      for (auto& sum : examined) {
+        SpellingSteps kept(*reader);
+        int64_t from = SkipStats::typoTermsExamined;
+        std::vector<const Spellings*> steps;
+        for (int step = 0; step < 3; step++) steps.push_back(&kept.next(typed.words));
+        if (newest) sum += SkipStats::typoTermsExamined - from;
+        for (size_t step = 0; step < 3; step++) {
+          SCOPED_TRACE(step);
+          expectSame(*reader, typed.words, *expected[step], *steps[step]);
+          for (auto [e, a] : std::views::zip(expected[step]->edges, steps[step]->edges)) {
+            for (auto [s, t] : std::views::zip(e.spellings, a.spellings)) EXPECT_TRUE(std::ranges::equal(s.docFreq, t.docFreq));
+          }
+        }
+        ASSERT_FALSE(HasFailure());
+      }
+    }
+    reader->filterCache()->validateForTest();
+  }
+  EXPECT_GT(examined[0], 2 * examined[1]);
+}
+
+// How much of a split is read does not depend on what has been counted for the words before it:
+// if the query cache has those, nothing is counted for them.
+TEST_F(TypoToleranceTest, sampledSplitBesideKeptWord) {
+  docs.resize(6000);
+  for (size_t i = 0; i < docs.size(); i++) {
+    Oracle::Value body{{i % 2 ? "green" : "blue", 0}};
+    if (i % 2 && rng() % 2) body.push_back({"blue", 1});
+    for (int32_t at = 2; at < 10; at++) body.push_back({"red", at});
+    if (i < 5) body.push_back({"sume", 10});
+    docs[i].fields["body_w"] = {body};
+    if (i % 15 == 0) docs[i].fields["title_w"] = {{{"sumegreenblue", 0}}};
+    docs[i].deleted = i % 60 == 0 || i % 15 == 1;
+  }
+  indexDocs(docs.size());
+  setFilterCache({.minSegmentDocs = 0, .admissionThreshold = 1});
+  std::vector<TypedWords::Place> places(2);
+  std::vector<TypedWords::Field> fields{{.name = "body_w"}, {.name = "title_w", .group = 1}};
+  int64_t examined = 0;
+  auto split = [&](std::string_view second, bool kept) {
+    std::vector<TypedWords::Word> words{{.form = "sume", .first = 0}, {.form = second, .first = 1},
+                                        {.form = "sumegreenblue", .group = 1, .first = 0, .places = 2}};
+    MemPool pool;
+    auto uses = kept ? nullptr : std::make_shared<FilterCache::UseRegistry>((FilterCache*)nullptr, *reader);
+    Query::Context context(pool, *reader, nullptr, nullptr, {}, uses);
+    SkipStatsScope stats;
+    // To correct sume it is counted whether that and the longer word are in at most 352 documents.
+    const TypedWords typed{places, fields, words, {.common = 17, .splitCount = 5000, .splitSample = 2048}};
+    const auto& chosen = Spellings::choose(context, typed);
+    examined = SkipStats::typoTermsExamined;
+    std::vector<int64_t> docFreq;
+    for (const auto& edge : chosen.edges) {
+      if (edge.first != 1) continue;
+      auto found = std::ranges::find(edge.spellings, Spelling::Kind::SPLIT, &Spelling::kind);
+      if (found != edge.spellings.end()) docFreq.assign_range(found->docFreq);
+    }
+    return docFreq;
+  };
+  const auto expected = split("greenblue", false);
+  const int64_t all = examined;
+  ASSERT_FALSE(expected.empty());
+  EXPECT_GT(expected[0], 1000);
+  split("other", true);
+  EXPECT_EQ(expected, split("greenblue", true));
+  EXPECT_LT(examined, all);
+}
+
 TEST_F(TypoToleranceTest, sharedSpellingAllowance) {
   for (auto term : {"summer", "summers", "summer's", "summery", "winters", "wintery", "red"}) {
     docs.push_back({.fields = {{"body_w", {{{term, 0}}}}}});
@@ -5873,7 +5973,7 @@ TEST_F(TypoToleranceTest, workOfSteps) {
     auto& value = docs[i].fields["body_w"].emplace_back();
     for (const char* word : text) value.push_back({word, (int32_t)value.size()});
   }
-  indexDocs(1000);
+  indexUncached(1000);  // The query cache would keep what is found for each word.
   Oracle::Query q{.places = {{"summer", 0}, {"garden", 1}, {"garden", 2}}, .fields = {{.name = "body_w"}}, .lengths = std::pair(5, 9)};
   struct Work {
     int32_t step;
