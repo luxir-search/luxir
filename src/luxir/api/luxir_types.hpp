@@ -92,7 +92,7 @@ struct StatsRequest; struct StatsResponse; struct StatsTotals; struct Collection
 struct ShardStats; struct IndexStats; struct IndexLockStats; struct CommitPhaseStats; struct DeleteLookupStats; struct SegmentStats; struct ColumnZoneStats; struct FieldBytesStats; struct RowSpaceStats; struct AuxStats;
 struct QueryCacheStats; struct IndexRamStats; struct ArenaStats; struct JemallocStats; struct FieldMetadataStats; struct FuzzyTablesStats; struct SegmentTableStats; struct MemoryPressureStats; struct MemoryStats; struct ScrubStats; struct InflightRequestStats; struct UncleanExitStats;
 struct HistogramStats; struct ActivityStats; struct TransportStats; struct UpdateAdmissionStats; struct ServiceStats; struct SystemStats;
-struct HostStats; struct SearchFanoutStats; struct OutcomeStats; struct CollectionActivityStats; struct ProcessIoStats;
+struct HostStats; struct SearchFanoutStats; struct SearchSchedulingStats; struct OutcomeStats; struct CollectionActivityStats; struct ProcessIoStats;
 struct ProcessStats; struct CpuTimes; struct HostCpuStats; struct HostMemoryStats; struct NetworkInterfaceStats;
 struct TcpStats; struct DiskStats; struct FilesystemStats; struct PressureStats; struct CgroupStats;
 struct CgroupMemoryStats; struct CgroupCpuStats; struct CgroupTaskStats;
@@ -883,6 +883,18 @@ struct SearchFanoutStats {
   uint64_t siblings_only = 0;
   uint64_t saturated = 0;
 };
+struct SearchSchedulingStats {
+  uint64_t receiver = 0;
+  uint64_t light = 0;
+  uint64_t queued = 0;
+  uint64_t light_waiting = 0;
+  uint64_t queue_waiting = 0;
+  uint64_t queue_running = 0;
+  uint64_t light_threads = 0;
+  HistogramStats light_wait;
+  HistogramStats queue_wait;
+  HistogramStats receiver_held;
+};
 struct ServiceStats {
   std::string_view version;
   std::string_view cpu_target;
@@ -926,6 +938,7 @@ struct ServiceStats {
   uint64_t control_queued = 0;
   uint64_t control_completed = 0;
   SearchFanoutStats search_fanout;
+  SearchSchedulingStats search_scheduling;
   bool read_only = false;
 };
 struct ProcessStats {

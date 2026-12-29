@@ -141,6 +141,10 @@ public:
   // min_commit wait. Its queue wait runs from here to execution.
   std::chrono::steady_clock::time_point ready;
   bool counting = false;
+  // Its searchShape() if the scheduler places it, else zero.
+  uint64_t shape = 0;
+  // Where it runs, for the metrics.
+  std::optional<MetricStage> placement;
   // Every returned document must have a stored _source (an export): one without
   // fails the request instead of coming back null.
   bool requireSource = false;
@@ -309,7 +313,7 @@ public:
   /// transport must invoke `resume` exactly once when the connection drains
   /// below its low-water mark (or immediately on error - the producer's next
   /// reply() then observes CANCEL).  Which thread fires it is the transport's
-  /// placement choice (HTTP uses its connection shard except for value 1;
+  /// placement choice (HTTP uses its connection shard if the search ran there;
   /// gRPC uses an arena worker); producers must not assume one.
   /// The default is for transports without flow control: resume immediately.
   virtual void resumeWhenDrained(std::function<void()> resume) { resume(); }

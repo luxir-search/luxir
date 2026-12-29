@@ -1064,12 +1064,13 @@ static void dispatchSearch(GenericCallData& call, OwnedArena ownedArena,
   req.transport = InflightTransport::GRPC;
   call.enableWaitCancellation();
   req.control.bindCancellation(call.waitCancellation.get_token(), steadyDeadline(call.genericCtx.deadline()));
-  // Every search leaves this completion-queue thread for the task arena (see
+  // Every search leaves this completion-queue thread for a worker of the task
+  // arena or, if it is cheap, a light thread (see
   // SearchEngine::Receiver): gRPC offers a connection's new calls to its
   // preferred cq first, so a query run here would serialize the concurrent
   // calls on that connection. With max_parallel, 0 is adaptive, 1 and -2
-  // are serial on a worker, and -1 publishes every sibling. The
-  // reply and the final response come from that worker: respondRaw() is
+  // are serial, and -1 publishes every sibling. The
+  // reply and the final response come from that thread: respondRaw() is
   // thread-safe and Finish is kicked back to this call's cq thread.  The call
   // outlives the request because its outstanding-response count stays
   // positive until the final reply, and requestActive keeps pipelined

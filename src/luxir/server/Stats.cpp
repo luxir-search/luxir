@@ -343,6 +343,14 @@ void fillServiceStats(LuxirNode& node, api::ServiceStats& dst, std::pmr::memory_
   fanout.capped = outcome(FanoutOutcome::CAPPED);
   fanout.siblings_only = outcome(FanoutOutcome::SIBLINGS_ONLY);
   fanout.saturated = outcome(FanoutOutcome::SATURATED);
+  auto scheduler = node.getSearchEngine().schedulerStats();
+  auto& scheduling = dst.search_scheduling;
+  scheduling = {scheduler.receiver, scheduler.light, scheduler.queued, scheduler.lightWaiting, scheduler.queueWaiting,
+                scheduler.queueRunning, scheduler.lightThreads, {}, {}, {}};
+  for (auto [histogram, stage] : {std::pair{&scheduling.light_wait, MetricStage::SEARCH_LIGHT_WAIT},
+                                  {&scheduling.queue_wait, MetricStage::SEARCH_FAIR_WAIT},
+                                  {&scheduling.receiver_held, MetricStage::SEARCH_RECEIVER_HELD}})
+    fillHistogram(*histogram, counts.activities[metricActivity(stage)], requestBounds, resource);
 }
 
 void fillOutcomes(api::OutcomeStats& dst, const std::array<uint64_t, (size_t)MetricOutcome::COUNT>& outcomes,

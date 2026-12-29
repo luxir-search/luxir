@@ -349,6 +349,10 @@ TEST_F(StatsMetricsTest, HttpTrafficAndIndexingOutcomes) {
   EXPECT_EQ(2, sample(text, "luxir_collection_commits_total{" + collection + ",outcome=\"ok\"}"));
   EXPECT_GE(sample(text, "luxir_index_update_wait_seconds_count"), 2);
   EXPECT_EQ(1, sample(text, "luxir_search_queue_wait_seconds_count"));
+  // The first search of its shape waits for a worker.
+  EXPECT_EQ(1, sample(text, "luxir_search_placed_total{place=\"queue\"}"));
+  EXPECT_EQ(1, sample(text, "luxir_search_place_wait_seconds_count{place=\"queue\"}"));
+  EXPECT_EQ(0, sample(text, "luxir_search_waiting{place=\"queue\"}"));
   EXPECT_EQ(2, sample(text, "luxir_request_duration_seconds_count{transport=\"http\",operation=\"update\"}"));
   EXPECT_EQ(2, sample(text, "luxir_request_duration_seconds_bucket{transport=\"http\",operation=\"update\",le=\"+Inf\"}"));
   // Directory bytes need files=true; the cheap walk lists no directories.

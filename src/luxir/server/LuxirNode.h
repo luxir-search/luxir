@@ -246,7 +246,8 @@ private:
   // Query work.  Workers: server.workers (resolveWorkers(); at least
   // one, since an arena of only reserved slots never serves enqueued tasks).
   // Plus a reserved slot per thread that enters from outside (each configured
-  // HTTP shard and the embedding thread; gRPC threads only enqueue), so an
+  // HTTP shard, the embedding thread and the search scheduler's light threads;
+  // gRPC threads only enqueue), so an
   // execute() from a transport thread always finds a free slot instead of handing its
   // functor to the arena and blocking behind arena backlog.  Reserved slots
   // are seats, not threads: they add no workers.  Workers that run out of
@@ -258,7 +259,7 @@ private:
   int controlThreads;
   int pluginControlThreads;
   int reservedSlots;
-  std::atomic<int> arenaEntrants{1};  // the embedding thread; see ArenaEntrants
+  std::atomic<int> arenaEntrants;  // the embedding thread and the light ones; see ArenaEntrants
   oneapi::tbb::task_arena taskArena;
 
   // Labels arena worker threads for ps/top/gdb. Masters (transport threads

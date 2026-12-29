@@ -56,11 +56,13 @@ message SearchRequest {
   // Return execution details for instrumented operations; see ExecutionProfile.
   bool profile = 7;
 
-  // Intra-request parallelism: 0 (default) starts on the receiving thread and
-  // adaptively uses idle cores after earning work credit. 1 runs serially on
-  // an arena worker; -1 publishes every sibling regardless of credit and load;
-  // -2 runs serially inline. gRPC and min_commit continuations start on arena
-  // workers for every value. search.fanout-grain-us defaults to 50 us;
+  // Intra-request parallelism: 0 (default) adaptively uses idle cores after
+  // earning work credit. It starts on the receiving HTTP thread if searches
+  // like it were cheap recently (search.cheap-max-us), else on a worker, once
+  // it has its turn. 1 runs serially off the receiving thread; -1 publishes
+  // every sibling regardless of credit and load; -2 runs serially inline. gRPC
+  // and min_commit continuations leave the receiving thread for every value.
+  // search.fanout-grain-us defaults to 50 us;
   // -1 disables adaptive publication. search.fanout-sibling-grain-us defaults
   // to 1000 us when only SMT siblings are idle; -1 disables that tier.
   // Other values of max_parallel are rejected.
@@ -2814,6 +2816,32 @@ message ServiceStats {
   uint64 control_queued = 62;    // tasks waiting for a thread
   uint64 control_completed = 63;
   SearchFanoutStats search_fanout = 26;
+  SearchSchedulingStats search_scheduling = 94;
+}
+
+// Where searches over HTTP and gRPC ran, since start. One is cheap if searches
+// of the same collection, operations, queries and fields recently took a
+// thread for at most search.cheap-max-us; cheap ones run at once. The others,
+// and those not seen before, wait for a worker, and collections take turns.
+// All zero when search.cheap-max-us is 0.
+message SearchSchedulingStats {
+  // Searches run on the HTTP thread that received them: cheap ones, and those
+  // with max_parallel -1 or -2.
+  uint64 receiver = 1;
+  // Cheap ones run on a light thread: gRPC, max_parallel 1, and after a
+  // min_commit wait.
+  uint64 light = 2;
+  // Searches that waited for a worker.
+  uint64 queued = 3;
+  uint64 light_waiting = 4;   // now waiting for a light thread
+  uint64 queue_waiting = 5;   // now waiting for a worker
+  uint64 queue_running = 6;   // now running on workers, at most server.workers
+  uint64 light_threads = 7;   // started so far, at most server.workers
+  HistogramStats light_wait = 8;     // waits for a light thread
+  HistogramStats queue_wait = 9;     // waits for a worker
+  // How long searches kept the HTTP thread that received them, during which
+  // its other connections wait.
+  HistogramStats receiver_held = 10;
 }
 
 // What the adaptive segment fan-out (max_parallel 0) decided, process-wide.

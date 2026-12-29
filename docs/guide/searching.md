@@ -1384,13 +1384,13 @@ beside `ops` in the full form:
   native. `date_iso` emits UTC strings, and `date_ms`/`date_ns` normalize numeric
   output. Numeric constants in value expressions retain the operand's unit.
 - `max_parallel` chooses where and how the request runs. `0`, the default,
-  starts on the receiving HTTP thread and adaptively uses idle cores after
-  earning work credit. `1` runs serially on an arena worker, so an expensive
-  query does not occupy its connection thread. `-1` publishes every sibling
-  regardless of work credit and load. `-2` runs serially inline. Values `0`,
-  `-1`, and `-2` occupy the receiving HTTP thread for the request's duration.
-  gRPC and requests continuing after a `min_commit` wait start on arena workers
-  for every value. The server-wide serial pin is `--search.fanout-grain-us=-1`;
+  adaptively uses idle cores after earning work credit. It starts on the
+  receiving HTTP thread if searches like it were cheap recently, else on a
+  worker once it has its turn. `1` runs serially and never on the receiving
+  thread. `-1` publishes every sibling regardless of work credit and load. `-2`
+  runs serially inline. Values `-1` and `-2` occupy the receiving HTTP thread for
+  the request's duration. gRPC and requests continuing after a `min_commit` wait
+  leave the receiving thread for every value. The server-wide serial pin is `--search.fanout-grain-us=-1`;
   it disables adaptive publication for `0`. The default grain is 50 us, and
   `--search.fanout-sibling-grain-us` defaults to 1000 us when only SMT siblings
   are idle. See [execution settings](operations.md#threads-and-streaming-backpressure).

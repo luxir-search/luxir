@@ -113,6 +113,23 @@ void service(Renderer& r, const api::ServiceStats& s) {
                                 {"siblings_only", f.siblings_only}, {"saturated", f.saturated}})
     r.counter("luxir_search_fanout_decisions_total", fanoutDecisions, (double)count, PrometheusText::label("outcome", outcome));
   r.counter("luxir_search_fanout_shares_total", "Fan-out shares submitted by adaptive evaluations.", (double)f.shares);
+  const auto& scheduling = s.search_scheduling;
+  constexpr std::string_view placed = "Searches over HTTP and gRPC, by where they ran.";
+  for (auto [place, count] : {std::pair{"receiver", scheduling.receiver}, {"light", scheduling.light}, {"queue", scheduling.queued}})
+    r.counter("luxir_search_placed_total", placed, (double)count, PrometheusText::label("place", place));
+  constexpr std::string_view waiting = "Searches waiting for a light thread or, in the queue, for a worker.";
+  r.gauge("luxir_search_waiting", waiting, (double)scheduling.light_waiting, PrometheusText::label("place", "light"));
+  r.gauge("luxir_search_waiting", waiting, (double)scheduling.queue_waiting, PrometheusText::label("place", "queue"));
+  r.gauge("luxir_search_queue_running", "Searches from the queue that run on workers.", (double)scheduling.queue_running);
+  r.gauge("luxir_search_light_threads", "Light threads started for cheap searches.", (double)scheduling.light_threads);
+  constexpr std::string_view placeWait = "Waits for a light thread or, in the queue, for a worker.";
+  r.histogram("luxir_search_place_wait_seconds", placeWait, s.request_duration_bounds, scheduling.light_wait,
+              PrometheusText::label("place", "light"));
+  r.histogram("luxir_search_place_wait_seconds", placeWait, s.request_duration_bounds, scheduling.queue_wait,
+              PrometheusText::label("place", "queue"));
+  r.histogram("luxir_search_receiver_held_seconds",
+              "How long searches kept the HTTP thread that received them, while its other connections wait.",
+              s.request_duration_bounds, scheduling.receiver_held);
   r.activity("luxir_index_batches", "luxir_index_batch_duration_seconds", s.index_batches, s.request_duration_bounds);
   r.histogram("luxir_index_update_wait_seconds", "Update messages waiting in a writer, from submission to the start of processing.",
               s.request_duration_bounds, s.update_wait);

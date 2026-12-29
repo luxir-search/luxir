@@ -551,6 +551,11 @@ void LuxirConfig::addOptions(CLI::App& app) {
                  "Max nesting depth of search operations in one request")
       ->default_val(search.max_op_depth)
       ->check(CLI::PositiveNumber);
+  app.add_option("--search.cheap-max-us", search.cheap_max_us,
+                 "Searches that recently took a thread for at most this many microseconds run at once; "
+                 "others wait for a worker, and collections take turns (0 = off)")
+      ->default_val(search.cheap_max_us)
+      ->check(CLI::Range((int64_t)0, (int64_t)60'000'000));
   app.add_option("--search.fanout-grain-us", search.fanout_grain_us,
                  "Adaptive fan-out grain and credit in microseconds (-1 = never publish)")
       ->default_val(search.fanout_grain_us)

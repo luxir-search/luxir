@@ -372,6 +372,11 @@ struct IngestConfig {
 };
 
 struct SearchConfig {
+  // A search over HTTP or gRPC runs at once if others like it recently took a
+  // thread for at most this long; the rest wait for a worker, and collections
+  // take turns (SearchScheduler). 0 turns this off: HTTP searches then all run
+  // on their connection's thread, and gRPC ones on workers in order of arrival.
+  int64_t cheap_max_us = 2000;
   // Process-wide fan-out policy, installed by LuxirConfig::apply().
   int64_t fanout_grain_us = 50;
   int64_t fanout_sibling_grain_us = 1000;

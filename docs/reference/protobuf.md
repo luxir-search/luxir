@@ -236,6 +236,7 @@ defaults and constraints are described in the comments and guides.
 - [`SearchOp`](#message-luxir.searchop)
 - [`SearchRequest`](#message-luxir.searchrequest)
 - [`SearchResponse`](#message-luxir.searchresponse)
+- [`SearchSchedulingStats`](#message-luxir.searchschedulingstats)
 - [`SegmentOverlayDef`](#message-luxir.segmentoverlaydef)
 - [`SegmentStats`](#message-luxir.segmentstats)
 - [`SegmentTableStats`](#message-luxir.segmenttablestats)
@@ -3203,7 +3204,7 @@ Top-level search request that can contain multiple search operations.
 | <a id="field-luxir.searchrequest.time_zone"></a>[`time_zone`](#field-luxir.searchrequest.time_zone) | 5 | `string` | singular | Time zone for date math and date literals without an offset. Empty is UTC; accepts Z, UTC, fixed offsets, or a case-sensitive IANA zone name. |
 | <a id="field-luxir.searchrequest.response_format"></a>[`response_format`](#field-luxir.searchrequest.response_format) | 6 | [`ResponseFormat`](#enum-luxir.responseformat) | singular | HTTP response framing. ENVELOPE (default): one JSON envelope per batch. DOCS: one document per line, with optional \_header\_ metadata records. The HTTP ?format=docs parameter also selects DOCS. gRPC rejects DOCS. See docs/guide/http-api.md for the NDJSON formats. |
 | <a id="field-luxir.searchrequest.profile"></a>[`profile`](#field-luxir.searchrequest.profile) | 7 | `bool` | singular | Return execution details for instrumented operations; see ExecutionProfile. |
-| <a id="field-luxir.searchrequest.max_parallel"></a>[`max_parallel`](#field-luxir.searchrequest.max_parallel) | 8 | `int32` | singular | Intra-request parallelism: 0 (default) starts on the receiving thread and adaptively uses idle cores after earning work credit. 1 runs serially on an arena worker; -1 publishes every sibling regardless of credit and load; -2 runs serially inline. gRPC and min\_commit continuations start on arena workers for every value. search.fanout-grain-us defaults to 50 us; -1 disables adaptive publication. search.fanout-sibling-grain-us defaults to 1000 us when only SMT siblings are idle; -1 disables that tier. Other values of max\_parallel are rejected. |
+| <a id="field-luxir.searchrequest.max_parallel"></a>[`max_parallel`](#field-luxir.searchrequest.max_parallel) | 8 | `int32` | singular | Intra-request parallelism: 0 (default) adaptively uses idle cores after earning work credit. It starts on the receiving HTTP thread if searches like it were cheap recently (search.cheap-max-us), else on a worker, once it has its turn. 1 runs serially off the receiving thread; -1 publishes every sibling regardless of credit and load; -2 runs serially inline. gRPC and min\_commit continuations leave the receiving thread for every value. search.fanout-grain-us defaults to 50 us; -1 disables adaptive publication. search.fanout-sibling-grain-us defaults to 1000 us when only SMT siblings are idle; -1 disables that tier. Other values of max\_parallel are rejected. |
 | <a id="field-luxir.searchrequest.min_commit"></a>[`min_commit`](#field-luxir.searchrequest.min_commit) | 9 | `string` | singular | Require a local snapshot at least this new (incarnation:index\_gen). Writers reject a different incarnation immediately; followers wait for a switch. |
 | <a id="field-luxir.searchrequest.min_commit_timeout_ms"></a>[`min_commit_timeout_ms`](#field-luxir.searchrequest.min_commit_timeout_ms) | 10 | `uint64` | optional | Search floor deadline. Absent defaults to 30000; zero checks immediately. |
 | <a id="field-luxir.searchrequest.flags"></a>[`flags`](#field-luxir.searchrequest.flags) | 11 | `uint64` | singular | Packed request options. Effective = (inherited &amp; ~flags\_set) \| (flags &amp; flags\_set); the request inherits 0. JSON uses lowercase names, e.g. "flags": \["date\_ms"\], rather than numeric flags/flags\_set. Date modes control numeric date literal units: ms or ns overrides the field unit; native and iso use the field unit. Value arithmetic is unchanged. |
@@ -3227,6 +3228,27 @@ Top-level response to a Search request
 | <a id="field-luxir.searchresponse.profile"></a>[`profile`](#field-luxir.searchresponse.profile) | 5 | [`ExecutionProfile`](#message-luxir.executionprofile) | singular | final response only, when SearchRequest.profile is true |
 | <a id="field-luxir.searchresponse.took_us"></a>[`took_us`](#field-luxir.searchresponse.took_us) | 8 | `uint64` | singular | Server-side wall time in microseconds from receipt of the complete request message until its final response is ready to serialize. Includes parsing, any min\_commit wait, execution, and earlier streamed batches, including any pause while the client reads them. Excludes serializing, queueing, and sending the final response. Final response only. |
 | <a id="field-luxir.searchresponse.more"></a>[`more`](#field-luxir.searchresponse.more) | 15 | `bool` | singular | if true, expect at least one more streaming response to the logical request. |
+
+<a id="message-luxir.searchschedulingstats"></a>
+
+### luxir.SearchSchedulingStats
+
+Where searches over HTTP and gRPC ran, since start. One is cheap if searches of the same collection, operations, queries and fields recently took a thread for at most search.cheap-max-us; cheap ones run at once. The others, and those not seen before, wait for a worker, and collections take turns. All zero when search.cheap-max-us is 0.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.searchschedulingstats.receiver"></a>[`receiver`](#field-luxir.searchschedulingstats.receiver) | 1 | `uint64` | singular | Searches run on the HTTP thread that received them: cheap ones, and those with max\_parallel -1 or -2. |
+| <a id="field-luxir.searchschedulingstats.light"></a>[`light`](#field-luxir.searchschedulingstats.light) | 2 | `uint64` | singular | Cheap ones run on a light thread: gRPC, max\_parallel 1, and after a min\_commit wait. |
+| <a id="field-luxir.searchschedulingstats.queued"></a>[`queued`](#field-luxir.searchschedulingstats.queued) | 3 | `uint64` | singular | Searches that waited for a worker. |
+| <a id="field-luxir.searchschedulingstats.light_waiting"></a>[`light_waiting`](#field-luxir.searchschedulingstats.light_waiting) | 4 | `uint64` | singular | now waiting for a light thread |
+| <a id="field-luxir.searchschedulingstats.queue_waiting"></a>[`queue_waiting`](#field-luxir.searchschedulingstats.queue_waiting) | 5 | `uint64` | singular | now waiting for a worker |
+| <a id="field-luxir.searchschedulingstats.queue_running"></a>[`queue_running`](#field-luxir.searchschedulingstats.queue_running) | 6 | `uint64` | singular | now running on workers, at most server.workers |
+| <a id="field-luxir.searchschedulingstats.light_threads"></a>[`light_threads`](#field-luxir.searchschedulingstats.light_threads) | 7 | `uint64` | singular | started so far, at most server.workers |
+| <a id="field-luxir.searchschedulingstats.light_wait"></a>[`light_wait`](#field-luxir.searchschedulingstats.light_wait) | 8 | [`HistogramStats`](#message-luxir.histogramstats) | singular | waits for a light thread |
+| <a id="field-luxir.searchschedulingstats.queue_wait"></a>[`queue_wait`](#field-luxir.searchschedulingstats.queue_wait) | 9 | [`HistogramStats`](#message-luxir.histogramstats) | singular | waits for a worker |
+| <a id="field-luxir.searchschedulingstats.receiver_held"></a>[`receiver_held`](#field-luxir.searchschedulingstats.receiver_held) | 10 | [`HistogramStats`](#message-luxir.histogramstats) | singular | How long searches kept the HTTP thread that received them, during which its other connections wait. |
 
 <a id="message-luxir.segmentoverlaydef"></a>
 
@@ -3346,6 +3368,7 @@ Process-wide service counters since start. Counters reset on restart and cache-c
 | <a id="field-luxir.servicestats.control_queued"></a>[`control_queued`](#field-luxir.servicestats.control_queued) | 62 | `uint64` | singular | tasks waiting for a thread |
 | <a id="field-luxir.servicestats.control_completed"></a>[`control_completed`](#field-luxir.servicestats.control_completed) | 63 | `uint64` | singular |  |
 | <a id="field-luxir.servicestats.search_fanout"></a>[`search_fanout`](#field-luxir.servicestats.search_fanout) | 26 | [`SearchFanoutStats`](#message-luxir.searchfanoutstats) | singular |  |
+| <a id="field-luxir.servicestats.search_scheduling"></a>[`search_scheduling`](#field-luxir.servicestats.search_scheduling) | 94 | [`SearchSchedulingStats`](#message-luxir.searchschedulingstats) | singular |  |
 
 <a id="message-luxir.shardcachecontrol"></a>
 

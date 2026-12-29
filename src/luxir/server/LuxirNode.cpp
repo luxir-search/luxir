@@ -102,10 +102,14 @@ void LuxirNode::checkWriterPrecondition(const CollectionId& id, std::string_view
 
 // One arena slot per thread that enters the task arena from outside: each
 // HTTP shard the configured server runs, plus the embedding (main or test)
-// thread.  gRPC threads never enter: they enqueue their work.
-static int reservedArenaSlots(const LuxirConfig& config) {
+// thread, and each light thread of the search scheduler (as many as workers).
+// gRPC threads never enter: they enqueue their work.
+static int lightSearchThreads(const LuxirConfig& config, int workers) {
+  return config.search.cheap_max_us > 0 ? workers : 0;
+}
+static int reservedArenaSlots(const LuxirConfig& config, int workers) {
   const auto& server = config.server;
-  return (server.http.enabled ? server.http.resolveThreads() : 0) + 1;
+  return (server.http.enabled ? server.http.resolveThreads() : 0) + 1 + lightSearchThreads(config, workers);
 }
 
 // TBB's global pool lends at most max_allowed_parallelism - 1 workers to all
@@ -206,7 +210,8 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<O
   : config(std::move(config)), mode(mode), clock(std::move(clock)), workers(std::max(1, this->config.server.resolveWorkers())),
     controlThreads(std::max(1, this->config.server.control_threads)),
     pluginControlThreads(std::max(1, this->config.server.plugin_control_threads)),
-    reservedSlots(reservedArenaSlots(this->config)),
+    reservedSlots(reservedArenaSlots(this->config, workers)),
+    arenaEntrants(1 + lightSearchThreads(this->config, workers)),
     taskArena(workers + reservedSlots, reservedSlots,
               oneapi::tbb::task_arena::priority::normal, oneapi::tbb::task_arena::leave_policy::fast),
     indexArena(workers + 1 + controlThreads + pluginControlThreads, 1 + controlThreads + pluginControlThreads,
@@ -326,6 +331,8 @@ LuxirNode::~LuxirNode() {
   // Complete pending waits while they can still enqueue replies. A control
   // task registering a wait during the drain gets an immediate cancellation.
   commitWaits->close();
+  // Construction can fail before there is one.
+  if (searchEngine) searchEngine->stopScheduling();
   // Drain before tearing down the node state used by queued control work.
   // Plugin routes first: one may still queue engine control work.
   pluginControl->stop();
