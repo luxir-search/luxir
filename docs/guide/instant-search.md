@@ -158,7 +158,13 @@ The more rarely the typed letters are a word on their own, the less the title's 
 then counts, and popularity decides more. Well-known titles come up after fewer letters,
 less known short ones after more. A number instead of `"adaptive"` says how much the
 length counts for a word that is still being typed in that field: `0` not at all, `1` as
-for a finished word. The default is `0.5`.
+for a finished word. The default is `0.5`. This is the length normalization of BM25:
+the number is multiplied with its `b`.
+
+If you give other fields about the same weight as the title, set `length_weight` there
+too. Otherwise short values in those fields, such as names of authors, keep the
+advantage that the titles have given up: `pri` then finds books by *Primo Levi* before
+*Pride and Prejudice*.
 
 **Add recency** if newer documents should come a little higher and you have a date,
 such as a release date:
