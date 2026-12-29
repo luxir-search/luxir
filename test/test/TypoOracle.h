@@ -119,6 +119,7 @@ public:
     std::vector<SourceWord> source = {};  // original analysis, empty = one token per place
     bool complete = true;
     bool typos = true;
+    float prefixLengthWeight = 0.5f;
 
     auto spellingSettings() const { return std::tuple(value, complete, typos); }
   };
@@ -1000,7 +1001,7 @@ private:
     for (size_t f = 0; f < query.fields.size(); f++) {
       const auto& field = query.fields[f];
       Bm25Params params = field.bm25;
-      if (field.complete && (s.beginning || (s.kind == Kind::CORRECTION && s.once))) params.b *= 0.5f;
+      if (field.complete && (s.beginning || (s.kind == Kind::CORRECTION && s.once))) params.b *= field.prefixLengthWeight;
       s.scorers.push_back(Similarity(params)
           .getScorer(1.0f, stats[f], Similarity::TermStats{.docFreq = s.docFreq[f]}, !field.value));
     }

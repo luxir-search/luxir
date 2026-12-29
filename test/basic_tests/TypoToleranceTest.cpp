@@ -344,6 +344,11 @@ protected:
                  .wholeWord = any({1.0f, 1.1f, 2.0f, 50.0f, 1e6f, 1e30f})};
   }
 
+  static void randomPrefixLengthWeights(Oracle::Query& q, std::mt19937& random) {
+    constexpr float weights[] = {0.0f, 0.25f, 0.5f, 0.75f, 1.0f};
+    for (auto& field : q.fields) field.prefixLengthWeight = weights[random() % std::size(weights)];
+  }
+
   using Kind = TypedWords::Word::Kind;
 
   // The words as the engine takes them. It borrows the query's strings.
@@ -359,7 +364,11 @@ protected:
       auto groups = Oracle::spellingGroups(q.fields);
       fields.resize(q.fields.size());
       for (size_t g = 0; g < groups.size(); ++g) {
-        for (size_t f : groups[g]) fields[f] = {q.fields[f].name, q.fields[f].weight, (int32_t)g};
+        for (size_t f : groups[g]) {
+          const auto& field = q.fields[f];
+          fields[f] = {.name = field.name, .weight = field.weight, .group = (int32_t)g,
+                       .prefixLengthWeight = field.prefixLengthWeight};
+        }
         corrections.push_back({.lengths = q.lengths, .off = !q.fields[groups[g].front()].typos});
       }
       if (std::ranges::none_of(corrections, &TypedWords::Corrections::off)) corrections.clear();
@@ -1918,6 +1927,7 @@ std::string describe(const Oracle::Query& q) {
   for (const auto& p : q.places) out += std::format(" {}{}{}", p.needed ? "+" : "", p.word, p.unfinished ? "*" : "");
   for (const auto& field : q.fields) {
     if (!field.complete || !field.typos) out += std::format(" [{} prefix={} typos={}]", field.name, field.complete, field.typos);
+    if (field.prefixLengthWeight != 0.5f) out += std::format(" [{} length_weight={}]", field.name, field.prefixLengthWeight);
   }
   return out + std::format(" with factors {} {} {} {}", q.factors.readings[1], q.factors.readings[2], q.factors.lacking[1], q.factors.wholeWord);
 }
@@ -2719,6 +2729,7 @@ TEST_F(TypoToleranceTest, splitsInPartsOfAWindow) {
 }
 
 TEST_F(TypoToleranceTest, proximityWithAnyFactors) {
+  auto weights = rng;
   for (int round = 0; round < 8; round++) {
     words.emplace(rng);
     for (auto& word : words->all) {  // without marks, at which the schema breaks words
@@ -2751,6 +2762,7 @@ TEST_F(TypoToleranceTest, proximityWithAnyFactors) {
       }
       proximityFields(q);
       randomFactors(q);
+      randomPrefixLengthWeights(q, weights);
       SCOPED_TRACE(std::format("round {}: {}", round, describe(q)));
       ASSERT_NO_FATAL_FAILURE(checkScorers(q));
       if (HasFailure()) return;
@@ -4000,20 +4012,24 @@ TEST_F(TypoToleranceTest, completionJointLengths) {
   TypoQuery::lookAheadForTests = true;
   for (size_t size : {docs.size(), size_t{61}}) {
     indexDocs(size, true);
-    Oracle::Query q{.places = {{.word = "reef"}, {.word = "he", .position = 1, .unfinished = true}},
-                    .fields = {{.name = "title_w"}}, .loosest = Oracle::Reading::TYPED, .replaceMissing = false};
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
-    q.places[1].word = "r";
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
-    q.places[1].word = "he";
-    q.minMatch = 1;
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
-    q.minMatch = 0;
-    q.omissions = 1;
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
-    q.omissions = 0;
-    q.fields.push_back({.name = "body_w", .weight = 1.25f});
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+    for (float weight : {0.5f, 1.0f}) {
+      SCOPED_TRACE(weight);
+      Oracle::Query q{.places = {{.word = "reef"}, {.word = "he", .position = 1, .unfinished = true}},
+                      .fields = {{.name = "title_w", .prefixLengthWeight = weight}},
+                      .loosest = Oracle::Reading::TYPED, .replaceMissing = false};
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      q.places[1].word = "r";
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      q.places[1].word = "he";
+      q.minMatch = 1;
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      q.minMatch = 0;
+      q.omissions = 1;
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      q.omissions = 0;
+      q.fields.push_back({.name = "body_w", .weight = 1.25f, .prefixLengthWeight = weight});
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+    }
   }
 }
 
@@ -4036,25 +4052,29 @@ TEST_F(TypoToleranceTest, completionMatchLengths) {
   TypoQuery::lookAheadForTests = true;
   for (size_t perSegment : {docs.size(), size_t{45}}) {
     ASSERT_NO_FATAL_FAILURE(indexProximityScorers(perSegment));
-    Oracle::Query q{.places = {{.word = "red"}, {.word = "he", .unfinished = true}},
-                    .fields = {{.name = "title_w"}}, .loosest = Oracle::Reading::TYPED, .replaceMissing = false};
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
-    q.places[1].word = "r";  // The same "red" token can cover both places.
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
-    q.places[1] = {.word = "red"};
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
-    q.places[1] = {.word = "heat"};
-    q.loosest = Oracle::Reading::SPACING;  // A join needs no second token.
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
-    q.places.emplace_back(Oracle::Place{.word = "other"});
-    q.omissions = 1;
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
-    q.omissions = 0;
-    q.minMatch = 2;
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
-    q.places.pop_back();
-    q.fields.push_back({.name = "body_w"});
-    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+    for (float weight : {0.5f, 1.0f}) {
+      SCOPED_TRACE(weight);
+      Oracle::Query q{.places = {{.word = "red"}, {.word = "he", .unfinished = true}},
+                      .fields = {{.name = "title_w", .prefixLengthWeight = weight}},
+                      .loosest = Oracle::Reading::TYPED, .replaceMissing = false};
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      q.places[1].word = "r";  // The same "red" token can cover both places.
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      q.places[1] = {.word = "red"};
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      q.places[1] = {.word = "heat"};
+      q.loosest = Oracle::Reading::SPACING;  // A join needs no second token.
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      q.places.emplace_back(Oracle::Place{.word = "other"});
+      q.omissions = 1;
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      q.omissions = 0;
+      q.minMatch = 2;
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      q.places.pop_back();
+      q.fields.push_back({.name = "body_w", .prefixLengthWeight = weight});
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+    }
   }
 }
 
@@ -4062,6 +4082,7 @@ TEST_F(TypoToleranceTest, completionScorers) {
   using Mode = MultiTermQuery::Weight::ScorerMode;
   auto& mode = MultiTermQuery::Weight::scorerModeForTests;
   SearchOverridesGuard guard(mode);
+  auto weights = rng;
   for (auto selected : {Mode::FORCE_EAGER, Mode::FORCE_WINDOWED, Mode::FORCE_HEAP}) {
     mode = selected;
     SCOPED_TRACE((int)mode);
@@ -4087,6 +4108,7 @@ TEST_F(TypoToleranceTest, completionScorers) {
       place.word = una::utf32to8(text.substr(0, std::min(text.size(), 1 + rng() % 3)));
       place.unfinished = true;
       place.needed = q.omissions != 0;
+      randomPrefixLengthWeights(q, weights);
       SCOPED_TRACE(describe(q));
       checkScorers(q);
       ASSERT_FALSE(HasFailure());
@@ -4302,6 +4324,7 @@ TEST_F(TypoToleranceTest, marksOfALoneBeginning) {
 TEST_F(TypoToleranceTest, rowsOfLetters) {
   using Docs = PrefixPair::Docs;
   SearchOverridesGuard overrides(ClosenessSource::routeForTests, PrefixPair::docsForTests);
+  auto weights = rng;
   constexpr ClosenessSource::Route ROUTES[] = {ClosenessSource::Route::AUTO, ClosenessSource::Route::CURSORS, ClosenessSource::Route::WINDOWS,
                                                ClosenessSource::Route::ROWS, ClosenessSource::Route::TEXT, ClosenessSource::Route::MIXED};
   // The words are in more documents than the letters, or a split would find those anywhere.
@@ -4388,6 +4411,7 @@ TEST_F(TypoToleranceTest, rowsOfLetters) {
       livingOnly = cached && q.places.back().unfinished;
       if (rng() % 3 == 0) q.minMatch = 1;
       else q.omissions = (int32_t)(rng() % 2);
+      randomPrefixLengthWeights(q, weights);
       SCOPED_TRACE(std::format("round {}: {}", round, describe(q)));
       {
         Typed typed(q, rules());

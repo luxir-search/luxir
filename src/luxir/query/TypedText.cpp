@@ -365,7 +365,8 @@ class Reader {
 
 public:
   Reader(std::span<const ResolvedWeightedField> searched, const Analyzer* named, FieldResolver& resolver,
-         std::pmr::memory_resource& arena, bool hasCaret, bool noEditAtCaret, bool spacing, const FieldTypoOptions* defaults)
+         std::pmr::memory_resource& arena, bool hasCaret, bool noEditAtCaret, bool spacing,
+         const FieldTypoOptions* defaults)
       : arena(arena), noEditAtCaret(noEditAtCaret) {
     auto isText = [](const FieldType& type) { return type.type() == FieldType::TEXT; };
     auto grouped = groupFields(searched, [&](const FieldType& a, const FieldType& b) {
@@ -375,7 +376,10 @@ public:
     }, hasCaret);
     if (defaults) grouped = groupByPolicy(searched, grouped, *defaults, named, resolver);
     for (size_t f = 0; f < searched.size(); f++) {
-      fields.push_back({keep(searched[f].target->physicalName), searched[f].weight, grouped.group[f]});
+      const auto& field = searched[f];
+      float lengthWeight = field.fixedPrefixLengthWeight().value_or(TypedWords::Field::DEFAULT_PREFIX_LENGTH_WEIGHT);
+      fields.push_back({.name = keep(field.target->physicalName), .weight = field.weight, .group = grouped.group[f],
+                        .prefixLengthWeight = lengthWeight});
     }
     for (size_t g = 0; g < grouped.first.size(); g++) {
       const auto& field = searched[grouped.first[g]];

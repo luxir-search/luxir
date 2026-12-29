@@ -516,7 +516,8 @@ luxir::Query* ProtobufQueryParser::parse(const SimpleQueryNode& node, StepSlot s
       auto weights = pool.make_span<float>(clauses.size());
       for (size_t i = 0; i < clauses.size(); i++) {
         const auto& field = quote.fields[i];
-        clauses[i] = field.exact ? parse(*field.exact) : builder.createOpenPhrasePrefix(field.name, quote.text);
+        clauses[i] = field.exact ? parse(*field.exact)
+            : builder.createOpenPhrasePrefix(field.name, quote.text, field.prefixLengthWeight);
         weights[i] = field.weight;
       }
       if (clauses.empty()) return builder.matchNoDocs();
@@ -737,6 +738,10 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
   options.tie = tieOf(iq.tie, options.query, 0.0f);
   options.searchBox = true;
   options.weighByOrder = true;
+  options.hasPopularity = !iq.popularity.empty();
+  if (iq.prefix && iq.prefix->length_weight) {
+    throw RequestError("Set 'prefix.length_weight' on an instant_query field entry.");
+  }
   if (iq.caret && *iq.caret < 0) throw RequestError("instant_query 'caret' must not be negative");
   if (!iq.prefix || !iq.prefix->off) {
     options.caret = iq.caret ? fuzzy_units::prefixBytes(iq.q, *iq.caret) : iq.q.size();

@@ -100,7 +100,7 @@ Query* QueryBuilder::createMarkedPhrase(const ResolvedFieldHandle& target,
 
 Query* QueryBuilder::buildPhrasePrefix(const ResolvedFieldHandle& target, std::span<const std::string_view> tokens,
     std::span<const int64_t> tokenPositions, int32_t slop, int32_t maxExpansions,
-    PhraseAnchors anchors, std::string_view endColumn, Query* limitFallback) {
+    PhraseAnchors anchors, std::string_view endColumn, Query* limitFallback, std::optional<float> prefixLengthWeight) {
   if (tokens.empty()) return matchNoDocs();
   auto prefix = tokens.back();
   if (maxExpansions > PhrasePrefixQuery::DEFAULT_MAX_EXPANSIONS) {
@@ -120,10 +120,11 @@ Query* QueryBuilder::buildPhrasePrefix(const ResolvedFieldHandle& target, std::s
   if (anchors.any() && reader) reader->requireValueEnds(target.physicalName);
   // Fitting the prefix could hash it into bytes absent from those terms.
   return pool.make<PhrasePrefixQuery>(poolCopy(target.physicalName), terms, positions,
-      prefix, slop, maxExpansions, anchors, endColumn, limitFallback);
+      prefix, slop, maxExpansions, anchors, endColumn, limitFallback, prefixLengthWeight);
 }
 
-Query* QueryBuilder::createOpenPhrasePrefix(std::string_view field, std::string_view text) {
+Query* QueryBuilder::createOpenPhrasePrefix(std::string_view field, std::string_view text,
+                                           std::optional<float> prefixLengthWeight) {
   const auto& target = fields.resolveLocal(field, OpClass::SEARCH, opName);
   auto values = std::span<const std::string_view>(&text, 1);
   std::vector<std::string_view> tokens;
@@ -132,7 +133,8 @@ Query* QueryBuilder::createOpenPhrasePrefix(std::string_view field, std::string_
   analyzePhraseWords<false>(target, values, {}, tokens, positions, &endsInWord);
   auto* exact = createPhraseQuery(target, values);
   if (!endsInWord) return exact;
-  return buildPhrasePrefix(target, tokens, positions, 0, 0, {}, {}, exact);
+  return buildPhrasePrefix(target, tokens, positions, 0, 0, {}, {}, exact,
+                           tokens.size() == 1 ? prefixLengthWeight : std::nullopt);
 }
 
 } // namespace luxir

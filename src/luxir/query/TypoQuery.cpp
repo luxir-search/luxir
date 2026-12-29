@@ -311,7 +311,21 @@ public:
             continue;
           }
           auto bm25 = fields[f]->bm25;
-          if (a.completion) bm25.b *= 0.5f;
+          if (a.completion) {
+            const auto& field = typedFields[f];
+            if (field.adaptivePrefixLength && !s.wholeDocFreq.empty()) {
+              int64_t whole = s.wholeDocFreq[f];
+              bm25.b *= (float)std::min((double)TypedWords::Field::DEFAULT_PREFIX_LENGTH_WEIGHT,
+                                        (double)whole / (double)docFreq);
+              if (auto* notes = context.planningContext().proofNotes) {
+                auto line = std::format("Completion '{}' in '{}': BM25 b {} ({} whole, {} prefix documents)",
+                                        s.term, field.name, bm25.b, whole, docFreq);
+                if (!std::ranges::contains(*notes, line)) notes->push_back(std::move(line));
+              }
+            } else {
+              bm25.b *= field.prefixLengthWeight;
+            }
+          }
           a.bm25 = FieldBm25::make(pool, *fields[f], {.docFreq = docFreq}, Similarity(bm25));
           if (shared) corrections = a.bm25;
         }
@@ -1484,7 +1498,13 @@ uint64_t TypoQuery::hashImpl() const {
     for (float factor : factors.omissions) value = mixHash(value, std::bit_cast<uint32_t>(factor));
     value = mixHash(value, std::bit_cast<uint32_t>(factors.wholeWord));
   }
-  for (const auto& field : typed.fields) value = mixHash(value, field.name);
+  for (const auto& field : typed.fields) {
+    value = mixHash(value, field.name);
+    if (field.adaptivePrefixLength) value = mixHash(value, UINT32_MAX);
+    else if (field.prefixLengthWeight != TypedWords::Field::DEFAULT_PREFIX_LENGTH_WEIGHT) {
+      value = mixHash(value, std::bit_cast<uint32_t>(field.prefixLengthWeight == 0.0f ? 0.0f : field.prefixLengthWeight));
+    }
+  }
   for (const auto& word : typed.words) value = mixHash(value, word.form);
   if (proximity) {
     auto hashFloat = [&](std::optional<float> f) {
@@ -1557,7 +1577,7 @@ void TypoQuery::validateLogicalImpl(PlanningContext&, float multiplier) const {
   }
 }
 
-// Weights, factors, the tie, and whether likely corrections are free only shape scores.
+// Weights, factors, prefix length weight, the tie, and free corrections only shape scores.
 // The frequencies of the reader's terms decide which spellings there are.
 FilterKeyScope TypoQuery::appendFilterKey(FilterKeyBuilder& out, const FilterKeyContext& ctx) const {
   out.appendKind(kind);

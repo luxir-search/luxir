@@ -1824,10 +1824,14 @@ struct Recency {
 namespace InstantPrefix_ {
 enum class CaretTypos : std::int32_t { ALL = 0, WHOLE = 1, NONE = 2 };
 }
+struct PrefixLengthWeight {
+  std::variant<std::monostate, double, bool> kind;
+};
 struct InstantPrefix {
   using CaretTypos = InstantPrefix_::CaretTypos;
   bool off = false;
   std::optional<CaretTypos> typos = {};
+  std::optional<PrefixLengthWeight> length_weight = {};
 };
 struct InstantField {
   std::string_view field;

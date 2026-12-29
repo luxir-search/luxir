@@ -1093,6 +1093,7 @@ group, a word with `*` or `~`, or `name:` with a name that `qualifiers` has.
 | `qualifiers`, `analyzer` | As in `simple_query`. The weights of a qualifier's `fields` follow the rule for `fields` here. |
 | `operator` | `and` (default) or `or`. |
 | `prefix` | `true` by default. With `false` every word is finished. A field entry such as `{"field":"sku_t","prefix":false}` makes the word at the caret finished in that field. If several entries name the same field, an explicit `false` wins. On the query, `{"typos": true}` allows both whole-word and beginning corrections at the caret, `{"typos": "whole"}` only allows whole-word corrections, and `{"typos": false}` keeps the letters as typed in every field. |
+| Field `prefix.length_weight` | TEXT fields only. A number from `0` to `1` scales BM25 `b` for every completion. `0` ignores length, `0.5` gives it half its usual weight, and `1` gives it the same weight as for a finished word. `"adaptive"` needs `popularity`. While the input is one unfinished word, such as `har`, it uses the number of documents that have the typed letters as a word, divided by the estimated number that have a word beginning with them, but at most `0.5`. For anything else it uses `0.5`: several words, `year:1999 har`, an open quote, and input that the field's analyzer splits, such as `spider-m`. Conflicting entries for the same field are an error. |
 | `caret` | An offset in Unicode code points from the start of `q`. Unset or past the end uses the end. Negative offsets are an error. With `prefix:false` the caret has no effect. |
 | `typos` | Letter corrections. `true` (default), `false`, or [length and protection settings](#typos). |
 | `spacing` | Splits, joins and changes to marks. `true` by default. Accepts a boolean on the query or in a field entry. |
@@ -1138,8 +1139,8 @@ Typing a space finishes the word, which can change what is found.
 At the caret, whatever stands for the whole word gets a tenth extra, or what
 [`factors.whole_word`](#score-factors) says: the word itself,
 a corrected word, `Don't` for `dont`, `wifi` for `wi fi`, or a finished split. For
-completions, the exact word among them included, the length of the field has half its
-usual effect on the score.
+completions, including the exact word, `prefix.length_weight` controls how much
+field length counts. The default is `0.5`, half its usual effect.
 
 If a quote is still open and the caret is at the end of its last word,
 the phrase completes that word. `"blade run` requires the adjacent words

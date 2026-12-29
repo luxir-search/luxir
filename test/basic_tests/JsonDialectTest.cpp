@@ -1051,9 +1051,25 @@ TEST(JsonDialect, InstantQueryForms) {
     auto json = std::format(R"({{"prefix":{}}})", prefix);
     EXPECT_EQ(std::format(R"({{"instant_query":{}}})", json), written(json));
   }
+  for (auto weight : {R"("adaptive")", "0", "0.3", "1"}) {
+    auto json = std::format(R"({{"fields":[{{"field":"title_t","prefix":{{"length_weight":{}}}}}]}})", weight);
+    auto full = std::format(R"({{"instant_query":{}}})", json);
+    EXPECT_EQ(full, written(json));
+    ASSERT_TRUE(P::read_json(q, full, mr));
+    const auto& prefix = std::get<P::InstantQuery>(q.kind).fields.front().prefix;
+    ASSERT_TRUE(prefix && prefix->length_weight);
+    const auto& kind = prefix->length_weight->kind;
+    if (weight[0] == '"') {
+      EXPECT_TRUE(std::get<bool>(kind));
+    } else {
+      EXPECT_EQ(std::stod(weight), std::get<double>(kind));
+    }
+  }
   std::string error;
   EXPECT_FALSE(P::read_json(q, R"({"instant_query":{"prefix":{"typos":"some"}}})", mr, &error));
   EXPECT_TRUE(error.contains("Write prefix.typos"));
+  EXPECT_FALSE(P::read_json(q, R"({"instant_query":{"fields":[{"field":"title_t","prefix":{"length_weight":"full"}}]}})", mr, &error));
+  EXPECT_TRUE(error.contains("Write prefix.length_weight"));
   EXPECT_EQ(R"({"instant_query":{"factors":{"typos":0.1,"spacing":0.25,"missing":0.2,"whole_word":32}}})",
             written(R"({"factors":{"typos":0.1,"spacing":0.25,"missing":0.2,"whole_word":32}})"));
   EXPECT_FALSE(P::read_json(q, R"({"instant_query":{"factors":{"typo":0.4}}})", mr, &error));

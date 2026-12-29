@@ -111,6 +111,7 @@ class SimpleQueryLowering {
   bool overridesProximity = false;
   bool gatheredQuote = false;
   boost::unordered_flat_map<std::string, Binding> ownNames;  // by the name in small letters
+  size_t inputUnitCount = 0;
   const Unit* last = nullptr;  // the last unit of a search box, which may be a name waiting for a value
   const Unit* caretUnit = nullptr;
   size_t caretOffset = 0;
@@ -158,6 +159,7 @@ public:
 
   SimpleQueryResult run(std::string_view q, std::optional<size_t> caret) {
     auto input = parseSimpleQueryInput(q, arena, {opts.searchBox}, caret);
+    inputUnitCount = input.units.size();
     if (opts.searchBox && !input.units.empty()) last = &input.units.back();
     // Beside the only unit there is nothing that could stand without it.  With a
     // name, which may be text, it is two.
@@ -205,16 +207,23 @@ private:
     });
     if constexpr (requires { requested.front().proximity; }) {
       for (const auto& f : fields) {
+        if constexpr (std::is_same_v<Requested, api::InstantField>) {
+          if (f.prefixLengthWeight && !isText(f)) {
+            throw RequestError(fmt::format("{} field '{}' prefix.length_weight requires TEXT",
+                                           opts.query, f.target->physicalName));
+          }
+        }
         if (!f.proximity) continue;
         validateProximity(f);
         overridesProximity = true;
       }
-    } else if (overridesProximity || opts.fieldTypos) {
+    } else {
       for (auto& f : fields) {
         if (const Field* specified = settingsOf(*f.target)) {
           f.proximity = specified->proximity;
           f.typos = specified->typos;
           f.spacing = specified->spacing;
+          f.prefixLengthWeight = specified->prefixLengthWeight;
         }
       }
     }
@@ -234,7 +243,7 @@ private:
   }
 
   const Field* settingsOf(const ResolvedFieldHandle& target) const {
-    if (!overridesProximity && !opts.fieldTypos) return nullptr;
+    if (!overridesProximity && !opts.fieldTypos && opts.instantFields.empty()) return nullptr;
     auto fields = request.binding.fields;
     auto at = std::ranges::find_if(fields, [&](const Field& f) {
       return f.target->physicalName == target.physicalName;
@@ -266,6 +275,20 @@ private:
       TypoQuery::requireProximityPositions(reader, name);
       if (p.start || p.whole) reader.requireFrequentWords(name);
     }
+  }
+
+  bool scoresLength(const Field& field) const {
+    const auto& type = field.type();
+    if (type.bm25.b == 0.0f || type.bm25.k1 == 0.0f) return false;
+    if (!opts.reader) return type.hasNorms();
+    // The schema's switch applies to new segments. Scoring uses each segment's own norms.
+    auto nested = opts.reader->path() == field.target->path ? nullptr : opts.reader->view(field.target->path);
+    auto& reader = nested ? *nested : *opts.reader;
+    auto segments = reader.field(field.target->physicalName);
+    return std::ranges::any_of(std::views::iota(size_t{0}, segments.size()), [&](size_t ord) {
+      const auto* info = segments.at(ord);
+      return info && info->norms();
+    });
   }
 
   // The order of a list says which fields count more, but not if any weight is
@@ -634,8 +657,30 @@ private:
     words.text = readTypedText(units, words.fields(), analyzer, resolver(), arena, layout, opts.noEditWords, opts.noEditAtCaret,
                                !opts.literalOnly && !opts.words->corrections.spacingOff,
                                opts.fieldTypos ? &*opts.fieldTypos : nullptr, optional, quoted);
-    words.text.words.rules = *opts.words;
-    if (quoted && units.size() == 1) words.text.words.rules.loosest = Reading::TYPED;
+    auto& typed = words.text.words;
+    typed.rules = *opts.words;
+    if (quoted && units.size() == 1) typed.rules.loosest = Reading::TYPED;
+    // A longer input can give the caret word a leaf of its own.
+    if (opts.hasPopularity && inputUnitCount == 1 && caretUnit && caretUnit->kind == Kind::WORD
+        && typed.places.size() == 1) {
+      TypedWords::Field* fields = nullptr;
+      for (size_t f = 0; f < typed.fields.size(); ++f) {
+        const auto& field = words.fields()[f];
+        if (!field.prefix || !field.prefixLengthWeight || !std::holds_alternative<bool>(field.prefixLengthWeight->kind)) {
+          continue;
+        }
+        int32_t group = typed.fields[f].group;
+        if (!std::ranges::any_of(typed.words, [&](const auto& word) {
+              return word.group == group && word.kind == TypedWords::Word::Kind::TYPED && word.unfinished;
+            }) || !scoresLength(field)) continue;
+        if (!fields) {
+          auto original = typed.fields;
+          fields = api::build::allocArray(typed.fields, original.size(), arena);
+          std::ranges::copy(original, fields);
+        }
+        fields[f].adaptivePrefixLength = true;
+      }
+    }
     return words;
   }
 
@@ -1073,7 +1118,7 @@ private:
       auto path = commonPath(binding.fields);
       boost::container::small_vector<SimpleQueryQuote::Field, 8> leaves;
       forFields(binding, unit.kind, unit.text, path, [&](const Field& f) {
-        leaves.push_back({completes(f) ? nullptr : message(exact(f)), f.name, f.weight});
+        leaves.push_back({completes(f) ? nullptr : message(exact(f)), f.name, f.weight, f.fixedPrefixLengthWeight()});
       });
       auto* quote = api::build::allocMessage<SimpleQueryQuote>(arena);
       std::ranges::copy(leaves, api::build::allocArray(quote->fields, leaves.size(), arena));
@@ -1321,6 +1366,7 @@ private:
       field.proximity = specified->proximity;
       field.typos = specified->typos;
       field.spacing = specified->spacing;
+      field.prefixLengthWeight = specified->prefixLengthWeight;
     }
     return Binding{name, list({field}), qualifier->filter};
   }

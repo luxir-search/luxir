@@ -4,8 +4,10 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -42,6 +44,7 @@ class PhrasePrefixQuery final : public Query {
   std::string_view endColumn;
   Query* limitFallback;
   Query* openWord = nullptr;  // one typed completion over all the quote's fields
+  std::optional<float> prefixLengthWeight;
 
   PhrasePrefixQuery(Query& word, Query& fallback)
     : Query(QueryKind::PHRASE_PREFIX), slop(0), maxExpansions(0), limitFallback(&fallback), openWord(&word) {}
@@ -60,10 +63,12 @@ public:
   PhrasePrefixQuery(std::string_view field, std::span<std::string_view> terms,
                     std::span<const int32_t> positions, std::string_view prefix,
                     int32_t slop, int32_t maxExpansions,
-                    PhraseAnchors anchors = {}, std::string_view endColumn = {}, Query* limitFallback = nullptr)
+                    PhraseAnchors anchors = {}, std::string_view endColumn = {}, Query* limitFallback = nullptr,
+                    std::optional<float> prefixLengthWeight = {})
       : Query(QueryKind::PHRASE_PREFIX), field(field), terms(terms),
         positions(positions), prefix(prefix), slop(slop),
-        maxExpansions(maxExpansions), anchors(anchors), endColumn(endColumn), limitFallback(limitFallback) {
+        maxExpansions(maxExpansions), anchors(anchors), endColumn(endColumn), limitFallback(limitFallback),
+        prefixLengthWeight(prefixLengthWeight) {
     assert(positions.size() == terms.size() + 1);
     assert(slop >= 0);
     assert(maxExpansions > 0 || limitFallback);
@@ -80,6 +85,7 @@ public:
     }
     return field == rhs.field && prefix == rhs.prefix && slop == rhs.slop
         && maxExpansions == rhs.maxExpansions && anchors == rhs.anchors && endColumn == rhs.endColumn
+        && prefixLengthWeight == rhs.prefixLengthWeight
         && ((!limitFallback && !rhs.limitFallback) ||
             (limitFallback && rhs.limitFallback && limitFallback->equals(*rhs.limitFallback)))
         && std::ranges::equal(terms, rhs.terms)
@@ -93,6 +99,9 @@ public:
     value = mixHash(value, maxExpansions);
     if (limitFallback) value = mixHash(value, limitFallback->hash());
     if (openWord) value = mixHash(value, openWord->hash());
+    if (prefixLengthWeight) {
+      value = mixHash(value, std::bit_cast<uint32_t>(*prefixLengthWeight == 0.0f ? 0.0f : *prefixLengthWeight));
+    }
     if (anchors.any()) {
       value = mixHash(value, anchors.start);
       value = mixHash(value, anchors.end);

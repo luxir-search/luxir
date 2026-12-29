@@ -1386,6 +1386,7 @@ message InstantField {
   // Must be finite and > 0. Without one see InstantQuery.fields.
   optional float weight = 2;
   // With false, the word at the caret is finished in this field. Unset = true.
+  // {"length_weight":...} says how much the field's length counts for completions. Unset = 0.5.
   InstantPrefix prefix = 3;
   FieldProximity proximity = 4;
   // As SimpleField.typos. Omitted uses the query's settings.
@@ -1394,7 +1395,8 @@ message InstantField {
   optional bool spacing = 6;
 }
 
-// In JSON true, false, or on the query {"typos": true | "whole" | false}.
+// In JSON true or false, {"typos": true | "whole" | false} on the query, or
+// {"length_weight": "adaptive" | number} on a field.
 message InstantPrefix {
   bool off = 1;
   enum CaretTypos {
@@ -1407,6 +1409,20 @@ message InstantPrefix {
   // the letters as typed, also in fields where that word is finished.
   // Unset = ALL. Only valid on InstantQuery.prefix.
   optional CaretTypos typos = 2;
+
+  // Only valid on InstantField.prefix for TEXT fields.
+  PrefixLengthWeight length_weight = 3;
+}
+
+// Scales BM25 b for completions. In JSON a number in [0, 1] or "adaptive".
+message PrefixLengthWeight {
+  oneof kind {
+    double weight = 1;
+    // For completions of a single unfinished word as typed, with popularity
+    // and length scoring, use the indexed whole-word document frequency divided
+    // by the prefix estimate, capped at 0.5. Otherwise use 0.5.
+    bool adaptive = 2;  // Must be true.
+  }
 }
 
 // Multiplies the score of its InstantQuery, and of nothing beside that query, by

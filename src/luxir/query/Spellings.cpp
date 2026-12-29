@@ -568,7 +568,7 @@ class ChosenWord final : public FilterCache::Fact {
     splits.clear();
     for (size_t i = 0; i < spellings.size(); i++) {
       Spelling& s = spellings[i];
-      assert(s.prefixes.empty() && !s.beside.any());
+      assert(s.prefixes.empty() && s.wholeDocFreq.empty() && !s.beside.any());
       s.term = text(s.term);
       s.second = text(s.second);
       s.middle = text(s.middle);
@@ -2174,6 +2174,12 @@ public:
         Spelling written = completes ? beginnings.at({word.group, word.form}).spelling : literal[i];
         written.from = writtenReading;
         written.spacing = word.kind == Kind::JOIN;
+        if (completes && std::ranges::any_of(typed.fields, [&](const auto& field) {
+              return field.group == word.group && field.adaptivePrefixLength;
+            })) {
+          // The literal comes from indexed counts, like the estimate for the prefix.
+          written.wholeDocFreq = pool.copy_span(literal[i].docFreq);
+        }
         add(spellings, written);
       }
       bool begun = allowBegun && word.unfinished;

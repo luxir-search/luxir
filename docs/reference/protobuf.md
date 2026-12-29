@@ -190,6 +190,7 @@ defaults and constraints are described in the comments and guides.
 - [`PluginOp`](#message-luxir.pluginop)
 - [`PluginQuery`](#message-luxir.pluginquery)
 - [`Popularity`](#message-luxir.popularity)
+- [`PrefixLengthWeight`](#message-luxir.prefixlengthweight)
 - [`PrefixQuery`](#message-luxir.prefixquery)
 - [`PressureStats`](#message-luxir.pressurestats)
 - [`ProcessIoStats`](#message-luxir.processiostats)
@@ -1976,7 +1977,7 @@ A request that was running when the previous process died.
 |---|---|---|---|---|
 | <a id="field-luxir.instantfield.field"></a>[`field`](#field-luxir.instantfield.field) | 1 | `string` | singular |  |
 | <a id="field-luxir.instantfield.weight"></a>[`weight`](#field-luxir.instantfield.weight) | 2 | `float` | optional | Must be finite and &gt; 0. Without one see InstantQuery.fields. |
-| <a id="field-luxir.instantfield.prefix"></a>[`prefix`](#field-luxir.instantfield.prefix) | 3 | [`InstantPrefix`](#message-luxir.instantprefix) | singular | With false, the word at the caret is finished in this field. Unset = true. |
+| <a id="field-luxir.instantfield.prefix"></a>[`prefix`](#field-luxir.instantfield.prefix) | 3 | [`InstantPrefix`](#message-luxir.instantprefix) | singular | With false, the word at the caret is finished in this field. Unset = true. {"length\_weight":...} says how much the field's length counts for completions. Unset = 0.5. |
 | <a id="field-luxir.instantfield.proximity"></a>[`proximity`](#field-luxir.instantfield.proximity) | 4 | [`FieldProximity`](#message-luxir.fieldproximity) | singular |  |
 | <a id="field-luxir.instantfield.typos"></a>[`typos`](#field-luxir.instantfield.typos) | 5 | [`Typos`](#message-luxir.typos) | singular | As SimpleField.typos. Omitted uses the query's settings. |
 | <a id="field-luxir.instantfield.spacing"></a>[`spacing`](#field-luxir.instantfield.spacing) | 6 | `bool` | optional | Overrides the query's spacing switch for this field. |
@@ -1985,7 +1986,7 @@ A request that was running when the previous process died.
 
 ### luxir.InstantPrefix
 
-In JSON true, false, or on the query {"typos": true \| "whole" \| false}.
+In JSON true or false, {"typos": true \| "whole" \| false} on the query, or {"length\_weight": "adaptive" \| number} on a field.
 
 [Source](../../protos/luxir_types.proto)
 
@@ -1993,6 +1994,7 @@ In JSON true, false, or on the query {"typos": true \| "whole" \| false}.
 |---|---|---|---|---|
 | <a id="field-luxir.instantprefix.off"></a>[`off`](#field-luxir.instantprefix.off) | 1 | `bool` | singular |  |
 | <a id="field-luxir.instantprefix.typos"></a>[`typos`](#field-luxir.instantprefix.typos) | 2 | [`InstantPrefix.CaretTypos`](#enum-luxir.instantprefix.carettypos) | optional | Letter corrections at the caret. ALL includes corrected beginnings, WHOLE allows only corrections to whole indexed words, and NONE leaves the letters as typed, also in fields where that word is finished. Unset = ALL. Only valid on InstantQuery.prefix. |
+| <a id="field-luxir.instantprefix.length_weight"></a>[`length_weight`](#field-luxir.instantprefix.length_weight) | 3 | [`PrefixLengthWeight`](#message-luxir.prefixlengthweight) | singular | Only valid on InstantField.prefix for TEXT fields. |
 
 <a id="message-luxir.instantquery"></a>
 
@@ -2425,6 +2427,23 @@ Multiplies the score of its InstantQuery, and of nothing beside that query, by 1
 | <a id="field-luxir.popularity.field"></a>[`field`](#field-luxir.popularity.field) | 1 | `string` | singular | Required: a number with a column, such as a count of sales or views. The largest value of a document counts; none, or one below 0, is 0. |
 | <a id="field-luxir.popularity.reference"></a>[`reference`](#field-luxir.popularity.reference) | 2 | `double` | singular | Required, &gt; 0: a value that counts as popular. It is not taken from the index, so that new documents do not move the scores of others. |
 | <a id="field-luxir.popularity.strength"></a>[`strength`](#field-luxir.popularity.strength) | 3 | `double` | optional | Unset = 2. Must be finite and &gt;= 0. |
+
+<a id="message-luxir.prefixlengthweight"></a>
+
+### luxir.PrefixLengthWeight
+
+Scales BM25 b for completions. In JSON a number in \[0, 1\] or "adaptive".
+
+[Source](../../protos/luxir_types.proto)
+
+<a id="oneof-luxir.prefixlengthweight.kind"></a>
+
+**oneof `kind`:** at most one member can be set.
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.prefixlengthweight.weight"></a>[`weight`](#field-luxir.prefixlengthweight.weight) | 1 | `double` | oneof [`kind`](#oneof-luxir.prefixlengthweight.kind) |  |
+| <a id="field-luxir.prefixlengthweight.adaptive"></a>[`adaptive`](#field-luxir.prefixlengthweight.adaptive) | 2 | `bool` | oneof [`kind`](#oneof-luxir.prefixlengthweight.kind) | For completions of a single unfinished word as typed, with popularity and length scoring, use the indexed whole-word document frequency divided by the prefix estimate, capped at 0.5. Otherwise use 0.5.<br><br>Must be true. |
 
 <a id="message-luxir.prefixquery"></a>
 

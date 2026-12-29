@@ -11,6 +11,7 @@
 #include <random>
 #include <set>
 
+#include "luxir/codec/NumColumnFormat.h"
 #include "luxir/index/NormsWriter.h"
 #include "luxir/query/BooleanQuery.h"
 #include "luxir/query/ClosenessSource.h"
@@ -2384,6 +2385,14 @@ TEST_F(InstantQueryTest, wrongSettingsAreRefused) {
       {R"("fields":["title_un"],"relax":{"off":true,"max_missing":1})", "Write 'relax': false by itself"},
       {R"("fields":["title_un"],"analyzer":"nosuch")", "nosuch"},
       {R"("fields":["title_un"],"caret":-1)", "instant_query 'caret' must not be negative"},
+      {R"("fields":["title_un"],"prefix":{"length_weight":"adaptive"})", "Set 'prefix.length_weight' on an instant_query field entry"},
+      {R"("fields":["title_un"],"prefix":{"length_weight":0.5})", "Set 'prefix.length_weight' on an instant_query field entry"},
+      {R"("fields":[{"field":"tag_s","prefix":{"length_weight":"adaptive"}}])", "field 'tag_s' prefix.length_weight requires TEXT"},
+      {R"("fields":[{"field":"tag_s","prefix":{"length_weight":0.5}}])", "field 'tag_s' prefix.length_weight requires TEXT"},
+      {R"("fields":[{"field":"title_un","prefix":{"length_weight":"adaptive"}},{"field":"title_un","prefix":{"length_weight":0.5}}])",
+       "conflicting 'prefix.length_weight' settings for field 'title_un'"},
+      {R"("fields":[{"field":"title_un","prefix":{"length_weight":0.3}},{"field":"title_un","prefix":{"length_weight":0.5}}])",
+       "conflicting 'prefix.length_weight' settings for field 'title_un'"},
       {R"("fields":["title_un"],"optional_between":["and so"])", "instant_query 'optional_between' got 'and so'"},
       {R"("fields":["title_un"],"qualifiers":{"a b":{"fields":["tag_s"],"filter":true}})", "instant_query qualifier 'a b'"},
       {R"("fields":["title_un"],"popularity":[{"field":"views_i","reference":5},{"field":"views_i","reference":5}])",
@@ -2403,6 +2412,27 @@ TEST_F(InstantQueryTest, wrongSettingsAreRefused) {
     api::Query query;
     std::pmr::monotonic_buffer_resource arena;
     EXPECT_FALSE(api::read_json(query, std::format(R"({{"instant_query":{{{}}}}})", unknown), arena)) << unknown;
+  }
+}
+
+TEST_F(InstantQueryTest, prefixLengthWeightMustBeFiniteAndInRange) {
+  constexpr auto error = "field 'title_un' prefix.length_weight requires a finite number from 0 to 1";
+  for (auto weight : {"-0.01", "1.00000001"}) {
+    auto req = run(std::format(R"({{"instant_query":{{"fields":[{{"prefix":{{"length_weight":{}}},"field":"title_un"}}]}}}})",
+                               weight), "bla", true);
+    EXPECT_FALSE(req->ok()) << weight;
+    EXPECT_TRUE(req->errorMsg().contains(error)) << req->errorMsg();
+  }
+  for (double weight : {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+    api::InstantField field{.field = "title_un", .weight = {}};
+    field.prefix.emplace().length_weight.emplace().kind = weight;
+    auto req = localReq(helper.getSearchEngine());
+    auto& query = req->collection("main").topDocs("q").rawQuery().kind.emplace<api::InstantQuery>();
+    query.q = "bla";
+    query.fields = {&field, 1};
+    req->execute();
+    EXPECT_FALSE(req->ok());
+    EXPECT_TRUE(req->errorMsg().contains(error)) << req->errorMsg();
   }
 }
 
@@ -2999,6 +3029,233 @@ TEST_F(InstantQueryTest, fieldsWithDifferentPlacesKeepTheLegacyOpenQuote) {
 }
 
 namespace {
+
+TEST_F(InstantQueryTest, adaptivePrefixLengthWithPopularity) {
+  helper.clear();
+  helper.collection().setSchema(Schema::createDefaultSchema(true));
+  auto writer = helper.getIndexWriter();
+  writer->setAutomaticMerges(false);
+  constexpr auto potter = "Harry Potter and the Prisoner of Azkaban at Hogwarts School of Witchcraft and Wizardry";
+  std::vector<Doc> titles{flatdoc("id", "potter", "title_name", potter, "views_i", 100000, "year_i", 1999),
+                          flatdoc("id", "hardcore", "title_name", "Hardcore"),
+                          flatdoc("id", "hardball", "title_name", "Hardball"),
+                          flatdoc("id", "art1", "title_name", "Art"),
+                          flatdoc("id", "art2", "title_name", "Art history"),
+                          flatdoc("id", "artist", "title_name", "Artist")};
+  for (int32_t i = 0; i < 2 * DocsEnumMeta::L1_DOCS; ++i) {
+    titles.push_back(flatdoc("id", std::to_string(i), "title_name", "Harvey"));
+  }
+  ASSERT_TRUE(helper.indexAll(titles, UpdateMessage::COMMIT, 1).success);
+
+  SearchOverridesGuard guard(TypoQuery::exhaustiveProximityForTests, TypoQuery::lookAheadForTests);
+  TypoQuery::lookAheadForTests = true;
+  constexpr auto halfPrefix = R"({"length_weight":0.5})";
+  constexpr auto adaptivePrefix = R"({"length_weight":"adaptive"})";
+  auto search = [&](std::string_view q, std::string_view prefix, bool popular = true) {
+    return runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{"q":"{}","relax":false,
+      "qualifiers":{{"year":{{"fields":["year_i"],"filter":true}}}},
+      "fields":[{{"field":"title_name","prefix":{},"proximity":{{"start":0.25,"whole":0.25}}}}]{}}}}},
+      "limit":10,"count_limit":0,"get_scores":true,"fields":["id"]}})", q, prefix,
+      popular ? R"(,"popularity":{"field":"views_i","reference":100000,"strength":0.5})" : ""), -2);
+  };
+  auto rankedIds = [](const LocalReq& req) {
+    return std::get<api::ColStr>(req.docList()->columns.at("id").kind).v;
+  };
+  auto half = search("har", halfPrefix);
+  auto adaptive = search("har", adaptivePrefix);
+  ASSERT_OK(half);
+  ASSERT_OK(adaptive);
+  ASSERT_GT(half->docList()->row_count, 0);
+  ASSERT_GT(adaptive->docList()->row_count, 0);
+  EXPECT_NE("potter", rankedIds(*half).front());
+  EXPECT_EQ("potter", rankedIds(*adaptive).front());
+  TypoQuery::exhaustiveProximityForTests = true;
+  auto exhaustive = search("har", adaptivePrefix);
+  ASSERT_OK(exhaustive);
+  expectSameRows(*exhaustive->docList(), *adaptive->docList(), "unused");
+  TypoQuery::exhaustiveProximityForTests = false;
+
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "potter2", "title_name", potter, "views_i", 100000),
+                              flatdoc("id", "har", "title_name", "Har")}, UpdateMessage::COMMIT).success);
+  ASSERT_EQ(2u, writer->snapshots.readers.getReader()->segments().size());
+  auto both = search("har", adaptivePrefix);
+  ASSERT_OK(both);
+  ASSERT_GE(both->docList()->row_count, 2);
+  auto ids = rankedIds(*both).first(2);
+  EXPECT_NE(ids[0], ids[1]);
+  EXPECT_TRUE(ids[0].starts_with("potter") && ids[1].starts_with("potter"));
+  auto values = std::get<api::ColFloat>(both->docList()->columns.at("_score_").kind).v;
+  EXPECT_EQ(std::bit_cast<uint32_t>(values[0]), std::bit_cast<uint32_t>(values[1]));
+  auto notes = helper.getSearchEngine().explain(both->rawRequest(), {});
+  EXPECT_TRUE(std::ranges::any_of(notes, [](const auto& note) {
+    return note.starts_with("Completion 'har' in 'title_name': BM25 b ") && note.contains("(1 whole, ")
+        && !note.contains("BM25 b 0 (");
+  }));
+
+  auto same = [&](std::string_view q, bool popular = true) {
+    SCOPED_TRACE(q);
+    auto before = search(q, halfPrefix, popular);
+    auto after = search(q, adaptivePrefix, popular);
+    ASSERT_OK(before);
+    ASSERT_OK(after);
+    ASSERT_GT(before->docList()->row_count, 0);
+    expectSameRows(*before->docList(), *after->docList(), "unused");
+  };
+  ASSERT_NO_FATAL_FAILURE(same("art"));           // Two of the three titles have the whole word.
+  ASSERT_NO_FATAL_FAILURE(same("har", false));   // No popularity.
+  ASSERT_NO_FATAL_FAILURE(same("potter har"));
+  ASSERT_NO_FATAL_FAILURE(same("potter-har"));
+  ASSERT_NO_FATAL_FAILURE(same("potter | har"));
+  ASSERT_NO_FATAL_FAILURE(same("year:1999 har"));
+  ASSERT_NO_FATAL_FAILURE(same("harx"));          // Corrected beginning of Harry.
+  ASSERT_NO_FATAL_FAILURE(same("har "));
+  auto finished = search("har", "false");
+  auto finishedAdaptive = search("har", R"({"off":true,"length_weight":"adaptive"})");
+  ASSERT_OK(finished);
+  ASSERT_OK(finishedAdaptive);
+  ASSERT_EQ(1, finished->docList()->row_count);
+  expectSameRows(*finished->docList(), *finishedAdaptive->docList(), "unused");
+}
+
+TEST_F(InstantQueryTest, numericPrefixLengthWeight) {
+  helper.clear();
+  SchemaBuilder schema;
+  auto& titleType = schema.field("title_un");
+  titleType.parent = "_un";
+  titleType.b = 1.0f;
+  auto& noLength = schema.field("no_length_un");
+  noLength.parent = "_un";
+  noLength.b = 0.0f;
+  schema.set(helper.collection());
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "short", "title_un", "Book Harry", "no_length_un", "Book Harry", "tag_s", "novel"),
+                              flatdoc("id", "long", "title_un", "Book about young Harry Potter",
+                                      "no_length_un", "Book about young Harry Potter")}, UpdateMessage::COMMIT).success);
+  auto search = [&](std::string_view q, std::string_view fields, bool atCaret = true) {
+    return run(std::format(R"({{"instant_query":{{"fields":[{}],"proximity":false,"relax":false,"typos":false,"spacing":false}}}})",
+                           fields), q, atCaret);
+  };
+  constexpr auto title = R"("title_un")";
+  constexpr auto half = R"({"field":"title_un","prefix":{"length_weight":0.5}})";
+  constexpr auto zero = R"({"field":"title_un","prefix":{"length_weight":0}})";
+  constexpr auto full = R"({"field":"title_un","prefix":{"length_weight":1}})";
+  auto check = [&](const LocalReqHandle& want, const LocalReqHandle& got) {
+    ASSERT_OK(want);
+    ASSERT_OK(got);
+    ASSERT_EQ(2, want->docList()->row_count);
+    EXPECT_EQ(ranked(*want), ranked(*got));
+  };
+  ASSERT_NO_FATAL_FAILURE(check(search("har", title), search("har", half)));
+  ASSERT_NO_FATAL_FAILURE(check(run(R"({"match":{"no_length_un":"harry"}})"), search("har", zero)));
+  ASSERT_NO_FATAL_FAILURE(check(run(R"({"match":{"title_un":"harry"}})"), search("har", full)));
+  auto mixed = std::format(R"({},"tag_s")", full);
+  ASSERT_NO_FATAL_FAILURE(check(search("har", mixed), search("\"har", mixed)));
+  auto finished = search("book harry", title, false);
+  ASSERT_OK(finished);
+  ASSERT_NO_FATAL_FAILURE(check(finished, search("book har", full)));
+  auto less = search("book har", half);
+  ASSERT_OK(less);
+  EXPECT_NE(ranked(*finished), ranked(*less));
+}
+
+TEST_F(InstantQueryTest, adaptivePrefixLengthAtOneQuarter) {
+  helper.clear();
+  SchemaBuilder schema;
+  auto& title = schema.field("title_name");
+  title.parent = "_name";
+  title.endpos = true;
+  title.b = 1.0f;
+  auto& reference = schema.field("reference_name");
+  reference = title;
+  reference.b = 0.5f;
+  schema.set(helper.collection());
+  auto writer = helper.getIndexWriter();
+  writer->setAutomaticMerges(false);
+  constexpr int32_t segmentSize = 4 * NumColumnFormat::LEAF_ZONE_SIZE;
+  for (int32_t segment = 0; segment < 2; ++segment) {
+    std::vector<Doc> docs;
+    for (int32_t i = 0; i < segmentSize; ++i) {
+      const char* text = "Other";
+      if (i < 4) text = i % 2 ? "Har" : "A long title about Har";
+      else if (i < 8) text = "Harvey";
+      else if (i >= segmentSize - 8) text = "Harry Potter and the Prisoner of Azkaban";
+      docs.push_back(flatdoc("id", std::to_string(segment * segmentSize + i), "title_name", text,
+                             "reference_name", text, "views_i", i < 8 ? 1000 : 0));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  ASSERT_TRUE(helper.deleteById("0", UpdateMessage::COMMIT).success);
+  auto reader = writer->snapshots.readers.getReader();
+  ASSERT_EQ(2u, reader->segments().size());
+  ASSERT_EQ(2 * segmentSize, reader->maxDoc());
+
+  auto search = [&](std::string_view fields, int32_t limit = -1, std::string_view settings = R"(,"relax":false)") {
+    return runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{"q":"har","fields":[{}],
+      "popularity":{{"field":"views_i","reference":1000}}{}}}}},
+      "limit":{},"count_limit":0,"get_scores":true,"fields":["id"]}})", fields, settings, limit), -2);
+  };
+  constexpr auto adaptiveField = R"({"field":"title_name","prefix":{"length_weight":"adaptive"},"proximity":{"start":0.25,"whole":0.25}})";
+  constexpr auto halfField = R"({"field":"reference_name","prefix":{"length_weight":0.5},"proximity":{"start":0.25,"whole":0.25}})";
+  // The estimate uses the sum of 32 postings for this rare prefix. Eight have the whole word,
+  // including the deleted one. The two scorers both use b = 0.25.
+  auto adaptive = search(adaptiveField);
+  auto half = search(halfField);
+  ASSERT_OK(adaptive);
+  ASSERT_OK(half);
+  ASSERT_EQ(31, adaptive->docList()->row_count);
+  expectSameRows(*half->docList(), *adaptive->docList(), "unused");
+
+  SearchOverridesGuard guard(TypoQuery::exhaustiveProximityForTests, TypoQuery::lookAheadForTests);
+  TypoQuery::lookAheadForTests = true;
+  TypoQuery::exhaustiveProximityForTests = true;
+  auto exhaustive = search(adaptiveField, 5);
+  TypoQuery::exhaustiveProximityForTests = false;
+  auto pruned = search(adaptiveField, 5);
+  ASSERT_OK(exhaustive);
+  ASSERT_OK(pruned);
+  ASSERT_EQ(5, pruned->docList()->row_count);
+  expectSameRows(*exhaustive->docList(), *pruned->docList(), "unused");
+
+  auto relaxed = search(adaptiveField, -1, "");
+  ASSERT_OK(relaxed);
+  EXPECT_EQ(0, selectionStep(*relaxed));
+  expectSameRows(*adaptive->docList(), *relaxed->docList(), "unused");
+
+  // Both fields are in one analysis group. The unchanged field wins the tie=0 combination.
+  constexpr auto noProximity = R"(,"relax":false,"proximity":false)";
+  auto alone = search(R"({"field":"reference_name","prefix":{"length_weight":0.5}})", -1, noProximity);
+  auto mixed = search(R"({"field":"title_name","weight":0.01,"prefix":{"length_weight":"adaptive"}},"reference_name")", -1, noProximity);
+  ASSERT_OK(alone);
+  ASSERT_OK(mixed);
+  ASSERT_EQ(31, alone->docList()->row_count);
+  expectSameRows(*alone->docList(), *mixed->docList(), "unused");
+}
+
+TEST_F(InstantQueryTest, adaptivePrefixLengthWithoutNorms) {
+  helper.clear();
+  SchemaBuilder schema;
+  auto& title = schema.field("title_un");
+  title.parent = "_un";
+  title.norms = false;
+  schema.set(helper.collection());
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "short", "title_un", "Harvey", "tag_s", "movie", "views_i", 5),
+                              flatdoc("id", "long", "title_un", "Harry Potter", "views_i", 10)},
+                             UpdateMessage::COMMIT).success);
+  auto search = [&](std::string_view prefix, std::string_view q) {
+    return run(std::format(R"({{"instant_query":{{"fields":[{{"field":"title_un","prefix":{}}}],
+      "qualifiers":["tag_*"],"popularity":{{"field":"views_i","reference":10}},"relax":false}}}})", prefix), q, true);
+  };
+  auto half = search("true", "har");
+  auto adaptive = search(R"({"length_weight":"adaptive"})", "har");
+  ASSERT_OK(half);
+  ASSERT_OK(adaptive);
+  ASSERT_EQ(2, adaptive->docList()->row_count);
+  expectSameRows(*half->docList(), *adaptive->docList(), "unused");
+  auto notes = helper.getSearchEngine().explain(adaptive->rawRequest(), {});
+  EXPECT_TRUE(std::ranges::none_of(notes, [](const auto& note) { return note.contains("BM25 b "); }));
+  auto qualified = search(R"({"length_weight":"adaptive"})", "tag_s:movie ");
+  ASSERT_OK(qualified);
+  EXPECT_EQ(1, qualified->docList()->row_count);
+}
 
 // The letters are highlighted, and so is an unfinished name behind them.
 TEST_F(InstantQueryTest, initialsAreHighlighted) {

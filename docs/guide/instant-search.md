@@ -145,6 +145,21 @@ one. `reference` is a value that counts as popular. A document with that value g
 three times the score of one with none, and the effect grows slowly above it.
 `strength` changes how much it matters.
 
+A short title counts for more than a long one, also while its first word is still
+being typed: `har` finds *Harvey* before *Harry Potter and the Philosopher's Stone*.
+If you use `popularity` and would rather have well-known titles first there, write the
+title in `fields` as
+
+```json
+{"field": "title_name", "prefix": {"length_weight": "adaptive"}}
+```
+
+The more rarely the typed letters are a word on their own, the less the title's length
+then counts, and popularity decides more. Well-known titles come up after fewer letters,
+less known short ones after more. A number instead of `"adaptive"` says how much the
+length counts for a word that is still being typed in that field: `0` not at all, `1` as
+for a finished word. The default is `0.5`.
+
 **Add recency** if newer documents should come a little higher and you have a date,
 such as a release date:
 

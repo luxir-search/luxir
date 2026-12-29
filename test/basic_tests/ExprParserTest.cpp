@@ -726,6 +726,12 @@ TEST_F(ExprParserTest, instantQuery) {
       parse("instant_query(x, fields=[title], prefix={typos: whole})")->kind).prefix;
   ASSERT_TRUE(prefix);
   EXPECT_EQ(api::InstantPrefix::CaretTypos::WHOLE, prefix->typos);
+  auto lengthWeight = [&](std::string_view value) {
+    auto text = fmt::format("instant_query(x, fields=[{{field: title, prefix: {{length_weight: {}}}}}])", value);
+    return std::get<api::InstantQuery>(parse(text)->kind).fields.front().prefix->length_weight->kind;
+  };
+  EXPECT_EQ(true, std::get<bool>(lengthWeight("adaptive")));
+  EXPECT_EQ(0.3, std::get<double>(lengthWeight("0.3")));
   const auto& listed = std::get<api::InstantQuery>(parse("instant_query(x, fields=[title], "
       "recency=[{field: released_dt, half_life: 365d}, {field: released_dt, half_life: 7d, strength: 1}])")->kind);
   ASSERT_EQ(2u, listed.recency.size());

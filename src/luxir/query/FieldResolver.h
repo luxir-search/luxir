@@ -193,8 +193,16 @@ struct ResolvedWeightedField {
   const api::FieldProximity* proximity = nullptr;
   const api::Typos* typos = nullptr;
   std::optional<bool> spacing = {};
+  std::optional<api::PrefixLengthWeight> prefixLengthWeight = {};
 
   FieldType& type() const { return *target->fieldType; }
+
+  std::optional<float> fixedPrefixLengthWeight() const {
+    if (prefixLengthWeight) {
+      if (const auto* weight = std::get_if<double>(&prefixLengthWeight->kind)) return (float)*weight;
+    }
+    return std::nullopt;
+  }
 };
 
 // Fields in groups that one analysis of a text can serve.
@@ -238,11 +246,24 @@ std::vector<ResolvedWeightedField> resolveWeightedFields(
   for (const auto& field : requested) {
     float weight = field.weight.value_or(1.0f);
     bool prefix = true;
+    std::optional<api::PrefixLengthWeight> prefixLengthWeight;
     if constexpr (std::is_same_v<Field, api::InstantField>) {
-      if (field.prefix && field.prefix->typos) {
-        throw RequestError("Set 'prefix.typos' on instant_query. Use true or false for a field's 'prefix'.");
+      if (const auto& settings = field.prefix) {
+        if (settings->typos) {
+          throw RequestError("Set 'prefix.typos' on instant_query. A field's 'prefix' takes true, false, or 'length_weight'.");
+        }
+        prefix = !settings->off;
+        prefixLengthWeight = settings->length_weight;
+        if (prefixLengthWeight) {
+          const auto& kind = prefixLengthWeight->kind;
+          const auto* weight = std::get_if<double>(&kind);
+          const auto* adaptive = std::get_if<bool>(&kind);
+          if (weight ? !(*weight >= 0.0 && *weight <= 1.0) : !(adaptive && *adaptive)) {
+            throw RequestError(std::format("{} field '{}' prefix.length_weight requires a finite number from 0 to 1 or 'adaptive'",
+                                           query, field.field));
+          }
+        }
       }
-      prefix = !field.prefix || !field.prefix->off;
     }
     resolve(field.field, [&](std::string_view name, const ResolvedFieldHandle& target) {
       auto [entry, inserted] = seen.try_emplace(target.physicalName, resolved.size());
@@ -252,6 +273,14 @@ std::vector<ResolvedWeightedField> resolveWeightedFields(
         auto& first = resolved[entry->second];
         first.weight = std::max(first.weight, weight);
         if constexpr (std::is_same_v<Field, api::InstantField>) first.prefix &= prefix;
+      }
+      if (prefixLengthWeight) {
+        auto& first = resolved[entry->second];
+        if (first.prefixLengthWeight && first.prefixLengthWeight->kind != prefixLengthWeight->kind) {
+          throw RequestError(std::format("{}: conflicting 'prefix.length_weight' settings for field '{}'",
+                                         query, target.physicalName));
+        }
+        first.prefixLengthWeight = prefixLengthWeight;
       }
       if constexpr (requires { field.proximity; }) {
         if (field.proximity) {

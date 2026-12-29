@@ -1375,6 +1375,30 @@ private:
         }
       }
       fail(pos, fmt::format("write '{}' as a nonnegative result count or always", argName));
+    } else if constexpr (std::is_same_v<T, api::PrefixLengthWeight>) {
+      size_t pos = cur.position();
+      const auto& value = parseValValue(argName, stops)->kind;
+      if (const auto* weight = std::get_if<double>(&value)) {
+        member.kind = *weight;
+        return;
+      }
+      if (const auto* weight = std::get_if<int64_t>(&value)) {
+        member.kind = (double)*weight;
+        return;
+      }
+      if (const auto* text = std::get_if<std::string_view>(&value)) {
+        if (*text == "adaptive") {
+          member.kind = true;
+          return;
+        }
+        double weight = 0.0;
+        auto [end, ec] = std::from_chars(text->data(), text->data() + text->size(), weight);
+        if (ec == std::errc() && end == text->data() + text->size()) {
+          member.kind = weight;
+          return;
+        }
+      }
+      fail(pos, "write prefix.length_weight as a number from 0 to 1 or adaptive");
     } else if constexpr (std::is_same_v<T, api::Relax> || std::is_same_v<T, api::InstantPrefix> ||
                          std::is_same_v<T, api::Proximity> || std::is_same_v<T, api::FieldProximity>) {
       cur.skipWs();

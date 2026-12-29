@@ -72,7 +72,7 @@
 //   or as text: [4,8] or "4,8". Writes use true, false or the list.
 // - Relax reads a canonical object, true or false. Writes use true or false where
 //   the object would set nothing else.
-// - InstantPrefix reads a canonical object, true or false. Writes use a boolean.
+// - InstantPrefix reads a canonical object, true or false. Writes use a boolean for the plain switch.
 // - The popularity and recency of InstantQuery read one object or a list. Writes use the
 //   list.
 // - A Query or SearchOp arm key that names a registered plugin query type or
@@ -1069,6 +1069,46 @@ struct to<JSON, luxir::api::Typos> {
 };
 
 template <>
+struct from<JSON, luxir::api::PrefixLengthWeight> {
+  template <auto Opts>
+  static void op(luxir::api::PrefixLengthWeight& value,
+                 hpp_proto::concepts::is_non_owning_context auto& ctx, auto& it, auto& end) {
+    if constexpr (!check_ws_handled(Opts)) {
+      if (skip_ws<Opts>(ctx, it, end)) return;
+    }
+    static constexpr auto O = ws_handled<Opts>();
+    if (*it == '"') {
+      std::string_view mode;
+      util::from_json<O>(mode, ctx, it, end);
+      if (mode == "adaptive") {
+        value.kind = true;
+        return;
+      }
+    } else {
+      double weight = 0.0;
+      util::from_json<O>(weight, ctx, it, end);
+      if (!bool(ctx.error)) {
+        value.kind = weight;
+        return;
+      }
+    }
+    ctx.error = error_code::syntax_error;
+    ctx.custom_error_message = "Write prefix.length_weight as a number from 0 to 1 or \"adaptive\".";
+  }
+};
+template <>
+struct to<JSON, luxir::api::PrefixLengthWeight> {
+  template <auto Opts, class... Args>
+  static void op(const luxir::api::PrefixLengthWeight& value, Args&&... args) {
+    if (const auto* weight = std::get_if<double>(&value.kind)) {
+      serialize<JSON>::template op<Opts>(*weight, std::forward<Args>(args)...);
+    } else {
+      serialize<JSON>::template op<Opts>(std::string_view("adaptive"), std::forward<Args>(args)...);
+    }
+  }
+};
+
+template <>
 struct from<JSON, luxir::api::InstantPrefix> {
   template <auto Opts>
   static void op(luxir::api::InstantPrefix& value,
@@ -1078,8 +1118,12 @@ struct from<JSON, luxir::api::InstantPrefix> {
     }
     static constexpr auto O = ws_handled<Opts>();
     if (!readSwitch<O>(value, ctx, it, end, [&](std::string_view key, auto& vit, auto& vend) {
-      if (key != "typos") return false;
       static constexpr auto V = opening_handled_off<ws_handled_off<Opts>()>();
+      if (key == "length_weight") {
+        util::from_json<V>(value.length_weight.emplace(), ctx, vit, vend);
+        return true;
+      }
+      if (key != "typos") return false;
       using Mode = luxir::api::InstantPrefix::CaretTypos;
       if (*vit == 't' || *vit == 'f') {
         bool enabled = false;
@@ -1097,25 +1141,32 @@ struct from<JSON, luxir::api::InstantPrefix> {
       return true;
     })) {
       ctx.error = error_code::syntax_error;
-      ctx.custom_error_message = "Write prefix as true, false, or an object with typos.";
+      ctx.custom_error_message = "Write prefix as true, false, or an object with typos or length_weight.";
     }
   }
 };
 template <>
 struct to<JSON, luxir::api::InstantPrefix> {
-  template <auto Opts, class... Args>
-  static void op(const luxir::api::InstantPrefix& value, Args&&... args) noexcept {
+  template <auto Opts, class B>
+  static void op(const luxir::api::InstantPrefix& value, is_context auto& ctx, B& b, auto& ix) {
     using Mode = luxir::api::InstantPrefix::CaretTypos;
-    auto emit = [&](const auto& mode) {
-      if (value.off) {
-        serialize<JSON>::template op<Opts>(glz::obj{"off", true, "typos", mode}, std::forward<Args>(args)...);
-      } else {
-        serialize<JSON>::template op<Opts>(glz::obj{"typos", mode}, std::forward<Args>(args)...);
-      }
+    if (!value.typos && !value.length_weight) {
+      serialize<JSON>::template op<Opts>(!value.off, ctx, b, ix);
+      return;
+    }
+    char next = '{';
+    auto emit = [&](std::string_view key, const auto& member) {
+      dump(next, b, ix);
+      next = ',';
+      serialize<JSON>::template op<Opts>(key, ctx, b, ix);
+      dump<':'>(b, ix);
+      serialize<JSON>::template op<Opts>(member, ctx, b, ix);
     };
-    if (!value.typos) serialize<JSON>::template op<Opts>(!value.off, std::forward<Args>(args)...);
-    else if (*value.typos == Mode::WHOLE) emit(std::string_view("whole"));
-    else emit(*value.typos == Mode::ALL);
+    if (value.off) emit("off", true);
+    if (value.typos == Mode::WHOLE) emit("typos", std::string_view("whole"));
+    else if (value.typos) emit("typos", *value.typos == Mode::ALL);
+    if (value.length_weight) emit("length_weight", *value.length_weight);
+    dump<'}'>(b, ix);
   }
 };
 

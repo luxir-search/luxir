@@ -70,6 +70,7 @@ struct SimpleQueryOptions {
   float tie = 1.0f;
   // See SimpleQuerySyntax.
   bool searchBox = false;
+  bool hasPopularity = false;
   std::optional<TypedProximity> proximity;
   IndexReader* reader = nullptr;
   bool literalOnly = false;    // the words have to be as they are typed, or missing between their neighbors
@@ -108,6 +109,7 @@ struct SimpleQueryQuote {
     const api::Query* exact;
     std::string_view name;  // relative to the node's nested path
     float weight;
+    std::optional<float> prefixLengthWeight;
   };
   std::span<const Field> fields;
   float tie;

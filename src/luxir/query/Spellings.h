@@ -86,9 +86,12 @@ struct TypedWords {
   // values only. Fields that no segment has, and those whose terms are not text
   // (numbers, vectors), have no spelling of any word.
   struct Field {
+    static constexpr float DEFAULT_PREFIX_LENGTH_WEIGHT = 0.5f;
     std::string_view name;
     float weight = 1.0f;
     int32_t group = 0;
+    bool adaptivePrefixLength = false;  // the single unfinished word as typed, with popularity and norms
+    float prefixLengthWeight = DEFAULT_PREFIX_LENGTH_WEIGHT;
 
     bool operator==(const Field&) const = default;
   };
@@ -238,6 +241,8 @@ struct Spelling {
   // the frequency can be raised: that of a split, and of the forms of a lone beginning
   // with a mark. Of NEIGHBORS, which have no price, no more than how many it can be.
   std::span<const int64_t> docFreq = {};
+  // Indexed frequencies of the exact word, for a typed completion with adaptive length weight.
+  std::span<const int64_t> wholeDocFreq = {};
   std::span<const bool> unseen = {};  // SPLIT: by field
   std::span<MultiTermQuery* const> prefixes = {};  // COMPLETION: admitted unions by field
 
