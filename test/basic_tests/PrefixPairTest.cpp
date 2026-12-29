@@ -252,6 +252,28 @@ TEST_F(PrefixPairTest, openQuoteMemoryBreaker) {
   }
 }
 
+// Counting and ranking read the same lists one after the other.
+TEST_F(PrefixPairTest, countAndRankingHoldOneQuote) {
+  constexpr int32_t DOCS = DocsEnumMeta::L1_DOCS * 2;
+  std::vector<Doc> docs(DOCS);
+  for (int32_t i = 0; i < DOCS; i++) {
+    docs[(size_t)i] = flatdoc("id", std::to_string(i), "body_w", "other left right" + std::to_string(i % 2048));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1).success);
+  auto peak = [&](int countLimit) {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"other \"left ri","fields":["body_w"]}}}},"count_limit":{}}})",
+                                  countLimit), req->rawRequest(), req->mr);
+    req->collection("main").execute(false);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    if (countLimit != 0) { EXPECT_EQ(DOCS, req->docList()->found); }
+    return req->memoryTracker.peak();
+  };
+  auto ranking = peak(0);
+  EXPECT_GT(ranking, 0u);
+  EXPECT_LT(peak(-1), ranking * 3 / 2);
+}
+
 // Every window has all words that can end the open quote. The texts are equally long and have i % 4 pairs.
 TEST_F(PrefixPairTest, quotesOverManyWindows) {
   constexpr int32_t WINDOWS = 12, WORDS = 8;

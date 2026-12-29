@@ -1398,8 +1398,12 @@ public:
         MemPool& pool, int32_t segnum,
         Query::ScorerSupplier& countSupplier, const Query::ScorerSupplier::BulkPlan& countPlan,
         DocSet* collectorFilter, auto& collector, int32_t maxDoc, DocSetBuilder* builder = nullptr) {
-      int64_t count = QueryPrep::countSegment(
-          pool, countSupplier, countPlan, collectorFilter, maxDoc, builder);
+      // What one pass has read is given back before the other, or before the next step.
+      int64_t count = [&] {
+        auto guard = pool.rewindScopeGuard();
+        return QueryPrep::countSegment(pool, countSupplier, countPlan, collectorFilter, maxDoc, builder);
+      }();
+      auto guard = pool.rewindScopeGuard();
       auto* rankingSupplier = thisOp().rankingWeight->scorerSupplier(
           pool, thisOp().planning.topReader.segments()[segnum]);
       collectKnownCountTopK(
