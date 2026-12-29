@@ -16,6 +16,7 @@
 #include "luxir/store/ReadScopeBinding.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/thread.h"
+#include "luxir/util/ApiError.h"
 
 namespace luxir {
 namespace {
@@ -45,7 +46,7 @@ class Candidates {
   static constexpr size_t NONE = (size_t)-1;
 
   std::pmr::vector<int32_t> docs;
-  std::pmr::vector<size_t> starts;  // of the positions owed to each, and their end
+  std::pmr::vector<uint32_t> starts;  // of the positions owed to each, and their end
   std::pmr::vector<uint32_t> owed;  // the low bit marks a position that a list has supplied
   std::pmr::vector<int32_t> counts;
   // A bit for each candidate, whose number is taken modulo the bits. It turns away nearly
@@ -63,7 +64,7 @@ class Candidates {
   }
 
   bool complete(size_t i) const {
-    return frequencies ? (size_t)counts[i] == starts[i + 1] - starts[i] : counts[i] != 0;
+    return frequencies ? (uint32_t)counts[i] == starts[i + 1] - starts[i] : counts[i] != 0;
   }
 
   // Whether the document needs no later position of the same list. `at` starts at those it is owed.
@@ -92,11 +93,12 @@ public:
     owed.clear();
   }
 
-  void reservePositions(size_t needed, size_t most) {
-    if (needed > owed.capacity()) {
-      // The upper bound for this document also caps growth when it is larger than a batch.
-      owed.reserve(std::max(needed, std::min(most, 2 * owed.capacity())));
-    }
+  // So many positions fit without makeRoom, of which there may be `most`. One document can have more.
+  size_t room(size_t most) const { return std::min(owed.capacity(), most); }
+  bool makeRoom(size_t needed, size_t most) {
+    if (needed > most && !empty()) return false;
+    if (needed > owed.capacity()) owed.reserve(std::max(needed, std::min(most, 2 * owed.capacity())));
+    return true;
   }
 
   // The positions owed to a document come first, in order.
@@ -104,7 +106,7 @@ public:
   LUXIR_INLINE void add(int32_t doc) {
     if (owed.size() == starts.back()) return;
     docs.push_back(doc);
-    starts.push_back(owed.size());
+    starts.push_back((uint32_t)owed.size());
   }
 
   bool empty() const { return docs.empty(); }
@@ -250,6 +252,7 @@ public:
   template<class Following, class Eligible>
   int32_t collect(Candidates& candidates, int32_t from, int32_t to, size_t most, Following&& following, Eligible&& eligible) {
     int32_t doc = std::max(from, lead->docs.docId());
+    size_t room = candidates.room(most);
     while (doc < to) {
       int32_t wanted = following(doc);
       if (wanted >= to) return wanted;
@@ -262,8 +265,10 @@ public:
       if (eligible(doc, frequency)) {
         // Each owed position uses a distinct position of the leading literal.
         size_t needed = candidates.positions() + (size_t)frequency;
-        if (needed > most && !candidates.empty()) return doc;
-        candidates.reservePositions(needed, most);
+        if (needed > room) [[unlikely]] {
+          if (!candidates.makeRoom(needed, most)) return doc;
+          room = candidates.room(most);
+        }
         owePositions(candidates);
         candidates.add(doc);
       }
@@ -438,7 +443,7 @@ class PairScorer final : public WindowScorer<PairScorer, Query::Scorer> {
   void readFrom(int32_t from) {
     double lost = impacts.empty() ? (double)passed / std::max(span, 1) : 1;
     if (passed >= span) span = WINDOW;
-    else if (listsCost >= lost * positionsCost) span = (int32_t)std::min((int64_t)2 * span, (int64_t)maxDoc);
+    else if (listsCost >= lost * positionsCost) span = (int32_t)std::min(std::max((int64_t)WINDOW, (int64_t)2 * span), (int64_t)maxDoc);
     else span = std::max(WINDOW, span / 2);
     passed = 0;
     const auto start = from;
@@ -745,7 +750,7 @@ class SplitReader final : public PrefixPair::Reader {
   };
 
   State state;
-  Windows* windows = nullptr;
+  std::optional<Windows> windows;
   int32_t passed = 0;  // the documents before it were read
 
   // Others can use a set of all documents too, so one in the domain has to save half of it.
@@ -761,6 +766,7 @@ class SplitReader final : public PrefixPair::Reader {
   PairDocs& inDomain(size_t leads) { return split.inDomain[(size_t)segment.ord * PrefixPair::Domain::MOST_LEADS + leads - 1]; }
 
   DocSet* readSet(size_t leads) {
+    windows.reset();  // Who gets no set starts them again.
     auto* within = leads > 0 ? split.domain->docs(segment, leads) : nullptr;
     auto& docs = within ? inDomain(leads) : pair.docs;
     auto* read = docs.getOrMake(split.memory, segment.maxDoc(), [&] {
@@ -804,7 +810,8 @@ public:
   void read(int32_t from, int32_t to, std::function_ref<int32_t(int32_t)> possible,
             std::function_ref<void(int32_t)> found) override {
     if (!windows) {
-      windows = pool.make_scoped<Windows>(split, pool, segment, record, state);
+      windows.emplace(split, pool, segment, record, state);
+      passed = 0;
       spent += LIST_ENTRY * pair.size.ends.terms;
     }
     auto& matches = windows->matches;
@@ -822,11 +829,13 @@ public:
     if (from >= to) return;
     matches.clear();
     const int32_t start = from;
-    size_t positions = 0;
     do {
+      const int32_t batch = from;
       candidates.clear();
       from = windows->literals.collect(candidates, from, to, PrefixPair::mostPositions, possible, everyCandidate);
-      positions += candidates.positions();
+      if (!candidates.empty()) {
+        spent += windowRead(pair.size, segment.maxDoc(), std::min(from, to) - batch, candidates.positions());
+      }
       windows->suffix.read(candidates);
       if (from < to) {
         candidates.supplied(start, from, [&](int32_t doc, int32_t) {
@@ -838,7 +847,6 @@ public:
       }
     } while (from < to);
     passed = to;
-    if (positions != 0) spent += windowRead(pair.size, segment.maxDoc(), to - start, positions);
   }
 };
 
@@ -875,7 +883,12 @@ DocSet* PairDocs::getOrMake(RequestMemTracker& tracker, int32_t maxDoc, std::fun
   size_t most = RAMBitDocSet::ramBytesForSize(maxDoc);
   if (!tracker.tryCharge(most)) return nullptr;
   auto excess = scope_guard([&]() noexcept { tracker.release(most - charged); });
-  auto all = make();
+  std::unique_ptr<DocSet> all;
+  try {
+    all = make();
+  } catch (const ResourceExhaustedError&) {
+    return nullptr;  // Nobody needs the set.
+  }
   size_t size = std::min(most, all->ramBytesUsed());
   return publish(tracker, std::move(all), size);
 }
@@ -959,7 +972,7 @@ PrefixPair::Reader* PrefixPair::Split::open(MemPool& pool, IndexReader::Segment&
   MemPool scratch;
   TermsEnum terms(scratch, segment.postingsReader(), *record);
   if (!terms.seek(left)) return nullptr;
-  return pool.make<SplitReader>(*this, pool, segment, *record, terms.postingsState(), demand);
+  return pool.make_scoped<SplitReader>(*this, pool, segment, *record, terms.postingsState(), demand);
 }
 
 Query::Weight* PrefixPair::phraseWeight(Query::Context& context, const Query& owner, CachedFieldInfo& field,

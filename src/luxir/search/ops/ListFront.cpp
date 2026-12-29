@@ -83,6 +83,7 @@ DomainHandle TopDocsReq::CalcBase::withFilters(IndexReader::Segment& segment, Do
 int64_t TopDocsReq::CalcBase::collectFront(MemPool& pool, int32_t segnum, DocSet* eligible, FrontPass pass, std::optional<float> floor) {
   auto& op = thisOp();
   auto& segment = op.view->segments()[(size_t)segnum];
+  auto guard = pool.rewindScopeGuard();
   auto* words = (TypoQuery::Scorer*)op.wordsWeight->createScorer(pool, segment);
   auto* supplier = words != nullptr ? mainScorerSupplier(pool, segment) : nullptr;
   if (supplier == nullptr) return 0;

@@ -188,7 +188,6 @@ TEST_F(PrefixPairTest, boundsPositionsAndReplays) {
   for (size_t i = 0; i < docs.size(); i++) {
     docs[i] = flatdoc("id", std::to_string(i), "body_w", i == 17 ? many : i % 2 ? "left right left right" : "left other");
   }
-  // More than one full batch of ordinary candidates on each side of the large document.
   ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1).success);
   reader = helper.getIndexWriter()->snapshots.readers.getReader();
   auto& segment = reader->segments().front();
@@ -213,6 +212,7 @@ TEST_F(PrefixPairTest, boundsPositionsAndReplays) {
   EXPECT_EQ(32u, expected.size());
   EXPECT_GT(SkipStats::pairPositionsHeld, LARGE_DOC);
   SkipStats::pairPositionsHeld = 0;
+  // More than one full batch of ordinary candidates on each side of the large document.
   EXPECT_EQ(expected, read(7));
   EXPECT_EQ(LARGE_DOC, SkipStats::pairPositionsHeld);
 
@@ -234,22 +234,78 @@ TEST_F(PrefixPairTest, openQuoteMemoryBreaker) {
   for (int i = 0; i < 256; i++) text += "right" + std::to_string(i) + " ";
   ASSERT_TRUE(helper.index(flatdoc("id", "one", "body_w", text), UpdateMessage::COMMIT).success);
   SearchOverridesGuard guard(forcedRequestMemoryMaxBytes);
-  for (size_t limit : {0, 1024}) {
+  int rejected = 0;
+  bool found = false;
+  for (size_t limit = 1024; !found; limit += limit / 4) {
     forcedRequestMemoryMaxBytes = limit;
     auto req = localReq(helper.getSearchEngine());
     parseQueryRequest(R"({"query":{"instant_query":{"q":"\"left ri","fields":["body_w"]}},"count_limit":-1})",
                       req->rawRequest(), req->mr);
     req->collection("main").execute(false);
-    if (limit == 0) {
-      ASSERT_OK(req);
+    if (req->ok()) {
       EXPECT_EQ(1, req->docList()->found);
+      found = true;
     } else {
-      EXPECT_EQ("request_memory_exceeded", req->errorCode());
+      ASSERT_EQ("request_memory_exceeded", req->errorCode());
       EXPECT_NE(std::string_view(req->errorMsg()).find("'open quote' rejected body_w"), std::string_view::npos);
+      rejected++;
     }
-    EXPECT_GT(req->memoryTracker.peak(), 0u);
     EXPECT_EQ(0u, req->memoryTracker.bytes());
   }
+  EXPECT_GT(rejected, 2);
+}
+
+// Who has no memory for the set of all documents goes on window by window.
+TEST_F(PrefixPairTest, splitsWithLittleMemory) {
+  constexpr int32_t WINDOW = DocsEnumMeta::L1_DOCS, DOCS = WINDOW * 16;
+  std::vector<Doc> docs(DOCS);
+  std::vector<int32_t> having;
+  for (int32_t i = 0; i < DOCS; i++) {
+    docs[(size_t)i] = flatdoc("id", std::to_string(i), "body_w", i % 3 ? "left right" + std::to_string(i % 8) : "left other");
+    if (i % 3) having.push_back(i);
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1).success);
+  reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto& segment = reader->segments().front();
+  SearchOverridesGuard guard(PrefixPair::docsForTests);
+  int refused = 0;
+  bool made = false;
+  for (size_t limit = 1024; !made; limit *= 2) {
+    RequestMemTracker memory(limit);
+    {
+      MemPool pool;
+      google::protobuf::Arena arena;
+      Query::PlanningContext planning(pool, *reader, {}, nullptr, {}, nullptr, &memory);
+      auto& context = *Query::Context::create(&arena, planning);
+      std::array upper{segment.maxDoc()};
+      std::array<CountedSplit::Segment, 1> pairs;
+      PrefixPair::Split split(context, *context.getCachedFieldInfo("body_w"), "left", "ri", {upper, pairs});
+      auto* pair = split.open(pool, segment, {});
+      std::vector<int32_t> found;
+      auto read = [&](int32_t from, int32_t to) {
+        pair->read(from, to, std::identity{}, [&](int32_t doc) { found.push_back(doc); });
+      };
+      try {
+        read(0, WINDOW);
+        PrefixPair::docsForTests = PrefixPair::Docs::WHOLE;
+        if (auto* set = pair->settle(0)) {
+          made = true;
+          EXPECT_EQ((int64_t)having.size(), set->card());
+        } else {
+          refused++;
+          // The last range can be asked for again.
+          found.clear();
+          for (int32_t from = 0; from < DOCS; from += WINDOW) read(from, from + WINDOW);
+          EXPECT_EQ(having, found);
+        }
+      } catch (const ResourceExhaustedError& e) {
+        EXPECT_EQ("request_memory_exceeded", e.code);
+        EXPECT_EQ(0, refused);
+      }
+    }
+    EXPECT_EQ(0u, memory.bytes());
+  }
+  EXPECT_GT(refused, 0);
 }
 
 // Counting and ranking read the same lists one after the other.
@@ -266,12 +322,12 @@ TEST_F(PrefixPairTest, countAndRankingHoldOneQuote) {
                                   countLimit), req->rawRequest(), req->mr);
     req->collection("main").execute(false);
     EXPECT_TRUE(req->ok()) << req->errorMsg();
-    if (countLimit != 0) { EXPECT_EQ(DOCS, req->docList()->found); }
+    if (countLimit < 0) { EXPECT_EQ(DOCS, req->docList()->found); }
     return req->memoryTracker.peak();
   };
   auto ranking = peak(0);
   EXPECT_GT(ranking, 0u);
-  EXPECT_LT(peak(-1), ranking * 3 / 2);
+  for (int countLimit : {-1, 100, 2 * DOCS}) EXPECT_LT(peak(countLimit), ranking * 3 / 2) << countLimit;
 }
 
 // Every window has all words that can end the open quote. The texts are equally long and have i % 4 pairs.

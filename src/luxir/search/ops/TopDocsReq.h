@@ -1285,6 +1285,7 @@ public:
         auto& collector) {
       std::optional<int64_t> count;
       if (!boundedTotal.exceeded()) {
+        auto guard = pool.rewindScopeGuard();
         auto* countSupplier = thisOp().boundedCountWeight->scorerSupplier(pool, seg);
         if (countSupplier == nullptr) return true;
         Query::ScorerSupplier::BulkScorerContext context;
