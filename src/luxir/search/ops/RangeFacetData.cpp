@@ -155,6 +155,19 @@ class IntFacetRangeReq::DataCalc : public FixedBucketFacetReq::Calc<Distinct, Gr
     return info && info->scalarBounds() ? info : nullptr;
   }
 
+  // The segment's extrema within `clip`, and whether the grid holds them: the
+  // edges between bounds it does not hold are only known to countPoints.
+  struct ClippedBounds { int64_t lo, hi; bool held; };
+  ClippedBounds clippedBounds(const DecodedFieldRecord& info, const PointsReader::ValueRange* clip) {
+    auto [lo, hi] = *info.scalarBounds();
+    if (clip) {
+      lo = std::max(lo, clip->lo);
+      hi = std::min(hi, clip->hi);
+    }
+    auto [lowest, highest] = rangeOp().grid->valueBounds();
+    return {lo, hi, lo >= lowest && hi <= highest && finite(lo) && finite(hi)};
+  }
+
   // Counts the segment's cells from its points fences, over the documents
   // with a value in `clip` (null: every document).
   void countPoints(DataCounts& data, int32_t segnum, const DecodedFieldRecord& info,
@@ -163,13 +176,16 @@ class IntFacetRangeReq::DataCalc : public FixedBucketFacetReq::Calc<Distinct, Gr
     auto& segment = range.reader.segments()[(size_t)segnum];
     auto [lo, hi] = *info.scalarBounds();
     auto pool = MemPool::threadLocalPoolGuard();
-    IntColReader column(segment.postingsReader(), info);
-    PointsReader points(segment.postingsReader(), info);
-    if (points.pointCount() != (uint64_t)column.numValues()) {
+    luxir::ColumnRange held;
+    // Without a read ahead, one read of all leaves is better than one per edge.
+    bool windowed = !range.req.hasReadPinLimit() && clippedBounds(info, clip).held;
+    PointsReader points(segment.postingsReader(), info,
+                        windowed ? PointsReader::windowIfCached(segment.postingsReader(), info, held) : nullptr);
+    if (points.pointCount() != (uint64_t)info.numValues) {
       throw std::runtime_error("IntFacetRangeReq: points/column value count mismatch");
     }
     // A document in the clip has a value.
-    if (!clip) data.missing_num += segment.maxDoc() - column.docsWithField();
+    if (!clip) data.missing_num += segment.maxDoc() - info.docsWithField;
     skipCount(SkipStats::rangeFacetPointsArms);
     auto residual = pool.pool().make_span<uint32_t>(points.maxPointsPerLeaf());
     auto raw = pool.pool().make_span<int64_t>(points.maxPointsPerLeaf());
@@ -188,12 +204,16 @@ class IntFacetRangeReq::DataCalc : public FixedBucketFacetReq::Calc<Distinct, Gr
       // The extrema of the values left, which are occupied as the segment's are.
       auto span = points.fenceRange(least, greatest);
       if (span.empty) return;
-      size_t count = points.decodeLeafValuesInto(span.firstLeaf, raw, residual);
-      auto first = std::lower_bound(raw.begin(), raw.begin() + count, least);
-      if (first == raw.begin() + count || *first > greatest) return;
-      lo = *first;
-      count = points.decodeLeafValuesInto(span.lastLeaf, raw, residual);
-      hi = *std::prev(std::upper_bound(raw.begin(), raw.begin() + count, greatest));
+      if (least != lo) {
+        size_t count = points.decodeLeafValuesInto(span.firstLeaf, raw, residual);
+        auto first = std::lower_bound(raw.begin(), raw.begin() + count, least);
+        if (first == raw.begin() + count || *first > greatest) return;
+        lo = *first;
+      }
+      if (greatest != hi) {
+        size_t count = points.decodeLeafValuesInto(span.lastLeaf, raw, residual);
+        hi = *std::prev(std::upper_bound(raw.begin(), raw.begin() + count, greatest));
+      }
     }
 
     // Exact extrema are occupied. Extend through the grid once;
@@ -212,6 +232,24 @@ class IntFacetRangeReq::DataCalc : public FixedBucketFacetReq::Calc<Distinct, Gr
       window.entry(i) += (int64_t)(next - ordinal);
       ordinal = next;
     }
+  }
+
+  void addReadAhead(NumericReadAhead& ahead, int32_t segnum, const SearchOp::Calculator::SegmentInput& input) override {
+    auto& range = rangeOp();
+    range.addCountReads(ahead, segnum, pointsInfo(segnum), input,
+        input.range && this->takesColumnRange(segnum, *input.range),
+        [&](const DecodedFieldRecord& info, const PointsReader::ValueRange* clip) -> NumericReadAhead::Edges {
+          auto [lo, hi, held] = clippedBounds(info, clip);
+          if (!held || lo > hi) return [](NumericReadAhead::Edge) {};
+          return [grid = &*range.grid, lo, hi, clip = clip ? std::optional(*clip) : std::nullopt](NumericReadAhead::Edge edge) {
+            visitClipped(clip, edge, [&](auto next) {
+              for (auto cell = grid->floor(lo); cell.key <= hi;) {
+                if (!next(cell.key)) return;
+                cell = grid->next(cell);
+              }
+            });
+          };
+        });
   }
 
   bool collectsColumnRange(int32_t segnum) override { return pointsInfo(segnum) != nullptr; }

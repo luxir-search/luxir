@@ -1653,6 +1653,38 @@ public:
       return steal;
     }
 
+    // Reads the numeric columns of a field sort and of the calculators below in
+    // the segments with a domain, before the work on them starts.
+    void readColumnsAhead(std::span<const DomainHandle> domains) {
+      auto& op = thisOp();
+      NumericReadAhead ahead(op.req, *op.view);
+      if (!ahead) return;
+      std::vector<IndexReader::FieldSegments> keys;
+      if (op.sortPlan.useFieldSort && op.topCount > 0) {
+        for (const auto& clause : op.sortPlan.clauses) {
+          if (clause.getKind() != SortClause::COLUMN) continue;
+          const auto& sort = clause.getSortField();
+          if (FieldType::isNumericColumn(const_cast<FieldType&>(sort.getFieldType()).type())) {
+            keys.push_back(op.view->field(sort.getFieldName()));
+          }
+        }
+      }
+      if (keys.empty() && subCalcs.empty()) return;
+      bool matchesAll = op.collapse == nullptr && op.weight != nullptr && op.weight->matchesAllDocs()
+          && op.filterWeights.empty() && op.domainVariants.empty();
+      bool byRange = op.columnRange && op.collapse == nullptr && !requiresWholeIndexPrepare && op.domainVariants.empty();
+      for (size_t i = 0; i < domains.size(); i++) {
+        auto& segment = op.view->segments()[i];
+        if (fanoutDomainUnits(segment, domains[i]) == 0) continue;
+        for (const auto& key : keys) ahead.column(i, key.at(i));
+        bool everyDoc = domains[i].get() == nullptr;
+        SegmentInput input{everyDoc && matchesAll,
+            byRange && everyDoc && !segment.hasDeletes() ? &*op.columnRange : nullptr};
+        for (auto& calc : subCalcs) calc->addReadAhead(ahead, (int32_t)i, input);
+      }
+      ahead.read();
+    }
+
     template <bool Structural, bool MetricGroups = false, typename Admission = CollapseAdmission>
     void dispatch(
         FanoutScope* tg,
@@ -1661,20 +1693,7 @@ public:
       // Ranked lists keep their visit order on the caller.
       auto& op = thisOp();
       // Before the visit order, which reads each segment's sort column index.
-      std::vector<IndexReader::FieldSegments> columns;
-      if (op.sortPlan.useFieldSort && op.topCount > 0) {
-        for (const auto& clause : op.sortPlan.clauses) {
-          if (clause.getKind() != SortClause::COLUMN) continue;
-          const auto& sort = clause.getSortField();
-          if (FieldType::isNumericColumn(const_cast<FieldType&>(sort.getFieldType()).type())) {
-            columns.push_back(op.view->field(sort.getFieldName()));
-          }
-        }
-      }
-      for (auto& calc : subCalcs) {
-        if (auto column = calc->wholeColumn(); column.exists()) columns.push_back(column);
-      }
-      readColumnsAhead(op.req, *op.view, columns, domains);
+      readColumnsAhead(domains);
       std::vector<int32_t> order;
       if (domains.size() > 1 && subCalcs.empty()
           && op.sortPlan.useFieldSort && op.topCount > 0
@@ -2180,7 +2199,10 @@ public:
     // document holds at most one value of the column (takesColumnRange).
     int64_t countColumnRange(MemPool& pool, IndexReader::Segment& segment) {
       const auto& range = *thisOp().columnRange;
-      PointsReader points(segment.postingsReader(), *thisOp().view->field(range.field).at((size_t)segment.ord));
+      const auto& info = *thisOp().view->field(range.field).at((size_t)segment.ord);
+      luxir::ColumnRange window;
+      PointsReader points(segment.postingsReader(), info,
+                          PointsReader::windowIfCached(segment.postingsReader(), info, window));
       auto residuals = pool.make_span<uint32_t>(points.maxPointsPerLeaf());
       auto raw = pool.make_span<int64_t>(points.maxPointsPerLeaf());
       return (int64_t)PointsReader::OrdinalCursor(points, &range.values, residuals, raw).count();

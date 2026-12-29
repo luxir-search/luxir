@@ -1474,8 +1474,8 @@ public:
     }
 
     // A key walk answers from the term dictionaries.
-    IndexReader::FieldSegments wholeColumn() override {
-      return keyWalk ? IndexReader::FieldSegments() : thisOp().segInfos;
+    void addReadAhead(NumericReadAhead& ahead, int32_t segnum, const typename SearchOp::Calculator::SegmentInput&) override {
+      if (!keyWalk) ahead.column((size_t)segnum, thisOp().numberFieldInfo(segnum));
     }
 
     void calc(FanoutScope* tg, int32_t segnum,
@@ -2668,9 +2668,7 @@ public:
         assert(input[i].isDeliverable());
         input[i].assertScope(op.view->segments()[i]);
       }
-      if (auto column = this->wholeColumn(); column.exists()) {
-        readColumnsAhead(op.req, *op.view, {&column, 1}, domains);
-      }
+      this->readAhead(domains);
       prepareAndDispatch(tg);
     }
   };
@@ -2955,6 +2953,20 @@ public:
     return info && numericIdentityPoints(*info) && valuesAreDocuments(*info) ? info : nullptr;
   }
 
+  // Visits the ascending edges `visit` produces as countPoints meets them
+  // within a range of values: its two ends, and the edges between them.
+  static void visitClipped(const std::optional<PointsReader::ValueRange>& clip, NumericReadAhead::Edge edge,
+                           auto&& visit) {
+    if (!clip) return visit([&](int64_t value) { return edge(value); });
+    if (!edge(clip->lo)) return;
+    bool more = true;
+    visit([&](int64_t value) {
+      if (value <= clip->lo) return true;
+      return value <= clip->hi && (more = edge(value));
+    });
+    if (more && clip->hi != std::numeric_limits<int64_t>::max()) edge(clip->hi + 1);
+  }
+
   // Counts a segment's buckets from its points fences, over the documents
   // with a value in `range` (null: every document). A document in a range has
   // a value, so only the unclipped count has missing ones.
@@ -2962,12 +2974,14 @@ public:
                    const PointsReader::ValueRange* range) {
     auto& segment = reader.segments()[(size_t)segnum];
     auto pool = MemPool::threadLocalPoolGuard();
-    IntColReader column(segment.postingsReader(), info);
-    PointsReader points(segment.postingsReader(), info);
-    if (points.pointCount() != (uint64_t)column.numValues()) {
+    luxir::ColumnRange window;
+    // Under a pin limit nothing is read ahead: one read of all leaves is better than one per edge.
+    PointsReader points(segment.postingsReader(), info, req.hasReadPinLimit() ? nullptr
+                        : PointsReader::windowIfCached(segment.postingsReader(), info, window));
+    if (points.pointCount() != (uint64_t)info.numValues) {
       throw std::runtime_error("IntFacetRangeReq: points/column value count mismatch");
     }
-    if (!range) data.missing_num += segment.maxDoc() - column.docsWithField();
+    if (!range) data.missing_num += segment.maxDoc() - info.docsWithField;
     auto residuals = pool.pool().make_span<uint32_t>(points.maxPointsPerLeaf());
     auto raw = pool.pool().make_span<int64_t>(points.maxPointsPerLeaf());
     PointsReader::OrdinalCursor ordinals(points, range, residuals, raw);
@@ -2978,6 +2992,19 @@ public:
       ordinal = next;
     }
     skipCount(SkipStats::rangeFacetPointsArms);
+  }
+
+  // Adds what counting a segment reads: the points its buckets' edges cut
+  // where countPoints counts it, else its column. `edges` names the edges for
+  // a range of the column's values.
+  using RangeEdges = std::function_ref<NumericReadAhead::Edges(const DecodedFieldRecord&, const PointsReader::ValueRange*)>;
+  void addCountReads(NumericReadAhead& ahead, int32_t segnum, const DecodedFieldRecord* points,
+                     const Calculator::SegmentInput& input, bool takesRange, RangeEdges edges) {
+    if (points && ((input.everyDoc && inputDomain == nullptr) || takesRange)) {
+      ahead.pointsBetween((size_t)segnum, *points, edges(*points, takesRange ? &input.range->values : nullptr));
+      return;
+    }
+    ahead.column((size_t)segnum, numberFieldInfo(segnum));
   }
 
   std::vector<size_t> emittedBuckets(
@@ -3037,7 +3064,18 @@ public:
       return (IntFacetRangeReq&)this->getOp();
     }
 
-    IndexReader::FieldSegments wholeColumn() override { return rangeOp().segInfos; }
+    void addReadAhead(NumericReadAhead& ahead, int32_t segnum, const SearchOp::Calculator::SegmentInput& input) override {
+      auto& range = rangeOp();
+      const auto* points = !Distinct && hasBuckets() ? range.pointsFacetInfo(segnum) : nullptr;
+      range.addCountReads(ahead, segnum, points, input, input.range && this->takesColumnRange(segnum, *input.range),
+          [&](const DecodedFieldRecord&, const PointsReader::ValueRange* clip) -> NumericReadAhead::Edges {
+            return [fences = range.fences, clip = clip ? std::optional(*clip) : std::nullopt](NumericReadAhead::Edge edge) {
+              visitClipped(clip, edge, [&](auto next) {
+                for (int64_t fence : fences) if (!next(fence)) return;
+              });
+            };
+          });
+    }
 
     bool hasBuckets() { return rangeOp().fences.front() < rangeOp().fences.back(); }
 

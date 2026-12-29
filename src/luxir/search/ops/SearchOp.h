@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+#include "luxir/search/ops/NumericReadAhead.h"
 #include "luxir/search/HitDecorator.h"
 
 #include <algorithm>
@@ -23,7 +24,6 @@
 
 #include "luxir/reader/IntColReader.h"
 #include "luxir/reader/PointsReader.h"
-#include "luxir/reader/SharedPartRound.h"
 #include "luxir/search/DocSet.h"
 #include "luxir/search/DomainVariantPlan.h"
 #include "luxir/search/RowRelation.h"
@@ -187,40 +187,6 @@ inline uint64_t fanoutDomainUnits(IndexReader::Segment& segment, const DomainHan
   DocSet* docs = domain.get();
   int32_t card = docs ? docs->cachedCard() : segment.maxDoc();
   return (uint64_t)(card >= 0 ? card : segment.numLive());
-}
-
-// Reads the numeric columns that execution reads whole in each segment (a
-// field sort's keys, a numeric facet's values) in one round over the segments
-// with a domain, so that the per-segment readers find them held instead of
-// waiting on them one after another. Skipped under a request pin limit, where
-// holding every segment's columns at once could refuse a read that would fit
-// on its own. Best effort: a reader still reads and reports on demand.
-inline void readColumnsAhead(SearchRequest& req, IndexReader& reader,
-    std::span<const IndexReader::FieldSegments> fields, std::span<const DomainHandle> domains) {
-  if (fields.empty() || !reader.hasCachedBaseImages() || req.hasReadPinLimit()) return;
-  auto* scope = currentReadScope();
-  if (!scope) return;
-  try {
-    SharedPartRound round(*scope);
-    for (size_t i = 0; i < domains.size(); i++) {
-      auto& segment = reader.segments()[i];
-      if (fanoutDomainUnits(segment, domains[i]) == 0) continue;
-      auto& core = segment.postingsReader().core();
-      for (const auto& field : fields) {
-        const auto* info = field.at(i);
-        const auto* column = info ? info->numberColumn() : nullptr;
-        if (!column) continue;
-        if (info->docsWithField != segment.maxDoc()) round.add(core, info->docsBitmap(), PartKind::DOCS_BITMAP);
-        round.add(core, column->blocks(), PartKind::COLUMN);
-        round.add(core, column->index(), PartKind::COLUMN_INDEX);
-        if (auto ranks = info->endValueRanks()) round.add(core, ranks, PartKind::COLUMN_INDEX);
-      }
-    }
-    round.finish();
-  } catch (const RequestInterrupted&) {
-    throw;
-  } catch (...) {
-  }
 }
 
 struct CollectionRequirements {
@@ -801,6 +767,29 @@ public:
     // Extra cost, in documents, for a share's private accumulator and merge.
     virtual uint64_t fanoutStealUnits(int32_t segnum, uint64_t docs) { return 0; }
 
+    // What is known of a segment's documents before the work on it starts.
+    struct SegmentInput {
+      bool everyDoc = false;               // Every live document.
+      const ColumnRange* range = nullptr;  // Those with a value in a range (takesColumnRange).
+    };
+    // Adds what this calculator reads of the segment's numeric columns.
+    virtual void addReadAhead(NumericReadAhead& ahead, int32_t segnum, const SegmentInput& input) {
+      unused(ahead);
+      unused(segnum);
+      unused(input);
+    }
+
+    // Reads the numeric columns of the segments with a domain ahead of calc.
+    void readAhead(std::span<const DomainHandle> domains) {
+      NumericReadAhead ahead(op.req, *op.view);
+      if (!ahead) return;
+      for (size_t i = 0; i < domains.size(); i++) {
+        if (fanoutDomainUnits(op.view->segments()[i], domains[i]) == 0) continue;
+        addReadAhead(ahead, (int32_t)i, {domains[i].get() == nullptr, nullptr});
+      }
+      ahead.read();
+    }
+
     // Whole-index delivery. domains[i] is the domain for reader segment i;
     // an empty span represents an empty index. The default implementation
     // fans out the existing per-segment contract, while calculators that need
@@ -808,10 +797,6 @@ public:
     //
     // The span storage is borrowed only for this call. Async work copies the
     // individual handles, never the span.
-    // The numeric column this calculator reads whole in each segment with a
-    // domain (readColumnsAhead), or an empty field.
-    virtual IndexReader::FieldSegments wholeColumn() { return {}; }
-
     virtual void calcAll(FanoutScope* tg,
                          std::span<const DomainHandle> domains) {
       assert(structural == nullptr || !structural->hasBucket() || tg == nullptr);
@@ -820,9 +805,7 @@ public:
         calc(tg, -1, {});
         return;
       }
-      if (auto column = wholeColumn(); column.exists()) {
-        readColumnsAhead(op.req, *op.view, {&column, 1}, domains);
-      }
+      readAhead(domains);
       // Index-order children let the caller probe the last, typically smaller
       // segment first, leaving larger segments available for front shares.
       task_group_fanout(tg, domains.size(), FanoutKind::EXHAUSTIVE, [&](size_t segnum) {
