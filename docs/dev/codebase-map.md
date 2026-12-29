@@ -93,6 +93,9 @@ locations, browse `src/luxir/<area>/`.
        steps hand on is in its `ListStep`, which has a record of its own
      - Ordinary preparation is shared with HTTP `?explain=resolved`;
        `?explain=request` only parses and serializes
+   - `SearchScheduler`: Places searches by what others of their shape
+     (`searchShape`) recently cost: cheap ones run at once, on the receiving
+     thread or a light thread; the rest queue for a worker, collections in turn
    - `EmitDocs`: `ReturnField` separates the requested output key from the physical
      read source. Wildcard discovery returns logical primaries only.
    - `Highlighter`: built-in hit decorator for TopDocs and Fusion. Binds query

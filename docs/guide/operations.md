@@ -1526,7 +1526,10 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_request_body_bytes_total`, `luxir_response_body_bytes_total` | Application payload throughput; excludes transport framing. Response bytes are counted when submitted for sending, even if delivery subsequently fails. |
 | `luxir_searches_total`, `luxir_searches_in_flight`, `luxir_search_duration_seconds` | Searches the engine accepted, by `outcome`, from submission to the final response. A gRPC `Search` call can carry many searches, so this is its per-search view; `cancelled` means the search ended without a final response. |
 | `luxir_search_execution_duration_seconds` | Search-body execution, excluding scheduler/visibility waits and later streaming drains. |
-| `luxir_search_queue_wait_seconds` | Searches waiting to execute: from submission, or the end of a `min_commit` wait, to the start of execution. Near zero on the lanes that run on the receiving thread; grows when the search arena is saturated. |
+| `luxir_search_queue_wait_seconds` | Searches waiting to execute: from submission, or the end of a `min_commit` wait, to the start of execution. Near zero for searches that run on the receiving thread; grows when all workers are busy. |
+| `luxir_search_placed_total`, `luxir_search_waiting`, `luxir_search_place_wait_seconds` | HTTP and gRPC searches by `place`: `receiver` (the HTTP connection thread), `light` (a light thread) or `queue` (a worker, in turn). How many wait now, and how long they waited. See [Threads and streaming backpressure](#threads-and-streaming-backpressure). |
+| `luxir_search_receiver_held_seconds` | How long searches kept the HTTP connection thread that received them, while its other connections waited. |
+| `luxir_search_queue_running`, `luxir_search_light_threads` | Searches from the queue running on workers, and light threads started. Both are at most `--server.workers`. |
 | `luxir_search_resource_exhausted_total`, `luxir_search_warnings_total` | Resource-limit failures (including the request memory breaker), and searches that reported at least one warning. |
 | `luxir_search_read_rounds_total`, `luxir_search_read_ranges_total`, `luxir_search_read_bytes_total` | Cache rounds finished searches waited for, and the ranges and bytes those rounds required; see the profile's `read_*` fields above. Zero on RAM and mmap storage. |
 | `luxir_search_source_requests_total`, `luxir_search_source_bytes_total` | Preads and object GETs sent for reads finished searches started, and the bytes they returned. |
@@ -1775,13 +1778,36 @@ build time for search latency.
 ./luxir --indexing.background-threads=2
 ```
 
+Slow searches do not hold up fast ones. The node remembers how long searches
+recently kept a thread, for each combination of collection, operations,
+queries, fields and options; the values searched for do not count. Searches that
+took at most `--search.cheap-max-us` (default 2000) run at once: over HTTP on the
+connection thread that received them, else on a light thread (up to
+`--server.workers` of these, named `luxir_lite_*`). All others, and those of a
+kind not seen before, wait for a worker, and collections take turns, so one
+collection with many expensive searches does not make another one wait for all
+of them. A search blocked on cold storage counts as keeping its thread. A higher
+value lets more searches skip the queue, but each can hold up the other
+connections of its thread for that long. `0` turns this off: HTTP searches then
+all run on their connection's thread, and the rest on workers in order of
+arrival.
+
 HTTP searches with `max_parallel: 0` (the default) start on the receiving
-connection thread and adaptively use idle cores after earning work credit.
-`1` runs serially on an arena worker, keeping an expensive query off its
-connection thread. `-1` publishes every sibling regardless of credit and load.
-`-2` runs serially inline on the receiving thread. Other values are rejected.
-The receiving thread stays occupied for the duration of requests with `0`,
-`-1`, or `-2`.
+connection thread if they are cheap, else on a worker, and adaptively use idle
+cores after earning work credit. `1` runs serially and never on the connection
+thread. `-1` publishes every sibling regardless of credit and load. `-2` runs
+serially inline on the receiving thread. Other values are rejected. Requests
+with `-1` or `-2` always occupy the receiving thread for their duration.
+
+`service.search_scheduling` in `/_stats` shows where searches ran. If fast
+searches are slow, compare these Prometheus series:
+
+- `luxir_search_place_wait_seconds{place="queue"}`: waits for a worker. Long
+  ones are normal for expensive searches on a busy node.
+- `luxir_search_place_wait_seconds{place="light"}`: should stay near zero.
+- `luxir_search_receiver_held_seconds`: how long searches kept a connection
+  thread. High values mean that clients send `max_parallel` `-1` or `-2`, or
+  that searches of one kind differ much in cost.
 
 `--search.fanout-grain-us` sets adaptive work credit and the minimum share in
 microseconds (default 50). It accepts `-1` or values from 1 through 60000000.
@@ -1828,9 +1854,9 @@ rate(luxir_search_fanout_parallel_searches_total[5m])
 It is an estimate: the numerator is counted when a search body finishes and
 the denominator at its final response.
 
-A request with `min_commit` continues on an arena worker once its commit wait
-ends, whatever the setting. gRPC searches always start on arena workers, so
-`1` and `-2` are serial there, `0` is adaptive, and `-1` publishes every sibling.
+A request with `min_commit` leaves the receiving thread once its commit wait
+ends, whatever the setting, and gRPC searches always do. For these `1` and `-2`
+are serial, `0` is adaptive, and `-1` publishes every sibling.
 gRPC keeps searches off completion-queue threads so calls multiplexed on one
 HTTP/2 connection can execute concurrently.
 

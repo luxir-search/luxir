@@ -2536,18 +2536,19 @@ private:
     sreq->tenant = tenant_;
     sreq->transport = InflightTransport::HTTP;
 
-    // Route by max_parallel: the default (0) starts the query here on the
+    // Route by max_parallel: the default (0) starts a cheap query here on the
     // shard thread and publishes segment shares to the task arena only once
-    // it has run inline for a grain.  -1 also starts here and publishes every
+    // it has run inline for a grain; one that is not known to be cheap waits
+    // for a worker (SearchScheduler).  -1 also starts here and publishes every
     // sibling; -2 stays serial here.  1 moves the synchronous engine.submit()
-    // onto the task arena so this io thread is not occupied for the query's
+    // off this thread so this io thread is not occupied for the query's
     // duration; reply() then posts results back here.
     // Nothing reads the socket while the search runs: a client that resets the
     // connection must still stop its search (and any min_commit wait). The
     // response's end stops the watch (respondSimple, finishResponse).
     watchWaitDisconnect();
     ownedArena.release();  // dispatch owns completion and cleanup, including a scheduling failure
-    engine.dispatch(*sreq, sreq->proto.max_parallel, SearchEngine::Receiver::MAY_EXECUTE);
+    engine.dispatch(*sreq, sreq->proto.max_parallel, SearchEngine::Receiver::MAY_EXECUTE_CHEAP);
   }
 
   // GET _doc/{id} (pathId set; ?fields=a,b, ?min_commit) or POST _mget (a GetRequest body):
@@ -5262,9 +5263,9 @@ void HttpSearchRequest::failDelivery() noexcept {
 }
 
 void HttpSearchRequest::resumeWhenDrained(std::function<void()> resume) {
-  if (maxParallel == 1) {
-    // The request opted its query work off the io plane (max_parallel=1),
-    // so resumed production belongs on the arena too.  The wrapper runs on
+  if (maxParallel == 1 || (shape && placement != MetricStage::SEARCH_RECEIVER_HELD)) {
+    // The request's query work is off the io plane, by max_parallel=1 or
+    // because it is not known to be cheap, so resumed production belongs on the arena too.  The wrapper runs on
     // the shard (see maybeFireDrainWaiters) and must not throw: fall back to
     // producing inline rather than stranding the stream.
     resume = [&node = session->node(), resume = std::move(resume)] {

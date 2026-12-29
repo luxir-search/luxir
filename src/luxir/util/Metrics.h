@@ -30,7 +30,11 @@ enum class MetricOutcome { OK, ERROR, CANCELLED, COUNT };
 // MERGE_PUBLISH is a merge layout's publication on the commit stage, so
 // COMMIT counts whole commits.
 enum class MetricStage {
-  SEARCH, SEARCH_EXECUTION, SEARCH_QUEUE_WAIT, INDEX_BATCH, UPDATE_WAIT, FLUSH, COMMIT, MERGE_PUBLISH, DELETE_PASS,
+  SEARCH, SEARCH_EXECUTION, SEARCH_QUEUE_WAIT,
+  // The part of SEARCH_QUEUE_WAIT by where the scheduler placed the search, and how long one that
+  // ran on the thread that received it kept that thread.
+  SEARCH_LIGHT_WAIT, SEARCH_FAIR_WAIT, SEARCH_RECEIVER_HELD,
+  INDEX_BATCH, UPDATE_WAIT, FLUSH, COMMIT, MERGE_PUBLISH, DELETE_PASS,
   MERGE, VECTOR_BUILD, FUZZY_TABLE_BUILD, READER_REFRESH, READER_WAIT, WORD_ROWS_BUILD, COLUMN_CODES_BUILD, COUNT
 };
 enum class MetricCounter {
