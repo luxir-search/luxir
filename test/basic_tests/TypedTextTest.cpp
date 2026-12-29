@@ -331,6 +331,32 @@ TEST_F(TypedTextTest, scoringLayoutFollowsOriginalWordsThroughPointDeduplication
   EXPECT_EQ(source.spelling(free), TypedLayout::Origin::FREE_CORRECTION);
 }
 
+TEST_F(TypedTextTest, scoringLayoutKeepsJoinedLettersApartFromTheJoinedPair) {
+  const CoerceContext coerce;
+  SimpleQueryOptions options(coerce);
+  api::InstantField field{.field = "words", .weight = {}};
+  options.instantFields = std::span(&field, 1);
+  options.schema = schema.get();
+  options.fieldResolver = &resolver;
+  options.words.emplace();
+  options.searchBox = true;
+  options.captureLayout = true;
+  auto text = parseSimpleQuery("n y s e wipro", options, arena).root.words;
+  ASSERT_NE(text, nullptr);
+  ASSERT_NE(text->layout, nullptr);
+  ASSERT_EQ(text->layout->words.size(), text->typed.words.size());
+  std::vector<std::string_view> joined;
+  for (size_t i = 0; i < text->typed.words.size(); i++) {
+    const auto& word = text->typed.words[i];
+    const auto& position = text->layout->words[i];
+    EXPECT_EQ(position.first, word.first) << word.form;
+    EXPECT_EQ(position.last, word.end() - 1) << word.form;
+    if (word.places > 1) joined.push_back(word.form);
+  }
+  EXPECT_EQ(std::ranges::count(joined, std::string_view("nyse")), 1);
+  EXPECT_EQ(std::ranges::count(joined, std::string_view("ewipro")), 1);
+}
+
 TEST_F(TypedTextTest, scoringLayoutExcludesBothPipeOperands) {
   const CoerceContext coerce;
   SimpleQueryOptions options(coerce);

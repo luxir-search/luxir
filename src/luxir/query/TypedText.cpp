@@ -289,21 +289,22 @@ class Reader {
         bool touches = group.spacing && group.last && group.last->kind == Kind::TYPED && token.kind == Kind::TYPED
             && touch(*group.last, token);
         bool joined = touches && join(group, std::array<const Token*, 2>{&*group.last, &token});
-        if (!touches) joinLetters(group, geometry);
-        if (token.kind == Kind::TYPED && TypedWords::casedLetters(token.form).size() == 1) {
-          auto& at = group.letters.emplace_back(token, TypedLayout::Word{}).second;
-          if constexpr (Capture) at = geometry->groups[(size_t)(&group - texts.data())].tokens[(size_t)(&token - group.tokens.data())];
-        } else {
-          joinLetters(group, geometry);
-        }
         if constexpr (Capture) {
           auto& state = geometry->groups[(size_t)(&group - texts.data())];
           const auto& current = state.tokens[(size_t)(&token - group.tokens.data())];
+          // Record the pair before joinLetters can append another word.
           if (joined) {
             if (current.run < 0 || state.last.run != current.run) geometry->words.emplace_back();
             else geometry->words.push_back({current.run, state.last.first, current.last, TypedLayout::Origin::JOIN});
           }
           state.last = current;
+        }
+        if (!touches) joinLetters(group, geometry);
+        if (token.kind == Kind::TYPED && TypedWords::casedLetters(token.form).size() == 1) {
+          auto& at = group.letters.emplace_back(token, TypedLayout::Word{}).second;
+          if constexpr (Capture) at = geometry->groups[(size_t)(&group - texts.data())].last;
+        } else {
+          joinLetters(group, geometry);
         }
         group.last = token;
       }

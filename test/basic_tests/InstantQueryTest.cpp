@@ -1378,6 +1378,24 @@ TEST_F(InstantQueryTest, initialsTypedTogether) {
   EXPECT_EQ(Ids{}, found("jrr tolkein ", R"(,"typos":false)"));
 }
 
+TEST_F(InstantQueryTest, joinedInitialsEarnWholeProximity) {
+  helper.clear();
+  SchemaBuilder schema;
+  auto& title = schema.field("title_name");
+  title.parent = "_name";
+  title.endpos = true;
+  schema.set(helper.collection());
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_name", "NYSE Wipro")}, UpdateMessage::COMMIT).success);
+  auto search = [&](bool proximity) {
+    return scores(run(std::format(R"({{"instant_query":{{"fields":["title_name"],"typos":false,
+        "spacing":true,"proximity":{},"relax":false}}}})", proximity), "n y s e wipro ", true));
+  };
+  auto text = search(false), whole = search(true);
+  ASSERT_TRUE(text.contains("1"));
+  ASSERT_TRUE(whole.contains("1"));
+  EXPECT_FLOAT_EQ(whole.at("1"), 2.5f * text.at("1"));
+}
+
 // The documents of a row outlive the request, and no answer depends on whether they do. Nothing
 // is in the body of any document.
 TEST_F(InstantQueryTest, documentsOfInitialsAreKept) {
