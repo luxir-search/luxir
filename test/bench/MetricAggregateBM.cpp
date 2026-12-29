@@ -240,6 +240,11 @@ struct FacetMetricFixture {
     std::uniform_int_distribution<int64_t> passengers(1, 6);
     std::uniform_int_distribution<int64_t> vendors(1, 8);
     std::uniform_int_distribution<int64_t> zones(0, 999);
+    // Few values over a wide range, most documents under one of them. Its own
+    // generator, so that the other fields keep their values.
+    std::mt19937_64 statusRandom(53);
+    static constexpr std::array<int64_t, 8> statuses{200, 304, 404, 206, 302, 400, 500, 505};
+    std::discrete_distribution<int> statusRank({880, 90, 20, 4, 3, 1, 1, 1});
     std::uniform_int_distribution<int64_t> shuffled(0, numDocs * step - 1);
     int64_t doc = 0;
     for (int32_t segment = 0; segment < numSegments; segment++) {
@@ -250,6 +255,7 @@ struct FacetMetricFixture {
       auto& vendorS = inv.getIndexHandler("vendor_s");
       auto& vendorI = inv.getIndexHandler("vendor_i");
       auto& zone = inv.getIndexHandler("zone_i");
+      auto& status = inv.getIndexHandler("status_i");
       auto& fare = inv.getIndexHandler("fare_d");
       auto& passenger = inv.getIndexHandler("passengers_i");
       int64_t end = doc + shape[segment];
@@ -264,6 +270,7 @@ struct FacetMetricFixture {
         vendorS.index(inv, "v" + std::to_string(vendor));
         vendorI.index(inv, vendor);
         zone.index(inv, zones(random));
+        status.index(inv, statuses[(size_t)statusRank(statusRandom)]);
         fare.index(inv, fareValue);
         passenger.index(inv, passengers(random));
         inv.finishDoc();
@@ -290,7 +297,7 @@ std::string hourly(std::string_view field, const std::string& ops) {
 
 std::string facetRoot(const std::string& facet) { return "{\"ops\":{\"f\":" + facet + "}}"; }
 
-std::array<std::string, 17> facetMetricCases() {
+std::array<std::string, 21> facetMetricCases() {
   std::string none;
   return {{
     facetRoot(fieldFacet("vendor_s", 10, "{\"mean\":\"avg(fare_d)\"}")),
@@ -312,11 +319,18 @@ std::array<std::string, 17> facetMetricCases() {
     filtered("{\"f\":" + hourly("ts_dt", stats("fare_d")) + "}"),
     filtered("{\"f\":" + hourly("ts_dt", none) + "}"),
     facetRoot(fieldFacet("vendor_s", 10, metrics("fare_d"))),
+    facetRoot(fieldFacet("status_i", 20, "{\"mean\":\"avg(passengers_i)\"}")),
+    facetRoot(fieldFacet("status_i", 20, stats("fare_d"))),
+    facetRoot(fieldFacet("tsr_dt", 10, "{\"mean\":\"avg(fare_d)\"}")),
+    facetRoot(fieldFacet("vendor_i", 8, "{\"g\":" + fieldFacet("status_i", 3, "{\"mean\":\"avg(fare_d)\"}") + "}")),
   }};
 }
 
-void BM_FacetMetrics(benchmark::State& state, size_t caseIndex) {
+void BM_FacetMetrics(benchmark::State& state, size_t caseIndex,
+                     FacetSubOpInlineMode inlineMode = FacetSubOpInlineMode::AUTO) {
   FacetMetricFixture fixture;
+  SearchOverridesGuard guard(forcedFacetSubOpInline);
+  forcedFacetSubOpInline = inlineMode;
   const std::string json = facetMetricCases().at(caseIndex);
   auto run = [&]() {
     auto req = localReq(fixture.helper.getSearchEngine());
@@ -356,5 +370,12 @@ LUXIR_BENCHMARK_CAPTURE(BM_FacetMetrics, filtered_terms_stats, 13);
 LUXIR_BENCHMARK_CAPTURE(BM_FacetMetrics, filtered_hist_clustered_stats, 14);
 LUXIR_BENCHMARK_CAPTURE(BM_FacetMetrics, filtered_hist_clustered, 15);
 LUXIR_BENCHMARK_CAPTURE(BM_FacetMetrics, terms_metrics, 16);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetMetrics, status_avg, 17);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetMetrics, status_avg_inline, 17, FacetSubOpInlineMode::ALL);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetMetrics, status_stats, 18);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetMetrics, status_stats_inline, 18, FacetSubOpInlineMode::ALL);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetMetrics, int_terms_unique_avg, 19);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetMetrics, nested_int_terms_avg, 20);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetMetrics, int_terms_wide_stats_inline, 3, FacetSubOpInlineMode::ALL);
 
 } // namespace

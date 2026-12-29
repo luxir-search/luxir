@@ -16,6 +16,7 @@
 #include "luxir/util/ApiError.h"
 #include "luxir/util/NumericUtils.h"
 #include "luxir/util/HyperLogLog.h"
+#include "luxir/util/MajorityKey.h"
 #include "luxir/util/TDigest.h"
 #include "luxir/value/AggregateRawKernels.h"
 #include "luxir/value/AggregateSketchState.h"
@@ -253,10 +254,27 @@ void addDenseFacetIntAvg(void* target, int64_t raw) {
   storeUnaligned<__int128>(bytes, sum + (__int128)raw);
 }
 
+// A batch mostly of one key; false, with nothing added, for any other. Out of
+// line, so that its positions stay off the frame of the batches without one.
+template <typename Add>
+LUXIR_NOINLINE bool foldMajorityKey(std::byte* base, size_t stride, std::span<const int64_t> keys,
+                                    std::span<const int64_t> raw, size_t changes, Add& add) {
+  MajorityKey majority;
+  if (!majority.find(keys, changes)) return false;
+  __int128 sum = sumInt64(raw);
+  for (uint16_t i : majority.others()) {
+    sum -= (__int128)raw[i];
+    add(base + (size_t)keys[i] * stride, (__int128)raw[i], uint64_t{1});
+  }
+  add(base + (size_t)majority.key * stride, sum, (uint64_t)(keys.size() - majority.others().size()));
+  return true;
+}
+
 // Calls add(state, sum, count) for the batch's values: once per run of equal
 // consecutive keys when runs are long (a filtered or clustered domain), where
 // summing a run in a register spares a store-and-reload of its state per
-// value; otherwise once per value, as a run-detection branch would
+// value; for a batch mostly of one key, once for that key and once per value
+// of another; otherwise once per value, as a run-detection branch would
 // mispredict on interleaved keys.
 template <typename Add>
 void forEachKeyedRun(void* states, size_t stride,
@@ -266,6 +284,7 @@ void forEachKeyedRun(void* states, size_t stride,
   size_t n = raw.size();
   size_t changes = 0;
   for (size_t i = 1; i < n; i++) changes += keys[i] != keys[i - 1];
+  if (MajorityKey::possible(n, changes) && foldMajorityKey(base, stride, keys.first(n), raw, changes, add)) return;
   if (4 * changes >= n) {
     for (size_t i = 0; i < n; i++) {
       add(base + (size_t)keys[i] * stride, (__int128)raw[i], uint64_t{1});
