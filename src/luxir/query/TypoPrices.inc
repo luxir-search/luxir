@@ -903,7 +903,7 @@ private:
     for (size_t i = 0; i < size; i++) {
       float value = (*row.scores)[i];
       capture.seen(r, i, value);
-      if (!remains.empty() && best[i] == NO_MATCH && value != NO_MATCH) {
+      if (wanted != nullptr && !remains.empty() && best[i] == NO_MATCH && value != NO_MATCH) {
         remains[lane][i] = times(TypedWords::Factors::ONLY_NEIGHBORS, remains[lane][i]);
       }
       best[i] = std::max(best[i], value);
