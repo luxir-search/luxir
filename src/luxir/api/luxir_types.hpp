@@ -1780,6 +1780,7 @@ struct Proximity {
   std::optional<float> weight = {};
   std::optional<float> start = {};
   std::optional<float> whole = {};
+  std::optional<bool> missing = {};
 };
 struct FieldProximity {
   bool off = false;

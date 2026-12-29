@@ -148,6 +148,11 @@ struct TypedWords {
     // together. Those of the words behind keep their price then. Texts that people type
     // read a third of it at most; a pasted one of 100 frequent words would read far more.
     int64_t likelyReads = 1024 * 1024;
+    // Many documents can lack the one rare word of a text and have its everyday words, those in
+    // more than max(everydayCount, documents / everydayShare) documents of a field. Reading where
+    // these stand costs most and says little, so without another word a field has no closeness there.
+    int64_t everydayCount = 10000;
+    int64_t everydayShare = 20;
     // CORRECTED also splits the unfinished word where its beginning is somewhere,
     // even if letters may not change.
     Reading loosest = Reading::CORRECTED;

@@ -44,9 +44,11 @@ TEST(TextCeilingsKernelTest, everyLevelKeepsTheSame) {
     const int32_t start = (int32_t)below(2) * (int32_t)(1 + below(4096));
     const size_t words = below(2) ? 64 : 1 + below(64);
     state.maxDoc = start + 1 + (int32_t)below(64 * words);
-    state.places = 1 + below(4);
+    state.places = 1 + below(5);
     state.tie = std::array{0.0f, 0.4f, 1.0f}[below(3)];
     state.close = below(2) != 0;
+    state.positionalOmissions = state.places > 2 ? below(std::min(state.places - 2, OMISSIONS) + 1) : 0;
+    state.shortLast = below(2) != 0;
     bytes(state.best, 256);
     bytes(state.others, 256);
     state.best[0] = state.others[0] = 0;  // of what has nothing
@@ -60,6 +62,7 @@ TEST(TextCeilingsKernelTest, everyLevelKeepsTheSame) {
         default: fields[f].flat = columns[f].data();
       }
       fields[f].together = below(2) != 0;
+      fields[f].single = below(2) != 0;
       bytes(fields[f].start, 60);
       bytes(fields[f].whole, 60);
     }
@@ -90,7 +93,7 @@ TEST(TextCeilingsKernelTest, everyLevelKeepsTheSame) {
     };
     std::vector<ceilings::Class> classes;
     std::vector<Bits> held;
-    held.reserve(2 * 4 * 3 * 2);
+    held.reserve(2 * state.places * fields.size() * 2);
     for (size_t p = 0; p < state.places; p++) {
       for (size_t f = 0; f < fields.size(); f++) {
         for (size_t n = below(3); n > 0; n--) {
@@ -100,6 +103,7 @@ TEST(TextCeilingsKernelTest, everyLevelKeepsTheSame) {
           to.field = (int32_t)f;
           to.literal = below(2) != 0;
           to.wholeLiteral = below(2) != 0;
+          to.everyday = below(2) != 0;
           to.bits = held.emplace_back(docs()).data();
           if (below(2) != 0) to.wholeBits = held.emplace_back(docs()).data();
           to.reading = (uint8_t)below(ceilings::READINGS);

@@ -486,6 +486,7 @@ can contain names or other private things.
 | Matches in several fields count together | `"tie": 0.3` |
 | Give a whole word at the caret no extra credit | `"factors": {"whole_word": 1}` |
 | Where the words stand does not matter | `"proximity": false` |
+| Only hits that have every typed word earn proximity credit | `"proximity": {"missing": false}` |
 | Last names count as much as first names | `"proximity": {"start": 0}` |
 | Any one of the words is enough | `"operator": "or"` |
 

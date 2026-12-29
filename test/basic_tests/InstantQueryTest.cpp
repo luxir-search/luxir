@@ -719,6 +719,119 @@ TEST_F(InstantQueryTest, alwaysWaitsForNoCount) {
   }));
 }
 
+TEST_F(InstantQueryTest, proximityRanksHitsThatLackWords) {
+  helper.clear();
+  SchemaBuilder schema;
+  auto& title = schema.field("title_name");
+  title.parent = "_name";
+  title.endpos = true;
+  schema.set(helper.collection());
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_name", "blade runner"),
+                             flatdoc("id", "2", "title_name", "blade quite far from runner"),
+                             flatdoc("id", "3", "title_name", "blade runner movie"),
+                             flatdoc("id", "4", "title_name", "toy us"),
+                             flatdoc("id", "5", "title_name", "toy quite far from us"),
+                             flatdoc("id", "6", "title_name", "evan"),
+                             flatdoc("id", "7", "title_name", "evan mcgregor"),
+                             flatdoc("id", "8", "title_name", "blade theatre")}, UpdateMessage::COMMIT).success);
+  auto search = [&](std::string_view q, std::string_view proximity, std::string_view drop = "any") {
+    return scores(run(std::format(R"({{"instant_query":{{"fields":["title_name"],"typos":false,
+        "spacing":false,"proximity":{},"relax":{{"missing_below":"always","drop":"{}"}}}}}})", proximity, drop), q, true));
+  };
+  constexpr auto enabled = "true";
+  constexpr auto disabled = R"({"missing":false})";
+  auto on = search("blade runner movie ", enabled);
+  auto off = search("blade runner movie ", disabled);
+  ASSERT_EQ(on.size(), off.size());
+  EXPECT_GT(on.at("1"), on.at("2"));
+  EXPECT_GT(on.at("1"), off.at("1"));
+  EXPECT_EQ(on.at("3"), off.at("3"));
+  EXPECT_EQ(off.at("1"), search("blade runner movie ", "false").at("1"));
+  EXPECT_EQ(on.at("1"), 0.1f * search("blade runner ", enabled).at("1"));
+  EXPECT_EQ(on.at("1"), search("blade runner movie ", enabled, "last").at("1"));
+  EXPECT_FALSE(search("blade runner movie ", enabled, "first").contains("1"));
+  EXPECT_EQ(on.at("1"), search("movie blade runner ", enabled, "first").at("1"));
+  auto toys = search("toy r us ", enabled);
+  EXPECT_GT(toys.at("4"), toys.at("5"));
+  EXPECT_EQ(toys.at("4"), 0.1f * search("toy us ", enabled).at("4"));
+  EXPECT_EQ(search("evan mcgregor ", enabled), search("evan mcgregor ", disabled));
+  EXPECT_EQ(search("blade movie t", enabled).at("8"), search("blade movie t", disabled).at("8"));
+  EXPECT_GT(search("blade runner t", enabled).at("1"), search("blade runner t", disabled).at("1"));
+}
+
+TEST_F(InstantQueryTest, shortenedProximityShares) {
+  helper.clear();
+  SchemaBuilder schema;
+  std::string error;
+  constexpr auto stopped = R"({"type":"text","endpos":true,"analyzer":{"tokenizer":"unicode_word",
+      "filters":[{"name":"stop","params":{"words":["the"]}}]}})";
+  ASSERT_TRUE(api::read_json(schema.field("title_stop"), stopped, schema.mr(), &error)) << error;
+  ASSERT_TRUE(api::read_json(schema.field("title_wide"), R"({"type":"text","endpos":true,
+      "analyzer":{"tokenizer":"whitespace"}})", schema.mr(), &error)) << error;
+  ASSERT_TRUE(api::read_json(schema.field("body_keep"), R"({"type":"text","analyzer":{"tokenizer":"unicode_word"}})",
+                             schema.mr(), &error)) << error;
+  ASSERT_TRUE(api::read_json(schema.field("title_unicode"), R"({"type":"text","endpos":true,
+      "analyzer":{"tokenizer":"unicode_word","filters":["nfkc_cf"]}})", schema.mr(), &error)) << error;
+  schema.set(helper.collection());
+  ASSERT_TRUE(helper.indexAll({
+      flatdoc("id", "pair", "title_stop", "blade runner", "title_wide", "blade runner"),
+      flatdoc("id", "leading_stop", "title_stop", "the blade runner"),
+      flatdoc("id", "middle_stop", "title_stop", "blade the runner"),
+      flatdoc("id", "vocabulary", "body_keep", "the wi fi"),
+      flatdoc("id", "begun", "title_wide", "blade theatre"),
+      flatdoc("id", "no_beginning", "title_wide", "blade movie"),
+      flatdoc("id", "joined", "title_wide", "bladerunner"),
+      flatdoc("id", "wide", "title_wide", "blade wi-fi runner"),
+      flatdoc("id", "initials_start", "title_unicode", "NYSE Chicago"),
+      flatdoc("id", "initials_whole", "title_unicode", "NYSE"),
+      flatdoc("id", "dotted", "title_unicode", "Love.com")
+  }, UpdateMessage::COMMIT).success);
+
+  SearchOverridesGuard guard(TypoQuery::checkDropsForTests);
+  TypoQuery::checkDropsForTests = true;
+  auto check = [&](std::string_view q, std::string_view fields, std::string_view id, float multiplier,
+                   bool spacing = false) {
+    SCOPED_TRACE(q);
+    auto search = [&](bool proximity, int limit = -1) {
+      return run(std::format(R"({{"instant_query":{{"fields":[{}],"typos":false,"spacing":{},
+          "proximity":{},"relax":{{"missing_below":"always","max_missing":2}}}}}})", fields, spacing, proximity), q, true, limit);
+    };
+    auto text = scores(search(false));
+    auto all = search(true);
+    ASSERT_OK(all);
+    ASSERT_NE(all->docList(), nullptr);
+    ASSERT_GT(all->docList()->row_count, 0);
+    std::string first(std::get<api::ColStr>(all->docList()->columns.at("id").kind).v.front());
+    auto withBonus = scores(std::move(all));
+    std::string hit(id);
+    ASSERT_TRUE(text.contains(hit));
+    ASSERT_TRUE(withBonus.contains(hit));
+    ASSERT_GT(text.at(hit), 0.0f);
+    EXPECT_FLOAT_EQ(withBonus.at(hit), multiplier * text.at(hit));
+    auto limited = scores(search(true, 1));
+    ASSERT_EQ(limited.size(), 1u);
+    EXPECT_EQ(limited.begin()->first, first);
+    EXPECT_EQ(limited.begin()->second, withBonus.at(first));
+  };
+  // Whole runs add 1 + 0.25 + 0.25. A one-position discrepancy earns
+  // half the average of the two slot prices, or a quarter of their sum.
+  check("the blade runner ", R"("title_stop","body_keep")", "leading_stop", 2.5f);
+  check("the blade runner ", R"("title_stop","body_keep")", "pair", 2.0f);
+  check("blade the runner ", R"("title_stop","body_keep")", "middle_stop", 2.5f);
+  check("blade the runner ", R"("title_stop","body_keep")", "pair", 1.25f);
+  check("blade movie season t", R"("title_wide")", "begun", 1.0f);
+  check("blade movie season t", R"("title_wide")", "no_beginning", 2.5f);
+  // The joined word is a single literal slot, with only the start and whole shares.
+  check("blade runner movie ", R"("title_wide")", "joined", 1.5f, true);
+  check("blade movie wi-fi runner ", R"("title_wide","body_keep")", "wide", 2.5f);
+  check("blade off-site runner ", R"("title_wide","body_keep")", "pair", 2.5f);
+  // Joined initials earn only the 0.25 start share and, on their own, the 0.25 whole share.
+  check("n y s e wipro", R"("title_unicode")", "initials_start", 1.25f, true);
+  check("n y s e wipro", R"("title_unicode")", "initials_whole", 1.5f, true);
+  // The literal dot reading covers two places in one slot and earns both shares.
+  check("love.com for", R"("title_unicode")", "dotted", 1.5f, true);
+}
+
 TEST_F(InstantQueryTest, requestFactorsPriceTheSameHits) {
   helper.clear();
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_un", "blade runner"),

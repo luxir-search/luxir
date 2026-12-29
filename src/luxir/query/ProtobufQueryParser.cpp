@@ -594,7 +594,7 @@ static std::optional<TypedProximity> proximityOptions(const std::optional<api::P
                                                       std::string_view query, bool enabled) {
   if (!settings) return enabled ? std::optional(TypedProximity{}) : std::nullopt;
   const auto& p = *settings;
-  if (p.off && (p.weight || p.start || p.whole)) {
+  if (p.off && (p.weight || p.start || p.whole || p.missing)) {
     throw RequestError(std::format("{} 'proximity' takes 'off' or settings, not both", query));
   }
   for (auto value : {p.start, p.whole}) {
@@ -607,7 +607,8 @@ static std::optional<TypedProximity> proximityOptions(const std::optional<api::P
     throw RequestError(std::format("{} 'proximity' weight must be finite and >= 0", query));
   }
   if (p.off || weight == 0.0f) return std::nullopt;
-  return TypedProximity{weight, p.start, p.whole};
+  return TypedProximity{.weight = weight, .start = p.start, .whole = p.whole,
+                        .missing = p.missing.value_or(TypedProximity{}.missing)};
 }
 
 // Envelope validation errors freely: the never-fails contract covers the

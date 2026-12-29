@@ -1132,8 +1132,9 @@ struct ReadProximity {
       if (key == "start") util::from_json<V>(value.start, ctx, vit, vend);
       else if (key == "whole") util::from_json<V>(value.whole, ctx, vit, vend);
       else if constexpr (requires { value.weight; }) {
-        if (key != "weight") return false;
-        util::from_json<V>(value.weight, ctx, vit, vend);
+        if (key == "weight") util::from_json<V>(value.weight, ctx, vit, vend);
+        else if (key == "missing") util::from_json<V>(value.missing, ctx, vit, vend);
+        else return false;
       } else {
         if (key == "factor") util::from_json<V>(value.factor, ctx, vit, vend);
         else if (key == "completions") util::from_json<V>(value.completions, ctx, vit, vend);

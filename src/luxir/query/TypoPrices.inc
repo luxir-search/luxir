@@ -1062,7 +1062,7 @@ private:
   // The limits of documents that lack places, from the best parts. Without the first places they
   // are those of the segment, as long as the others allow as much: that decides early enough
   // which places lead, and is no work for each window.
-  void limitLacking(std::span<Floats> limits, size_t size) {
+  void limitLacking(std::span<Floats> limits, size_t size, std::span<const Floats> bonus = {}) {
     std::span<const Floats> last = follow(states, size, [this](const Edge& edge) { return bestPart(edge); });
     Floats most;
     std::fill_n(most.begin(), size, NO_MATCH);
@@ -1070,7 +1070,9 @@ private:
       Floats& limit = limits[wholes() + k - 1];
       Floats& withoutFirst = limits[wholes() + paths.omissions + k - 1];
       for (size_t i = 0; i < size; i++) {
-        limit[i] = times(omissionFactors[k], last[k][i]);
+        float text = last[k][i];
+        if (k < bonus.size() && text != NO_MATCH) text = roundedClauseScore(text + bonus[k][i]);
+        limit[i] = times(omissionFactors[k], text);
         most[i] = std::max(most[i], limit[i]);
         withoutFirst[i] = std::min(most[i], highest[wholes() + paths.omissions + k - 1]);
       }

@@ -1067,7 +1067,7 @@ TEST(JsonDialect, ProximitySwitchAndFields) {
   P::Query query;
   ASSERT_TRUE(P::read_json(query,
       R"({"simple_query":{"q":"star wars","fields":["title^3",{"field":"body","proximity":false}],
-                         "proximity":{"weight":2,"start":0,"whole":0.5}}})", mr));
+                         "proximity":{"weight":2,"start":0,"whole":0.5,"missing":false}}})", mr));
   auto simple = std::get<P::SimpleQuery>(query.kind);
   EXPECT_EQ(simple.fields[0].weight, 3.0f);
   ASSERT_TRUE(simple.fields[1].proximity);
@@ -1077,6 +1077,7 @@ TEST(JsonDialect, ProximitySwitchAndFields) {
   P::Query copy;
   ASSERT_TRUE(P::read_json(copy, json, mr));
   EXPECT_EQ(std::get<P::SimpleQuery>(copy.kind).proximity->whole, 0.5f);
+  EXPECT_EQ(std::get<P::SimpleQuery>(copy.kind).proximity->missing, false);
   EXPECT_TRUE(std::get<P::SimpleQuery>(copy.kind).fields[1].proximity->off);
   ASSERT_TRUE(P::read_json(query,
       R"({"instant_query":{"proximity":true,"fields":[{"field":"title","prefix":false,
@@ -1084,9 +1085,11 @@ TEST(JsonDialect, ProximitySwitchAndFields) {
   auto box = std::get<P::InstantQuery>(query.kind);
   ASSERT_TRUE(box.proximity);
   EXPECT_FALSE(box.proximity->off);
+  EXPECT_FALSE(box.proximity->missing.has_value());
   EXPECT_EQ(box.fields[0].proximity->completions, false);
   EXPECT_FALSE(P::read_json(query, R"({"instant_query":{"proximity":{"factor":0.5}}})", mr));
   EXPECT_FALSE(P::read_json(query, R"({"simple_query":{"fields":[{"field":"title","proximity":{"weight":0}}]}})", mr));
+  EXPECT_FALSE(P::read_json(query, R"({"simple_query":{"fields":[{"field":"title","proximity":{"missing":false}}]}})", mr));
 }
 
 TEST(JsonDialect, MultiMatchWeightedFields) {

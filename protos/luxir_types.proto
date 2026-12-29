@@ -1265,6 +1265,10 @@ message Proximity {
   optional float start = 3;
   // Extra share for matching the whole value. From 0 to 1. Unset = 0.25.
   optional float whole = 4;
+  // Give proximity credit to hits that lack a word if at least two typed
+  // places remain. A final one-letter beginning does not count toward the
+  // two. Gaps left by missing words close up for proximity. Unset = true.
+  optional bool missing = 5;
 }
 
 // In JSON true, false, or an object. Applies to one physical field.

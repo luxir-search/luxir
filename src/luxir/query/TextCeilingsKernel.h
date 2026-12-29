@@ -30,6 +30,7 @@ struct Class {
   int32_t field;
   bool literal = false;                 // all of its documents have the word as typed
   bool wholeLiteral = false;            // those with the whole word do
+  bool everyday = false;                // all of the terms are everyday words
   const uint64_t* bits = nullptr;       // of the window
   const uint64_t* wholeBits = nullptr;  // those with the whole word among completions, if it matters
   uint8_t reading = 0;  // the strictest one that allows it
@@ -48,6 +49,8 @@ struct Field {
   ByteTable whole;
   // Closeness needs a run, and here all places are in the same one.
   bool together = false;
+  bool single = false;  // a run of one slot can earn start or whole
+  uint64_t telling = 0;  // of the word: who has a term that is no everyday word
   bool used = false;
 };
 
@@ -69,6 +72,8 @@ struct State {
   ByteTable best;
   ByteTable others;
   bool close;  // whether closeness can give something
+  size_t positionalOmissions = 0;
+  bool shortLast = false;
 
   // Of the parent's factors, if any. Several are added up by their deficits, to one code.
   std::span<const ScoreFloorProvider::Coded> coded;

@@ -93,6 +93,7 @@ public:
     // in its place is worth as much or more, so this is asked for last, and only where nothing is.
     // Its weight is 0, and it has no halves.
     bool free = false;
+    bool everyday = false;  // in so many documents that it says little about any of them
 
     // The documents of a split if they are known.
     DocSet* docs(int32_t segmentOrd) const { return counted ? counted->docs(segmentOrd) : nullptr; }
@@ -210,6 +211,8 @@ public:
       const auto* type = context.topReader.schema()->getFieldTypePtr(typedFields.front().name);
       if (type && type->type() == FieldType::TEXT) lengths.enable(Paths(query));
     }
+    const auto& rules = query.getTyped().rules;
+    const int64_t everyday = std::max<int64_t>(rules.everydayCount, context.topReader.maxDoc() / rules.everydayShare);
     for (const Spellings::Edge& edge : query.spellings(context).edges) {
       Beside* beside = nullptr;
       alternatives.clear();
@@ -300,6 +303,8 @@ public:
                 exact != ProximityPlan::Exact::NONE, correctedBeginning, s.middle},
                 changes, exact == ProximityPlan::Exact::ORIGINAL});
           }
+          int64_t docFreq = edge.scoredDocFreq(s, f);
+          a.everyday = docFreq > everyday;
           bool shared = !a.completion && Spellings::Edge::sharesCorrectionPrice(s);
           if (shared && corrections) {
             a.bm25 = corrections;
@@ -307,7 +312,7 @@ public:
           }
           auto bm25 = fields[f]->bm25;
           if (a.completion) bm25.b *= 0.5f;
-          a.bm25 = FieldBm25::make(pool, *fields[f], {.docFreq = edge.scoredDocFreq(s, f)}, Similarity(bm25));
+          a.bm25 = FieldBm25::make(pool, *fields[f], {.docFreq = docFreq}, Similarity(bm25));
           if (shared) corrections = a.bm25;
         }
       }
@@ -1436,7 +1441,7 @@ TypoQuery::TypoQuery(const TypedWords& typed, float tie, int32_t minMatch, int32
       choice(choice), layout(layout), proximity(proximity) {
   assert(!typed.places.empty());
   assert(typed.rules.splitShare > 0 && typed.rules.begunSplitShare > 0 && typed.rules.splitSample > 0);
-  assert(typed.rules.commonSplitShare > 0 && typed.rules.commonSplitRatio > 0);
+  assert(typed.rules.commonSplitShare > 0 && typed.rules.commonSplitRatio > 0 && typed.rules.everydayShare > 0);
   assert(std::ranges::all_of(typed.words, [&](const TypedWords::Word& word) {
     return 0 <= word.first && 1 <= word.places && (size_t)word.end() <= typed.places.size()
         && std::ranges::contains(typed.fields, word.group, &TypedWords::Field::group);
@@ -1488,6 +1493,7 @@ uint64_t TypoQuery::hashImpl() const {
     hashFloat(proximity->weight);
     hashFloat(proximity->start);
     hashFloat(proximity->whole);
+    value = mixHash(value, proximity->missing);
     for (const auto& field : proximity->fields) {
       value = mixHash(value, field.off);
       hashFloat(field.factor);
@@ -1527,10 +1533,11 @@ void TypoQuery::noteProximity(FieldResolver& resolver, IndexReader& reader, cons
     std::shared_ptr<const IndexReader::FrequentWords> frequent;
     auto field = ProximityPlan::field(reader, name, reader.field(name), options, f, frequent);
     resolver.note(std::format("Words close together in '{}': weight {}, field factor {}, start share {}, "
-                              "whole share {}, completions {}",
+                              "whole share {}, completions {}, missing {}",
                               name, options.weight, field.factor, field.shares.single.start,
                               field.wholeShare,
-                              field.factor > 0.0f && field.begun ? "on" : "off"));
+                              field.factor > 0.0f && field.begun ? "on" : "off",
+                              options.missing ? "on" : "off"));
   }
 }
 

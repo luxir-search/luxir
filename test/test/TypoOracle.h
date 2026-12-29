@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -46,8 +47,8 @@ namespace luxir::test {
 //   (sum of factor * part) * popularity
 //
 // With omissions the documents that have all words are followed by those that lack
-// one place, then two: they score as if words may be missing, but are worth a tenth
-// for each place. A document takes the interpretations that lack fewest.
+// one place, then two. The best mixed text path at the first matching level earns
+// closeness over the words left, before the factor for that level is applied.
 //
 // Tokens and typed words are valid UTF-8 in indexed form, the same in every
 // field.
@@ -165,6 +166,7 @@ public:
     std::optional<Popularity> popularity = {};
     float boost = 1.0f;
     Factors factors = {};
+    bool missingCloseness = true;
   };
 
   // Choices that may still change.
@@ -179,6 +181,9 @@ public:
     // The same for a word and the beginning of the next one.
     int64_t begunSplitCount = 10;
     int64_t begunSplitShare = 20000;
+    // A word in more documents of a field is an everyday one.
+    int64_t everydayCount = 10000;
+    int64_t everydayShare = 20;
   };
 
   enum class Kind : uint8_t { TYPED, SPLIT, MARK, CORRECTION, NEIGHBORS };
@@ -1165,9 +1170,13 @@ private:
     return true;
   }
 
-  bool continues(const Part& a, const Part& b) const {
-    const auto& last = query.places[(size_t)end(a) - 1];
-    return end(a) == b.unit->place && !last.runBreak && last.next != Link::BARRIER && eligible(b);
+  bool sameRun(int32_t a, int32_t b) const {
+    for (int32_t p = a; p < b; ++p) {
+      const auto& before = query.places[(size_t)p];
+      if (before.pipe || before.runBreak || before.next == Link::BARRIER
+          || query.places[(size_t)p + 1].pipe) return false;
+    }
+    return true;
   }
 
   bool frequentLead(const Value& value, Interval interval, size_t f) const {
@@ -1285,11 +1294,42 @@ public:
   }
 
 private:
-  float closeness(const Document& doc, Reading reading, std::span<const Part> parts) const {
+  // Whether one of the words that a document has in a field is no everyday word there.
+  bool telling(const Document& doc, Reading reading, std::span<const Part> parts, size_t f) const {
+    const auto& field = query.fields[f];
+    const int64_t everyday = std::max(rules.everydayCount, (int64_t)documents.size() / rules.everydayShare);
+    return std::ranges::any_of(parts, [&](const Part& part) {
+      return eligible(part) && edgeInField(*part.unit, field)
+          && std::ranges::any_of(part.unit->spellings, [&](const Spelling& s) {
+        return s.kind != Kind::NEIGHBORS && allowed(s, reading) && s.docFreq[f] > 0 && s.docFreq[f] <= everyday
+            && isIn(doc, field, s) && besideNeighbor(doc, field, s);
+      });
+    });
+  }
+
+  float closeness(const Document& doc, Reading reading, std::span<const Part> parts, bool shortened = false) const {
     float best = 0.0f;
+    std::vector<bool> kept(query.places.size(), !shortened);
+    if (shortened) {
+      for (const auto& part : parts) std::fill(kept.begin() + part.unit->place, kept.begin() + end(part), true);
+    }
     for (size_t f = 0; f < query.fields.size(); f++) {
       const auto& field = query.fields[f];
       if (field.value || !field.positions || field.closeness == 0.0f) continue;
+      if (shortened && !telling(doc, reading, parts, f)) continue;
+      auto removedWidth = [&](int32_t first, int32_t last) {
+        int32_t width = 0;
+        if (field.source.empty()) {
+          for (int32_t p = first; p < last; ++p) width += !kept[(size_t)p];
+        } else {
+          for (const auto& word : field.source) {
+            if (word.place >= first && word.place + word.places <= last
+                && std::none_of(kept.begin() + word.place, kept.begin() + word.place + word.places,
+                                [](bool retained) { return retained; })) ++width;
+          }
+        }
+        return width;
+      };
       float inField = 0.0f;
       auto intervals = doc.intervals.find(field.name);
       const auto& values = valuesOf(doc, field);
@@ -1302,16 +1342,22 @@ private:
         for (size_t i = 0; i < parts.size();) {
           size_t j = i++;
           if (!eligible(parts[j])) continue;
-          while (i < parts.size() && continues(parts[i - 1], parts[i])) i++;
+          while (i < parts.size() && eligible(parts[i])
+                 && (shortened || end(parts[i - 1]) == parts[i].unit->place)
+                 && sameRun(end(parts[i - 1]) - 1, parts[i].unit->place)) i++;
           Slots slots(i - j);
           std::vector<Pass> passes(i - j);
           std::vector<int32_t> gaps;
           for (size_t k = j; k < i; k++) {
-            if (k > j) gaps.push_back(firstPosition(parts[k], field) - lastPosition(parts[k - 1], field));
+            if (k > j) {
+              gaps.push_back(firstPosition(parts[k], field) - lastPosition(parts[k - 1], field)
+                             - removedWidth(end(parts[k - 1]), parts[k].unit->place));
+            }
             const auto& unit = *parts[k].unit;
             if (!edgeInField(unit, field)) continue;
             auto literalForm = originalForm(unit, field);
-            if (k > j && k + 1 < i && unit.places == 1 && literalForm && query.places[(size_t)unit.place].between) {
+            if (k > j && k + 1 < i && end(parts[k - 1]) == unit.place && end(parts[k]) == parts[k + 1].unit->place
+                && unit.places == 1 && literalForm && query.places[(size_t)unit.place].between) {
               const auto& behind = query.places[(size_t)unit.place + 1];
               passes[k - j] = behind.unfinished && codePoints(behind.word).size() == 1 ? Pass::FINISHED : Pass::ANY;
             }
@@ -1336,8 +1382,28 @@ private:
               }
             }
           }
-          int32_t leading = query.places[(size_t)parts[j].unit->place].leading;
-          int32_t trailing = query.places[(size_t)end(parts[i - 1]) - 1].trailing;
+          int32_t first = parts[j].unit->place, last = end(parts[i - 1]) - 1;
+          int32_t leading = query.places[(size_t)first].leading;
+          int32_t trailing = query.places[(size_t)last].trailing;
+          if (shortened) {
+            int32_t start = first, stop = last;
+            while (start > 0 && !kept[(size_t)start - 1] && sameRun(start - 1, start)) --start;
+            while ((size_t)stop + 1 < kept.size() && !kept[(size_t)stop + 1] && sameRun(stop, stop + 1)) ++stop;
+            int32_t firstAt = firstPosition(parts[j], field), lastAt = lastPosition(parts[i - 1], field);
+            int32_t runFirst = firstAt, runLast = lastAt;
+            if (field.source.empty()) {
+              runFirst = query.places[(size_t)start].position;
+              runLast = query.places[(size_t)stop].position;
+            } else {
+              for (const auto& word : field.source) {
+                if (word.place < start || word.place + word.places > stop + 1) continue;
+                runFirst = std::min(runFirst, word.first);
+                runLast = std::max(runLast, word.last);
+              }
+            }
+            leading = firstAt - runFirst + query.places[(size_t)start].leading - removedWidth(start, first);
+            trailing = runLast - lastAt + query.places[(size_t)stop].trailing - removedWidth(last + 1, stop + 1);
+          }
           inField = std::max(inField, occurrenceProduct(slots, gaps, interval, lead, leading, trailing, field, passes));
         }
       }
@@ -1370,7 +1436,10 @@ private:
 
   static void keepBest(Match match, std::optional<Match>& best) {
     bool guarded = match.guarded || (best && best->guarded);
-    if (!best || match.score > best->score || (match.score == best->score && explainsBetter(match, *best))) {
+    // An omission factor can round different mixed texts to the same score.
+    bool textBreaksTie = best && match.lacks > 0 && match.lacks == best->lacks && match.text != best->text;
+    if (!best || match.score > best->score || (match.score == best->score
+        && (textBreaksTie ? match.text > best->text : explainsBetter(match, *best)))) {
       best = std::move(match);
     }
     best->guarded = guarded;
@@ -1436,6 +1505,55 @@ private:
     float text = 0.0f;
     const TextPath* prefix = nullptr;
   };
+
+  void scoreShortened(const Document& doc, Match& match) const {
+    size_t lacks = (size_t)match.lacks, n = query.places.size();
+    if (!query.missingCloseness || n - lacks < 2) return;
+    std::vector<std::vector<std::optional<TextPath>>> best(n + 1, std::vector<std::optional<TextPath>>(lacks + 1));
+    best[0][0].emplace();
+    for (size_t p = 1; p <= n; ++p) {
+      if (!query.places[p - 1].needed) {
+        for (size_t k = 1; k <= lacks; ++k) best[p][k] = best[p - 1][k - 1];
+      }
+      for (size_t first = p; first-- > 0;) {
+        auto take = [&](const Unit& unit) {
+          if (first + (size_t)unit.places != p) return;
+          auto part = bestPart(doc, unit);
+          if (!part) return;
+          for (size_t k = 0; k <= lacks; ++k) {
+            const auto& from = best[first][k];
+            if (!from) continue;
+            float text = roundedClauseScore(from->text + part->score);
+            auto& to = best[p][k];
+            if (to && to->text >= text) continue;
+            to = *from;
+            to->text = text;
+            to->parts.push_back(*part);
+          }
+        };
+        take(singles[first]);
+        if (joins[first]) take(*joins[first]);
+        for (const auto& unit : wider[first]) take(unit);
+      }
+    }
+    assert(best[n][lacks]);
+    const auto& path = *best[n][lacks];
+    assert(path.text == match.text);
+    if (n - lacks == 2 && end(path.parts.back()) == (int32_t)n
+        && query.places.back().unfinished && codePoints(query.places.back().word).size() == 1
+        && std::ranges::any_of(query.fields, [](const Field& field) { return field.complete; })) return;
+    float bonus = 0.0f;
+    for (Reading reading : READINGS) {
+      if (reading > query.loosest) break;
+      if (!std::ranges::all_of(path.parts, [&](Part part) { return scorePart(doc, reading, part); })) continue;
+      float factor = times(query.boost, query.factors.readings[(size_t)reading]);
+      bonus = std::max(bonus, times(factor, closeness(doc, reading, path.parts, true)));
+    }
+    match.parts = path.parts;
+    match.bonus = bonus;
+    match.score = remaining(doc, Reading::CORRECTED,
+                            times(query.factors.lacking[lacks], roundedClauseScore(path.text + bonus)));
+  }
 
   static bool textWins(const TextPath& a, const TextPath& b) {
     if (a.text != b.text) return a.text > b.text;
@@ -1699,6 +1817,8 @@ public:
       if (allRequired()) best.reset();
       auto paths = scoreComplete(d, selection, safeguard, best);
       best->completePaths = paths;
+    } else if (query.closeness > 0.0f) {
+      scoreShortened(d, *best);
     }
     best->doc = doc;
     if (query.popularity) best->score = times(best->score, popularityFactor(*query.popularity, d.popularity));

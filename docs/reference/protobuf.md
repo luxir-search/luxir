@@ -2511,6 +2511,7 @@ In JSON true, false, or an object. An empty object turns proximity on.
 | <a id="field-luxir.proximity.weight"></a>[`weight`](#field-luxir.proximity.weight) | 2 | `float` | optional | Multiplier on the bonus. Finite and &gt;= 0. Unset = 1. |
 | <a id="field-luxir.proximity.start"></a>[`start`](#field-luxir.proximity.start) | 3 | `float` | optional | Extra share for matching the start of a value. From 0 to 1. Unset = 0.25 in fields with value ends. Query-wide shares apply only in those fields. |
 | <a id="field-luxir.proximity.whole"></a>[`whole`](#field-luxir.proximity.whole) | 4 | `float` | optional | Extra share for matching the whole value. From 0 to 1. Unset = 0.25. |
+| <a id="field-luxir.proximity.missing"></a>[`missing`](#field-luxir.proximity.missing) | 5 | `bool` | optional | Give proximity credit to hits that lack a word if at least two typed places remain. A final one-letter beginning does not count toward the two. Gaps left by missing words close up for proximity. Unset = true. |
 
 <a id="message-luxir.qualifier"></a>
 

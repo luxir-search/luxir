@@ -9,7 +9,7 @@
 // The text of a document is at most the sum over the places of the best that
 // one of its terms gives there at that length in each field. A join counts at its
 // first place, and the edges of a path begin at different ones, so no path has more.
-// Closeness, which counts for documents with all places, is at most a share of the sum
+// Closeness is at most a share of the sum
 // over the places of what one occurrence gives in the same field. A document with all
 // places is read in one way: if one of them has only a correction, the words at the others
 // count as little. All in bytes, rounded up. What a document needs with its factor to reach
@@ -100,6 +100,7 @@ class TextCeilings : ceilings::State {
     to.reading = (uint8_t)to.group->alternatives[0]->from;  // they all have the same
     const double lane = read[to.reading];
     bool severalWhole = false;
+    to.everyday = true;
     // Terms of the same weight differ by how often a document of up to some length has them at most.
     using Frequencies = std::array<int32_t, CODES>;
     struct Alike {
@@ -110,6 +111,7 @@ class TextCeilings : ceilings::State {
     std::vector<Alike> alike;
     for (const auto* a : to.group->alternatives) {
       if (a->free) continue;
+      to.everyday &= a->everyday;
       auto [norms, bm25] = a->bm25.at(pool, segment, weight.getField(a->field));
       if (norms && !field.used) {
         if (norms->isFlat()) field.flat = norms->flatBase();
@@ -192,6 +194,10 @@ public:
     fields = pool.make_span<Field>(weight.getQuery().getTyped().fields.size());
     tie = prices.tie;
     close = positions != nullptr;
+    if (positions) {
+      positionalOmissions = positions->positionalOmissions;
+      shortLast = positions->shortLast;
+    }
     if (factors) coded = factors->ceilings();
     for (const auto& lane : prices.lanes) {
       for (size_t r = 0; r <= (size_t)lane.reading; r++) read[r] = std::max(read[r], (double)lane.factor);
@@ -250,6 +256,7 @@ public:
     }
     const bool many = places > 1;
     double closest = 0.0;
+    std::array<double, 1 + TypoQuery::MAX_OMISSIONS> closestLacking{};
     near = pool.make_span<Near>(fields.size());
     for (size_t f = 0; close && f < fields.size(); f++) {
       const auto& plan = positions->plan;
@@ -258,6 +265,7 @@ public:
         return edge.geometry[f].run == run;
       });
       const auto& shares = positions->fields[f].shares.forRun(many);
+      fields[f].single = positions->fields[f].shares.single.whole > 0.0f;
       const float least = many ? 1.0f : 0.0f;
       Near& to = near[f];
       for (size_t p = 0; p < places; p++) to.most += once[p * fields.size() + f];
@@ -265,14 +273,25 @@ public:
       // Of several runs, any may be whole.
       to.start = many && !fields[f].together ? to.whole : std::max(least, shares.start);
       closest = std::max(closest, to.most * to.whole);
+      if (positionalOmissions > 0) {
+        // Every surviving edge starts at a different place, including joins.
+        std::vector<float> starts;
+        starts.reserve(places);
+        for (size_t p = 0; p < places; ++p) starts.push_back(once[p * fields.size() + f]);
+        std::ranges::sort(starts, std::ranges::greater());
+        for (size_t k = 1; k <= positionalOmissions; ++k) {
+          double sum = std::accumulate(starts.begin(), starts.end() - (ptrdiff_t)k, 0.0);
+          closestLacking[k] = std::max(closestLacking[k], sum * to.whole);
+        }
+      }
     }
     margin = 1.0 + 1e-5 + 1e-7 * (double)(places * fields.size());
     total = (total + closest) * margin;
-    // Of a document that lacks places nothing begins at as many or more of them, and
-    // closeness does not count for it.
+    // A document that lacks k places has at most places - k edge starts.
     std::ranges::sort(byPlace, std::ranges::greater());
     for (size_t k = 0; k < reach.size(); k++) {
-      double most = std::accumulate(byPlace.begin(), byPlace.end() - (ptrdiff_t)std::min(k, places), k == 0 ? closest : 0.0);
+      double bonus = k == 0 ? closest : closestLacking[k];
+      double most = std::accumulate(byPlace.begin(), byPlace.end() - (ptrdiff_t)std::min(k, places), bonus);
       reach[k] = most * margin;
     }
     Prices256 steps;

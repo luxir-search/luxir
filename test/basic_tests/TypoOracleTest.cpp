@@ -345,6 +345,32 @@ TEST(TypoOracleTest, omissions) {
   EXPECT_EQ(scores(docs, q), (Scores{idf(1, 2), 0.1f * idf(1, 2)}));
 }
 
+TEST(TypoOracleTest, closenessOfShortenedPaths) {
+  std::vector docs{doc({"blade runner"}), doc({"blade far away runner"}), doc({"bladerunner"}),
+                   doc({"blade theatre"}), doc({"movie"})};
+  auto check = [&](std::string_view text, int32_t missing, size_t hit, bool earnsBonus, int64_t everyday = 1000) {
+    auto q = query(text);
+    q.omissions = missing;
+    q.closeness = 1.0f;
+    q.lengths = {{99, 99}};
+    auto on = scores(docs, q, {.everydayCount = everyday});
+    q.missingCloseness = false;
+    auto off = scores(docs, q, {.everydayCount = everyday});
+    ASSERT_GT(off[hit], 0.0f);
+    if (earnsBonus) EXPECT_GT(on[hit], off[hit]);
+    else EXPECT_EQ(on[hit], off[hit]);
+  };
+  check("blade movie runner", 1, 0, true);
+  check("movie blade runner", 1, 2, true);
+  check("movie blade runner season", 2, 2, true);
+  check("blade movie t*", 1, 3, false);
+  check("blade runner t*", 1, 0, true);
+  check("blade movie", 1, 0, false);
+  // Two documents have "runner", three "blade".
+  check("blade movie runner", 1, 0, true, 2);
+  check("blade movie runner", 1, 0, false, 1);
+}
+
 TEST(TypoOracleTest, orderWithOmissions) {
   auto order = [](const std::vector<Oracle::Document>& docs) {
     auto q = query("red shoes");
@@ -547,6 +573,19 @@ TEST(TypoOracleTest, originalSegmentationAndTypedPositionsBelongToTheField) {
   ASSERT_TRUE(wide.match(0));
   EXPECT_EQ(wide.match(0)->completePaths[0], 1);
   EXPECT_FLOAT_EQ(wide.match(0)->score, 5.0f);
+}
+
+TEST(TypoOracleTest, shortenedRunEndsUseFieldPositions) {
+  auto q = query("a-b c movie");
+  q.closeness = 1.0f;
+  q.omissions = 1;
+  q.fields[0].weight = 1.0f / idf(1, 1);
+  q.fields[0].source = {{0, 2, 0, 0}, {2, 1, 1, 1}, {3, 1, 2, 2}};
+  Oracle reference({doc({"ab c"})}, q);
+  auto result = reference.match(0);
+  ASSERT_TRUE(result);
+  EXPECT_EQ(result->lacks, 1);
+  EXPECT_FLOAT_EQ(result->score, 2.5f * (0.1f * result->text));
 }
 
 TEST(TypoOracleTest, linksStartAtTheEndOfASplit) {

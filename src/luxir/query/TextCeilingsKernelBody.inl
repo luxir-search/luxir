@@ -65,18 +65,53 @@ class Keeper {
     return ByteBlock::load(row.data());
   }
 
-  // Where closeness is possible at all in a field, and where all has been typed.
-  std::pair<uint64_t, uint64_t> together(size_t f) const {
+  // Where closeness is possible at all in a field, and where whole can count.
+  template<bool Missing = false>
+  std::pair<uint64_t, uint64_t> together(size_t f, uint64_t complete, const Word& word, uint64_t relaxed = 0) const {
     const size_t fields = state.fields.size();
     uint64_t once = 0, twice = 0, whole = ~0ull;
+    uint64_t one = 0, two = 0, three = 0;
+    const auto& field = state.fields[f];
     for (size_t p = 0; p < state.places; p++) {
       uint64_t here = state.present[p * fields + f];
+      uint64_t literal = state.literal[p * fields + f];
       twice |= once & here;
       once |= here;
-      whole &= state.literal[p * fields + f];
+      whole &= literal;
+      if constexpr (Missing) {
+        uint64_t absent = ~literal;
+        three |= two & absent;
+        two |= one & absent;
+        one |= absent;
+      }
     }
-    uint64_t any = state.fields[f].together ? twice : once;
+    uint64_t any = complete & (field.together ? twice : once);
+    whole &= complete;
+    if constexpr (Missing) {
+      any |= relaxed & field.telling & (field.together || !field.single ? twice : once);
+      // In one run all but the omitted places need a literal. With several
+      // runs the start table already allows the whole share.
+      if (field.together) {
+        whole |= word.lacking[0] & ~two;
+        if (state.omitted > 1) whole |= word.lacking[1] & ~three;
+      }
+    }
     return {any, any & whole};
+  }
+
+  uint64_t twoBeforeLast() const {
+    const size_t fields = state.fields.size();
+    uint64_t once = 0, twice = 0;
+    for (size_t p = 0; p + 1 < state.places; ++p) {
+      uint64_t here = 0;
+      for (size_t f = 0; f < fields; ++f) {
+        size_t at = p * fields + f;
+        here |= state.present[at] | state.literal[at];
+      }
+      twice |= once & here;
+      once |= here;
+    }
+    return twice;
   }
 
   // Of a word those that can reach the floor by their factors, whose codes of `needs` it
@@ -172,13 +207,16 @@ class Keeper {
     uint64_t lacks = 0;
     for (size_t k = 0; k < state.omitted; k++) lacks |= word.lacking[k];
     const uint64_t complete = word.docs & ~lacks;
-    // Closeness counts for documents with all places.
-    const bool close = state.close && complete != 0;
+    uint64_t relaxed = 0;
+    const size_t positional = std::min(state.omitted, state.positionalOmissions);
+    for (size_t k = 0; k < positional; ++k) relaxed |= word.lacking[k];
+    const bool close = state.close && (complete | relaxed) != 0;
     if (close) {
       std::ranges::fill(state.present, 0);
       std::ranges::fill(state.literal, 0);
       for (size_t at : state.optional) state.literal[at] = ~0ull;
       for (Bytes& unit : state.units) ByteBlock::fill(0).store(unit.data());
+      for (auto& field : state.fields) field.telling = 0;
     }
     auto sum = ByteBlock::fill(0);
     for (size_t c = 0; c < count;) {
@@ -199,6 +237,7 @@ class Keeper {
           if (!close) continue;
           unit = raise(unit, from.unit, from.reading, lengths, here, read);
           uint64_t typed = from.literal ? here : from.wholeLiteral ? whole : 0;
+          if (!from.everyday) state.fields[f].telling |= here;
           for (int32_t p = place; p < place + from.places; p++) {
             state.present[(size_t)p * fields + f] |= here;
             state.literal[(size_t)p * fields + f] |= typed;
@@ -213,12 +252,18 @@ class Keeper {
       else sum = add(sum, tie < 1.0f ? add(all, ByteBlock::look(state.best, highest, word.docs)) : all);
     }
     auto extra = ByteBlock::fill(0);
+    if (relaxed && state.shortLast && state.places - 2 <= positional) {
+      // At this level the short beginning can only be the omitted place.
+      size_t k = state.places - 2;
+      relaxed &= ~word.lacking[k - 1] | twoBeforeLast();
+    }
     for (size_t f = 0; close && f < fields; f++) {
-      auto [any, whole] = together(f);
+      auto [any, whole] = relaxed ? together<true>(f, complete, word, relaxed) : together(f, complete, word);
       if (any == 0) continue;
       extra = most(extra, ByteBlock::look(state.fields[f].start, blockOf(state.units[f]), any));
       if (whole) extra = most(extra, ByteBlock::look(state.fields[f].whole, blockOf(state.units[f]), whole));
     }
+    if (close) sum = add(sum, extra);  // The lookups leave zero outside the eligible masks.
     // What lacks some places needs more of the others.
     uint64_t kept = 0;
     for (size_t k = 0; k <= state.omitted; k++) {
@@ -226,7 +271,7 @@ class Keeper {
       if (of == 0) continue;
       const ByteTable& needs = state.needs[k];
       auto need = state.coded.empty() ? ByteBlock::fill(needs[0]) : ByteBlock::look(needs, blockOf(word.factor), of);
-      kept |= of & atLeast(k == 0 ? add(sum, extra) : sum, need);
+      kept |= of & atLeast(sum, need);
     }
     return kept;
   }
