@@ -3,21 +3,26 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <latch>
 #include <thread>
 
+#include "luxir/query/ClosenessSource.h"
 #include "luxir/query/MatchNoDocsQuery.h"
 #include "luxir/query/PhrasePrefixQuery.h"
 #include "luxir/query/PrefixPair.h"
 #include "luxir/query/PrefixQuery.h"
+#include "luxir/query/QueryBuilder.h"
 #include "luxir/query/TypoQuery.h"
 #include "luxir/server/JsonRequest.h"
 #include "luxir/search/SearchOverrides.h"
+#include "luxir/search/WordRows.h"
 #include "luxir/util/Signal.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
+#include "test/TestReadScope.h"
 #include "test/TestUtils.h"
 
 using namespace luxir;
@@ -178,6 +183,140 @@ TEST_F(PrefixPairTest, quotesReadAhead) {
       }
     }
   }
+}
+
+TEST_F(PrefixPairTest, checkGivenDocuments) {
+  CollectionHelper collection("quote_check");
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef schema;
+  std::string error;
+  ASSERT_TRUE(api::read_json(schema, R"({"fields":{
+      "body":{"type":"text","multi":"array","stored":true,"endpos":true,
+              "analyzer":{"tokenizer":"whitespace","filters":[{"name":"stop","params":{"words":["of"]}}]}},
+      "bare":{"type":"text","multi":"array","stored":false,
+              "analyzer":{"tokenizer":"whitespace","filters":[{"name":"stop","params":{"words":["of"]}}]}}
+  }})", arena, &error)) << error;
+  collection.collection().updateSchema(schema, api::SchemaRequest_::Mode::SET);
+  auto writer = collection.getIndexWriter();
+  writer->setAutomaticMerges(false);
+  for (int seg = 0; seg < 3; ++seg) {
+    std::vector<Doc> docs;
+    auto add = [&](std::vector<std::string> values) {
+      auto doc = flatdoc("id", std::to_string(seg * 500 + docs.size()));
+      doc.push_back({"body", values});
+      doc.push_back({"bare", std::move(values)});
+      docs.push_back(std::move(doc));
+    };
+    add({"a a s", "a b a sea"});
+    add({"a of a sea", "b of a a sea"});
+    add({"a a", "sea"});
+    add({"a of sun", "a a b sea"});
+    add({"a", "sea"});
+    add({"a b a", "other"});
+    constexpr std::string_view words[] = {"a", "b", "a", "of", "s", "sea", "seed", "sun", "other"};
+    for (int i = 0; i < 280; ++i) {
+      std::vector<std::string> values;
+      for (size_t n = 1 + rng() % 3; n > 0; --n) {
+        std::string value;
+        for (size_t k = rng() % 11; k > 0; --k) {
+          value.append(words[rng() % std::size(words)]);
+          value += ' ';
+        }
+        values.push_back(std::move(value));
+      }
+      add(std::move(values));
+    }
+    ASSERT_TRUE(collection.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  reader = writer->snapshots.readers.getReader();
+  ASSERT_EQ(3u, reader->segments().size());
+  auto& cache = luxirNode->getWordRows();
+  auto restore = scope_guard([&, limit = cache.limit()] { cache.setMaxBytes(limit); });
+  cache.setMaxBytes(8 << 20);
+  auto* tables = reader->wordRows();
+  ASSERT_NE(nullptr, tables);
+  tables->prime(reader->path(), "body");
+  tables->opened(*reader);
+  cache.waitIdle();
+
+  using Route = ClosenessSource::Route;
+  SearchOverridesGuard guard(ClosenessSource::routeForTests, PrefixPair::mostPositions);
+  TestReadScope reads;
+  std::array<int64_t, 2> assisted{};
+  std::string acrossValues = "a ";
+  for (int i = 0; i < TextPosition::GAP; ++i) acrossValues += "of ";
+  acrossValues += "s";
+  constexpr std::string_view noChain = "a of of of of of of of of of of a s";
+  const std::string_view quotes[] = {"a s", "a se", "a sea", "a of s", "a a s", "a a se", "a of a sea",
+      "a b a s", "a a b se", "b of a a sea", "a z", "missing s", noChain, acrossValues};
+  for (auto field : {"body", "bare"}) {
+    const bool stored = field == std::string_view("body");
+    if (!stored) cache.setMaxBytes(0);
+    for (auto text : quotes) {
+      SCOPED_TRACE(std::format("{}: {}", field, text));
+      MemPool pool;
+      Query::Context context(pool, *reader);
+      CoerceContext coerce;
+      QueryBuilder builder(pool, *reader->schema(), coerce);
+      auto* quote = dynamic_cast<PhrasePrefixQuery*>(builder.createOpenPhrasePrefix(field, text));
+      ASSERT_NE(nullptr, quote);
+      auto* weight = quote->createWeight(context, 0);
+      for (auto& segment : reader->segments()) {
+        PrefixPair::mostPositions = 1 << 18;
+        auto* record = segment.postingsReader().fieldInfo(field);
+        ASSERT_NE(nullptr, record);
+        std::vector<int32_t> matches;
+        if (auto* scorer = weight->createScorer(pool, segment)) {
+          for (int32_t doc = scorer->next(); doc != END; doc = scorer->next()) matches.push_back(doc);
+        }
+        if (text == "a s" || text == acrossValues) { ASSERT_FALSE(matches.empty()); }
+        std::vector<int32_t> dense, sparse;
+        for (int32_t doc = 0; doc < segment.maxDoc(); ++doc) {
+          dense.push_back(doc);
+          if (doc < 6 || rng() % 12 == 0) sparse.push_back(doc);
+        }
+        for (const auto* candidates : {&dense, &sparse}) {
+          std::vector<int32_t> want;
+          std::ranges::set_intersection(matches, *candidates, std::back_inserter(want));
+          for (auto route : {Route::AUTO, Route::CURSORS, Route::WINDOWS, Route::ROWS, Route::TEXT, Route::MIXED}) {
+            if (!stored && route != Route::AUTO) continue;
+            SCOPED_TRACE(std::format("segment {}, candidates {}, route {}", segment.ord, candidates->size(), (int)route));
+            ClosenessSource::routeForTests = route;
+            PrefixPair::mostPositions = stored ? 1 << 18 : 7;
+            RequestMemTracker memory(0);
+            WordRowsSearch rows;
+            SkipStatsScope stats;
+            std::vector<int32_t> found;
+            PrefixPair::checkQuote(*reader, segment, *record, quote->getTerms(), quote->getPositions(),
+                                   quote->getPrefix(), *candidates, rows, memory,
+                                   [&](int32_t doc) { found.push_back(doc); });
+            EXPECT_EQ(want, found);
+            EXPECT_EQ(0u, memory.bytes());
+            if (route == Route::ROWS) assisted[0] += SkipStats::quoteCheckRowDocs;
+            if (route == Route::TEXT) assisted[1] += SkipStats::quoteCheckTextDocs;
+            if (text == noChain) {
+              EXPECT_EQ(0, SkipStats::quoteListsRead + SkipStats::proximityTextListsRead);
+              EXPECT_EQ(0, SkipStats::quoteCheckRowDocs + SkipStats::quoteCheckTextDocs + SkipStats::quoteCheckPostingDocs);
+            }
+            if (!stored && text == "a s") {
+              EXPECT_GT(SkipStats::quoteListsRead, 0);
+              EXPECT_GT(memory.peak(), 0u);
+            }
+          }
+        }
+        if (!stored && text == "a s") {
+          RequestMemTracker limited(1);
+          WordRowsSearch rows;
+          EXPECT_THROW(PrefixPair::checkQuote(*reader, segment, *record, quote->getTerms(), quote->getPositions(),
+                                             quote->getPrefix(), dense, rows, limited, [](int32_t) {}),
+                       ResourceExhaustedError);
+          EXPECT_EQ(0u, limited.bytes());
+        }
+      }
+    }
+  }
+  EXPECT_GT(assisted[0], 0);
+  if (!cachedStorage()) { EXPECT_GT(assisted[1], 0); }
 }
 
 TEST_F(PrefixPairTest, boundsPositionsAndReplays) {

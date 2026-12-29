@@ -5,6 +5,7 @@
 
 #include <optional>
 
+#include "ClosenessSource.h"
 #include "ImpactsIndex.h"
 #include "PostingsUnion.h"
 #include "QueryPrep.h"
@@ -48,7 +49,7 @@ class Candidates {
   std::pmr::vector<int32_t> docs;
   std::pmr::vector<uint32_t> starts;  // of the positions owed to each, and their end
   std::pmr::vector<uint32_t> owed;  // the low bit marks a position that a list has supplied
-  std::pmr::vector<int32_t> counts;
+  std::pmr::vector<int32_t> counts;  // negative if a word row or text ruled out the document
   // A bit for each candidate, whose number is taken modulo the bits. It turns away nearly
   // all other documents.
   std::pmr::vector<uint64_t> filter;
@@ -110,6 +111,7 @@ public:
   }
 
   bool empty() const { return docs.empty(); }
+  std::span<const int32_t> documents() const { return docs; }
   size_t positions() const { return owed.size(); }
   bool unfinished() const { return remaining != 0; }
   int32_t last() const { return docs.back(); }
@@ -119,9 +121,25 @@ public:
     if (SkipStats::enabled) SkipStats::pairPositionsHeld = std::max(SkipStats::pairPositionsHeld, owed.size());
     counts.assign(docs.size(), 0);
     remaining = docs.size();
+    if (empty()) return;
     size_t bits = std::min((size_t)(docs.back() - docs.front()) + 1, 16 * docs.size());
     filter.assign(std::bit_ceil(bits / 64 + 1), 0);
     for (int32_t doc : docs) filter[((size_t)doc >> 6) & (filter.size() - 1)] |= 1ULL << (doc & 63);
+  }
+
+  // Settle this document from its own sorted suffix positions.
+  void check(size_t i, std::span<const ClosenessPlace> places) {
+    assert(!frequencies && counts[i] == 0);
+    const auto* next = owed.data() + starts[i];
+    ReadRequestPoll poll;
+    for (const auto& place : places) {
+      poll();
+      if (supply(i, next, place.first)) break;
+    }
+    if (counts[i] == 0) {
+      counts[i] = -1;
+      --remaining;
+    }
   }
 
   // Of a term with a single position.
@@ -185,7 +203,7 @@ public:
     const auto* data = docs.data();
     range = (size_t)(screaming::gallopLowerBound(data + range, data + docs.size(), from) - data);
     for (size_t i = range; i < docs.size(); i++) {
-      if (counts[i] == 0) continue;
+      if (counts[i] <= 0) continue;
       if (docs[i] >= to) return docs[i];
       emit(docs[i], counts[i]);
     }
@@ -211,11 +229,13 @@ class Literals {
   }
 
   void owePositions(Candidates& candidates) {
-    for (auto* lit : literals) lit->positions.startPositions();
+    for (auto* lit : literals) lit->positions.startPositions<pollReadRequest>();
     auto* first = literals.front();
     int32_t at = first->positions.nextPosition();
     int32_t previous = -1;
+    ReadRequestPoll poll;
     while (at < END - first->offset) {
+      poll();
       int32_t base = at + first->offset;
       int32_t wanted = base;
       for (auto* lit : literals.subspan(1)) {
@@ -253,7 +273,9 @@ public:
   int32_t collect(Candidates& candidates, int32_t from, int32_t to, size_t most, Following&& following, Eligible&& eligible) {
     int32_t doc = std::max(from, lead->docs.docId());
     size_t room = candidates.room(most);
+    ReadRequestPoll poll;
     while (doc < to) {
+      poll();
       int32_t wanted = following(doc);
       if (wanted >= to) return wanted;
       if (lead->docs.docId() < wanted) {
@@ -373,11 +395,22 @@ public:
     }
   }
 
-  // Later candidates come behind these. Returns how many lists it read.
+  static size_t readOnce(IndexReader::Segment& segment, const DecodedFieldRecord& field, std::string_view prefix,
+                         Candidates& candidates) {
+    size_t visits = 0;
+    each(segment, field, prefix, [&](const State& list) {
+      ++visits;
+      candidates.read(list, 0);
+      return candidates.unfinished();
+    });
+    return visits;
+  }
+
+  // The candidates have been finished, and later candidates come behind these.
+  // Returns how many lists it read.
   size_t read(Candidates& candidates) {
-    if (candidates.empty()) return 0;
+    if (!candidates.unfinished()) return 0;
     if (buckets.empty()) init();
-    candidates.finish();
     int32_t last = candidates.last();
     size_t lastBucket = (size_t)last / WINDOW;
     size_t visits = 0;
@@ -469,6 +502,7 @@ class PairScorer final : public WindowScorer<PairScorer, Query::Scorer> {
     }
     readTo = from;
     span = std::min(span, from - start);
+    candidates.finish();
     auto lists = suffix.read(candidates);
     if (SkipStats::enabled) SkipStats::quoteListsRead += (int64_t)lists;
     listsCost = (double)lists * OPEN_COST;
@@ -836,6 +870,7 @@ public:
       if (!candidates.empty()) {
         spent += windowRead(pair.size, segment.maxDoc(), std::min(from, to) - batch, candidates.positions());
       }
+      candidates.finish();
       windows->suffix.read(candidates);
       if (from < to) {
         candidates.supplied(start, from, [&](int32_t doc, int32_t) {
@@ -912,13 +947,10 @@ std::unique_ptr<DocSet> PrefixPair::read(IndexReader::Segment& segment, const De
   std::optional<SuffixLists> parts;
   auto match = [&](bool last) {
     if (candidates.empty()) return;
+    candidates.finish();
     // One pass is fastest in the order of the file. Between parts each list keeps its place.
     if (last && !parts) {
-      candidates.finish();
-      SuffixLists::each(segment, field, right, [&](const State& list) {
-        candidates.read(list, 0);
-        return candidates.unfinished();
-      });
+      SuffixLists::readOnce(segment, field, right, candidates);
     } else {
       if (!parts) parts.emplace(memory, segment, field, right);
       parts->read(candidates);
@@ -958,6 +990,85 @@ std::unique_ptr<DocSet> PrefixPair::read(IndexReader::Segment& segment, const De
   }
   match(true);
   return result.build();
+}
+
+void PrefixPair::checkQuote(const IndexReader& reader, IndexReader::Segment& segment, const DecodedFieldRecord& field,
+    std::span<const std::string_view> terms, std::span<const int32_t> positions, std::string_view prefix,
+    std::span<const int32_t> docs, WordRowsSearch& rows, RequestMemTracker& tracker,
+    std::function_ref<void(int32_t)> found) {
+  assert(!terms.empty() && positions.size() == terms.size() + 1);
+  if (docs.empty() || !FieldType::hasPositions(field.flags)) return;
+  RequestMemResource memory(tracker, std::string_view(field.name), "open quote check");
+  MemPool pool(&memory);
+  TermsEnum dictionary(pool, segment.postingsReader(), field);
+  auto states = pool.make_span<State>(terms.size());
+  auto lists = pool.make_span<const State*>(terms.size());
+  for (size_t i = 0; i < terms.size(); ++i) {
+    if (!dictionary.seek(terms[i])) return;
+    states[i] = dictionary.postingsState();
+    lists[i] = &states[i];
+    skipCount(SkipStats::quoteCheckLiteralLists);
+  }
+  Literals literals(pool, lists, positions);
+  Candidates candidates(memory, false);
+  const ClosenessLabel label{.shape = ClosenessLabel::Shape::PREFIX, .term = prefix, .second = {}, .words = {}};
+  const std::array slot{PricedClosenessLabel{&label, 0}};
+  ClosenessSource::Places places(pool.getAllocator());
+  ClosenessSource* source = nullptr;
+  using Route = ClosenessSource::Route;
+  const auto route = ClosenessSource::routeForTests;
+  const bool sourcePostings = route == Route::CURSORS || route == Route::WINDOWS;
+  std::optional<SuffixLists> suffix;
+  const int32_t to = docs.back() + 1;
+  const auto* at = docs.data();
+  const auto* end = at + docs.size();
+  auto following = [&](int32_t doc) {
+    at = screaming::gallopLowerBound(at, end, doc);
+    return at == end ? END : *at;
+  };
+  for (int32_t from = docs.front(); from < to;) {
+    candidates.clear();
+    from = literals.collect(candidates, from, to, mostPositions, following, everyCandidate);
+    if (candidates.empty()) continue;
+    // Only these documents have the finished words at the required offsets.
+    if (!source) {
+      const auto [first, past] = similar::termsWith(dictionary, prefix);
+      if (first == past) return;
+      source = postingClosenessSource(pool, reader, segment, field, false, true, true, nullptr,
+                                      (int64_t)docs.size(), rows, (double)(past - first), tracker);
+    }
+    candidates.finish();
+    auto finished = candidates.documents();
+    source->batch(finished);
+    for (size_t i = 0; i < finished.size(); ++i) {
+      pollReadRequest();
+      source->row(finished[i]);
+      if (sourcePostings) {
+        skipCount(SkipStats::quoteCheckPostingDocs);
+        source->slot(slot, places);
+      } else {
+        auto read = source->tryDocumentPrefix(label, places);
+        if (!read) {
+          skipCount(SkipStats::quoteCheckPostingDocs);
+          continue;
+        }
+        if (*read == Route::ROWS) skipCount(SkipStats::quoteCheckRowDocs);
+        else skipCount(SkipStats::quoteCheckTextDocs);
+      }
+      candidates.check(i, places);
+    }
+    if (candidates.unfinished()) {
+      size_t read = 0;
+      if (from >= to && !suffix) {
+        read = SuffixLists::readOnce(segment, field, prefix, candidates);
+      } else {
+        if (!suffix) suffix.emplace(memory, segment, field, prefix);
+        read = suffix->read(candidates);
+      }
+      if (SkipStats::enabled) SkipStats::quoteListsRead += (int64_t)read;
+    }
+    candidates.supplied(0, to, [&](int32_t doc, int32_t) { found(doc); });
+  }
 }
 
 PrefixPair::Split::Split(Query::Context& context, CachedFieldInfo& field, std::string_view left, std::string_view right,

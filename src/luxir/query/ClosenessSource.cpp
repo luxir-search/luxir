@@ -253,16 +253,25 @@ class PostingClosenessSource final : public ClosenessSource {
     return decoded;
   }
 
+  bool readTable() {
+    if (tryRows) {
+      tryRows = false;
+      table = rowSearch.find(reader, segment, field, savedPostings);
+    }
+    return readRow();
+  }
+
   // Whether a text of this price costs less than the lists of a label's words. These are not even
   // looked up as long as all texts cost less than that. After it the text has to cost less than
   // to go on with the lists. They may not have been read for a while. To take them up again costs
   // more then, and has to be earned first.
-  bool prefersText(const Label& label, double price) {
+  bool prefersText(const Label& label, double price, bool priceUnion) {
     if (route == Route::TEXT) return true;
     if (route == Route::MIXED) return doc % 2 == 0;
     constexpr double LOOKUP = 0.1;
     const auto& set = ordinals(label);
     if (textCost + price <= LOOKUP * ((double)(set.past - set.first) + (double)set.terms.size())) return true;
+    if (!priceUnion) return false;
     auto& walk = this->walk(label);
     if (walk.asked != doc) {
       walk.before = std::exchange(walk.asked, doc);
@@ -277,18 +286,18 @@ class PostingClosenessSource final : public ClosenessSource {
   }
 
   // Analyzes the text of the document unless its postings are cheaper for this label.
-  bool readText(const Label& label) {
+  bool readText(const Label& label, bool priceUnion) {
     if (textDoc == doc) return !textWords.empty();
     double opening = 0;
     if (!text) {
-      if (!tryText || !prefersText(label, StoredWords::OPEN_COST)) return false;
+      if (!tryText || !prefersText(label, StoredWords::OPEN_COST, priceUnion)) return false;
       tryText = false;
       text = StoredWords::open(reader, segment, field, &positionMemory);
       if (!text) return false;
       opening = StoredWords::OPEN_COST;
     }
     const double cost = text->cost(doc);
-    const bool prefers = prefersText(label, opening + cost);
+    const bool prefers = prefersText(label, opening + cost, priceUnion);
     textCost += opening;
     if (!prefers) return false;
     textCost += cost;
@@ -322,8 +331,8 @@ class PostingClosenessSource final : public ClosenessSource {
 
   // Names come from the text and positions from postings. If the text has no completion,
   // the match that brought this document here still has to be found in the postings.
-  std::optional<std::span<const WordOccurrence>> readByText(const Label& label) {
-    if (!readText(label)) return {};
+  std::optional<std::span<const WordOccurrence>> readByText(const Label& label, bool priceUnion = true) {
+    if (!readText(label, priceUnion)) return {};
     const auto& set = ordinals(label);
     const auto prefix = label.shape == Shape::BEGUN_SPLIT ? label.second : label.term;
     found.clear();
@@ -342,6 +351,7 @@ class PostingClosenessSource final : public ClosenessSource {
       if (!dictionary.seek(word)) return dropText();
       auto state = dictionary.postingsState();
       if (!state.hasPositions) continue;
+      skipCount(SkipStats::proximityTextListsRead);
       DocsPosEnum docs(state);
       PosEnum positions(docs);
       if (docs.advance(doc) != doc) return dropText();
@@ -357,7 +367,7 @@ class PostingClosenessSource final : public ClosenessSource {
     return rowScratch;
   }
 
-  void readFromRows(const Label& label, auto& out) {
+  void readFromRows(const Label& label, auto&& emit) {
     const auto& set = ordinals(label);
     const auto kinds = label.kinds(begun);
     const auto words = rowWords;
@@ -378,13 +388,13 @@ class PostingClosenessSource final : public ClosenessSource {
       if (!wants(word.ordinal)) continue;
       Kind how = *kinds.at(word.ordinal == set.exact);
       if (!pair) {
-        out.push_back({word.first, word.last, how});
+        emit(Extent{word.first, word.last, how});
       } else if (word.first >= width && (width == 1 || isAt(word.first - 1, set.middle))) {
         auto previous = std::ranges::lower_bound(words, word.first - width, {}, &WordOccurrence::first);
         ReadRequestPoll check;
         for (; previous != words.end() && previous->first == word.first - width; ++previous) {
           check();
-          if (previous->ordinal == set.left) out.push_back({previous->first, word.last, how});
+          if (previous->ordinal == set.left) emit(Extent{previous->first, word.last, how});
         }
       }
     }
@@ -466,12 +476,8 @@ class PostingClosenessSource final : public ClosenessSource {
     slot.label = &label;
     auto& out = *slot.places;
     out.clear();
-    if (tryRows) {
-      tryRows = false;
-      table = rowSearch.find(reader, segment, field, savedPostings);
-    }
-    if (readRow()) {
-      readFromRows(label, out);
+    if (readTable()) {
+      readFromRows(label, [&](Extent extent) { out.push_back(extent); });
       return out;
     }
     auto append = [&](Cursor* term, Kind kind) {
@@ -598,6 +604,28 @@ public:
       check();
       return std::pair(a.first, a.last) < std::pair(b.first, b.last);
     });
+  }
+
+  std::optional<Route> tryDocumentPrefix(const Label& label, Places& out) override {
+    assert(label.shape == Shape::PREFIX && begun);
+    out.clear();
+    if (readTable()) {
+      readFromRows(label, [&](Extent extent) {
+        out.push_back({extent.first, extent.last, 0, extent.kind});
+      });
+      return Route::ROWS;
+    }
+    // The caller can check all the remaining documents in one suffix pass.
+    auto matches = readByText(label, false);
+    if (!matches) return {};
+    auto exact = ordinals(label).exact;
+    auto kinds = label.kinds(begun);
+    ReadRequestPoll check;
+    for (const auto& hit : *matches) {
+      check();
+      out.push_back({hit.first, hit.last, 0, *kinds.at(hit.ordinal == exact)});
+    }
+    return Route::TEXT;
   }
 
   bool frequentLead(int32_t start) override {

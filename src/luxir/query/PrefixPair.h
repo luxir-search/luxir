@@ -13,6 +13,8 @@
 
 namespace luxir {
 
+class WordRowsSearch;
+
 // The documents of a segment that have a split or a row of letters, once somebody has read
 // them all: the count for which it was chosen, or of a begun split the first reader who was to
 // see most of them. The readers of a list share them, and so do its steps. Those of a row are
@@ -103,6 +105,14 @@ public:
   static std::unique_ptr<DocSet> read(IndexReader::Segment& segment, const DecodedFieldRecord& field,
       std::string_view left, std::string_view right, std::span<const Range> ranges, const PairSize& size,
       RequestMemTracker& tracker, DocSet* domain = nullptr);
+
+  // Check an analyzed open quote in ascending segment-local documents. There is at least
+  // one finished term, and positions includes the coordinate of the prefix at the end.
+  // Emits the matching documents in order.
+  static void checkQuote(const IndexReader& reader, IndexReader::Segment& segment, const DecodedFieldRecord& field,
+      std::span<const std::string_view> terms, std::span<const int32_t> positions, std::string_view prefix,
+      std::span<const int32_t> docs, WordRowsSearch& rows, RequestMemTracker& tracker,
+      std::function_ref<void(int32_t)> found);
 
   // Reads a begun split forward, for one consumer: in windows, or all that he can want at once as
   // soon as that costs less than the windows ahead.

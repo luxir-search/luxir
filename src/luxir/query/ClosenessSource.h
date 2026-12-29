@@ -4,6 +4,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <string_view>
 
 #include "luxir/query/Closeness.h"
@@ -85,6 +86,9 @@ public:
   virtual void row(int32_t doc) = 0;
   virtual std::span<const ClosenessValue> intervals() = 0;
   virtual void slot(std::span<const PricedClosenessLabel> labels, Places& out) = 0;
+  // The prefix positions from a word row or from postings named by stored text.
+  // No route if the caller has to read the suffix lists itself.
+  virtual std::optional<Route> tryDocumentPrefix(const ClosenessLabel& label, Places& out) = 0;
   virtual bool frequentLead(int32_t start) = 0;
 };
 
