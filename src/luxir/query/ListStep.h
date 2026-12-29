@@ -17,6 +17,7 @@ namespace luxir {
 
 class OpRecord;
 struct ParseContext;
+struct SimpleQueryWords;
 struct SpellingChoice;
 class TypoQuery;
 
@@ -26,6 +27,17 @@ class TypoQuery;
 struct ListStep {
   // Fewer results than this open a gate. 0 is never, and nullopt always.
   using Threshold = std::optional<int64_t>;
+
+  struct OpenQuote {
+    static constexpr int64_t DEPTH = 64;
+    Query* words = nullptr;  // including the instant query's score factors
+    const SimpleQueryWords* analyzed = nullptr;
+  };
+
+  struct QuoteRow {
+    segdoc doc = {0, 0};
+    float score = 0;
+  };
 
   // What a next step may add. The gates read the same count, each on its own, and
   // the next step runs if any of them opens.
@@ -45,6 +57,10 @@ struct ListStep {
   int32_t step = 0;
   std::array<int32_t, 2> advances{};  // how often each gate has opened
   bool foundNone = false;  // step 0 had no results
+  bool triedOpenQuote = false;
+  // finishOpenQuote saves the page here. parseTopDocs plans its count round,
+  // and fillQueryTopNResponse emits the saved rows.
+  std::optional<std::span<QuoteRow>> confirmedQuoteRows = {};
 
   // What each parse of the query finds out about the step.
 
@@ -59,6 +75,7 @@ struct ListStep {
   // they must have them all: the query with the steps, or a part of it that all
   // documents of the list match. Whoever builds the step sets it (see ListFront).
   const TypoQuery* words = nullptr;
+  OpenQuote openQuote = {};
 
   // What the steps hand on.
 
@@ -81,6 +98,7 @@ struct ListStep {
     setGates({});
     takers = 0;
     words = nullptr;
+    openQuote = {};
   }
   void setGates(const Gates& next) {
     gates = next;

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <latch>
+#include <numeric>
 #include <thread>
 
 #include "luxir/query/ClosenessSource.h"
@@ -18,6 +19,7 @@
 #include "luxir/server/JsonRequest.h"
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/search/WordRows.h"
+#include "luxir/search/ops/TopDocsReq.h"
 #include "luxir/util/Signal.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
@@ -378,7 +380,7 @@ TEST_F(PrefixPairTest, openQuoteMemoryBreaker) {
   for (size_t limit = 1024; !found; limit += limit / 4) {
     forcedRequestMemoryMaxBytes = limit;
     auto req = localReq(helper.getSearchEngine());
-    parseQueryRequest(R"({"query":{"instant_query":{"q":"\"left ri","fields":["body_w"]}},"count_limit":-1})",
+    parseQueryRequest(R"({"query":{"instant_query":{"q":"\"left ri","fields":["body_w"]}},"limit":0,"count_limit":-1})",
                       req->rawRequest(), req->mr);
     req->collection("main").execute(false);
     if (req->ok()) {
@@ -447,7 +449,7 @@ TEST_F(PrefixPairTest, splitsWithLittleMemory) {
   EXPECT_GT(refused, 0);
 }
 
-// Counting and ranking read the same lists one after the other.
+// Counting beside ranking does not retain another quote's lists.
 TEST_F(PrefixPairTest, countAndRankingHoldOneQuote) {
   constexpr int32_t DOCS = DocsEnumMeta::L1_DOCS * 2;
   std::vector<Doc> docs(DOCS);
@@ -455,6 +457,8 @@ TEST_F(PrefixPairTest, countAndRankingHoldOneQuote) {
     docs[(size_t)i] = flatdoc("id", std::to_string(i), "body_w", "other left right" + std::to_string(i % 2048));
   }
   ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1).success);
+  SearchOverridesGuard restore(TopDocsReq::disableOpenQuoteTryForTests);
+  TopDocsReq::disableOpenQuoteTryForTests = true;  // the words alone hold no quote
   auto peak = [&](int countLimit) {
     auto req = localReq(helper.getSearchEngine());
     parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"other \"left ri","fields":["body_w"]}}}},"count_limit":{}}})",
@@ -467,6 +471,54 @@ TEST_F(PrefixPairTest, countAndRankingHoldOneQuote) {
   auto ranking = peak(0);
   EXPECT_GT(ranking, 0u);
   for (int countLimit : {-1, 100, 2 * DOCS}) EXPECT_LT(peak(countLimit), ranking * 3 / 2) << countLimit;
+}
+
+TEST_F(PrefixPairTest, confirmedPageCountsAndFacetsReadTheQuoteOnce) {
+  constexpr int32_t DOCS = DocsEnumMeta::L1_DOCS * 2;
+  std::vector<Doc> docs;
+  for (int32_t i = 0; i < DOCS; ++i) {
+    docs.push_back(flatdoc("id", std::to_string(i), "body_w",
+                           std::format("{} right{}", i % 2 ? "left" : "other", (i / 2) % 16),
+                           "kind_s", i % 4 < 2 ? "a" : "b"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1).success);
+  helper.getIndexWriter()->snapshots.readers.testSetFilterCache(
+      std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0}));
+  auto read = [&](int limit, bool count, bool filter) {
+    SkipStatsScope stats;
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"\"left ri","fields":["body_w"],
+        "relax":false,"proximity":false}}}},"limit":{}{},{}}})", limit,
+        filter ? R"(,"filter":["kind_s:a"])" : "",
+        count ? R"("count_limit":-1,"ops":{"kinds":{"field_facet":{"field":"kind_s"}}})" : R"("count_limit":0)"),
+        req->rawRequest(), req->mr);
+    req->collection("main").execute(false);
+    EXPECT_OK(req);
+    if (req->ok()) {
+      EXPECT_EQ(limit, req->docList()->row_count);
+      if (count) {
+        auto found = filter ? DOCS / 4 : DOCS / 2;
+        EXPECT_EQ(found, req->docList()->found);
+        const auto& counts = req->docList()->ops.at("kinds")->facetResult()->counts;
+        EXPECT_EQ(found, std::accumulate(counts.begin(), counts.end(), int64_t{0}));
+      }
+    }
+    return std::pair{SkipStats::quoteListsRead, SkipStats::quoteCheckLiteralLists};
+  };
+  SearchOverridesGuard restore(disableTopDocsFilterFold);
+  for (bool unfolded : {false, true}) {
+    disableTopDocsFilterFold = unfolded;
+    for (bool filter : {false, true}) {
+      if (unfolded && !filter) continue;
+      SCOPED_TRACE(std::format("filter {}, unfolded {}", filter, unfolded));
+      auto [count, noCheck] = read(0, true, filter);
+      auto [check, literals] = read(10, false, filter);
+      ASSERT_GT(count, 0);
+      EXPECT_EQ(0, noCheck);
+      ASSERT_GT(literals, 0);
+      EXPECT_EQ((std::pair{count + check, literals}), read(10, true, filter));
+    }
+  }
 }
 
 // Every window has all words that can end the open quote. The texts are equally long and have i % 4 pairs.
@@ -508,21 +560,31 @@ TEST_F(PrefixPairTest, quotesOverManyWindows) {
   // The positions of one window, two and a half for each document: each span is one window.
   EXPECT_EQ(WORDS * WINDOWS, listsRead((size_t)DocsEnumMeta::L1_DOCS * 5 / 2));
 
-  auto run = [&](std::string_view more) {
+  auto run = [&](std::string_view more, bool quoted = true) {
     auto req = localReq(helper.getSearchEngine());
-    parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"\"left r","fields":["body_w"]}}}},"fields":["id"],{}}})", more),
+    parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"{}left r","fields":["body_w"],
+        "typos":false,"spacing":false,"relax":false}}}},"fields":["id"],{}}})", quoted ? R"(\")" : "", more),
                       req->rawRequest(), req->mr);
     req->collection("main").execute(false);
     return req;
   };
   auto ids = [](auto& req) {
     std::vector<int> result;
-    for (auto id : std::get<api::ColStr>(req->docList()->columns.at("id").kind).v) result.push_back(std::stoi(std::string(id)));
+    for (const auto* batch : req->responses) {
+      const auto* op = batch->proto.ops.find("q");
+      const auto* list = op ? (**op).docList() : nullptr;
+      if (!list || !list->columns.contains("id")) continue;
+      for (auto id : std::get<api::ColStr>(list->columns.at("id").kind).v) result.push_back(std::stoi(std::string(id)));
+    }
     return result;
   };
   auto page = [](const std::vector<int>& all, int from) { return std::vector<int>(all.begin() + from, all.begin() + from + 20); };
-  auto best = having, byNumber = having;
-  std::ranges::stable_sort(best, std::greater{}, [](int i) { return i % 4; });
+  auto strict = run(R"("limit":-1,"count_limit":0)", false);
+  ASSERT_OK(strict);
+  auto best = ids(strict);
+  std::erase_if(best, [](int i) { return i % 4 == 0; });
+  ASSERT_EQ(having.size(), best.size());
+  auto byNumber = having;
   std::ranges::sort(byNumber, {}, [](int i) { return (int64_t)i * 7919 % 100003; });
   for (int from : {0, 20, 9000}) {
     auto req = run(std::format(R"("offset":{},"limit":20,"count_limit":0)", from));

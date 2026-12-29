@@ -107,6 +107,7 @@ public:
     bool pureCountShape;
     // The request permits estimating the count.
     bool estimateCount;
+    Query* quoteCountQuery = nullptr;  // for the sampler after a successful word-only try
   };
 
 private:
@@ -163,7 +164,7 @@ private:
   template <class Fn>
   void visitWeights(Fn&& fn) const {
     for (auto* source : {weight, variantMembershipWeight, countWeight,
-                         rankingWeight, wholeRankingWeight, boundedCountWeight, stepCountWeight, wordsWeight}) {
+                         rankingWeight, wholeRankingWeight, boundedCountWeight, stepCountWeight, wordsWeight, quoteCountWeight}) {
       if (source) fn(source);
     }
     for (auto* source : filterWeights) fn(source);
@@ -181,10 +182,13 @@ public:
   // Logical variant routes with their weights and uses filled in at materialization.
   DomainVariantPlan domainVariants;
   CollectionRequirements requirements;
-  int64_t topCount; // Collection depth: the page end, or enough results for the step.
+  int64_t topCount; // Collection depth: the page end, the step threshold, or the quote try.
   int64_t pageEnd;  // offset + page size, capped by maxDoc.
   bool reportCount; // The response has the count; otherwise a needed one only decides on the step.
   ListStep* step;   // Only for a list at the root of the request.
+  const SimpleQueryWords* openQuote = nullptr;  // This collection is the word-only try.
+  ExecutionProfileRun* quoteRun = nullptr;
+  Query::Weight* quoteCountWeight = nullptr;
   ExecutionProfileRun* stepRun = nullptr;
   std::span<segdoc> stepDocs = {};  // Room for ListStep::first, if the list can tell.
   std::unique_ptr<Query::Weight::PreparedWeight> preparedFirst;  // Behind ListStep::firstSource, if there is one.
@@ -295,6 +299,7 @@ public:
       kExactCountTopKMinCandidateDensityInverse;
   static inline int32_t localWholeMembershipMaxCandidatesPerMatchForTests = 8;
   static inline bool forceExactCountTopKCompositionForTests = false;
+  static inline bool disableOpenQuoteTryForTests = false;
   static inline bool disableProvedDensityCompositionForTests = false;
   static inline int32_t provedDensityCompositionInverseForTests = 8;
   // A sparse filter that is cheaper than its union body makes the exhaustive
@@ -1120,10 +1125,8 @@ public:
     // Adds this segment's share of an estimated count, given the matches
     // ranking saw before it pruned. Exact counts are never replaced by a guess,
     // and a guess stays within the bounds index statistics prove.
-    void estimateSegmentCount(MemPool& pool, IndexReader::Segment& seg,
-                              DocSet* collectorFilter, auto& collector,
-                              int64_t seen) {
-      auto& weight = *thisOp().weight;
+    void estimateSegmentCount(MemPool& pool, IndexReader::Segment& seg, Query::Weight& weight,
+                              DocSet* collectorFilter, auto& collector, int64_t seen) {
       auto bounds = weight.countShortcut(seg, nullptr);
       if (collectorFilter == nullptr && bounds.how == Query::CountHow::METADATA) {
         collector.estimatedHits += bounds.maxMatches;
@@ -1210,7 +1213,7 @@ public:
           return;
         }
       }
-      collector.estimatedHits += floor;
+      collector.estimatedHits += std::max(floor, matches);
       collector.countFloored = true;
     }
 
@@ -3271,7 +3274,7 @@ public:
                 scoreCollector->estimatedHits += seen;
               } else if (estimatorReady) {
                 estimateSegmentCount(
-                    poolGuard.pool(), seg, estimateFilter, *scoreCollector, seen);
+                    poolGuard.pool(), seg, *op.weight, estimateFilter, *scoreCollector, seen);
               } else {
                 scoreCollector->estimatedHits += seen;
                 scoreCollector->countFloored = true;
@@ -3347,6 +3350,9 @@ public:
     template <bool MetricGroups = false>
     void doneCollecting() {
       auto& op = thisOp();
+      if (op.openQuote) [[unlikely]] {
+        if (op.finishOpenQuote(*this)) return;
+      }
       if (op.step && op.step->any()) [[unlikely]] {
         if (op.endStep(*this)) return;
       }
@@ -3481,11 +3487,13 @@ public:
   // Whether what `found` counts is less than `n`. Exact for n <= step->enough.
   bool fewerThan(CalcBase& calc, int64_t n) const;
   int64_t countWithoutSelections(std::span<const DomainHandle> domains) const;
+  // True when the list needs a fresh run of step 0 with the phrase.
+  bool finishOpenQuote(CalcBase& calc);
   // True when the list runs again with the next step and leaves its results out.
   bool endStep(CalcBase& calc);
   // Keeps what tells the later steps of the documents that the list had in step 0.
   void handOnFirst(CalcBase& calc);
-  bool mayRunAgain() const override { return step && step->mayAdvance(); }
+  bool mayRunAgain() const override { return openQuote || (step && step->mayAdvance()); }
 
 
 };

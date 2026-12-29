@@ -85,8 +85,8 @@ class ProtobufQueryParser {
   template <class Request> SimpleQueryOptions typedOptions(const Request& request, std::string_view query);
   Query* parseSimpleQuery(const luxir::api::SimpleQuery& sq, StepSlot steps);
   Query* parseInstantQuery(const luxir::api::InstantQuery& iq, StepSlot steps);
-  Query* parseTyped(std::string_view q, const SimpleQueryOptions& options);
-  Query* parse(const SimpleQueryNode& node, StepSlot = {});
+  Query* parseTyped(std::string_view q, const SimpleQueryOptions& options, StepSlot steps = {});
+  Query* parse(const SimpleQueryNode& node, StepSlot steps = {});
   Query* parseExpr(const luxir::api::ExprQuery& exprQuery, const luxir::api::Query& node, StepSlot steps);
   Query* parseConstantScore(const luxir::api::ConstantScoreQuery& constantScoreQuery, StepSlot steps);
   Query* parseToParent(const luxir::api::ToParentQuery& query);

@@ -121,7 +121,6 @@ public:
     if (SkipStats::enabled) SkipStats::pairPositionsHeld = std::max(SkipStats::pairPositionsHeld, owed.size());
     counts.assign(docs.size(), 0);
     remaining = docs.size();
-    if (empty()) return;
     size_t bits = std::min((size_t)(docs.back() - docs.front()) + 1, 16 * docs.size());
     filter.assign(std::bit_ceil(bits / 64 + 1), 0);
     for (int32_t doc : docs) filter[((size_t)doc >> 6) & (filter.size() - 1)] |= 1ULL << (doc & 63);
@@ -228,14 +227,18 @@ class Literals {
     return true;
   }
 
+  template <bool Check>
   void owePositions(Candidates& candidates) {
-    for (auto* lit : literals) lit->positions.startPositions<pollReadRequest>();
+    for (auto* lit : literals) {
+      if constexpr (Check) lit->positions.startPositions<pollReadRequest>();
+      else lit->positions.startPositions();
+    }
     auto* first = literals.front();
     int32_t at = first->positions.nextPosition();
     int32_t previous = -1;
     ReadRequestPoll poll;
     while (at < END - first->offset) {
-      poll();
+      if constexpr (Check) poll();
       int32_t base = at + first->offset;
       int32_t wanted = base;
       for (auto* lit : literals.subspan(1)) {
@@ -269,13 +272,13 @@ public:
   // may reject a leading candidate before decoding its positions, using the leading term's
   // frequency and the norm. Stops before a document that could take the positions over `most`,
   // unless it is the first candidate. Returns a document before which it has no more.
-  template<class Following, class Eligible>
+  template<bool Check = false, class Following, class Eligible>
   int32_t collect(Candidates& candidates, int32_t from, int32_t to, size_t most, Following&& following, Eligible&& eligible) {
     int32_t doc = std::max(from, lead->docs.docId());
     size_t room = candidates.room(most);
     ReadRequestPoll poll;
     while (doc < to) {
-      poll();
+      if constexpr (Check) poll();
       int32_t wanted = following(doc);
       if (wanted >= to) return wanted;
       if (lead->docs.docId() < wanted) {
@@ -291,7 +294,7 @@ public:
           if (!candidates.makeRoom(needed, most)) return doc;
           room = candidates.room(most);
         }
-        owePositions(candidates);
+        owePositions<Check>(candidates);
         candidates.add(doc);
       }
       doc = lead->docs.next();
@@ -406,11 +409,12 @@ public:
     return visits;
   }
 
-  // The candidates have been finished, and later candidates come behind these.
-  // Returns how many lists it read.
+  // Later candidates come behind these. Returns how many lists it read.
+  template <bool Finished = false>
   size_t read(Candidates& candidates) {
-    if (!candidates.unfinished()) return 0;
+    if (candidates.empty()) return 0;
     if (buckets.empty()) init();
+    if constexpr (!Finished) candidates.finish();
     int32_t last = candidates.last();
     size_t lastBucket = (size_t)last / WINDOW;
     size_t visits = 0;
@@ -502,7 +506,6 @@ class PairScorer final : public WindowScorer<PairScorer, Query::Scorer> {
     }
     readTo = from;
     span = std::min(span, from - start);
-    candidates.finish();
     auto lists = suffix.read(candidates);
     if (SkipStats::enabled) SkipStats::quoteListsRead += (int64_t)lists;
     listsCost = (double)lists * OPEN_COST;
@@ -710,7 +713,9 @@ public:
     for (size_t i = 0; i < terms.size(); i++) {
       literals[i] = context.getDeferredTermInfo(owner, field, terms[i],
           TERM_STATS | TERM_DOCS | TERM_POSITIONS | (needsScores() ? FIELD_NORMS : 0));
-      if (auto* term = literals[i]) idf += similarity.idf(field.fieldStats, term->termStats);
+      if (needsScores()) {
+        if (auto* term = literals[i]) idf += similarity.idf(field.fieldStats, term->termStats);
+      }
     }
     if (!needsScores()) return;
     idf += similarity.idf(field.fieldStats, {.docFreq = std::min(prefixDocFreq, field.fieldStats.docsWithField)});
@@ -870,7 +875,6 @@ public:
       if (!candidates.empty()) {
         spent += windowRead(pair.size, segment.maxDoc(), std::min(from, to) - batch, candidates.positions());
       }
-      candidates.finish();
       windows->suffix.read(candidates);
       if (from < to) {
         candidates.supplied(start, from, [&](int32_t doc, int32_t) {
@@ -947,9 +951,9 @@ std::unique_ptr<DocSet> PrefixPair::read(IndexReader::Segment& segment, const De
   std::optional<SuffixLists> parts;
   auto match = [&](bool last) {
     if (candidates.empty()) return;
-    candidates.finish();
     // One pass is fastest in the order of the file. Between parts each list keeps its place.
     if (last && !parts) {
+      candidates.finish();
       SuffixLists::readOnce(segment, field, right, candidates);
     } else {
       if (!parts) parts.emplace(memory, segment, field, right);
@@ -1028,7 +1032,7 @@ void PrefixPair::checkQuote(const IndexReader& reader, IndexReader::Segment& seg
   };
   for (int32_t from = docs.front(); from < to;) {
     candidates.clear();
-    from = literals.collect(candidates, from, to, mostPositions, following, everyCandidate);
+    from = literals.collect<true>(candidates, from, to, mostPositions, following, everyCandidate);
     if (candidates.empty()) continue;
     // Only these documents have the finished words at the required offsets.
     if (!source) {
@@ -1063,7 +1067,7 @@ void PrefixPair::checkQuote(const IndexReader& reader, IndexReader::Segment& seg
         read = SuffixLists::readOnce(segment, field, prefix, candidates);
       } else {
         if (!suffix) suffix.emplace(memory, segment, field, prefix);
-        read = suffix->read(candidates);
+        read = suffix->read<true>(candidates);
       }
       if (SkipStats::enabled) SkipStats::quoteListsRead += (int64_t)read;
     }

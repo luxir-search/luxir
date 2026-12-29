@@ -166,7 +166,8 @@ POST /collections/books/_search
 
 Lists with `ops`, `collapse`, or `diversify`, field sorts, nested lists, and
 `limit: 0` count-only requests retain exact counting for any nonzero
-`count_limit`. Fusion also always supplies an exact count when requested.
+`count_limit`, except that a list with only facets can stop early for an
+[open quote](query-reference.md#instant-query). Fusion also always supplies an exact count when requested.
 Values below -2 are rejected.
 
 For a count plus analytics with no documents at all, set `limit: 0`. No

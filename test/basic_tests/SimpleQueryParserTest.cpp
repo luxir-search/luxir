@@ -105,7 +105,7 @@ public:
         }
       }
       if (!node.words) return;
-      const auto& [typed, minMatch, tie, layout, proximity, may] = *node.words;
+      const auto& [typed, minMatch, tie, layout, proximity, may, phrases] = *node.words;
       auto needed = std::ranges::count_if(typed.places, [](const auto& place) { return place.needed; });
       EXPECT_TRUE(may >= 0 || needed == 0) << q;
       if (may < 0) return;
@@ -1407,7 +1407,7 @@ TEST_F(SimpleQueryParserTest, unfinishedWords) {
            {"red ultr", {"redultr", "redultr", "ultr", "ultr"}},
            {"c.e. bro", {"bro", "bro", "c.e.bro", "c.ebro", "ebro"}},
            {"c.e", {"c.e", "c.e", "ce", "e"}}, {"wi-", {"wi", "wi-"}}, {"what?", {"what", "what?"}},
-           {"t-shi", {"shi", "t-shi", "tshi"}}, {"\"new yor", {}},
+           {"t-shi", {"shi", "t-shi", "tshi"}}, {"\"new yor", {"yor", "yor"}},
            {"name:ultr", {"ultr"}}, {"tag:ultr", {}}, {"-ultr", {"-ultr", "ultr"}}, {"red -ultr", {}},
            {"ultr*", {}}, {"ultr~", {}}, {"count:196", {}}, {"sku:AB-12", {"AB-12"}}, {"id:AB-12", {"AB-12"}}}) {
     EXPECT_EQ(expected, active(q, q.size())) << q;

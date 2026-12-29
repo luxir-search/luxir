@@ -338,6 +338,9 @@ void TopDocsReq::declareReads(ReadDeclarer& reads) const {
   int32_t membership = Query::membershipWeightFlags(selected.requestFlags);
   int32_t ranking = Query::rankingWeightFlags(selected.requestFlags);
   bool separateFilters = buildsFilterWeights();
+  if (preparation.quoteCountQuery) {
+    reads.independentRoot(*preparation.quoteCountQuery, planning, membership, {WeightRole::QUOTE_COUNT});
+  }
   if (!selected.omitMainWeight) {
     reads.independentRoot(*query, planning, selected.mainWeightFlags, {WeightRole::MAIN});
     if (preparation.routedFilters)
@@ -376,6 +379,8 @@ void TopDocsReq::declareReads(ReadDeclarer& reads) const {
 }
 
 void TopDocsReq::materialize() {
+  // The check runs after collection, when other lists may also be checking.
+  if (openQuote) planning.wordRows();
   matchKeys->simplify(sortPlan);
   selectSources(SourceSelectionTiming::ORDERED);
   const auto& selected = *sourceSelection;
@@ -639,7 +644,7 @@ void TopDocsReq::materialize() {
 
   // A step that another may follow needs a hit threshold independently of the size
   // of its score heap. Use the ranking stream to certify enough hits.
-  if (step && pageEnd > 0 && topCount > pageEnd
+  if (!openQuote && step && pageEnd > 0 && topCount > pageEnd
       && !requirements.needsCount() && !requirements.needExactDomain
       && !sortPlan.useFieldSort && collapse == nullptr && diversify == nullptr
       && filters.empty() && !preparation.routedFilters && !topDocsProto.min_score
@@ -651,6 +656,10 @@ void TopDocsReq::materialize() {
     stepDocs = req.requestPool.make_span<segdoc>((size_t)std::min(step->enough, view->maxDoc()));
   }
 
+  if (preparation.quoteCountQuery) {
+    quoteCountWeight = qcontext->createRootWeight(*preparation.quoteCountQuery,
+        Query::membershipWeightFlags(requestFlags), {WeightRole::QUOTE_COUNT});
+  }
   weightContext = qcontext;
   this->weight = weight;
   this->variantMembershipWeight = variantMembershipWeight;

@@ -38,6 +38,7 @@
 #include "luxir/query/BoostQuery.h"
 #include "luxir/query/ConstantScoreQuery.h"
 #include "luxir/query/FittedTerms.h"
+#include "luxir/query/SimpleQueryLowering.h"
 #include "luxir/search/RangeFacetGrid.h"
 #include "luxir/query/BooleanQuery.h"
 #include "luxir/query/ForcePrepareQuery.h"
@@ -821,7 +822,7 @@ public:
           inheritedFacetMeasure = nullptr;
           addSubs(*qr, topDocs.collapse->ops, depth, OpsPlacement::GROUP_BUCKET,
                   &qr->groupOps);
-        } else {
+        } else if (qr->requirements.needExactDomain) {
           addSubs(*qr, topDocs.ops, depth, OpsPlacement::TOP_DOCS);
         }
         return qr;
@@ -2477,6 +2478,21 @@ public:
     return derived;
   }
 
+  bool facetChildrenOnly(const OpsMap& ops, int depth = 1) const {
+    if (depth >= maxOpDepth) return ops.empty();
+    for (const auto& [name, child] : ops) {
+      if (!std::visit([&](const auto& op) {
+        using Op = std::decay_t<decltype(op)>;
+        if constexpr (std::is_same_v<Op, api::FieldFacet> || std::is_same_v<Op, api::RangeFacet>
+            || std::is_same_v<Op, api::QueryFacet> || std::is_same_v<Op, api::CompositeFacet>) {
+          return facetChildrenOnly(op.ops, depth + 1);
+        }
+        return false;
+      }, child->kind)) return false;
+    }
+    return true;
+  }
+
   Query* foldListFilters(Query* query, std::span<Query*> filters) {
     if (filters.empty()) return query;
     auto mandatory = req.requestPool.make_span<Query*>(1);
@@ -2755,22 +2771,11 @@ public:
     }
     parseContext.boxes = nullptr;
     if (list) list->addsUp(scoresAdded(*query));
+    const auto* quote = list && list->openQuote.words ? &list->openQuote : nullptr;
     auto* matchKeys = luxir::arenaCreate<MatchKeys>(req.arena, req, name, boxes);
     if (placement == TopDocsPlacement::ROW_OP) refuseMatchKeys(topDocsReq.fields, "row_ops lists");
     else if (placement != TopDocsPlacement::FUSION_SOURCE) matchKeys->useIn(topDocsReq.fields);
     Query* resultQuery = topDocsReq.query || selectedRows ? query : nullptr;
-    // A minimum score turns the query's score into part of its membership,
-    // so the cut-off wraps the query before filters fold in beside it: every
-    // ranking, count, and ops-domain route below then sees the same matches.
-    if (topDocsReq.min_score.has_value()) {
-      if (!std::isfinite(*topDocsReq.min_score)) {
-        throw std::runtime_error(
-            "top_docs '" + std::string(name) + "': min_score must be finite");
-      }
-      query = req.requestPool.make<MinScoreQuery>(
-          query, *topDocsReq.min_score);
-    }
-    Query* domainQuery = query;
     int64_t offset = topDocsReq.offset;
     if (offset < 0) {
       throw std::runtime_error(
@@ -2786,6 +2791,16 @@ public:
     if (limit > 0 && placement != TopDocsPlacement::FUSION_SOURCE) {
       pageEnd = offset >= maxDoc ? maxDoc : offset + std::min(limit, maxDoc - offset);
     }
+    // The keys are read by the documents of the list, and rows are lists of others.
+    bool takesKeys = placement != TopDocsPlacement::ROW_OP && placement != TopDocsPlacement::FUSION_SOURCE;
+    auto parsedSorts = parseSorts(topDocsReq.sort, takesKeys ? matchKeys : nullptr,
+        takesKeys && (topDocsReq.collapse || limit > 0),
+        topDocsReq.collapse && !topDocsReq.collapse->sort.empty());
+    std::optional<SortPlan> headSort;
+    if (topDocsReq.collapse && !topDocsReq.collapse->head_sort.empty()) {
+      headSort = parseSorts(topDocsReq.collapse->head_sort);
+    }
+
     // Reserve room for the first step's threshold. Materialization can use
     // a page heap if the ranking stream can certify the threshold directly.
     // Without a page, a count certifies it. Gates that always open read none.
@@ -2846,18 +2861,45 @@ public:
           domainVariants);
     }
 
+    constexpr int64_t quoteDepth = ListStep::OpenQuote::DEPTH;
+    bool tryQuote = quote && placement == TopDocsPlacement::ROOT_OP && list->step == 0
+        && !list->triedOpenQuote && limit > 0
+        && countLimit <= quoteDepth && !collapse && !diversify
+        && !req.resolvedFields && !req.testForcePrepare && !routedFilters
+        && filters.size() == explicitFilters.size()
+        && !parsedSorts.useFieldSort && pageEnd <= quoteDepth && list->enough <= quoteDepth
+        && offset <= quoteDepth && offset < maxDoc
+        && (specifiedLimit < 0 || specifiedLimit <= quoteDepth - offset)
+        && !TopDocsReq::disableOpenQuoteTryForTests && !TopDocsReq::forgetFirstDocsForTests
+        && std::ranges::all_of(quote->analyzed->phrase, &TypedText::Phrase::unfinished)
+        && facetChildrenOnly(topDocsReq.ops) && topDocsReq.row_ops.empty()
+        && std::ranges::none_of(list->gates, [](const auto& gate) { return !gate.below; })
+        && (countLimit >= 0 || !topDocsReq.min_score);
+    bool exactQuoteTry = tryQuote && countLimit == -1;
+    auto withMinScore = [&](Query* child) -> Query* {
+      if (!topDocsReq.min_score) return child;
+      if (!std::isfinite(*topDocsReq.min_score)) {
+        throw std::runtime_error("top_docs '" + std::string(name) + "': min_score must be finite");
+      }
+      return req.requestPool.make<MinScoreQuery>(child, *topDocsReq.min_score);
+    };
+    query = withMinScore(tryQuote ? quote->words : query);
+    Query* domainQuery = query;
+    if (tryQuote) topCount = quoteDepth;
+    else if (list && list->confirmedQuoteRows) topCount = 0;
+
     // By default TopDocs filters are ordinary Boolean filter clauses, so one
     // query tree owns both matching and preparation. Keep the routed filter
     // metadata on TopDocsReq; the toggle preserves the former passive domain
     // path as the benchmark baseline.
     CollectionRequirements requirements{
-      .needRankedDocs = limit > 0,
-      .countLimit = countLimit,
-      .needExactDomain = !topDocsReq.ops.empty()
+      .needRankedDocs = topCount > 0,
+      .countLimit = tryQuote ? 0 : countLimit,
+      .needExactDomain = !exactQuoteTry && !topDocsReq.ops.empty()
     };
     bool countClauseDisabled =
         BooleanQuery::disableFilterClauseCountForTests
-        && limit == 0 && requirements.needsCount();
+        && !requirements.needRankedDocs && requirements.needsCount();
     bool foldFilters = !routedFilters && !filters.empty()
         && !disableTopDocsFilterFold
         && !countClauseDisabled;
@@ -2881,14 +2923,11 @@ public:
       domainQuery = req.requestPool.make<ForcePrepareQuery>(domainQuery);
     }
 
-    // The keys are read by the documents of the list, and rows are lists of others.
-    bool takesKeys = placement != TopDocsPlacement::ROW_OP && placement != TopDocsPlacement::FUSION_SOURCE;
-    auto parsedSorts = parseSorts(topDocsReq.sort, takesKeys ? matchKeys : nullptr,
-        takesKeys && (topDocsReq.collapse || limit > 0),
-        topDocsReq.collapse && !topDocsReq.collapse->sort.empty());
-    std::optional<SortPlan> headSort;
-    if (topDocsReq.collapse && !topDocsReq.collapse->head_sort.empty()) {
-      headSort = parseSorts(topDocsReq.collapse->head_sort);
+    Query* quoteCountQuery = nullptr;
+    if (tryQuote && estimateCount) {
+      auto clauses = req.requestPool.make_span<Query*>(filters.size());
+      std::ranges::transform(filters, clauses.begin(), &ParsedFilter::query);
+      quoteCountQuery = foldListFilters(withMinScore(resultQuery), clauses);
     }
     auto* planningContext = createPlanningContext(name);
     // One unconditional serial pass validates the complete effective query,
@@ -2896,6 +2935,8 @@ public:
     // Folded filters are already children of query; passive filters remain
     // separate roots and must be visited explicitly.
     query->validateLogical(*planningContext);
+    if (quoteCountQuery) quoteCountQuery->validateLogical(*planningContext);
+    else if (tryQuote) resultQuery->validateLogical(*planningContext);
     if (domainQuery != query && req.testForcePrepare) {
       // The test-only domain product has its own ForcePrepareQuery root. Its
       // child is already in the effective tree, but the wrapper itself is a
@@ -2937,7 +2978,7 @@ public:
     // iterators. Ranked requests need scores only when their normalized sort
     // plan consumes score (default ranking, SCORE, or a score-dependent EXPR).
     int32_t requestFlags = 0;
-    if (limit > 0 && (placement != TopDocsPlacement::ROW_OP || topDocsReq.query || selectedRows)
+    if (requirements.needRankedDocs && (placement != TopDocsPlacement::ROW_OP || topDocsReq.query || selectedRows)
         && (topDocsReq.get_scores || parsedSorts.rankNeedsScores
             || (headSort && headSort->rankNeedsScores))) {
       requestFlags |= Query::NEED_SCORES;
@@ -2975,7 +3016,7 @@ public:
     bool pureCountShape = placement != TopDocsPlacement::ROW_OP
         && collapse == nullptr && diversify == nullptr
         && !QueryPrep::disableWholeMembershipPlanForTests
-        && limit == 0 && requirements.needsCount()
+        && !requirements.needRankedDocs && requirements.needsCount()
         && !requirements.needExactDomain && !parsedSorts.useFieldSort
         && (foldFilters || filters.empty());
     auto* qr = luxir::arenaCreate<TopDocsReq>(
@@ -2996,13 +3037,19 @@ public:
             .splitPositionalRanking = splitPositionalRanking,
             .boundedCount = boundedCount,
             .pureCountShape = pureCountShape,
-            .estimateCount = estimateCount,
+            .estimateCount = estimateCount && !tryQuote,
+            .quoteCountQuery = quoteCountQuery,
         });
     matchKeys->plan(*planningContext);
     qr->matchKeys = matchKeys;
+    if (tryQuote) {
+      qr->openQuote = quote->analyzed;
+      if (!list->record) list->record = &req.openRecord(name);
+      qr->quoteRun = list->record->addQueryProfile(name);
+    }
     req.addMaterializationStep(*qr);
     if (list && list->any()) {
-      qr->stepRun = list->record->addQueryProfile(name);
+      if (!tryQuote) qr->stepRun = list->record->addQueryProfile(name);
       if (list->mayAdvance() && req.resolvedFields) {
         std::string when;
         for (const auto& gate : list->gates) {

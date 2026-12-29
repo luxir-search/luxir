@@ -1580,7 +1580,7 @@ FilterKeyScope TypoQuery::appendFilterKey(FilterKeyBuilder& out, const FilterKey
     out.appendInt32(word.group);
     out.appendInt32(word.first);
     out.appendInt32(word.places);
-    out.appendByte((uint8_t)word.kind | (word.unfinished ? 0x80 : 0) | (word.noEdit ? 0x40 : 0));
+    out.appendByte((uint8_t)word.kind | (word.unfinished ? 0x80 : 0) | (word.noEdit ? 0x40 : 0) | (word.strict ? 0x20 : 0));
     out.appendInt32(word.mark);
   }
   auto append = [&](const TypedWords::Corrections& policy) {
@@ -1632,7 +1632,16 @@ Query::Weight* TypoQuery::createWeight(Context& context, int32_t flags, float mu
 }
 
 void TypoQuery::visitImpl(QueryVisitor& visitor, Context& context, float boost) const {
+  // The query of the phrase, a filter beside this one, shows the words of an open quote.
+  int32_t quoteFirst = INT32_MAX, quoteEnd = 0;
+  for (const auto& word : typed.words) {
+    if (!word.strict) continue;
+    quoteFirst = std::min(quoteFirst, word.first);
+    quoteEnd = std::max(quoteEnd, word.end());
+  }
+  bool hasPhrase = quoteEnd - quoteFirst > 1;
   for (const auto& edge : spellings(context).edges) {
+    if (hasPhrase && edge.first >= quoteFirst && edge.first < quoteEnd) continue;
     for (const Spelling& s : edge.spellings) {
       for (size_t f = 0; f < typed.fields.size(); f++) {
         if (s.kind == Spelling::Kind::NEIGHBORS || s.in(f) == Spelling::Presence::ABSENT) continue;

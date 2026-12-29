@@ -502,7 +502,8 @@ luxir::Query* ProtobufQueryParser::parseBoolean(const Clauses& booleanQuery, Ste
   return pool.make<luxir::BooleanQuery>(required, optional, prohibited, filter, minMatch);
 }
 
-luxir::Query* ProtobufQueryParser::parse(const SimpleQueryNode& node, StepSlot) {
+luxir::Query* ProtobufQueryParser::parse(const SimpleQueryNode& node, StepSlot steps) {
+  bool here = !node.path || *node.path == context.fields.path();
   auto lower = [&]() -> Query* {
     if (node.clauses) return parseBoolean(*node.clauses, {});
     if (node.unit) return parse(*node.unit);
@@ -525,15 +526,37 @@ luxir::Query* ProtobufQueryParser::parse(const SimpleQueryNode& node, StepSlot) 
       }
       return luxir::DisMaxQuery::make(pool, clauses, quote.tie);
     }
-    const auto& [typed, minMatch, tie, layout, proximity, minRemaining] = *node.words;
+    const auto& [typed, minMatch, tie, layout, proximity, minRemaining, phrases] = *node.words;
     if (proximity && layout && context.fields.explains()) {
       if (auto* reader = context.view.get()) TypoQuery::noteProximity(context.fields, *reader, typed, *proximity);
     }
     const auto* scoring = layout ? proximity : nullptr;
-    return relaxing ? relaxing->add(typed, tie, minMatch, minRemaining, layout, scoring)
-                    : pool.make<TypoQuery>(typed, tie, minMatch, 0, nullptr, layout, scoring);
+    Query* words = relaxing ? relaxing->add(typed, tie, minMatch, minRemaining, layout, scoring)
+                            : pool.make<TypoQuery>(typed, tie, minMatch, 0, nullptr, layout, scoring);
+    if (phrases.empty()) return words;
+    auto clauses = pool.make_span<Query*>(typed.fields.size());
+    for (size_t i = 0; i < clauses.size(); ++i) {
+      const auto& field = typed.fields[i];
+      const auto& phrase = phrases[(size_t)field.group];
+      auto terms = pool.copy_span(phrase.terms);
+      Query* exact = pool.make<PhraseQuery>(field.name, terms, phrase.positions);
+      clauses[i] = phrase.unfinished
+          ? pool.make<PhrasePrefixQuery>(field.name, terms.first(terms.size() - 1), phrase.positions,
+                terms.back(), 0, 0, PhraseAnchors{}, std::string_view{}, exact)
+          : exact;
+    }
+    words->planQuietly();
+    if (here && steps.list && context.list && context.list->query
+        && std::holds_alternative<api::InstantQuery>(context.list->query->kind)) {
+      steps.list->openQuote = {words, node.words};
+    }
+    auto* predicate = DisMaxQuery::make(pool, clauses, 1.0f);
+    auto required = pool.make_span<Query*>(1);
+    auto filters = pool.make_span<Query*>(1);
+    required.front() = words;
+    filters.front() = predicate;
+    return pool.make<BooleanQuery>(required, std::span<Query*>{}, std::span<Query*>{}, filters);
   };
-  bool here = !node.path || *node.path == context.fields.path();
   return here ? lower() : inPath(*node.path, {RowReduction::MAXIMUM}, lower);
 }
 
@@ -631,6 +654,9 @@ SimpleQueryOptions ProtobufQueryParser::typedOptions(const Request& request, std
   options.proximity = proximityOptions(request.proximity, query,
       std::is_same_v<Request, api::InstantQuery>);
   options.reader = context.view.get();
+  if (auto* req = context.view.owner()) {
+    options.multiTermLimits = &req->multiTermBudget.getLimits();
+  }
   options.qualifiers = request.qualifiers;
   options.operator_ = request.operator_;
   queryAnalyzer(request.analyzer);  // an unknown name is an error even with no TEXT clause
@@ -785,7 +811,7 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
       context.warnings = warnings;
       relaxing = nullptr;
     });
-    typed = parseTyped(iq.q, options);
+    typed = parseTyped(iq.q, options, steps);
     if (!typed) return pool.make<luxir::AllQuery>();
     typed->planQuietly();
     // Filters and exclusions alone score 0, so multiplying could not order them.
@@ -797,6 +823,10 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
     context.boxes->push_back({.query = typed, .instant = true, .relaxes = steps.list && steps.list->takers > takers,
                               .required = steps.required});
   }
+  if (rescore && steps.list && steps.list->openQuote.words) {
+    auto& words = steps.list->openQuote.words;
+    words = rescored(words, rescore);
+  }
   return rescore ? rescored(query, rescore) : query;
 }
 
@@ -806,13 +836,13 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
 // that a user types would fail a request, depending on the queries around it.
 // That is safe: its nesting is bounded, and as it holds no query of its own
 // kind, a path from the root of the request gets this allowance at most once.
-luxir::Query* ProtobufQueryParser::parseTyped(std::string_view q, const SimpleQueryOptions& options) {
+luxir::Query* ProtobufQueryParser::parseTyped(std::string_view q, const SimpleQueryOptions& options, StepSlot steps) {
   SimpleQueryResult result = luxir::parseSimpleQuery(q, options, pool, options.caret);
   for (const auto& w : result.warnings) context.warn(w.code, w.message);
   if (!result.root || (result.silent && options.searchBox)) return nullptr;
   int left = std::exchange(context.nestingBudget, SIMPLE_QUERY_UNIT_NESTING);
   auto restore = scope_guard([&]() noexcept { context.nestingBudget = left; });
-  return parse(result.root);
+  return parse(result.root, steps);
 }
 
 // Parse the expr string into an api::Query subtree, splice that expansion

@@ -1139,12 +1139,24 @@ At the caret, whatever stands for the whole word gets a tenth extra, or what
 [`factors.whole_word`](#score-factors) says: the word itself,
 a corrected word, `Don't` for `dont`, `wifi` for `wi fi`, or a finished split. For
 completions, the exact word among them included, the length of the field has half its
-usual effect on the score. Neither holds in an open quote of two or more words.
+usual effect on the score.
 
 If a quote is still open and the caret is at the end of its last word,
-the phrase completes that word. `"blade run` finds `blade runner` with the
-words in order and adjacent. `"blade ` is the phrase of the finished words
-typed so far. A closed quote always matches as a regular phrase.
+the phrase completes that word. `"blade run` requires the adjacent words
+in order in one field and ranks the matches as `blade run` with both words
+required exactly as typed, including exact completions of `run`. The other
+words in the search keep their usual correction and relaxation settings.
+Any searched field can contribute to the score, even when another field
+holds the phrase. If a field lacks positions, its analysis cannot provide
+the typed places, or the server limits multi-term expansions, the quote uses
+phrase scores.
+
+Facets beside the hits of an open quote can also count documents that have the
+quoted words but not the phrase. With `count_limit: -1` the list and its facets
+count the phrase alone.
+
+`"blade ` is the phrase of the finished words typed so far. A closed quote
+always matches as a regular phrase.
 `U+201C`, `U+201D`, `U+201E`, `U+201F`, `U+00AB`, `U+00BB` and `U+FF02` can
 also open or close a phrase in any combination with each other or `"`.
 

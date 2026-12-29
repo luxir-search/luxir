@@ -2080,6 +2080,21 @@ public:
     auto guard = scratch.rewindScopeGuard();
     const Word& first = *words.front();
     Edge edge{.first = first.first, .places = first.places};
+    if (first.strict) {
+      if (earlier) return *earlier;
+      std::vector<Spelling> exact;
+      exact.reserve(words.size());
+      for (size_t i = 0; i < words.size(); ++i) {
+        const auto& word = *words[i];
+        assert(word.strict);
+        bool completes = word.unfinished && !completionLimited;
+        auto spelling = completes ? beginnings.at({word.group, word.form}).spelling : literal[i];
+        spelling.atCaret = completes;
+        add(exact, spelling);
+      }
+      edge.spellings = pool.copy_span(std::span(exact));
+      return edge;
+    }
     const bool point = overPoint(first);
     auto counts = present.subspan((size_t)edge.first, (size_t)edge.places);
     auto fits = [&](int64_t threshold) {
@@ -2287,7 +2302,7 @@ public:
     auto append = [&](const Word& word) {
       key.appendInt32(word.group);
       key.appendByte((uint8_t)word.kind);
-      key.appendBool(word.noEdit);
+      key.appendByte((word.noEdit ? 1 : 0) | (word.strict ? 2 : 0));
       key.appendString(word.form);
     };
     key.appendSize(words.size());
@@ -2413,7 +2428,7 @@ public:
           }
         }
         if (earlier) edges.back().initials = before->initials;
-        else if (allowed != Reading::TYPED) {
+        else if (allowed != Reading::TYPED && !one.strict) {
           edges.back().initials = initials(std::span(same), edges.back().spellings, [&](int64_t threshold) {
             return atMost(present[(size_t)one.first][overPoint(one)], threshold);
           });

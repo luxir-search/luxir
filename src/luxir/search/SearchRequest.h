@@ -379,13 +379,10 @@ public:
 
   // --- Rounds ---------------------------------------------------------------
   //
-  // A list whose query has a further step, and that found too few documents
-  // for this one, leaves its results out and asks to run again.  When nothing
-  // of the request runs any more, such lists run in a further round: a body of
-  // their own that leaves the other results as they are.
+  // A list can leave its results out and ask to run again. Once the current
+  // work drains, a new round runs those lists and their children.
   void runAgain(ListStep& list) {
     std::lock_guard<std::mutex> lock(mutex);
-    list.step++;
     repeats.push_back(&list);
   }
 

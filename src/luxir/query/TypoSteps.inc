@@ -42,7 +42,7 @@ Query* TypoSteps::add(const TypedWords& typed, float tie, int32_t minMatch, int3
   }
   int32_t missing = minRemaining < 0 ? 0 : std::min(relax.maxMissing, (int32_t)typed.places.size() - minRemaining);
   bool widens = typed.rules.loosest == Reading::CORRECTED || std::ranges::any_of(typed.words, [&](const auto& word) {
-    return typed.rules.loosest == Reading::SPACING && word.unfinished
+    return typed.rules.loosest == Reading::SPACING && word.unfinished && !word.strict
         && word.kind == TypedWords::Word::Kind::TYPED && word.form.size() > 2
         && !typed.corrections((size_t)word.group).spacingOff;
   });

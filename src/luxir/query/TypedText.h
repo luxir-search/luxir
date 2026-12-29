@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory_resource>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -30,6 +31,13 @@ struct TypedText {
     size_t caret = 0;       // byte offset into text, 0 when all its words are finished
   };
 
+  // A strict unit's positional reading, from the same tokens as its places.
+  struct Phrase {
+    std::span<const std::string_view> terms;
+    std::span<const int32_t> positions;
+    bool unfinished = false;
+  };
+
   // What a unit has become. Without a place, no text field has a word for it.
   struct Result {
     int32_t first = 0;
@@ -49,6 +57,7 @@ struct TypedText {
   TypedWords words;  // with the rules that are usual
   std::span<const Result> units;
   const TypedLayout* layout = nullptr;
+  std::span<const Phrase> phrase = {};  // by analysis group, for the strict unit
 };
 
 struct FieldTypoPolicy {
@@ -69,6 +78,7 @@ struct FieldTypoOptions {
 // With noEditAtCaret the letters of the word at the caret stay in every field, also where
 // that word is finished.
 // optionalBetween has words that may be missing between their neighbors.
+// quoted is the ordinal of the one unit that uses strict words.
 // named analyzes text instead of the analyzers of the fields, if there is one.
 // The result is in the arena.
 TypedText readTypedText(std::span<const TypedText::Unit> units, std::span<const ResolvedWeightedField> fields,
@@ -76,6 +86,6 @@ TypedText readTypedText(std::span<const TypedText::Unit> units, std::span<const 
                         std::span<const TypedText::Source> source = {},
                         std::span<const std::string_view> noEditWords = {}, bool noEditAtCaret = false,
                         bool spacing = true, const FieldTypoOptions* fieldDefaults = nullptr,
-                        std::span<const std::string_view> optionalBetween = {});
+                        std::span<const std::string_view> optionalBetween = {}, std::optional<size_t> quoted = {});
 
 } // namespace luxir

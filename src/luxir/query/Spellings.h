@@ -74,6 +74,7 @@ struct TypedWords {
     int32_t mark = 0;       // JOIN: bytes of the form before a mark between the two, 0 for no mark
     bool unfinished = false;
     bool noEdit = false;    // its letters stay as they are
+    bool strict = false;    // only the typed form or its exact completions
 
     int32_t end() const { return first + places; }
     // One of the single letters from each place.
