@@ -516,18 +516,25 @@ The main difference is the ranking. Algolia and Meilisearch compare results by o
 criterion after the other, such as the number of typos, and the next one only decides
 between results that are equal so far. Typesense makes one number of the text
 criteria and compares your own fields after it. Luxir has one score for everything:
-correcting a word that exists lowers it to a fifth, and popularity multiplies it. So a famous film
-with one corrected letter can come before an unknown one that has the word as typed.
+correcting a word that exists lowers it to a fifth, and popularity multiplies it. Popularity
+alone does not make up for a corrected letter: a value as high as `reference` makes the score
+three times as high, and it would take five times. Only together with a better match, such as a
+rarer word or a shorter title, can a famous film with a corrected letter come before an unknown
+one that has the word as typed. Such films are looked for only if fewer than 20 results have
+[all words as typed](query-reference.md#few-results).
 
-A `sort` by a field works like theirs: the numbers of missing words and of changed letters
-are [compared first](searching.md#match-keys), and your field decides between results that
-are equal in both. It does not look at which field has the words, how rare they are or how
-close together. To have your own number decide only between results that match about equally
-well in all of that, sort by a rounded score first:
+For a strict order like theirs, name the criteria in `sort`:
+
+```json
+"sort": ["_missing_", "_typos_", "votes_i desc"]
+```
+
+Results that lack no word come first, then those with fewer changed letters, and votes decide
+between results that are equal in both. [Match keys](searching.md#match-keys) has all of them. A
+`sort` by `votes_i` alone compares the same two first. Neither looks at which field has the words,
+how rare they are or how close together. To have your own number decide only between results that
+match about equally well in all of that, sort by a rounded score instead:
 
 ```json
 "sort": [{"expr": "floor(log(score) * 4)", "dir": "desc"}, "votes_i desc"]
 ```
-
-Synonyms at search time, results pinned to a position and rules that react to certain
-texts are not available yet.
