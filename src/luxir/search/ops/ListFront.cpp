@@ -154,12 +154,12 @@ void TopDocsReq::CalcBase::collectFrontTo(float line) {
     std::shared_ptr<DomainVariantPlan::Reservation> reservation;
     DomainHandle domain;
     if (!op.domainVariants.empty()) {
-      const DomainHandle& input = requiresWholeIndexPrepare ? inputDomains[ord] : frontInput[ord];
+      const DomainHandle& input = givenDomains()[ord];
       reservation = reserveProduction<false>(segment.maxDoc(), std::format("top_docs '{}' segment {}", op.name, ord));
       auto filters = materializeRoutedFilters<false>(segment.ord, input.get(), reservation, &input);
       domain = op.domainVariants.defaultDomain<false>(input, filters, nullptr);
     } else {
-      domain = requiresWholeIndexPrepare ? effectiveDomains[ord] : withFilters(segment, frontInput[ord]);
+      domain = requiresWholeIndexPrepare ? effectiveDomains[ord] : withFilters(segment, given[ord]);
     }
     collectFront(poolGuard.pool(), segment.ord, domain.get(), FrontPass::ROWS, line);
   }

@@ -406,14 +406,18 @@ bool TopDocsReq::fewerThan(CalcBase& calc, int64_t n) const {
   return data->useFieldSort ? few(*data->fieldCollector) : few(*data->scoreCollector);
 }
 
-int64_t TopDocsReq::countWithoutSelections(std::span<const DomainHandle> domains) const {
+int64_t TopDocsReq::countWithoutSelections(std::span<const DomainHandle> domains, std::span<const DomainHandle> given) const {
   auto segments = view->segments();
+  auto eligible = [&](const auto& seg) {
+    DocSet* docs = given.empty() ? nullptr : given[(size_t)seg.ord].get(seg);
+    return docs ? docs : seg.liveDocSet();
+  };
   std::unique_ptr<Query::Weight::PreparedWeight> prepared;
   if (stepCountWeight && stepCountWeight->needsPrepare()) {
-    std::vector<DocSet*> live;
-    live.reserve(segments.size());
-    for (auto& seg : segments) live.push_back(seg.liveDocSet());
-    Query::Weight::PrepareContext context{*view, live, req.tg, &record};
+    std::vector<DocSet*> docs;
+    docs.reserve(segments.size());
+    for (auto& seg : segments) docs.push_back(eligible(seg));
+    Query::Weight::PrepareContext context{*view, docs, req.tg, &record};
     prepared = stepCountWeight->prepare(context);
   }
   auto* keys = diversify ? &diversify->keys : collapse;
@@ -448,7 +452,7 @@ int64_t TopDocsReq::countWithoutSelections(std::span<const DomainHandle> domains
       scorer = pool.pool().make<QueryPrep::DocSetScorer>(matches, seg.maxDoc());
     } else scorer = pool.pool().make<AllQuery::Scorer>(seg);
     if (!scorer) continue;
-    DocSet* live = seg.liveDocSet();
+    DocSet* live = domains.empty() ? eligible(seg) : seg.liveDocSet();
     if (keyReader) keyReader->setSegment(seg.ord);
     uint32_t visited = 0;
     for (int32_t doc = scorer->next(); doc != PostingsReader::END; doc = scorer->next()) {
@@ -600,7 +604,7 @@ bool TopDocsReq::endStep(CalcBase& calc) {
     empty = view->segments().empty() || fewerThan(calc, 1);
     if (empty) reason = "none with selections";
     else if (few || logicalConsumesDomain(*preparation.domainQuery)) {
-      beforeSelections = countWithoutSelections(domains);
+      beforeSelections = countWithoutSelections(domains, calc.givenDomains());
       reason = "too few without selections";
     }
   }

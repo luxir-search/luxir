@@ -181,8 +181,15 @@ protected:
     return (int64_t)run(topDocs("q", query, paged(shape, -1)))->getAllDocs("q").size();
   }
 
-  static std::string topDocs(std::string_view name, const std::string& query, const std::string& shape) {
-    return std::format(R"("{}":{{"top_docs":{{"query":{},{}}}}})", name, query, shape);
+  // What the lists are given, of all documents.
+  std::string domain;
+  void randomDomain() {
+    static constexpr std::string_view domains[] = {"", "", R"("domain":{"filter":["n_i:<60"]},)", R"("domain":{"filter":["-n_i:<10","n_i:<25"]},)"};
+    domain = domains[rng.rint(std::size(domains))];
+  }
+
+  std::string topDocs(std::string_view name, const std::string& query, const std::string& shape) const {
+    return std::format(R"("{}":{{{}"top_docs":{{"query":{},{}}}}})", name, domain, query, shape);
   }
 
   // The results without the profile, and without bounded counts: how far one
@@ -242,6 +249,7 @@ protected:
 TEST_F(ListStepTest, tellsExactlyWhetherResultsAreTooFewForAnyPage) {
   for (int i : {2, 15, 18, 100}) helper.deleteById(std::to_string(i), UpdateMessage::COMMIT);
   for (int i = 0; i < 80 * effort; i++) {
+    randomDomain();
     auto shape = randomShape();
     std::string around = randomArms();
     std::string query = std::format("t_w:w{}", sizes[1 + rng.rint(std::size(sizes) - 1)]);
@@ -271,6 +279,7 @@ TEST_F(ListStepTest, tellsExactlyWhetherResultsAreTooFewForAnyPage) {
 TEST_F(ListStepTest, roundsAnswerAsTheStepThatTheCountsSelect) {
   for (int i : {2, 15, 18, 100}) helper.deleteById(std::to_string(i), UpdateMessage::COMMIT);
   for (int i = 0; i < 100 * effort; i++) {
+    randomDomain();
     int lists = 1 + rng.rint(3);
     std::string rounds, pinned;
     for (int l = 0; l < lists; l++) {

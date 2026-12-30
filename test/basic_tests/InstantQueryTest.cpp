@@ -4773,6 +4773,27 @@ TEST_F(InstantQueryTest, relaxWithSelections) {
   for (int n : steps) EXPECT_GT(n, 0);
 }
 
+// Documents outside the domain of a list do not decide whether it relaxes.
+TEST_F(InstantQueryTest, relaxCountsWithinTheDomain) {
+  std::vector<Doc> docs;
+  for (int i = 0; i < 48; i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "brand_s", "x", "tenant_s", i < 8 ? "t1" : "t2",
+                           "title_un", i >= 3 && i < 8 ? "studio" : "studio headphones"));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT);
+  for (auto mode : {"any", "all"}) {
+    auto req = localReq(helper.getSearchEngine());
+    auto json = std::format(R"({{"ops":{{"q":{{"domain":{{"filter":["tenant_s:t1"]}},"top_docs":{{
+        "query":{{"instant_query":{{"q":"studio headphones","fields":["title_un"],"prefix":false,"typos":false,
+            "relax":{{"missing_below":20,"max_missing":1}}}}}},"count_limit":-1,"fields":["id"],
+        "ops":{{"brand":{{"field_facet":{{"field":"brand_s","selected":["x"],"selection_mode":"{}"}}}}}}}}}}}}}})", mode);
+    ASSERT_TRUE(api::read_json(req->rawRequest(), build::arenaStr(req->mr, json), req->mr)) << json;
+    req->collection(helper.collection().getId().name).execute(-2);
+    ASSERT_TRUE(req->ok());
+    EXPECT_EQ(8, req->getMatchCount("q")) << mode;
+  }
+}
+
 TEST_F(InstantQueryTest, relaxWithDomainConsumingQuery) {
   SchemaBuilder schema;
   auto& vector = schema.templ("_v");

@@ -802,7 +802,9 @@ public:
         front = std::make_unique<AtomicMerger<ListFront>>([&op] { return new ListFront(op.newCollector(op.sortPlan.useFieldSort)); },
                                                           [](ListFront* data) { delete data; });
         collectsFront = !op.followsFirstStep() && !(op.sortPlan.useFieldSort && op.countsDocuments());
-        if (op.followsFirstStep()) frontInput.resize(op.view->segments().size());
+      }
+      if ((op.wordsWeight != nullptr && op.followsFirstStep()) || op.preparation.withoutSelections.query) {
+        given.resize(op.view->segments().size());
       }
       if (op.enrichGroups()) {
         memberReplay = std::make_unique<MemberReplay>(op.req.memoryTracker,
@@ -870,7 +872,8 @@ public:
     std::unique_ptr<MemberReplay> memberReplay;
     std::unique_ptr<AtomicMerger<ListFront>> front;  // if documents may lack words
     bool collectsFront = false;            // all of it, beside the list
-    std::vector<DomainHandle> frontInput;  // what the list was given, if its segments may be read again
+    std::vector<DomainHandle> given;  // what the list was given, if its segments may be read again
+    std::span<const DomainHandle> givenDomains() const { return requiresWholeIndexPrepare ? inputDomains : given; }
     std::unique_ptr<MetricGroupState> metricGroups;
     struct StructuralResetState {
       RequestMemResource resource;
@@ -2255,7 +2258,7 @@ public:
       auto& op = thisOp();
       assert(domainHandle.isDeliverable());
       DocSet* domain = domainHandle.get(op.view->segments()[segnum]);
-      if (!frontInput.empty()) frontInput[(size_t)segnum] = domainHandle;
+      if (!given.empty()) given[(size_t)segnum] = domainHandle;
 
       // A constant-scoring match-all is the identity on its domain: every doc
       // in the domain matches, all with the same score.  So the domain IS the
@@ -3486,7 +3489,7 @@ public:
   void fillMetricGroupResponse(CalcBase& calc);
   // Whether what `found` counts is less than `n`. Exact for n <= step->enough.
   bool fewerThan(CalcBase& calc, int64_t n) const;
-  int64_t countWithoutSelections(std::span<const DomainHandle> domains) const;
+  int64_t countWithoutSelections(std::span<const DomainHandle> domains, std::span<const DomainHandle> given) const;
   // True when the list needs a fresh run of step 0 with the phrase.
   bool finishOpenQuote(CalcBase& calc);
   // True when the list runs again with the next step and leaves its results out.
