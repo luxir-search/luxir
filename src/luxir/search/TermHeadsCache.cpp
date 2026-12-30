@@ -16,14 +16,6 @@
 
 namespace luxir {
 
-SegmentTableSize TermHeadsPolicy::estimatedBytes(const DecodedFieldRecord& field, int32_t) {
-  // The exact size depends on runs of equal leading units. The builder
-  // counts them once and keeps the result across refusals.
-  uint64_t bytes = SegmentTableCache<TermHeadsPolicy>::BuildContext::tableOverhead
-      + 64 + 16 * (uint64_t)field.indexedTotals().numTerms;
-  return {bytes, bytes};
-}
-
 auto TermHeadsPolicy::build(SegmentTableCache<TermHeadsPolicy>::BuildContext& context,
                             PostingsReader& postings, const DecodedFieldRecord& record, int64_t width)
     -> SegmentTableCache<TermHeadsPolicy>::BuildContext::Result {

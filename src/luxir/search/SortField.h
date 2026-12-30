@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "luxir/query/MatchCounts.h"
 #include "luxir/search/FieldComparator.h"
 #include "luxir/search/IndexReader.h"
 #include "luxir/schema/FieldType.h"
@@ -203,13 +204,23 @@ struct SortExprMissing {
     double doubleValue = 0.0;
 };
 
+class MatchKeys;
+
+// Neighboring match keys that a list sorts by, all in the same direction.
+struct MatchOrder {
+    const MatchKeys* keys = nullptr;
+    int64_t mask = 0;                    // their part of the counts (see MatchCost)
+    MatchKey finest = MatchKey::MISSING; // the last of them
+};
+
 class SortClause {
 public:
     enum Kind {
         COLUMN,
         SCORE,
         DOC,
-        EXPR
+        EXPR,
+        MATCH
     };
 
 private:
@@ -217,6 +228,7 @@ private:
     SortField::SortOrder order;
     std::optional<SortField> sortField;
     const ValueProgram* valueProgram = nullptr;
+    MatchOrder matchOrder;
 
     SortExprMissing exprMissing;
 
@@ -236,6 +248,9 @@ public:
         : kind(EXPR), order(order), valueProgram(&valueProgram),
           exprMissing(missing) {}
 
+    SortClause(const MatchOrder& matchOrder, SortField::SortOrder order)
+        : kind(MATCH), order(order), matchOrder(matchOrder) {}
+
     const SortExprMissing& getExprMissing() const {
         assert(kind == EXPR);
         return exprMissing;
@@ -251,12 +266,21 @@ public:
         assert(kind == EXPR);
         return *valueProgram;
     }
+    const MatchOrder& getMatchOrder() const {
+        assert(kind == MATCH);
+        return matchOrder;
+    }
 };
 
 struct SortPlan {
     std::vector<SortClause> clauses;
+    // The same as it was asked for, if the clauses leave out match keys that are equal for
+    // all results, or have several in one.
+    std::vector<SortClause> written;
     bool useFieldSort = false;
     bool rankNeedsScores = true;
+
+    const std::vector<SortClause>& returned() const { return written.empty() ? clauses : written; }
 };
 
 } // namespace luxir

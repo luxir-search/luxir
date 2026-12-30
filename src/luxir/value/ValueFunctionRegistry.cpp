@@ -693,6 +693,10 @@ void prepareDecay(ValueNode& node, std::span<const ValueNode* const> args) {
   if (!(decay > 0.0 && decay < 1.0)) {
     throw std::runtime_error("decay must be strictly between 0 and 1");
   }
+  double missing = args.size() > 5 ? numberOf(*args[5]) : 1.0;
+  if (!(missing >= 0.0 && missing <= 1.0)) {
+    throw std::runtime_error("the score of a missing value must be between 0 and 1");
+  }
   node.intValue = (int64_t)Shape;
   node.doubleValue = Shape == DecayShape::LINEAR ? 1.0 - decay : std::log(decay);
 }
@@ -705,8 +709,9 @@ ValueResult evalDecayPoint(BoundValueProgram& program, const ValueNode& node,
       ? ValueResult::integer(originNode.intValue) : ValueResult::floating(originNode.doubleValue);
   double scale = numberOf(nodes[node.children[2]]);
   double offset = node.childCount > 3 ? numberOf(nodes[node.children[3]]) : 0.0;
+  double missing = node.childCount > 5 ? numberOf(nodes[node.children[5]]) : 1.0;
   ValueResult value = program.evalNode(node.children[0], docid, score);
-  if (!value.valid) return ValueResult::floating(1.0);
+  if (!value.valid) return ValueResult::floating(missing);
   auto distance = [&](const ValueResult& element) {
     return decayDistance(element, origin, offset);
   };
@@ -723,7 +728,7 @@ ValueResult evalDecayPoint(BoundValueProgram& program, const ValueNode& node,
     closest = distance(value);
     present = true;
   }
-  return ValueResult::floating(present ? decayScore(node, closest, scale) : 1.0);
+  return ValueResult::floating(present ? decayScore(node, closest, scale) : missing);
 }
 
 ValueResult evalFunctionElement(BoundValueProgram& program, const ValueNode& node,
@@ -1324,7 +1329,8 @@ ValueBounds geoDistanceBounds(const ValueNode& node, std::span<const ValueBounds
 
 ValueBounds decayBounds(const ValueNode& node, std::span<const ValueBounds> args) {
   const ValueBounds& input = args[0];
-  if (input.alwaysMissing) return ValueBounds::floatingValue(1.0);
+  double missing = args.size() > 5 ? boundMinAsDouble(args[5]) : 1.0;
+  if (input.alwaysMissing) return ValueBounds::floatingValue(missing);
   if (!bounded(input)) {
     ValueBounds out = ValueBounds::floatingRange(0.0, 1.0);
     out.minAttained = out.maxAttained = false;
@@ -1355,9 +1361,13 @@ ValueBounds decayBounds(const ValueNode& node, std::span<const ValueBounds> args
   ValueBounds out = ValueBounds::floatingRange(decayScore(node, far, scale), decayScore(node, near, scale));
   out.minAttained = farAttained && !valueArray(input.type);
   out.maxAttained = nearAttained;
-  if (input.mayBeMissing && out.doubleMax != 1.0) {
-    out.doubleMax = 1.0;
+  if (input.mayBeMissing && missing > out.doubleMax) {
+    out.doubleMax = missing;
     out.maxAttained = false;
+  }
+  if (input.mayBeMissing && missing < out.doubleMin) {
+    out.doubleMin = missing;
+    out.minAttained = false;
   }
   return out;
 }
@@ -1475,16 +1485,16 @@ constexpr ValueFunction FUNCTIONS[] = {
      evalFunctionBatch, geoDistanceBounds, evalGeoDistanceElement, 3, 3,
      {GEO_POINT, CONSTANT_RAW, CONSTANT_RAW}, nullptr, prepareGeoDistance},
     {ValueOpcode::DECAY, "gauss_decay", decayResolve, evalDecayPoint, evalFunctionBatch,
-     decayBounds, evalScalarOnlyElement, 3, 5,
-     {RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW}, nullptr,
+     decayBounds, evalScalarOnlyElement, 3, 6,
+     {RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW}, nullptr,
      prepareDecay<DecayShape::GAUSS>},
     {ValueOpcode::DECAY, "exp_decay", decayResolve, evalDecayPoint, evalFunctionBatch,
-     decayBounds, evalScalarOnlyElement, 3, 5,
-     {RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW}, nullptr,
+     decayBounds, evalScalarOnlyElement, 3, 6,
+     {RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW}, nullptr,
      prepareDecay<DecayShape::EXP>},
     {ValueOpcode::DECAY, "linear_decay", decayResolve, evalDecayPoint, evalFunctionBatch,
-     decayBounds, evalScalarOnlyElement, 3, 5,
-     {RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW}, nullptr,
+     decayBounds, evalScalarOnlyElement, 3, 6,
+     {RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW}, nullptr,
      prepareDecay<DecayShape::LINEAR>},
 };
 
@@ -2086,33 +2096,62 @@ int32_t BoundValueProgram::columnWindowUpTo(int32_t doc) {
   return upTo;
 }
 
-const ValueBounds& BoundValueProgram::boundsForColumnWindow(
-    uint32_t root, const ValueBounds& scoreBounds) {
+template <class Known>
+const ValueBounds& BoundValueProgram::foldBounds(uint32_t root, Known&& known) {
   if (windowScratch.empty()) {
     windowScratch = pool->make_span<ValueBounds>(nodes.size());
+    folded = pool->make_span<const ValueBounds*>(nodes.size());
   }
   for (uint32_t index = 0; index <= root; index++) {
     const ValueNode& node = program.nodes[index];
-    const BoundValueNode& bound = nodes[index];
-    ValueBounds& out = windowScratch[index];
-    if (node.kind == ValueNodeKind::SCORE) {
-      out = scoreBounds;
-      out.type = ValueType::DOUBLE;
-    } else if (node.kind == ValueNodeKind::FUNCTION && node.plugin == nullptr) {
+    ValueBounds& scratch = windowScratch[index];
+    const ValueBounds*& out = folded[index] = known(index);
+    if (out == nullptr) {
       std::array<ValueBounds, VALUE_MAX_ARITY> children{};
       for (uint8_t child = 0; child < node.childCount; child++) {
-        children[child] = windowScratch[node.children[child]];
+        children[child] = *folded[node.children[child]];
       }
-      out = node.function->bounds(
+      scratch = node.function->bounds(
           node, std::span<const ValueBounds>(children.data(), node.childCount));
-    } else if (bound.hasWindowBounds) {
-      out = bound.windowBounds;
-    } else {
-      out = bound.bounds;
+      out = &scratch;
     }
-    if (invalid(out)) out = ValueBounds::unbounded(node.type, true);
+    if (invalid(*out)) {
+      scratch = ValueBounds::unbounded(node.type, true);
+      out = &scratch;
+    }
   }
-  return windowScratch[root];
+  return *folded[root];
+}
+
+const ValueBounds& BoundValueProgram::boundsForColumnWindow(
+    uint32_t root, const ValueBounds& scoreBounds) {
+  return foldBounds(root, [&](uint32_t index) -> const ValueBounds* {
+    const BoundValueNode& bound = nodes[index];
+    if (program.nodes[index].kind == ValueNodeKind::SCORE) {
+      windowScratch[index] = scoreBounds;
+      windowScratch[index].type = ValueType::DOUBLE;
+      return &windowScratch[index];
+    }
+    if (folds(index)) return nullptr;
+    return bound.hasWindowBounds ? &bound.windowBounds : &bound.bounds;
+  });
+}
+
+const ValueBounds& BoundValueProgram::boundsForColumnValues(
+    uint32_t root, uint32_t column, std::optional<StoredRange> values) {
+  const ValueNode& node = program.nodes[column];
+  assert(node.kind == ValueNodeKind::COLUMN && !(program.nodes[root].flags & ValueNode::READS_SCORE));
+  return foldBounds(root, [&](uint32_t index) -> const ValueBounds* {
+    if (index == column) {
+      windowScratch[index] = values ? decodeColumnBounds(node, values->min, values->max, false, false)
+                                    : ValueBounds::unbounded(node.type, true, true);
+      return &windowScratch[index];
+    }
+    // What the column is no part of has the same bounds for all values.
+    auto changed = [&](uint32_t child) { return folded[child] != &nodes[child].bounds; };
+    const auto children = std::span(program.nodes[index].children).first(program.nodes[index].childCount);
+    return folds(index) && std::ranges::any_of(children, changed) ? nullptr : &nodes[index].bounds;
+  });
 }
 
 std::string_view BoundValueProgram::firstUnboundedNode() const {

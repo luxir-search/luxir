@@ -146,6 +146,21 @@ TEST_F(TypoProtectionTest, finishedWordsInBothQueries) {
   }
 }
 
+TEST_F(TypoProtectionTest, firstLetterAndDigitsCanBothBeProtected) {
+  init({flatdoc("id", "blade", "title", "blade"), flatdoc("id", "number", "title", "blade2"),
+        flatdoc("id", "beginning", "title", "bladerunner")});
+  constexpr auto fixed = R"(,"relax":false)";
+  constexpr auto protectedEdits = R"({"lengths":[1],"no_edits":["digits","first_letter"]})";
+  for (auto q : {"lade", "xlade", "ablade", "lbade", "blade3"}) {
+    SCOPED_TRACE(q);
+    EXPECT_FALSE(hits("simple_query", q, "[1]").empty());
+    EXPECT_TRUE(hits("simple_query", q, protectedEdits).empty());
+  }
+  EXPECT_EQ((std::vector<std::string>{"blade"}), hits("simple_query", "blaxe", protectedEdits));
+  EXPECT_TRUE(hits("instant_query", "lbade", protectedEdits, fixed).empty());
+  EXPECT_FALSE(hits("instant_query", "bla", protectedEdits, fixed).empty());
+}
+
 TEST_F(TypoProtectionTest, listsFollowAnalysisAndMissingWords) {
   init({flatdoc("id", "lower", "title", "nuke shoe"), flatdoc("id", "case", "raw", "nuke shoe"),
         flatdoc("id", "joined", "title", "wifi")});

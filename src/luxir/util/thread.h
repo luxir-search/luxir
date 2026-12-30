@@ -248,6 +248,13 @@ inline bool fanoutCallerStartsAtBack(const FanoutScope* tg) {
   return tg && (tg->publishesEvery() || tg->grainNs() != FANOUT_GRAIN_NEVER);
 }
 
+// Whether an adaptive fan-out would find a free core now. The siblings of busy ones do not
+// count, as they only get larger shares.
+inline bool fanoutFindsFreeCore(const FanoutScope* tg) {
+  return tg && !tg->publishesEvery() && tg->grainNs() != FANOUT_GRAIN_NEVER
+      && LoadRegistry::look() == LoadClass::IDLE_CORE;
+}
+
 /// Children are listed so the LAST is what the caller should run first.
 /// sizeOf(i) supplies relative work and extra steal cost in site-local units,
 /// only after credit is earned. makeTask runs on the caller, may read borrowed

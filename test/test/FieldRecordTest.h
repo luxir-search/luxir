@@ -35,7 +35,8 @@ inline field_parts::Bounds recordBounds(const DecodedFieldRecord& record) {
 
 inline FieldRecordHeader recordHeader(const DecodedFieldRecord& record) {
   return {record.name, record.type, record.flags, record.typeParameters, record.segFlags,
-          record.partSet(), record.docsWithField, record.numValues, record.indexedTotals(), recordBounds(record)};
+          record.partSet(), record.docsWithField, record.numValues, record.indexedTotals(), recordBounds(record),
+          record.analysisFingerprint()};
 }
 
 // Encodes a writer field or a copy of a decoded field for round-trip and corruption tests.

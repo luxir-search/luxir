@@ -23,12 +23,13 @@ namespace luxir {
 namespace {
 
 using Kind = ClosenessPlace::Kind;
+using Pass = ClosenessSlot::Pass;
 using Oracle = test::TypoOracle;
 
 float score(const ClosenessField& field) {
   size_t largest = 0;
   for (const auto& slot : field.slots) largest = std::max(largest, slot.places.size());
-  std::vector<ClosenessState> scratch(2 * largest);
+  std::vector<ClosenessState> scratch(ClosenessScratch::BANKS * largest);
   std::vector<float> leads(field.values.size());
   return fieldCloseness(field, {scratch, leads});
 }
@@ -44,8 +45,10 @@ float product(const ClosenessField& field, std::span<const uint8_t> frequent, fl
       if (typed.run < 0) continue;
       while (i < field.slots.size() && field.slots[i].typed.run == typed.run) ++i;
       Oracle::Slots slots(i - first);
+      std::vector<Oracle::Pass> passes;
       std::vector<int32_t> gaps;
       for (size_t j = first; j < i; ++j) {
+        passes.push_back((Oracle::Pass)field.slots[j].pass);
         if (j > first) gaps.push_back(field.slots[j].typed.first - field.slots[j - 1].typed.last);
         for (const auto& place : field.slots[j].places) {
           if (place.first < interval.start || place.last >= interval.end) continue;
@@ -55,7 +58,7 @@ float product(const ClosenessField& field, std::span<const uint8_t> frequent, fl
       }
       int32_t trailing = field.runs[(size_t)typed.run].end - 1 - field.slots[i - 1].typed.last;
       best = std::max(best, Oracle::occurrenceProduct(slots, gaps, {interval.start, interval.end},
-                                                    frequent[v], typed.first, trailing, shares));
+                                                    frequent[v], typed.first, trailing, shares, passes));
     }
   }
   return field.factor * best;
@@ -187,7 +190,8 @@ TEST(ClosenessTest, RandomAgainstProduct) {
           int32_t first = start + i + (i >= hole ? extra : 0);
           for (size_t stack = random(4); stack > 0; --stack) {
             auto& list = occurrences[random(n)];
-            int32_t width = random(3) == 0 && i + 1 < length && i + 1 != hole ? 1 : 0;
+            int32_t width = random(3) == 0 ? (int32_t)random(3) : 0;
+            if (i + width >= (i < hole ? hole : length)) width = 0;
             float price = std::ldexp((float)random(10000) / 37.0f, (int)random(180) - 150);
             list.push_back({first, first + width, price, (Kind)random(3)});
           }
@@ -205,6 +209,8 @@ TEST(ClosenessTest, RandomAgainstProduct) {
         runs.back().end = last + 1 + (int32_t)random(3);
         runs.back().endPlace = (int32_t)i + 1;
         slots[i] = {places, {(int32_t)runs.size() - 1, first, last}};
+        bool inside = i > 1 && slots[i - 2].typed.run == slots[i].typed.run;
+        if (inside && slots[i - 2].pass == Pass::NEVER && random(3) != 0) slots[i - 1].pass = (Pass)(1 + random(2));
       }
       std::array<int, 3> calls{};
       auto lead = [&](int32_t position) {

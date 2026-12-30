@@ -206,7 +206,10 @@ TEST(TypoOracleTest, splits) {
   docs = {doc({"abcd"}), doc({"ab cd"}), doc({"x"})};
   Scores split{idf(1, 3), 0.5f * idf(1, 3), 0};
   EXPECT_EQ(scores(docs, query("abcd"), {.splitCount = 0, .splitShare = 4}), (Scores{idf(1, 3), 0, 0}));
-  EXPECT_EQ(scores(docs, query("abcd"), {.splitCount = 0, .splitShare = 3}), split);
+  EXPECT_EQ(scores(docs, query("abcd"), {.splitCount = 0, .splitShare = 3, .commonSplitShare = 1}), split);
+  // Nor is a word that is somewhere split into two common ones, unless they stand together far more often.
+  EXPECT_EQ(scores(docs, query("abcd"), {.splitCount = 0, .splitShare = 3}), (Scores{idf(1, 3), 0, 0}));
+  EXPECT_EQ(scores(docs, query("abcd"), {.splitCount = 0, .splitShare = 3, .commonSplitRatio = 1}), split);
   EXPECT_EQ(scores(docs, query("abcd"), {.splitCount = 1, .splitShare = 4}), split);
   EXPECT_EQ(scores({doc({"ab cd"})}, query("abcd"), {.splitCount = 0}), (Scores{idf(1, 1)}));
   // A mark of the word belongs to neither half, but the point of a number is none.
@@ -340,6 +343,32 @@ TEST(TypoOracleTest, omissions) {
   q.loosest = Reading::SPACING;
   q.omissions = 1;
   EXPECT_EQ(scores(docs, q), (Scores{idf(1, 2), 0.1f * idf(1, 2)}));
+}
+
+TEST(TypoOracleTest, closenessOfShortenedPaths) {
+  std::vector docs{doc({"blade runner"}), doc({"blade far away runner"}), doc({"bladerunner"}),
+                   doc({"blade theatre"}), doc({"movie"})};
+  auto check = [&](std::string_view text, int32_t missing, size_t hit, bool earnsBonus, int64_t everyday = 1000) {
+    auto q = query(text);
+    q.omissions = missing;
+    q.closeness = 1.0f;
+    q.lengths = {{99, 99}};
+    auto on = scores(docs, q, {.everydayCount = everyday});
+    q.missingCloseness = false;
+    auto off = scores(docs, q, {.everydayCount = everyday});
+    ASSERT_GT(off[hit], 0.0f);
+    if (earnsBonus) EXPECT_GT(on[hit], off[hit]);
+    else EXPECT_EQ(on[hit], off[hit]);
+  };
+  check("blade movie runner", 1, 0, true);
+  check("movie blade runner", 1, 2, true);
+  check("movie blade runner season", 2, 2, true);
+  check("blade movie t*", 1, 3, false);
+  check("blade runner t*", 1, 0, true);
+  check("blade movie", 1, 0, false);
+  // Two documents have "runner", three "blade".
+  check("blade movie runner", 1, 0, true, 2);
+  check("blade movie runner", 1, 0, false, 1);
 }
 
 TEST(TypoOracleTest, orderWithOmissions) {
@@ -544,6 +573,19 @@ TEST(TypoOracleTest, originalSegmentationAndTypedPositionsBelongToTheField) {
   ASSERT_TRUE(wide.match(0));
   EXPECT_EQ(wide.match(0)->completePaths[0], 1);
   EXPECT_FLOAT_EQ(wide.match(0)->score, 5.0f);
+}
+
+TEST(TypoOracleTest, shortenedRunEndsUseFieldPositions) {
+  auto q = query("a-b c movie");
+  q.closeness = 1.0f;
+  q.omissions = 1;
+  q.fields[0].weight = 1.0f / idf(1, 1);
+  q.fields[0].source = {{0, 2, 0, 0}, {2, 1, 1, 1}, {3, 1, 2, 2}};
+  Oracle reference({doc({"ab c"})}, q);
+  auto result = reference.match(0);
+  ASSERT_TRUE(result);
+  EXPECT_EQ(result->lacks, 1);
+  EXPECT_FLOAT_EQ(result->score, 2.5f * (0.1f * result->text));
 }
 
 TEST(TypoOracleTest, linksStartAtTheEndOfASplit) {
@@ -885,6 +927,18 @@ TEST(TypoOracleTest, splitAtTheCaret) {
   auto s = scores({doc({"new yo new yo"}), doc({"new york x x"}), doc({"newyo x x x"}), doc({"newyo x x x"})}, q);
   EXPECT_FLOAT_EQ(s[0], 0.5f * idf(2, 4) / 2.2f);
   EXPECT_EQ(s[0], s[1]);
+  // Not if more documents have a word that begins with it. Finished it is split.
+  std::vector docs{doc({"new york"}), doc({"newyo"}), doc({"new yo"}), doc({"newyou"})};
+  auto split = [&](std::string_view typed, Oracle::Rules rules) {
+    auto spellings = Oracle(docs, query(typed), rules).word(0).spellings;
+    return std::ranges::any_of(spellings, [](const auto& spelling) { return spelling.kind == Kind::SPLIT; });
+  };
+  docs.push_back(doc({"new york"}));
+  EXPECT_TRUE(split("newyo*", {.begunSplitCount = 2, .begunSplitShare = 6}));
+  EXPECT_FALSE(split("newyo*", {.begunSplitCount = 1, .begunSplitShare = 6}));
+  EXPECT_TRUE(split("newyo*", {.begunSplitCount = 0, .begunSplitShare = 2}));
+  EXPECT_FALSE(split("newyo*", {.begunSplitCount = 0, .begunSplitShare = 3}));
+  EXPECT_TRUE(split("newyo", {.begunSplitCount = 1, .begunSplitShare = 6}));
 }
 
 TEST(TypoOracleTest, explanation) {
@@ -964,6 +1018,32 @@ TEST(TypoOracleTest, onlyCompletionsHalveLengthNormalization) {
   };
   EXPECT_FLOAT_EQ(actual[0], 0.5f * (1.1f * price(0.375f, 1, 1, 1)));
   EXPECT_FLOAT_EQ(actual[2], price(0.75f, 2, 2, 7) + price(0.375f, 2, 1, 7));
+}
+
+TEST(TypoOracleTest, missingBetweenNeighbors) {
+  std::vector docs{doc({"romeo juliet"}), doc({"romeo and juliet"}), doc({"juliet romeo"}), doc({"romeo x juliet"}),
+                   doc({"romeo"}, {"juliet"})};
+  auto between = [](std::string_view text) {
+    auto q = query(text);
+    q.places[1].between = true;
+    return q;
+  };
+  float romeo = idf(5, 5), juliet = idf(4, 5);
+  auto q = between("romeo and juliet");
+  EXPECT_EQ(scores(docs, q), (Scores{0.96f * (romeo + juliet), romeo + idf(1, 5) + juliet, 0, 0, 0}));
+  EXPECT_EQ(Oracle(docs, q).counts(0), (Oracle::Count{0, 0, 1}));
+  // The neighbors are as close as if nothing stood between them.
+  q.closeness = 1.0f;
+  auto direct = query("romeo juliet");
+  direct.closeness = 1.0f;
+  EXPECT_EQ(scores(docs, q)[0], 0.96f * scores(docs, direct)[0]);
+  // Of the last word one letter is too little, unless it is the word.
+  EXPECT_EQ(scores(docs, between("romeo and j*"))[0], 0);
+  EXPECT_GT(scores(docs, between("romeo and ju*"))[0], 0);
+  EXPECT_GT(scores({doc({"romeo j"})}, between("romeo and j*"))[0], 0);
+  // Corrected neighbors cost what they do elsewhere.
+  docs.push_back(doc({"romoe"}));
+  EXPECT_EQ(scores(docs, between("romoe and juliet"))[0], 0.96f * (0.2f * (idf(5, 6) + idf(4, 6))));
 }
 
 TEST(TypoOracleTest, popularity) {

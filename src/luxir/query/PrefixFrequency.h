@@ -10,6 +10,14 @@ namespace luxir {
 
 class FanoutScope;
 
+// In how many documents something is taken to be, where that took reading. The query cache keeps it.
+struct FrequencyEstimate final : FilterCache::Fact {
+  const int64_t docFreq;
+
+  explicit FrequencyEstimate(int64_t docFreq) : docFreq(docFreq) {}
+  size_t ramBytesUsed() const override { return sizeof(*this); }
+};
+
 // Serial planning handles. A batch describes one word on one request reader,
 // including every physical key needed for admission. Segment tasks only run
 // the internal dictionary jobs, which are joined before collect returns.

@@ -4717,6 +4717,79 @@ TEST(FilterCacheTest, metadataEntriesHaveSeparateBound) {
   EXPECT_LE(cache.entryCountForTest(), 2u);
 }
 
+struct Number final : FilterCache::Fact {
+  int64_t number;
+  explicit Number(int64_t number) : number(number) {}
+  size_t ramBytesUsed() const override { return 1000; }
+};
+
+// A fact is as old as its key allows, and part of the metadata.
+TEST(FilterCacheTest, factsStayWithTheirReader) {
+  FilterCache cache(testConfig());
+  std::array segments{FilterCache::SegmentIdentity{1, 100}};
+  cache.onReaderPublished(1, 1, segments);
+  const std::pair<FilterKey, FilterKeyScope> keys[] = {{FilterKey("postings"), FilterKeyScope::SEGMENT_STABLE},
+                                                      {FilterKey("living"), FilterKeyScope::READER_STABLE}};
+  // By a reader with these versions: 0 if it is not there, and then it is stored.
+  auto ask = [&](size_t key, uint64_t coreGen, uint64_t version) -> int64_t {
+    FilterCache::UseRegistry request(cache, coreGen, version, segments);
+    auto* use = request.get(keys[key].first, keys[key].second);
+    if (auto* fact = use->loadFact()) return static_cast<const Number*>(fact)->number;
+    if (use->takesFact()) use->storeFact(std::make_shared<Number>(10 * coreGen + version));
+    return 0;
+  };
+  for (size_t key : {0u, 1u}) {
+    for (int64_t known : {0, 0, 11, 11}) EXPECT_EQ(known, ask(key, 1, 1));
+  }
+  cache.validateForTest();
+  size_t bytes = cache.metadataBytesUsed();
+  EXPECT_GT(bytes, 2000u);
+  // Only documents were deleted.
+  cache.onReaderPublished(1, 2, segments);
+  EXPECT_EQ(bytes - 1000, cache.metadataBytesUsed());
+  EXPECT_EQ(11, ask(0, 1, 2));
+  EXPECT_EQ(0, ask(1, 1, 1));
+  EXPECT_EQ(bytes - 1000, cache.metadataBytesUsed());  // The older reader has nobody to keep it for.
+  EXPECT_EQ(0, ask(1, 1, 2));
+  EXPECT_EQ(12, ask(1, 1, 2));
+  EXPECT_EQ(0, ask(1, 1, 1));
+  EXPECT_EQ(12, ask(1, 1, 2));
+  cache.onReaderPublished(3, 3, segments);
+  EXPECT_EQ(0, ask(0, 3, 3));
+  EXPECT_EQ(33, ask(0, 3, 3));
+  cache.validateForTest();
+  cache.clear();
+  EXPECT_EQ(0u, cache.metadataBytesUsed());
+}
+
+// A set is not given up for facts, however long nobody has asked for it.
+TEST(FilterCacheTest, factsGoBeforeSets) {
+  FilterCacheConfig config = testConfig();
+  config.admissionThreshold = 1;
+  config.maxMetadataBytes = 16 * 1024;
+  FilterCache cache(config);
+  std::array segments{FilterCache::SegmentIdentity{1, 100}};
+  cache.onReaderPublished(1, 1, segments);
+  auto withSet = [](int i) { return FilterKey("set-" + std::to_string(i)); };
+  for (int i = 0; i < 8; i++) publishWork(cache, segments, withSet(i), 0);
+  auto ask = [&](int i) {
+    FilterCache::UseRegistry request(cache, 1, 1, segments);
+    auto* use = request.get(FilterKey("fact-" + std::to_string(i)), FilterKeyScope::READER_STABLE);
+    if (use->loadFact() != nullptr) return true;
+    if (use->takesFact()) use->storeFact(std::make_shared<Number>(i));
+    return false;
+  };
+  for (int i = 0; i < 100; i++) {
+    EXPECT_FALSE(ask(i));
+    EXPECT_TRUE(ask(i));
+    EXPECT_LE(cache.metadataBytesUsed(), config.maxMetadataBytes);
+  }
+  EXPECT_FALSE(ask(0));
+  FilterCache::UseRegistry request(cache, 1, 1, segments);
+  for (int i = 0; i < 8; i++) EXPECT_EQ(FilterCache::Probe::Kind::HIT, request.get(withSet(i))->probe(0).kind());
+  cache.validateForTest();
+}
+
 // A set the caller keeps is shared, not copied. One the cache refuses leaves
 // nothing in the request, and an execution that cannot switch to a set that
 // came meanwhile does not credit it.

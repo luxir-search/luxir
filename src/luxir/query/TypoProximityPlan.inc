@@ -72,22 +72,26 @@ struct ProximityPlan {
   }
 
   template <class Edges>
-  static void validateScoreRange(const ProximityPlan& plan, const Edges& edges, float multiplier) {
+  static void validateScoreRange(const ProximityPlan* plan, const Edges& edges, float multiplier, bool raisedWhole) {
     double text = 0.0;
     double positional = 0.0;
     for (const auto& edge : edges) {
       double best = 0.0;
       for (const auto& a : edge.alternatives) {
         double price = (double)a.weight * a.bm25.highestScore();
-        text += a.wholeAtCaret(a.info != nullptr) ? (double)WHOLE_COMPLETION * price : price;
-        const auto& field = plan.fields[(size_t)a.field];
-        best = std::max(best, price * (double)field.factor * (double)field.shares.multiple.whole);
+        float whole = a.wholeFactor(a.info != nullptr);
+        text += whole > 0.0f ? (double)whole * price : price;
+        if (plan) {
+          const auto& field = plan->fields[(size_t)a.field];
+          best = std::max(best, price * (double)field.factor * (double)field.shares.multiple.whole);
+        }
       }
       positional += best;
     }
-    double bonus = positional * (double)plan.weight;
+    double bonus = plan ? positional * (double)plan->weight : 0.0;
     constexpr double max = std::numeric_limits<float>::max();
     if (bonus > max || text + bonus > max || (text + bonus) * (double)multiplier > max) {
+      if (raisedWhole) throw RequestError("The score bound exceeds the score range. Use a smaller factors.whole_word.");
       throw RequestError("proximity would exceed the score range");
     }
   }
@@ -124,21 +128,23 @@ struct ProximityPlan {
     const auto& layout = *query.getLayout();
     bool split = spelling.kind == Kind::SPLIT;
     bool join = false;
-    bool space = false;
+    bool space = true;
     for (size_t i = 0; i < typed.words.size(); ++i) {
       const auto& word = typed.words[i];
-      if (word.group != spelling.group || word.first != edge.first) continue;
+      if (word.group != spelling.group || word.first < edge.first) continue;
       auto origin = layout.words[i].origin;
-      if (word.places != edge.places) {
-        // Only the boundary after the first source word disappears in a join.
-        if (word.places < edge.places && origin == TypedLayout::Origin::ORIGINAL) {
-          space |= typed.places[(size_t)word.end() - 1].next == TypedWords::Link::SPACE;
+      if (word.first != edge.first || word.places != edge.places) {
+        // The boundaries between the source words disappear in a join.
+        if (word.end() < edge.end() && origin == TypedLayout::Origin::ORIGINAL) {
+          space &= typed.places[(size_t)word.end() - 1].next == TypedWords::Link::SPACE;
         }
         continue;
       }
       if (split) {
-        if (origin == TypedLayout::Origin::ORIGINAL && word.form.size() == spelling.term.size() + spelling.second.size()
-            && word.form.starts_with(spelling.term) && word.form.ends_with(spelling.second)) return Exact::SPACING;
+        size_t rest = word.form.size() - std::min(word.form.size(), spelling.term.size() + spelling.second.size());
+        if (origin == TypedLayout::Origin::ORIGINAL && rest == spelling.middle.size()
+            && word.form.starts_with(spelling.term) && word.form.ends_with(spelling.second)
+            && word.form.substr(spelling.term.size(), rest) == spelling.middle) return Exact::SPACING;
       } else if (word.form == spelling.term) {
         if (origin == TypedLayout::Origin::ORIGINAL) return Exact::ORIGINAL;
         join |= origin == TypedLayout::Origin::JOIN;

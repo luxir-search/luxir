@@ -694,6 +694,9 @@ public:
 
   void rewind() override {
     if (iter.has_value()) iter.emplace(*reader);
+    if (docsIter.has_value()) docsIter->reset();
+    landedDoc = -1;
+    landedRank = -1;
   }
 
   void growSlots(int32_t capacity) override {

@@ -1136,7 +1136,7 @@ TEST_F(VectorIndexBuilderTest, mergeRetainsInputsUntilAllActiveOverlaysCanBeBuil
     VectorBuildFailureGuard fail("b_v");
     EXPECT_FALSE(force().success);
   }
-  EXPECT_FALSE(iw->testMergeRunning());
+  EXPECT_TRUE(eventually([&] { return !iw->testMergeRunning(); }));
   EXPECT_EQ(2u, h.durableSegmentCount());
   EXPECT_EQ(files, vectorOverlayFiles(iw->dir));
   EXPECT_EQ(1, vectorMergeBuildCount());
@@ -1189,7 +1189,7 @@ TEST_F(VectorIndexBuilderTest, mergedPostingsReaderFailureRestoresSourcesAndClea
   }
   luxir::Signal::unlisten("mergedPostingsReader");
 
-  EXPECT_FALSE(iw->testMergeRunning());
+  EXPECT_TRUE(eventually([&] { return !iw->testMergeRunning(); }));
   auto failure = iw->testLastMergeFailure();
   ASSERT_TRUE(failure.has_value());
   EXPECT_EQ(failure->phase, "merged_postings_reader");

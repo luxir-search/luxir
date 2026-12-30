@@ -6,6 +6,7 @@
 #include "luxir/reader/SegmentCore.h"
 #include <cstring>
 #include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadAdvice.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/screaming.h"
 #include <memory>
@@ -269,7 +270,7 @@ private:
   StoredChunkDirectory directory;
   DecodedStoredChunk decoded;
 
-  std::vector<char> scratch;
+  std::pmr::vector<char> scratch;  // the decompressed chunk
   std::vector<std::string_view> valueSpanScratch;
   StoredChunkRoute cachedRoute;
   StoredChunkDecompressor decompressor;
@@ -278,13 +279,13 @@ public:
   // COPY_CHUNKS opens the directories needed for verbatim chunk copying.
   enum class Access { DECOMPRESS, COPY_CHUNKS, STREAM_CHUNKS };
 
-  StoredFieldsReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo,
-                     Access access = Access::DECOMPRESS)
+  StoredFieldsReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, Access access = Access::DECOMPRESS,
+                     std::pmr::memory_resource* memory = std::pmr::get_default_resource())
     : core(reader.core()), metadata(reader.openStoredMetadata(fieldInfo)),
       stored(metadata ? reader.fieldInfo(fieldInfo.ordinal)->stored() : nullptr),
       dictionaryDecoder(access != Access::COPY_CHUNKS && metadata
           ? metadata->decompressionDictionary() : nullptr),
-      maxdoc(fieldInfo.docsWithField)
+      maxdoc(fieldInfo.docsWithField), scratch(memory)
   {
     assert(stored);
     if (access == Access::DECOMPRESS) chunks = reader.core().slice(stored->chunks(), PartKind::STORED).data();
@@ -409,6 +410,12 @@ public:
   // copied verbatim.
   std::span<const PackedTerm> fieldNames() const { return metadata->fieldNames(); }
 
+  // Compressed bytes of the chunk with this document. Reads only the directory.
+  int64_t chunkBytes(int32_t doc) const {
+    auto [start, end] = directory.extent(directory.route(doc, cachedRoute).number);
+    return end - start;
+  }
+
   int32_t chunkDocBoundary(int32_t i) const { return directory.docBoundary(i); }
   int64_t chunkByteBoundary(int32_t i) const { return directory.byteBoundary(i); }
 
@@ -497,8 +504,14 @@ private:
     auto [start, end] = directory.extent(route.number);
     cachedRoute = {};
     std::optional<OperationReadScope> input;
-    auto frame = chunks ? chunks + start
-        : input.emplace().scope.pin(core.part(stored->chunks(), PartKind::STORED).subrange(start, end - start)).data();
+    auto frame = chunks ? chunks + start : nullptr;
+    if (!frame) {
+      auto range = core.part(stored->chunks(), PartKind::STORED).subrange(start, end - start);
+      auto& scope = input.emplace().scope;
+      // On a cold mapping, bring in the chunk without page-fault readahead around it.
+      if (ReadAdvice::isDirect(range.file()) && scope.takeAdvice(range.extent().length())) ReadAdvice::direct(range);
+      frame = scope.pin(range).data();
+    }
     decoded = DecodedStoredChunk::decode({frame, (size_t)(end - start)}, route, *stored,
                                         dictionaryDecoder, decompressor, scratch);
     Signal::emit("storedChunkDecoded", &core, (void*)metadata, &route.number);

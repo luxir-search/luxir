@@ -388,6 +388,22 @@ in the segments the root's proof leaves possible, and stay pinned for the
 request. A request with no term to resolve reads them in one shared round
 when the first supplier is built.
 
+Geo and range field queries choose their leaves of the points index. They
+declare only its directory (or the column of a segment without points), which
+is enough to price a segment's plan: subtrees and leaf bounds are in it, and
+every leaf but the last is full. The first leaf or column value that is not
+resident then starts one round for all segments execution visits. In each it
+reads what the plan predicted there needs: the leaves the shape contains or
+crosses, only the crossing ones for an exact count, or the column where the
+plan checks or scans values. A page that may stop early reads the first segment
+it visits alone, and shares rounds from the second on. Nearby leaves are read
+together, across 16 KiB or the source's gap if that is wider. The whole part is
+read once when the leaves are four fifths of it, where each run of them after
+the first counts as another eighth of the part, at most 1 MiB. Leaves are
+pinned in the scope of the reader that decodes them, and a wrong prediction
+costs that segment a round of its own. Direct images, and leaves that are all
+resident, are read through one pointer.
+
 Snapshot open puts headers and catalogs from all new segments in one transient
 round. It drains started reads and reports the lowest failing segment's error.
 Each core pins only its validated catalog into a dedicated persistent scope;

@@ -182,10 +182,11 @@ bool BoundValueProgram::prepareScalarBatch(uint32_t root) {
             ValueResult origin = evalConstant(node.children[1], 0, 0.0f);
             double scale = numberOf(program.nodes[node.children[2]]);
             double offset = node.childCount > 3 ? numberOf(program.nodes[node.children[3]]) : 0.0;
+            double missing = node.childCount > 5 ? numberOf(program.nodes[node.children[5]]) : 1.0;
             for (size_t i = 0; i < out.size(); i++) {
               auto value = valueResult(values[i], type);
               double score = value.valid
-                  ? decayScore(node, decayDistance(value, origin, offset), scale) : 1.0;
+                  ? decayScore(node, decayDistance(value, origin, offset), scale) : missing;
               out[i] = ScalarValueResult::floating(score);
             }
             break;

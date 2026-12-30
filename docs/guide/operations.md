@@ -1526,7 +1526,10 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_request_body_bytes_total`, `luxir_response_body_bytes_total` | Application payload throughput; excludes transport framing. Response bytes are counted when submitted for sending, even if delivery subsequently fails. |
 | `luxir_searches_total`, `luxir_searches_in_flight`, `luxir_search_duration_seconds` | Searches the engine accepted, by `outcome`, from submission to the final response. A gRPC `Search` call can carry many searches, so this is its per-search view; `cancelled` means the search ended without a final response. |
 | `luxir_search_execution_duration_seconds` | Search-body execution, excluding scheduler/visibility waits and later streaming drains. |
-| `luxir_search_queue_wait_seconds` | Searches waiting to execute: from submission, or the end of a `min_commit` wait, to the start of execution. Near zero on the lanes that run on the receiving thread; grows when the search arena is saturated. |
+| `luxir_search_queue_wait_seconds` | Searches waiting to execute: from submission, or the end of a `min_commit` wait, to the start of execution. Near zero for searches that run on the receiving thread; grows when all workers are busy. |
+| `luxir_search_placed_total`, `luxir_search_waiting`, `luxir_search_place_wait_seconds` | HTTP and gRPC searches by `place`: `receiver` (the HTTP connection thread), `light` (a light thread) or `queue` (a worker, in turn). How many wait now, and how long they waited. See [Threads and streaming backpressure](#threads-and-streaming-backpressure). |
+| `luxir_search_receiver_held_seconds` | How long searches kept the HTTP connection thread that received them, while its other connections waited. |
+| `luxir_search_queue_running`, `luxir_search_light_threads` | Searches from the queue running on workers, and light threads started. Both are at most `--server.workers`. |
 | `luxir_search_resource_exhausted_total`, `luxir_search_warnings_total` | Resource-limit failures (including the request memory breaker), and searches that reported at least one warning. |
 | `luxir_search_read_rounds_total`, `luxir_search_read_ranges_total`, `luxir_search_read_bytes_total` | Cache rounds finished searches waited for, and the ranges and bytes those rounds required; see the profile's `read_*` fields above. Zero on RAM and mmap storage. |
 | `luxir_search_source_requests_total`, `luxir_search_source_bytes_total` | Preads and object GETs sent for reads finished searches started, and the bytes they returned. |
@@ -1561,6 +1564,7 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_word_rows`, `luxir_word_rows_bytes`, `luxir_word_rows_max_bytes` | Positional row tables, charged memory including builds, and the budget. |
 | `luxir_word_rows_ready_bytes`, `luxir_word_rows_peak_bytes` | Memory in completed row tables and peak charged memory. |
 | `luxir_word_rows_refusals_total`, `luxir_word_rows_evictions_total`, `luxir_word_rows_lookups_total` | Build refusals, evictions, and lookups by table availability. |
+| `luxir_column_codes`, `luxir_column_codes_*` | The same for the codes of numeric columns that rank typed text by popularity or recency. `luxir_background_*` has the builds, as `column_codes_build`. |
 | `luxir_allocator_bytes`, `luxir_allocator_arena_*_bytes` | Jemalloc allocated, active, resident, mapped, retained, dirty, and metadata memory, plus indexing/big-buffer arenas. Resident is an allocator estimate, not process RSS. Absent without jemalloc; check `luxir_allocator_stats_available`. |
 | `luxir_scrub_*_total`, `luxir_scrub_last_pass_end_timestamp_seconds` | Checksum scrub passes, files, read bytes, mismatches, and other check errors, and when the last pass ended. Present only while scrubbing is enabled; the timestamp is absent before the first pass. |
 | `luxir_multiterm_expansion_refills_total` | Process-wide multi-term expansion refills. |
@@ -1774,13 +1778,36 @@ build time for search latency.
 ./luxir --indexing.background-threads=2
 ```
 
+Slow searches do not hold up fast ones. The node remembers how long searches
+recently kept a thread, for each combination of collection, operations,
+queries, fields and options; the values searched for do not count. Searches that
+took at most `--search.cheap-max-us` (default 2000) run at once: over HTTP on the
+connection thread that received them, else on a light thread (up to
+`--server.workers` of these, named `luxir_lite_*`). All others, and those of a
+kind not seen before, wait for a worker, and collections take turns, so one
+collection with many expensive searches does not make another one wait for all
+of them. A search blocked on cold storage counts as keeping its thread. A higher
+value lets more searches skip the queue, but each can hold up the other
+connections of its thread for that long. `0` turns this off: HTTP searches then
+all run on their connection's thread, and the rest on workers in order of
+arrival.
+
 HTTP searches with `max_parallel: 0` (the default) start on the receiving
-connection thread and adaptively use idle cores after earning work credit.
-`1` runs serially on an arena worker, keeping an expensive query off its
-connection thread. `-1` publishes every sibling regardless of credit and load.
-`-2` runs serially inline on the receiving thread. Other values are rejected.
-The receiving thread stays occupied for the duration of requests with `0`,
-`-1`, or `-2`.
+connection thread if they are cheap, else on a worker, and adaptively use idle
+cores after earning work credit. `1` runs serially and never on the connection
+thread. `-1` publishes every sibling regardless of credit and load. `-2` runs
+serially inline on the receiving thread. Other values are rejected. Requests
+with `-1` or `-2` always occupy the receiving thread for their duration.
+
+`service.search_scheduling` in `/_stats` shows where searches ran. If fast
+searches are slow, compare these Prometheus series:
+
+- `luxir_search_place_wait_seconds{place="queue"}`: waits for a worker. Long
+  ones are normal for expensive searches on a busy node.
+- `luxir_search_place_wait_seconds{place="light"}`: should stay near zero.
+- `luxir_search_receiver_held_seconds`: how long searches kept a connection
+  thread. High values mean that clients send `max_parallel` `-1` or `-2`, or
+  that searches of one kind differ much in cost.
 
 `--search.fanout-grain-us` sets adaptive work credit and the minimum share in
 microseconds (default 50). It accepts `-1` or values from 1 through 60000000.
@@ -1827,9 +1854,9 @@ rate(luxir_search_fanout_parallel_searches_total[5m])
 It is an estimate: the numerator is counted when a search body finishes and
 the denominator at its final response.
 
-A request with `min_commit` continues on an arena worker once its commit wait
-ends, whatever the setting. gRPC searches always start on arena workers, so
-`1` and `-2` are serial there, `0` is adaptive, and `-1` publishes every sibling.
+A request with `min_commit` leaves the receiving thread once its commit wait
+ends, whatever the setting, and gRPC searches always do. For these `1` and `-2`
+are serial, `0` is adaptive, and `-1` publishes every sibling.
 gRPC keeps searches off completion-queue threads so calls multiplexed on one
 HTTP/2 connection can execute concurrently.
 
@@ -2187,9 +2214,26 @@ Search has its own limits:
   unlimited when that is; `0` builds no tables. See
   [Tables for fuzzy queries](#tables-for-fuzzy-queries).
 - `search.word-rows-max-bytes` bounds memory for positional word rows, including
-  builds and tables pinned by older readers. It defaults to a sixteenth of
-  `--max-ram-mb`, or 256 MiB when the node has no RAM limit. Set it to `0`
-  to disable builds. Scoring can read positions from postings on a cache miss.
+  builds and tables pinned by older readers. It defaults to an eighth of
+  `--max-ram-mb`, but at least 256 MiB, or half of `--max-ram-mb` if that is
+  less. It is 256 MiB when the node has no RAM limit. Set it to `0`
+  to disable builds. Without a table, scoring reads the positions of an
+  unfinished word from the stored text of the few documents that need them, or
+  from postings: if the text has no copy of its own (`"stored": false` or
+  `"stored_copy": false`), is not in a local file, or was indexed before the
+  field got its present analysis, or if many documents need them.
+- `search.column-codes-max-bytes` bounds memory for the codes of numeric
+  columns: a byte for each document of a segment that says which values its
+  column can have. An `instant_query` or `simple_query` whose score is
+  multiplied by `popularity`, `recency` or another factor over a column passes
+  over most matches with them. Codes are built in the background once searches
+  ask for a column. The limit defaults to a sixteenth of `--max-ram-mb`, and is
+  unlimited when that is; `0` builds none. A segment whose codes do not fit is
+  searched without them, which gives the same hits but takes many times as long
+  for the first letters of a word. The log names a segment that needs more than
+  the whole limit, and `luxir_column_codes_refusals_total` counts every refusal.
+  The codes of a column that searches no longer ask for stay until others need
+  their room or a merge replaces the segment.
 - `search.max-op-depth` bounds how deeply operations may nest in one request.
 - Multi-term expansion limits are operator opt-ins, all off by default (`0`).
   With limits off, broad patterns on high-cardinality fields simply run. Operators
@@ -2217,9 +2261,12 @@ Search has its own limits:
 - `multi_match` field lists containing patterns may resolve to at most `64`
   distinct physical targets after resolving search bindings and deduplicating,
   including explicit fields. See [Multi-match](query-reference.md#field-patterns).
-- `query-cache-bytes` caps each collection's filter cache (default `64MB`; `0`
-  disables it). Eviction ranks filters by recent charged and credited work
-  per effective residency byte, lowest first; ties evict older publications.
+- `query-cache-bytes` caps each collection's filter cache. It defaults to a 32nd
+  of `--max-ram-mb`, but at least 64 MiB and at most 256 MiB, and is 256 MiB when
+  the node has no RAM limit; `0` disables it. With many busy collections the
+  caches add up, so set it lower there. A set larger than a fifth of the limit is
+  not kept. Eviction ranks filters by recent charged and credited work per
+  effective residency byte, lowest first; ties evict older publications.
   A lazy refresh under capacity pressure covers at least 4,096 cache activity
   epochs, including ordinary uses and shared serves over the same interval.
   Payload sweeps stop when values fit the budget; only metadata retains a low

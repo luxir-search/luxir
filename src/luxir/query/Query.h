@@ -54,6 +54,7 @@ class QueryPruning;
 class ReadDeclarer;
 class TermHeadsSearch;
 class WordRowsSearch;
+class ColumnCodesSearch;
 
 class FanoutScope;
 class DocSet;
@@ -146,6 +147,19 @@ struct ScoreWindow {
 // in an increasing batch of verified matches. False leaves the window floor in use.
 struct ScoreFloorProvider {
   virtual bool floors(std::span<const int32_t> docs, std::span<float> out) = 0;
+
+  // A bound of the factor that the parent multiplies scores with, without
+  // reading what the factor reads: the product of what each of these has for
+  // the code of a document.
+  struct Coded {
+    const uint8_t* byDoc;
+    std::array<float, 256> highest;
+  };
+  virtual bool hasCeilings() const { return false; }
+  // Worked out by the first call.
+  virtual std::span<const Coded> ceilings() { return {}; }
+  // What a score times its factor needs, inclusive. Not positive: nothing.
+  virtual float floor() const { return 0.0f; }
 };
 
 // NOTE: no virtual destructor, so subclasses should not be owned or deleted through this type.
@@ -214,10 +228,7 @@ public:
 
   // A producer may test these floors during pricing, after recording membership.
   // It still emits canonical scores in its own units.
-  virtual bool attachScoreFloors(ScoreFloorProvider* provider) {
-    unused(provider);
-    return false;
-  }
+  virtual void attachScoreFloors(ScoreFloorProvider* provider) { unused(provider); }
 
   // Produce the next window of verified competitive candidates in [min, max),
   // intersected with filter (null = all), filtered by minCompetitiveScore.
@@ -437,6 +448,14 @@ public:
   // into a surrounding Boolean would hide that tally from the list.
   virtual bool prefersExternalFiltersForTally() const noexcept { return false; }
 
+  // The same query over the documents that all of `filter` and none of
+  // `prohibited` match, for a query that wants them below itself. Null leaves
+  // them beside it.
+  virtual Query* takeFilters(MemPool& pool, std::span<Query*> filter, std::span<Query*> prohibited) const {
+    unused(pool, filter, prohibited);
+    return nullptr;
+  }
+
   // Positional prices are substantially dearer than membership.
   virtual bool hasPositionalPrices() const noexcept { return false; }
 
@@ -461,7 +480,8 @@ public:
     enum class Role {
       CHILD, FORWARD, EQUIVALENT, MANDATORY, RAW_MANDATORY, OPTIONAL, PROHIBITED, FILTER,
       MAIN, ROUTED_MEMBERSHIP, EXHAUSTIVE, COMPOSED_COUNT, COMPOSED_RANKING,
-      EXACT_DOMAIN, DOMAIN_FILTER, WHOLE_MEMBERSHIP, WHOLE_RANKING, BOUNDED_COUNT, WORDS
+      EXACT_DOMAIN, DOMAIN_FILTER, WHOLE_MEMBERSHIP, WHOLE_RANKING, BOUNDED_COUNT, WORDS,
+      MATCH_COUNTS, QUOTE_COUNT
     };
     Role role;
     size_t slot;
@@ -633,6 +653,9 @@ public:
     // clause's other approximations, or a filtered body's matches.
     // candidates stays the lead's opportunity count.
     double expectedCandidates = -1;
+    // The share of this clause's matches whose score is asked for: what the
+    // clauses beside it leave, and the exclusions.
+    double scoredShare = 1;
     // The consumer's own work, in point emissions, that producing this entry
     // would spare in proportion to the candidates it rejects: siblings it
     // would align or advance and lead emissions it would skip. A verifier
@@ -724,6 +747,9 @@ public:
     bool disableFilteredUnionWandForTests = false;
     // A parent that consumes membership before testing a score bound.
     bool scoresAfterMembership = false;
+    // The consumer passes over documents that lack a word (see ListStep::words), so the
+    // query that knows about it may leave them out.
+    bool passesLacking = false;
 
     bool operator==(const PlanContext&) const = default;
 
@@ -759,6 +785,8 @@ public:
     bool competitiveFloorPays = false;
     // Both candidate-pricing calls can score verified matches behind docId().
     bool scoresVisitedCandidates = false;
+    // A score costs much more than to find its match.
+    bool dearScores = false;
 
     bool hasUnknown() const noexcept {
       return matchState == MatchState::UNKNOWN
@@ -1464,6 +1492,8 @@ public:
     std::shared_ptr<TermHeadsSearch>* requestTermHeads = nullptr;
     std::shared_ptr<WordRowsSearch> ownWordRows;
     std::shared_ptr<WordRowsSearch>* requestWordRows = nullptr;
+    std::shared_ptr<ColumnCodesSearch> ownColumnCodes;
+    std::shared_ptr<ColumnCodesSearch>* requestColumnCodes = nullptr;
     std::string_view opName;
     std::vector<std::string>* proofNotes = nullptr;
     ExecutionProfileSink* profiles = nullptr;
@@ -1522,6 +1552,7 @@ public:
     // The searches for similar terms of the request.
     TermHeadsSearch& termHeads();
     WordRowsSearch& wordRows();
+    ColumnCodesSearch& columnCodes();
 
     ~PlanningContext() {
       if (ownsFilterUses) filterUses->settle(std::uncaught_exceptions() == uncaught);
@@ -1605,6 +1636,14 @@ public:
       if (identity.scope != requiredScope) return nullptr;
       return identity.key
           ? filterUses->get(*identity.key, identity.scope, lane) : nullptr;
+    }
+
+    // For facts about one version of the reader that belong to no query. The key begins with a
+    // tag of its own.
+    FilterCache::Use* getFactUse(FilterKeyBuilder key, FilterCache::AdmissionLane lane) {
+      if (filterUses == nullptr) return nullptr;
+      constexpr auto scope = FilterKeyScope::READER_STABLE;
+      return filterUses->get(std::move(key).finishStructural(scope, filterKeyContext), scope, lane);
     }
 
     std::optional<FilterCache::ExistingCandidate> lookupExistingFilterUse(
@@ -1881,6 +1920,7 @@ public:
     }
 
     TermHeadsSearch& termHeads() { return planning.termHeads(); }
+    ColumnCodesSearch& columnCodes() { return planning.columnCodes(); }
 
     google::protobuf::Arena& arena() const noexcept {
       return allocationArena;
@@ -2211,6 +2251,10 @@ public:
     /// Whether scored windows count the matches that they pass over, so that a count
     /// or a domain costs no exhaustive ranking: see BulkScorer::attachTally().
     virtual bool tallies() const noexcept { return false; }
+    /// Whether a floor saves little but the prices of matches, since most of them are read
+    /// whatever it is. Large segments may then be ranked at the same time. Not so where a
+    /// floor also skips ranges, as by the zones of a factor's column.
+    virtual bool floorSavesLittle() const noexcept { return tallies(); }
 
     /// Metadata-only: no supplier, index walks, locks or cardinality counts.
     /// Levels name the work a count still needs; within a request a level only
@@ -2479,8 +2523,17 @@ public:
     }
     /// A floor on this scorer's own output score. It may be ignored; honoring
     /// it must preserve competitive documents. Profitability belongs to plans.
+    /// A match whose score is below it can have any lower one instead, but not a
+    /// higher one: a lower limit, such as min_score, still has to leave it out.
+    /// It has to be finite, because parents go on to compute with it.
     virtual void setMinCompetitiveScore(float minScore) {
       unused(minScore);
+    }
+    /// Floors of single documents, in units of this scorer's own output score,
+    /// before anything is read. As with the floor above, it may leave out the
+    /// matches below them, or ignore them.
+    virtual void attachScoreFloors(ScoreFloorProvider* provider) {
+      unused(provider);
     }
     virtual float getMaxScore(int32_t upTo) {
       unused(upTo);
@@ -2880,6 +2933,7 @@ Query* peelBoost(Query* query, float& boost);
 bool sameScoringClause(const Query* a, const Query* b);
 uint64_t scoringClauseHash(const Query* query);
 Query::ScoreProfile scoreProfile(const Query& query);
+size_t scoresAdded(const Query& query);
 bool scoresUniformly(Query& query);
 enum class DomainConsumer { ANY, POSITIVE_KNN };
 bool logicalConsumesDomain(const Query& query, DomainConsumer match = DomainConsumer::ANY);

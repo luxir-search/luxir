@@ -11,6 +11,7 @@
 #include "luxir/api/padded_input.h"
 
 #include "SearchEngine.h"
+#include "SearchShape.h"
 #include "luxir/store/ReadScopeBinding.h"
 #include "luxir/store/cache/CacheDirFactory.h"
 #include "luxir/server/CommitWaits.h"
@@ -25,7 +26,8 @@
 namespace luxir {
 
 SearchEngine::SearchEngine(LuxirNode& node)
-    : node(node), requestMemory((size_t)std::max<int64_t>(0, node.getConfig().search.node_request_memory_max_bytes)) {
+    : node(node), requestMemory((size_t)std::max<int64_t>(0, node.getConfig().search.node_request_memory_max_bytes)),
+      scheduler(node.getTaskArena(), node.getWorkers(), (uint64_t)node.getConfig().search.cheap_max_us) {
   if (auto* cache = node.collections().storage().find<CacheDirFactory>()) readPinLimit = cache->requestPinBytes();
 }
 
@@ -226,7 +228,23 @@ static void enqueue(SearchRequest& req, Run run) {
 }
 
 void SearchEngine::enqueueSubmit(SearchRequest& req, int32_t maxParallel) {
-  enqueue(req, [this, &req, maxParallel] { submit(req, maxParallel); });
+  auto run = [this, &req, maxParallel] { submit(req, maxParallel); };
+  if (!req.shape) {
+    enqueue(req, run);
+    return;
+  }
+  try {
+    Signal::emit("searchEnqueue");
+    if (scheduler.cheap(req.shape)) {
+      req.placement = MetricStage::SEARCH_LIGHT_WAIT;
+      scheduler.runLight(run);
+    } else {
+      req.placement = MetricStage::SEARCH_FAIR_WAIT;
+      scheduler.enqueue(LuxirNode::target(req.tenant, req.proto.collection).label(), run);
+    }
+  } catch (...) {
+    failUnstarted(req);
+  }
 }
 
 void SearchEngine::enqueueRounds(SearchRequest& req) {
@@ -253,6 +271,7 @@ void SearchEngine::dispatch(SearchRequest& req, int32_t maxParallel, Receiver re
       req.fail(*rejected);
       return;
     }
+    if (receiver != Receiver::MAY_EXECUTE && scheduler.enabled()) req.shape = searchShape(req.tenant, req.proto);
     if (!req.proto.min_commit.empty()) {
       try {
         auto floor = CommitId::parse(req.proto.min_commit);
@@ -289,7 +308,14 @@ void SearchEngine::dispatch(SearchRequest& req, int32_t maxParallel, Receiver re
         return;
       }
     }
-    runOnReceiver = receiver == Receiver::MAY_EXECUTE && maxParallel != 1;
+    runOnReceiver = receiver != Receiver::OFFLOAD && maxParallel != 1;
+    if (runOnReceiver && req.shape) {
+      runOnReceiver = maxParallel != 0 || scheduler.cheap(req.shape);
+      if (runOnReceiver) {
+        scheduler.countReceiver();
+        req.placement = MetricStage::SEARCH_RECEIVER_HELD;
+      }
+    }
   } catch (...) {
     failUnstarted(req);
     return;
@@ -306,20 +332,44 @@ void SearchEngine::submit(SearchRequest& req, int32_t maxParallel) {
   req.maxParallel = maxParallel;
   if (req.counting) {
     node.metrics->complete(metricActivity(MetricStage::SEARCH_QUEUE_WAIT), MetricOutcome::OK, nanosSince(req.ready));
+    if (req.placement && *req.placement != MetricStage::SEARCH_RECEIVER_HELD) {
+      node.metrics->complete(metricActivity(*req.placement), MetricOutcome::OK, nanosSince(req.ready));
+    }
   }
   req.inflight.phase(InflightPhase::RUNNING);
   // Before any read: the sources of this request's cold reads see its deadline and stop token.
   req.readContext->stop = req.control.stopToken();
   req.readContext->deadline = req.control.stopDeadline();
-  runRounds(req);
+  if (!req.shape) {
+    runRounds(req);
+    return;
+  }
+  // The request may be gone when its rounds have run.
+  auto shape = req.shape;
+  bool onReceiver = req.placement == MetricStage::SEARCH_RECEIVER_HELD;
+  auto started = std::chrono::steady_clock::now();
+  auto held = threadHeldNanos();
+  // One that failed, say as its deadline passed in the queue, may have done
+  // little of its work.
+  bool complete = runRounds(req);
+  scheduler.learn(shape, threadHeldNanos() - held, complete);
+  if (onReceiver) {
+    node.metrics->complete(metricActivity(MetricStage::SEARCH_RECEIVER_HELD), MetricOutcome::OK, nanosSince(started));
+  }
 }
 
-void SearchEngine::runRounds(SearchRequest& req) {
+bool SearchEngine::runRounds(SearchRequest& req) {
   LoadScope load(LoadKind::REQUEST);
   SearchActivity::Scope searching;  // narrows background work (BackgroundGate)
   // Paused emitters hand off to the last stream. Otherwise bodyDone() sends
   // the final response and may delete the request.
-  do runBody(req); while (req.bodyDone());
+  bool ok;
+  do {
+    runBody(req);
+    std::lock_guard lock(req.mutex);
+    ok = req.lastResponse && !req.lastResponse->proto.error;
+  } while (req.bodyDone());
+  return ok;
 }
 
 void SearchEngine::getResources(SearchRequest& req) {

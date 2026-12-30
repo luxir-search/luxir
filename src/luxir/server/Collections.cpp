@@ -17,6 +17,7 @@
 #include "luxir/search/IndexReader.h"
 #include "luxir/search/TermHeadsCache.h"
 #include "luxir/search/WordRows.h"
+#include "luxir/search/ColumnCodes.h"
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/reader/IdFilter.h"
 #include "luxir/schema/Schema.h"
@@ -188,11 +189,12 @@ void Collections::validate(const CollectionId& id) {
 
 Collections::Collections(const LuxirConfig& config, std::string lifetime, CollectionEvents& events, IndexRamBudget& indexRamBudget,
                          oneapi::tbb::task_arena& arena, std::shared_ptr<TermHeadsCache> termHeads,
-                         std::shared_ptr<WordRowsCache> wordRows, std::shared_ptr<Metrics> metrics,
-                         CommitSnapshotRegistry::Now now)
+                         std::shared_ptr<WordRowsCache> wordRows, std::shared_ptr<ColumnCodesCache> columnCodes,
+                         std::shared_ptr<Metrics> metrics, CommitSnapshotRegistry::Now now)
     : now(std::move(now)), metrics(std::move(metrics)), termHeads(std::move(termHeads)), wordRows(std::move(wordRows)),
+      columnCodes(std::move(columnCodes)),
       config(config), lifetime(std::move(lifetime)), events(events), indexRamBudget(indexRamBudget), arena(arena),
-      verifyOnOpen(config.store.verify_on_open == "full"), cacheDefaultBytes(config.queryCacheBytes) {
+      verifyOnOpen(config.store.verify_on_open == "full"), cacheDefaultBytes((size_t)config.queryCacheBytes) {
   if (!verifyOnOpen && config.store.verify_on_open != "none") throw std::invalid_argument("store.verify-on-open must be none or full");
   // Backend, then plugin layers (innermost first), then the core wrappers below.
   const auto& storage = StorageRegistry::global();
@@ -755,6 +757,7 @@ std::shared_ptr<Collection> Collections::makeCollection(const CollectionId& name
   col->shard->getReaderManager().metrics = metrics;
   col->shard->getReaderManager().termHeads = std::make_shared<TermHeadsFields>(termHeads);
   col->shard->getReaderManager().wordRows = std::make_shared<WordRowsFields>(wordRows);
+  col->shard->getReaderManager().columnCodes = std::make_shared<ColumnCodesFields>(columnCodes);
   col->shard->getReaderManager().logName = name.label();
   if (factory->freshness.enabled()) col->shard->getReaderManager().enableFreshness(factory->freshness, now);
   const auto& policy = config.replication;

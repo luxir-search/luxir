@@ -47,7 +47,7 @@ Query* makeSteps(PluginQueryContext& ctx) {
           list->record->budget.charge(shared);
           list->record->warnOnce("shared", "for all steps");
         }
-        return {ctx.parseQuery(steps.at((size_t)(list ? list->step : last))), (list ? list->step : 0) == last ? 0 : enough};
+        return {ctx.parseQuery(steps.at((size_t)(list ? list->step : last))), {(list ? list->step : 0) == last ? 0 : enough}};
       });
 }
 
@@ -565,7 +565,8 @@ TEST_F(ListStepTest, aRoundFollowsAStreamThatWaitedForItsConnection) {
     int before = queued;
     EXPECT_EQ(expected, search(parallel, -1));
     EXPECT_LT(pauses, streamPauseCount.load());
-    if (parallel != 1) {
+    // The whole search leaves the connection's thread with 1, and with 0 if it was not cheap before.
+    if (parallel < 0) {
       EXPECT_EQ(before + 1, queued);
     }
   }

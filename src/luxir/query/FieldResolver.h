@@ -192,8 +192,17 @@ struct ResolvedWeightedField {
   bool prefix = true;
   const api::FieldProximity* proximity = nullptr;
   const api::Typos* typos = nullptr;
+  std::optional<bool> spacing = {};
+  std::optional<api::PrefixLengthWeight> prefixLengthWeight = {};
 
   FieldType& type() const { return *target->fieldType; }
+
+  std::optional<float> fixedPrefixLengthWeight() const {
+    if (prefixLengthWeight) {
+      if (const auto* weight = std::get_if<double>(&prefixLengthWeight->kind)) return (float)*weight;
+    }
+    return std::nullopt;
+  }
 };
 
 // Fields in groups that one analysis of a text can serve.
@@ -237,7 +246,25 @@ std::vector<ResolvedWeightedField> resolveWeightedFields(
   for (const auto& field : requested) {
     float weight = field.weight.value_or(1.0f);
     bool prefix = true;
-    if constexpr (std::is_same_v<Field, api::InstantField>) prefix = !field.prefix || !field.prefix->off;
+    std::optional<api::PrefixLengthWeight> prefixLengthWeight;
+    if constexpr (std::is_same_v<Field, api::InstantField>) {
+      if (const auto& settings = field.prefix) {
+        if (settings->typos) {
+          throw RequestError("Set 'prefix.typos' on instant_query. A field's 'prefix' takes true, false, or 'length_weight'.");
+        }
+        prefix = !settings->off;
+        prefixLengthWeight = settings->length_weight;
+        if (prefixLengthWeight) {
+          const auto& kind = prefixLengthWeight->kind;
+          const auto* weight = std::get_if<double>(&kind);
+          const auto* adaptive = std::get_if<bool>(&kind);
+          if (weight ? !(*weight >= 0.0 && *weight <= 1.0) : !(adaptive && *adaptive)) {
+            throw RequestError(std::format("{} field '{}' prefix.length_weight requires a finite number from 0 to 1 or 'adaptive'",
+                                           query, field.field));
+          }
+        }
+      }
+    }
     resolve(field.field, [&](std::string_view name, const ResolvedFieldHandle& target) {
       auto [entry, inserted] = seen.try_emplace(target.physicalName, resolved.size());
       if (inserted) {
@@ -246,6 +273,14 @@ std::vector<ResolvedWeightedField> resolveWeightedFields(
         auto& first = resolved[entry->second];
         first.weight = std::max(first.weight, weight);
         if constexpr (std::is_same_v<Field, api::InstantField>) first.prefix &= prefix;
+      }
+      if (prefixLengthWeight) {
+        auto& first = resolved[entry->second];
+        if (first.prefixLengthWeight && first.prefixLengthWeight->kind != prefixLengthWeight->kind) {
+          throw RequestError(std::format("{}: conflicting 'prefix.length_weight' settings for field '{}'",
+                                         query, target.physicalName));
+        }
+        first.prefixLengthWeight = prefixLengthWeight;
       }
       if constexpr (requires { field.proximity; }) {
         if (field.proximity) {
@@ -260,13 +295,27 @@ std::vector<ResolvedWeightedField> resolveWeightedFields(
       if constexpr (requires { field.typos; }) {
         if (field.typos) {
           auto& first = resolved[entry->second];
-          if (first.typos && (first.typos->off != field.typos->off || first.typos->no_edits != field.typos->no_edits
-              || !std::ranges::equal(first.typos->lengths, field.typos->lengths)
-              || !std::ranges::is_permutation(first.typos->no_edit_words, field.typos->no_edit_words))) {
+          if (first.typos && (first.typos->off != field.typos->off
+              || first.typos->no_edits.has_value() != field.typos->no_edits.has_value()
+              || (field.typos->no_edits && !std::ranges::is_permutation(first.typos->no_edits->v, field.typos->no_edits->v))
+              || first.typos->lengths.has_value() != field.typos->lengths.has_value()
+              || (field.typos->lengths && !std::ranges::equal(first.typos->lengths->v, field.typos->lengths->v))
+              || first.typos->no_edit_words.has_value() != field.typos->no_edit_words.has_value()
+              || (field.typos->no_edit_words &&
+                  !std::ranges::is_permutation(first.typos->no_edit_words->v, field.typos->no_edit_words->v)))) {
             throw RequestError(std::format("{}: conflicting 'typos' settings for field '{}'",
                                            query, target.physicalName));
           }
           first.typos = &*field.typos;
+        }
+      }
+      if constexpr (requires { field.spacing; }) {
+        if (field.spacing) {
+          auto& first = resolved[entry->second];
+          if (first.spacing && first.spacing != field.spacing) {
+            throw RequestError(std::format("{}: use one 'spacing' setting for field '{}'", query, target.physicalName));
+          }
+          first.spacing = field.spacing;
         }
       }
       return resolved.size();

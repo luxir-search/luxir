@@ -47,6 +47,7 @@ enum class FilterKeyTag : uint8_t {
   BOOLEAN_OPTIONAL = 41,
   BOOLEAN_PROHIBITED = 42,
   BOOLEAN_FILTER = 43,
+  CHOSEN_WORD = 44,  // no query, see FilterCache::Fact
 };
 
 // Correctness envelope: output path, schemaGen and timeZone, plus coreGen for CORE_STABLE scope.
@@ -115,6 +116,8 @@ class FilterKeyBuilder {
   }
 
 public:
+  bool isEmpty() const { return bytes.empty(); }
+
   void appendKind(QueryKind kind) {
     bytes.push_back((std::byte)kind);
   }

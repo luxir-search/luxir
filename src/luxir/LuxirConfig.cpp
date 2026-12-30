@@ -202,9 +202,10 @@ void LuxirConfig::addOptions(CLI::App& app) {
                  "Seconds between node activity summary lines (0 disables)")
       ->default_val(log.summary_interval_s);
   app.add_option("--query-cache-bytes", queryCacheBytes,
-                 "Per-shard query cache payload budget (0 disables it)")
+                 "Query cache payload budget of each collection (0 disables it)")
       ->transform(CLI::AsSizeValue(false))
-      ->default_str("64MB");
+      ->check(CLI::NonNegativeNumber)
+      ->default_str("a 32nd of --max-ram-mb, from 64MiB to 256MiB");
   // No default_val: the -1 sentinel in the bound field is what tells
   // resolveRamBudgets() the user did not set one.
   app.add_option("--max-ram-mb", max_ram_mb,
@@ -550,6 +551,11 @@ void LuxirConfig::addOptions(CLI::App& app) {
                  "Max nesting depth of search operations in one request")
       ->default_val(search.max_op_depth)
       ->check(CLI::PositiveNumber);
+  app.add_option("--search.cheap-max-us", search.cheap_max_us,
+                 "Searches that recently took a thread for at most this many microseconds run at once; "
+                 "others wait for a worker, and collections take turns (0 = off)")
+      ->default_val(search.cheap_max_us)
+      ->check(CLI::Range((int64_t)0, (int64_t)60'000'000));
   app.add_option("--search.fanout-grain-us", search.fanout_grain_us,
                  "Adaptive fan-out grain and credit in microseconds (-1 = never publish)")
       ->default_val(search.fanout_grain_us)
@@ -587,7 +593,13 @@ void LuxirConfig::addOptions(CLI::App& app) {
                  "Node-wide memory for positional word rows and their builds (0 = none are built)")
       ->transform(CLI::AsSizeValue(false))
       ->check(CLI::NonNegativeNumber)
-      ->default_str("a sixteenth of --max-ram-mb, or 256MiB");
+      ->default_str("an eighth of --max-ram-mb, at least 256MiB or half of it");
+  app.add_option("--search.column-codes-max-bytes",
+                 search.column_codes_max_bytes,
+                 "Node-wide memory for the codes that rank typed text by a column without reading it (0 = none are built)")
+      ->transform(CLI::AsSizeValue(false))
+      ->check(CLI::NonNegativeNumber)
+      ->default_str("a sixteenth of --max-ram-mb");
   app.add_option("--search.multiterm-max-expansions",
                  search.multiterm_max_expansions,
                  "Operator opt-in term cap per segment for prefix/wildcard/regex/range; "
@@ -668,7 +680,25 @@ void LuxirConfig::resolveRamBudgets() {
   }
 
   if (search.word_rows_max_bytes < 0) {
-    search.word_rows_max_bytes = max_ram_mb > 0 ? max_ram_mb * 1024 * 1024 / 16 : 256LL << 20;
+    // The positions of a million long texts need more than a hundred MiB, and
+    // without them typing in such a field takes twice as long.  Tables are only
+    // built where they are used, so a small node may give them up to half.
+    constexpr int64_t least = 256LL << 20;
+    int64_t bytes = max_ram_mb * 1024 * 1024;
+    search.word_rows_max_bytes = max_ram_mb > 0 ? (std::max)(bytes / 8, (std::min)(least, bytes / 2)) : least;
+  }
+
+  if (queryCacheBytes < 0) {
+    // Each collection has a cache of its own, so the share is small. A cache keeps no set larger
+    // than a fifth of it, and with less than 64 MiB that leaves out those of large segments.
+    constexpr int64_t least = 64LL << 20, most = 256LL << 20;
+    queryCacheBytes = max_ram_mb > 0 ? std::clamp(max_ram_mb * 1024 * 1024 / 32, least, most) : most;
+  }
+
+  if (search.column_codes_max_bytes < 0) {
+    // A byte for each document and column that ranks typed text, seldom more
+    // than a few columns.
+    search.column_codes_max_bytes = max_ram_mb > 0 ? max_ram_mb * 1024 * 1024 / 16 : INT64_MAX;
   }
 
   if (index.max_inverter_ram_mb < 0) {

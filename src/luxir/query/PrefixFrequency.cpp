@@ -298,11 +298,11 @@ int64_t PrefixFrequency::estimate() const {
       largest = std::max(largest, term->df);
     }
   } else {
-    if (auto cached = use.loadPrefixEstimate()) return owned.estimate = *cached;
+    if (auto* known = static_cast<const FrequencyEstimate*>(use.loadFact())) return owned.estimate = known->docFreq;
     auto& field = *context.getCachedFieldInfo(query.getField());
     largest = largestPrefixTerm(context, query, field, owned, largest);
     owned.estimate = price(largest);
-    use.storePrefixEstimate(owned.estimate);
+    if (use.takesFact()) use.storeFact(std::make_shared<FrequencyEstimate>(owned.estimate));
     return owned.estimate;
   }
   return owned.estimate = price(largest);
@@ -360,9 +360,9 @@ std::pair<int64_t, int64_t> PrefixFrequency::liveBounds(bool hasDeletes) const {
   if (!hasDeletes) return {facts.field.lower, facts.field.upper};
   int64_t lower = 0, upper = 0;
   for (const auto& segment : context.topReader.segments()) {
-    auto [lo, hi] = luxir::liveBounds(facts.segments[(size_t)segment.ord], segment);
-    lower += lo;
-    upper += hi;
+    const auto& leaf = facts.segments[(size_t)segment.ord];
+    lower += std::max(0, leaf.lower() - segment.numDeletes());
+    upper += std::min(leaf.upper(), segment.numLive());
   }
   return {lower, upper};
 }

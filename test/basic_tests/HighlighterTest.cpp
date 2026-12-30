@@ -137,6 +137,30 @@ TEST_F(HighlighterTest, collectsPositiveQueryUnits) {
             tagged(*filtered->docList()));
 }
 
+TEST_F(HighlighterTest, curlyApostrophePrefixKeepsSourceSpelling) {
+  ASSERT_TRUE(helper.index(flatdoc("id", "one", "body_un", "Please d\u00f6n\u2019t go"), UpdateMessage::COMMIT).success);
+  auto req = run(top(R"({"prefix":{"field":"body_un","prefix":"d\u00f6n\u2018"}})"));
+  ASSERT_OK(req);
+  ASSERT_EQ(1, req->docList()->row_count);
+  EXPECT_EQ((std::vector<std::string_view>{"Please <em>d\u00f6n\u2019t</em> go"}), tagged(*req->docList(), 0, "body_un"));
+}
+
+TEST_F(HighlighterTest, curlyApostropheExactTermMatchesWholeText) {
+  std::string text;
+  for (int i = 0; i < 3000; ++i) text += "filler ";
+  text += "Please d\u00f6n\u2019t go";
+  ASSERT_TRUE(helper.index(flatdoc("id", "one", "body_un", text), UpdateMessage::COMMIT).success);
+  auto json = top(R"({"match":{"body_un":"d\u00f6n\u2018t"}})", R"({"fragment_size":20,"max_fragments":1})");
+  HighlightPathStats stats;
+  auto req = run(json, stats);
+  ASSERT_OK(req);
+  EXPECT_EQ(1u, stats.count(HighlightPath::POSTINGS));
+  auto fragments = tagged(*req->docList(), 0, "body_un");
+  ASSERT_EQ(1u, fragments.size());
+  EXPECT_TRUE(fragments.front().contains("<em>d\u00f6n\u2019t</em>"));
+  expectWhole(json, *req->docList());
+}
+
 TEST_F(HighlighterTest, variantsAndStoredStringPrimary) {
   SchemaBuilder b;
   using Type = api::FieldDef::FieldClass;
@@ -719,7 +743,7 @@ TEST_F(HighlighterTest, contextMarksInAdjacentBuckets) {
   expectWhole(json, *fast->docList());
 }
 
-TEST_F(HighlighterTest, stalePostingsDiscardFirstPickOnLaterMismatch) {
+TEST_F(HighlighterTest, stalePostingsSkipCheckpointAnalysis) {
   auto schema = [&](bool lower) {
     SchemaBuilder builder;
     auto& body = builder.field("body");
@@ -740,7 +764,7 @@ TEST_F(HighlighterTest, stalePostingsDiscardFirstPickOnLaterMismatch) {
   auto fast = run(json, stats);
   ASSERT_OK(fast);
   EXPECT_EQ(1u, stats.count(HighlightPath::MISMATCH));
-  EXPECT_EQ(2u, stats.buckets.load());
+  EXPECT_EQ(0u, stats.buckets.load());
   expectWhole(json, *fast->docList());
   EXPECT_EQ(2u, tagged(*fast->docList(), 0, "body").size());
 }
