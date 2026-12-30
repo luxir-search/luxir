@@ -156,7 +156,7 @@ void TopDocsReq::runSourceSelection(SourceSelectionTiming timing) {
         *query, preparation.placement == TopDocsPlacement::ROOT_OP, scalar);
   };
   // Which documents have all words, and their scores, is not in a cached set.
-  bool mayOmit = !mayLackWords();
+  bool mayOmit = !pins && !mayLackWords();
   if (mayOmit && preparation.pureCountShape && canOmitWeightForCacheFirstMembership(*query)
       && !directCountAvailable(*query, *view)
       && cache != nullptr && cache->enabled()) {
@@ -338,6 +338,7 @@ void TopDocsReq::declareReads(ReadDeclarer& reads) const {
   int32_t membership = Query::membershipWeightFlags(selected.requestFlags);
   int32_t ranking = Query::rankingWeightFlags(selected.requestFlags);
   bool separateFilters = buildsFilterWeights();
+  if (pins) for (const auto& id : pins->indexedIds()) reads.term(planning, "id", id, TERM_DOCS);
   if (preparation.quoteCountQuery) {
     reads.independentRoot(*preparation.quoteCountQuery, planning, membership, {WeightRole::QUOTE_COUNT});
   }
@@ -370,7 +371,9 @@ void TopDocsReq::declareReads(ReadDeclarer& reads) const {
   if (preparation.withoutSelections.query)
     reads.independentRoot(*preparation.withoutSelections.query, planning, membership, {WeightRole::BOUNDED_COUNT});
   if (mayLackWords()) reads.independentRoot(*step->words, planning, membership, {WeightRole::WORDS});
-  if (separateFilters) declareFilterReads(reads, filters, planning, selected.requestFlags);
+  if (separateFilters || (pins && preparation.foldFilters)) {
+    declareFilterReads(reads, filters, planning, selected.requestFlags);
+  }
   if (hasOrdinaryExactDomain() && buildsSeparateExactDomain()) {
     reads.independentRoot(*preparation.domainQuery, planning, membership, {WeightRole::EXACT_DOMAIN});
     declareFilterReads(reads, filters, planning, membership, WeightRole::DOMAIN_FILTER);
@@ -379,6 +382,7 @@ void TopDocsReq::declareReads(ReadDeclarer& reads) const {
 }
 
 void TopDocsReq::materialize() {
+  if (pins) pins->resolve(req, *view);
   // The check runs after collection, when other lists may also be checking.
   if (openQuote) planning.wordRows();
   matchKeys->simplify(sortPlan);
@@ -494,6 +498,9 @@ void TopDocsReq::materialize() {
   auto filterWeights = buildsFilterWeights()
     ? buildFilterWeights(filters, *qcontext, requestFlags)
     : std::span<Query::Weight*>{};
+  if (pins && preparation.foldFilters) {
+    foldedPinFilterWeights = buildFilterWeights(filters, *qcontext, requestFlags);
+  }
   if (domainVariants.sourceCount() > 0) {
     domainVariants.buildWeights(
         *qcontext, planning, requestFlags);
@@ -827,7 +834,7 @@ void TopDocsReq::CalcBase::prepareAndDispatch(FanoutScope* tg) {
     });
     prepareDomains<Structural>(tg);
   }
-  dispatch<Structural, MetricGroups, Admission>(tg, thisOp().domainVariants.empty()
+  dispatch<Structural, MetricGroups, Admission>(tg, requiresWholeIndexPrepare && thisOp().domainVariants.empty()
       ? std::span<const DomainHandle>(effectiveDomains) : std::span<const DomainHandle>(inputDomains));
 }
 
@@ -840,9 +847,10 @@ void TopDocsReq::CalcBase::prepareDomains(FanoutScope* tg) {
   // resets and facet domains below prepare again without.
   baseCtx.keepSelections = true;
   bool routed = !op.domainVariants.empty();
+  bool eligibilityOnly = !requiresWholeIndexPrepare;
   bool mainNeedsPrepare = op.weight != nullptr && (op.wholeMembershipPlan.preparesMainWeight(*op.weight) ||
                                                    op.weight->needsPrepare());
-  if (routed) {
+  if (routed && !eligibilityOnly) {
     size_t segmentCount = op.view->segments().size();
     preparedRoutedReservations.resize(segmentCount);
     if (mainNeedsPrepare || op.domainVariants.hasConsumingInheritExtras()) {
@@ -857,7 +865,21 @@ void TopDocsReq::CalcBase::prepareDomains(FanoutScope* tg) {
       op.planning.filterUses->enableRoutedAccounting(i, op.req.memoryTracker, detail);
     }
   }
-  preparedFilterSources = QueryPrep::prepareFilterSources(op.filterWeights, op.filterUses, baseCtx);
+  preparedFilterSources = QueryPrep::prepareFilterSources(op.pinFilterWeights(), op.pinFilterUses(), baseCtx);
+  if (op.pins) {
+    int32_t previous = -1;
+    for (const auto& pin : op.pins->resolvedPins()) {
+      int32_t ord = pin.doc.segment();
+      if (ord == previous) continue;
+      preparePinEligibility(op.view->segments()[(size_t)ord], inputDomains[(size_t)ord]);
+      previous = ord;
+    }
+  }
+  if (op.pins && op.collapse && !op.pins->resolvedPins().empty()) {
+    pinKeys.resize(pinHits.size());
+    op.selectPinGroupHeads(pinHits, pinKeys, pinKeyBytes);
+  }
+  if (eligibilityOnly) return;
   if constexpr (Structural)
     for (const auto& source : preparedFilterSources) {
       retainPreparedWindow(op.req.memoryTracker, structuralReset->preparedCharges, source.prepared.get());
@@ -1160,6 +1182,7 @@ void TopDocsReq::CalcBase::prepareDomainQueryVariants(std::span<DocSet* const> l
     for (size_t i = 0; i < segmentCount; i++) {
       base.push_back(reset ? eligibility[i][variant]
                            : preparedVariantInheritBases[i][op.domainVariants.inheritBase(variant)]);
+      if (!reset && op.pins) base.back() = withPins(segments[i], std::move(base.back()));
     }
     auto filtered = scoped.filter(op.domainVariants.extraSources(variant), base,
         [&](size_t source, size_t i, const DomainHandle& incoming) {

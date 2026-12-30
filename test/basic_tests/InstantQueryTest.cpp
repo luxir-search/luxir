@@ -2849,6 +2849,50 @@ TEST_F(InstantQueryTest, openQuoteTryUnderfilledHeapAndCountModes) {
   EXPECT_TRUE(openQuoteDetail(*explain).empty());
 }
 
+TEST_F(InstantQueryTest, pinsUseThePhraseMembershipOfAnOpenQuote) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_un", "red fox"),
+                               flatdoc("id", "2", "title_un", "red swift fox")}, UpdateMessage::COMMIT).success);
+  auto req = runSelectionList(helper, R"({"profile":true,"query":{"instant_query":{
+      "q":"\"red fo","fields":["title_un"],"relax":false}},"pins":["2"],
+      "get_scores":true,"fields":["id"],"document_format":"rows","count_limit":-1})");
+  ASSERT_OK(req);
+  EXPECT_TRUE(openQuoteDetail(*req).empty());
+  EXPECT_EQ(2, req->docList()->found);
+  EXPECT_EQ(1, req->docList()->found_pinned);
+  auto docs = req->docList()->docs;
+  ASSERT_EQ(2u, docs.size());
+  EXPECT_EQ("2", std::get<std::string_view>(docs[0].fields.at("id")->kind));
+  EXPECT_FALSE(docs[0].fields.contains("_score_"));
+  EXPECT_TRUE(docs[1].fields.contains("_score_"));
+}
+
+TEST_F(InstantQueryTest, latePinUsesTheOrganicPrefixBeforeSkippingRelaxation) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_un", "computer amber"),
+                               flatdoc("id", "2", "title_un", "computer amber"),
+                               flatdoc("id", "3", "title_un", "computer")}, UpdateMessage::COMMIT).success);
+  constexpr std::string_view body = R"({"query":{"instant_query":{
+      "q":"computer amber ","fields":["title_un"],"typos":false,
+      "relax":{"typos_below":0,"missing_below":20,"max_missing":1}}},
+      "pins":[{"id":"1","at":20}],"fields":["id"],"limit":1})";
+  auto req = runSelectionList(helper, body);
+  ASSERT_OK(req);
+  EXPECT_EQ(0, selectionStep(*req));
+  auto docs = req->getAllDocs();
+  ASSERT_EQ(1u, docs.size());
+  EXPECT_EQ("2", std::get<std::string>(*find(docs[0], "id")));
+
+  auto evidence = runSelectionList(helper, R"({"query":{"instant_query":{
+      "q":"computer amber ","fields":["title_un"],"typos":false,
+      "relax":{"typos_below":0,"missing_below":20,"max_missing":1}}},
+      "pins":["3"],"get_scores":true,"document_format":"rows","fields":["id"],"limit":1})");
+  ASSERT_OK(evidence);
+  EXPECT_GT(selectionStep(*evidence), 0);
+  ASSERT_EQ(1u, evidence->docList()->docs.size());
+  EXPECT_TRUE(evidence->docList()->docs[0].fields.contains("_score_"));
+}
+
 TEST_F(InstantQueryTest, openQuoteEstimateIsNotLimitedToTheRankedHits) {
   SearchOverridesGuard restore(TopDocsReq::disableOpenQuoteTryForTests);
   helper.clear();

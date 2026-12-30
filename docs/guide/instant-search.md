@@ -531,6 +531,7 @@ trying another value needs no change to the index.
 | `queryType` | `prefix` | `prefixSearch` | `prefix` |
 | `minProximity`, the `proximity` criterion | part of `_text_match`, `prioritize_token_position` | the `proximity` rule, `proximityPrecision` | [`proximity`](query-reference.md#words-close-together) |
 | `removeWordsIfNoResults` | `drop_tokens_threshold` | `matchingStrategy` | `relax` |
+| `promote` in a rule | `pinned_hits` | a rule that pins | [`pins`](searching.md#pinned-results) |
 | `facets`, `facetFilters` | `facet_by`, `filter_by` | `facets`, `filter` | `field_facet` with `selected` |
 | `attributesToHighlight` | `highlight_fields` | `attributesToHighlight` | `highlight` |
 

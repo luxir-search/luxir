@@ -187,6 +187,8 @@ defaults and constraints are described in the comments and guides.
 - [`OutcomeStats`](#message-luxir.outcomestats)
 - [`PhraseOptions`](#message-luxir.phraseoptions)
 - [`PhraseQuery`](#message-luxir.phrasequery)
+- [`Pin`](#message-luxir.pin)
+- [`PinResult`](#message-luxir.pinresult)
 - [`PluginOp`](#message-luxir.pluginop)
 - [`PluginQuery`](#message-luxir.pluginquery)
 - [`Popularity`](#message-luxir.popularity)
@@ -1165,10 +1167,12 @@ A batch of returned documents. Document i is the merge of columns row i and docs
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
-| <a id="field-luxir.doclist.found"></a>[`found`](#field-luxir.doclist.found) | 1 | `sint64` | optional | Match count when count\_limit is nonzero or the estimate\_count flag applies. Counts groups with collapse; otherwise Fusion counts source-union documents before paging. |
+| <a id="field-luxir.doclist.found"></a>[`found`](#field-luxir.doclist.found) | 1 | `sint64` | optional | Match count before paging when count\_limit is nonzero or estimate\_count applies. With pins, includes the union of organic matches and eligible pins. With collapse, counts distinct groups in that union after applying the missing-key policy. Fusion counts the source-union documents, or their groups with collapse. |
+| <a id="field-luxir.doclist.found_pinned"></a>[`found_pinned`](#field-luxir.doclist.found_pinned) | 17 | `sint64` | optional | Increment to found from pins. With collapse this is the number of pinned groups absent from the organic matches. Only the leading pin of a group contributes to the union, even when it adds a document to an existing group. |
+| <a id="field-luxir.doclist.pins"></a>[`pins`](#field-luxir.doclist.pins) | 18 | [`PinResult`](#message-luxir.pinresult) | repeated | With explain\_pins, one result per written pin in order, in the first batch of the list even if the page is empty. |
 | <a id="field-luxir.doclist.found_gte"></a>[`found_gte`](#field-luxir.doclist.found_gte) | 9 | `bool` | singular | True when found is a lower bound. Neither this nor found\_estimated means the count is exact. |
 | <a id="field-luxir.doclist.found_estimated"></a>[`found_estimated`](#field-luxir.doclist.found_estimated) | 16 | `bool` | singular | True when found was extrapolated from a sample of the index; it may be above or below the exact count, within what index statistics allow. |
-| <a id="field-luxir.doclist.found_docs"></a>[`found_docs`](#field-luxir.doclist.found_docs) | 2 | `sint64` | optional | Collapse only, when count\_limit is nonzero, after missing=drop. |
+| <a id="field-luxir.doclist.found_docs"></a>[`found_docs`](#field-luxir.doclist.found_docs) | 2 | `sint64` | optional | Collapse only, with found: distinct organic documents and leading pinned documents before paging, excluding documents dropped by the missing policy. |
 | <a id="field-luxir.doclist.found_groups"></a>[`found_groups`](#field-luxir.doclist.found_groups) | 8 | `sint64` | optional | Diversify only, with nonzero count\_limit: distinct eligible keys. |
 | <a id="field-luxir.doclist.found_complete"></a>[`found_complete`](#field-luxir.doclist.found_complete) | 10 | `sint64` | optional | What \`found\` counts of the documents that have all words of the query. Set with \`found\` if others may lack some, and never more. Both are lower bounds with \`found\_gte\`. This is never an estimate: with \`found\_estimated\` it is exact. Omitted if a bounded tally stops before it finds a document with all words. |
 | <a id="field-luxir.doclist.groups"></a>[`groups`](#field-luxir.doclist.groups) | 7 | [`GroupTable`](#message-luxir.grouptable) | singular | Collapse only: complete metadata aligned with this batch's rows. |
@@ -2386,6 +2390,31 @@ Phrase matching options. A present empty message requests an exact phrase.
 | <a id="field-luxir.phrasequery.slop"></a>[`slop`](#field-luxir.phrasequery.slop) | 6 | `int32` | singular | Maximum spread of rebased positions: max(docPos-queryPos) minus min(docPos-queryPos). Must be nonnegative. Adjacent transposition costs 2; this is not the number of words between terms. Zero is exact. |
 | <a id="field-luxir.phrasequery.positions"></a>[`positions`](#field-luxir.phrasequery.positions) | 15 | `int32` | repeated | optional positions of the terms |
 | <a id="field-luxir.phrasequery.analyzer"></a>[`analyzer`](#field-luxir.phrasequery.analyzer) | 7 | `string` | singular | Analyzes text or words with this named analyzer instead of the field's; the same names as Match.analyzer. Not valid with terms or terms\_bin. |
+
+<a id="message-luxir.pin"></a>
+
+### luxir.Pin
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.pin.id"></a>[`id`](#field-luxir.pin.id) | 1 | `string` | singular |  |
+| <a id="field-luxir.pin.at"></a>[`at`](#field-luxir.pin.at) | 2 | `int64` | optional | One-based position in the whole list. |
+| <a id="field-luxir.pin.ignore"></a>[`ignore`](#field-luxir.pin.ignore) | 3 | [`Pin.Ignore`](#enum-luxir.pin.ignore) | singular |  |
+
+<a id="message-luxir.pinresult"></a>
+
+### luxir.PinResult
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.pinresult.id"></a>[`id`](#field-luxir.pinresult.id) | 1 | `string` | singular |  |
+| <a id="field-luxir.pinresult.at"></a>[`at`](#field-luxir.pinresult.at) | 2 | `int64` | optional | A qualifying pin's actual one-based place before offset. |
+| <a id="field-luxir.pinresult.dropped"></a>[`dropped`](#field-luxir.pinresult.dropped) | 3 | [`PinResult.DropReason`](#enum-luxir.pinresult.dropreason) | singular | Set for dropped pins, which have no place. |
+| <a id="field-luxir.pinresult.reserved"></a>[`reserved`](#field-luxir.pinresult.reserved) | 4 | `int64` | optional | A qualifying pin beyond the end of the page, or with limit 0, reports its one-based reservation in place of at. A short list may move the pin up. |
 
 <a id="message-luxir.pluginop"></a>
 
@@ -3778,6 +3807,8 @@ Restricts which terms of a STRING or ID field can become ordinary buckets of a F
 | <a id="field-luxir.topdocs.ops"></a>[`ops`](#field-luxir.topdocs.ops) | 15 | map&lt;`string`, [`SearchOp`](#message-luxir.searchop)&gt; | map | sub-facets or search operations performed over docs that match this query. |
 | <a id="field-luxir.topdocs.matched_queries"></a>[`matched_queries`](#field-luxir.topdocs.matched_queries) | 16 | [`MatchedQueries`](#message-luxir.matchedqueries) | singular | If present, return for each document the pseudo-field \_matched\_queries\_ naming the clauses of query and filter that the document matches. |
 | <a id="field-luxir.topdocs.highlight"></a>[`highlight`](#field-luxir.topdocs.highlight) | 27 | [`Highlight`](#message-luxir.highlight) | singular | Return snippets of stored text in the \_highlight\_ column. |
+| <a id="field-luxir.topdocs.pins"></a>[`pins`](#field-luxir.topdocs.pins) | 29 | [`Pin`](#message-luxir.pin) | repeated | Promote eligible documents before paging. |
+| <a id="field-luxir.topdocs.explain_pins"></a>[`explain_pins`](#field-luxir.topdocs.explain_pins) | 33 | `bool` | optional | Report a result for every pin. Ignored if pins is empty. |
 
 <a id="message-luxir.transportstats"></a>
 
@@ -4078,6 +4109,8 @@ Matches an entire indexed term. \`\*\` matches any bytes, \`?\` matches one code
 - [`LinearFusion.Normalization`](#enum-luxir.linearfusion.normalization)
 - [`Match.Operator`](#enum-luxir.match.operator)
 - [`MultiMatchQuery.Mode`](#enum-luxir.multimatchquery.mode)
+- [`Pin.Ignore`](#enum-luxir.pin.ignore)
+- [`PinResult.DropReason`](#enum-luxir.pinresult.dropreason)
 - [`RangeFacet.Bounds`](#enum-luxir.rangefacet.bounds)
 - [`RangeQuery.Relation`](#enum-luxir.rangequery.relation)
 - [`Relax.Drop`](#enum-luxir.relax.drop)
@@ -4408,6 +4441,32 @@ What a source that did not return a document contributes before combination.
 |---|---|---|
 | <a id="value-luxir.multimatchquery.mode.combined"></a>[`COMBINED`](#value-luxir.multimatchquery.mode.combined) | 0 | TEXT weights scale term frequency and document length at every group size. Other fields are singleton groups with multiplicative weights. |
 | <a id="value-luxir.multimatchquery.mode.per_field"></a>[`PER_FIELD`](#value-luxir.multimatchquery.mode.per_field) | 1 | One match or phrase per field; each weight multiplies its score. |
+
+<a id="enum-luxir.pin.ignore"></a>
+
+### luxir.Pin.Ignore
+
+[Source](../../protos/luxir_types.proto)
+
+| Value | Number | Description |
+|---|---|---|
+| <a id="value-luxir.pin.ignore.none"></a>[`NONE`](#value-luxir.pin.ignore.none) | 0 |  |
+| <a id="value-luxir.pin.ignore.selections"></a>[`SELECTIONS`](#value-luxir.pin.ignore.selections) | 1 |  |
+| <a id="value-luxir.pin.ignore.filters"></a>[`FILTERS`](#value-luxir.pin.ignore.filters) | 2 |  |
+
+<a id="enum-luxir.pinresult.dropreason"></a>
+
+### luxir.PinResult.DropReason
+
+[Source](../../protos/luxir_types.proto)
+
+| Value | Number | Description |
+|---|---|---|
+| <a id="value-luxir.pinresult.dropreason.none"></a>[`NONE`](#value-luxir.pinresult.dropreason.none) | 0 |  |
+| <a id="value-luxir.pinresult.dropreason.unavailable"></a>[`UNAVAILABLE`](#value-luxir.pinresult.dropreason.unavailable) | 1 | Missing, deleted, or outside the incoming domain. |
+| <a id="value-luxir.pinresult.dropreason.filter"></a>[`FILTER`](#value-luxir.pinresult.dropreason.filter) | 2 | Excluded by a list filter. |
+| <a id="value-luxir.pinresult.dropreason.selection"></a>[`SELECTION`](#value-luxir.pinresult.dropreason.selection) | 3 | Excluded by a facet selection or an except\_ops filter. |
+| <a id="value-luxir.pinresult.dropreason.group"></a>[`GROUP`](#value-luxir.pinresult.dropreason.group) | 4 | Another pin leads the group, or collapse drops the missing key. |
 
 <a id="enum-luxir.rangefacet.bounds"></a>
 

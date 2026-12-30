@@ -167,6 +167,6 @@ ExtraColumn sortValuesColumn(const SortPlan* sort, IndexReader& reader, uint64_t
     sortValues(sort, reader, docs, rows, scores, run, mr);
     if (sort) renderSortRanks(run, *sort, flags, mr);
     for (size_t k = 0; k < rows.size(); k++) values[rows[k]].kind = run[k];
-  }};
+  }, true};
 }
 } // namespace luxir

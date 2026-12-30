@@ -94,9 +94,11 @@
 
 #include "luxir/api/PluginArms.h"
 #include "luxir/api/RequestFlags.h"
+#include "luxir/api/build.h"
 #include "luxir/api/sort_clause.h"
 #include "luxir/api/typo_lengths.h"
 #include "luxir/api/weighted_field.h"
+#include "luxir/schema/ValCoerce.h"
 
 // NOTE: relies on luxir_types_json.hpp having defined the luxir::api types and included
 // <hpp_proto/json.hpp>; kept as a separate file only so JSON-dialect code has one home.
@@ -2034,6 +2036,66 @@ void readDecorator(std::string_view key, auto& entries, auto& ctx, auto& it, aut
 }
 
 template <>
+struct from<JSON, luxir::api::Pin> {
+  template <auto Opts>
+  static void readId(std::string_view& id, auto& ctx, auto& it, auto& end) {
+    if (skip_ws<Opts>(ctx, it, end)) return;
+    if ((char)*it == '"') {
+      util::from_json<Opts>(id, ctx, it, end);
+      return;
+    }
+    luxir::api::jsond::Number number;
+    if (!luxir::api::jsond::parseNumber<Opts.null_terminated>(it, end, number)) {
+      ctx.error = error_code::parse_number_failure;
+      return;
+    }
+    char buf[luxir::coerce::TEXT_BUF_SIZE];
+    auto text = number.isInt ? luxir::coerce::toTextScalar(number.i, "id", buf)
+                             : luxir::coerce::toTextScalar(number.d, "id", buf);
+    id = luxir::api::build::arenaStr(ctx.memory_resource(), text);
+    it = number.next;
+  }
+
+  template <auto Opts>
+  static void op(luxir::api::Pin &value,
+                 hpp_proto::concepts::is_non_owning_context auto &ctx,
+                 auto &it, auto &end) {
+    static constexpr auto O = opening_handled_off<ws_handled_off<Opts>()>();
+    if (skip_ws<O>(ctx, it, end)) return;
+    if ((char)*it != '{') {
+      readId<O>(value.id, ctx, it, end);
+      return;
+    }
+    std::string_view key;
+    decltype(auto) keyTarget = ::hpp_proto::detail::as_modifiable(ctx, key);
+    util::scan_object_fields<O, true>(
+        ctx, it, end, keyTarget, [](auto &, auto &) {},
+        [&](auto &vit, auto &vend) {
+          if (key == "id") readId<O>(value.id, ctx, vit, vend);
+          else if (key == "at") util::from_json<O>(value.at, ctx, vit, vend);
+          else if (key == "ignore") {
+            std::string_view ignore;
+            util::from_json<O>(ignore, ctx, vit, vend);
+            using Ignore = luxir::api::Pin::Ignore;
+            if (ignore == "none") value.ignore = Ignore::NONE;
+            else if (ignore == "selections") value.ignore = Ignore::SELECTIONS;
+            else if (ignore == "filters") value.ignore = Ignore::FILTERS;
+            else value.ignore = (Ignore)-1;
+          }
+          else ctx.error = error_code::unknown_key;
+          return bool(ctx.error);
+        }, [](auto &, auto &) {});
+  }
+};
+
+template <auto Opts>
+void readPins(std::span<const luxir::api::Pin>& value, auto& ctx, auto& it, auto& end) {
+  value = {};
+  decltype(auto) pins = ::hpp_proto::detail::as_modifiable(ctx, value);
+  glz::util::parse_repeated<Opts>(false, pins, ctx, it, end);
+}
+
+template <>
 struct from<JSON, luxir::api::TopDocs> {
   template <auto Opts>
   static void op(luxir::api::TopDocs &value,
@@ -2051,6 +2113,10 @@ struct from<JSON, luxir::api::TopDocs> {
                 value.query, ctx, vit, vend);
           } else if (key == "filter") {
             readFilterArray<O>(value.filter, ctx, vit, vend);
+          } else if (key == "pins") {
+            readPins<O>(value.pins, ctx, vit, vend);
+          } else if (key == "explain_pins") {
+            util::from_json<O>(value.explain_pins, ctx, vit, vend);
           } else if (key == "offset") {
             util::from_json<O>(value.offset, ctx, vit, vend);
           } else if (key == "limit") {
@@ -2372,6 +2438,10 @@ struct from<JSON, luxir::api::SearchRequest> {
                 shorthand().query, ctx, vit, vend);
           } else if (key == "filter") {
             readFilterArray<O>(shorthand().filter, ctx, vit, vend);
+          } else if (key == "pins") {
+            readPins<O>(shorthand().pins, ctx, vit, vend);
+          } else if (key == "explain_pins") {
+            util::from_json<O>(shorthand().explain_pins, ctx, vit, vend);
           } else if (key == "offset") {
             util::from_json<O>(shorthand().offset, ctx, vit, vend);
           } else if (key == "limit") {

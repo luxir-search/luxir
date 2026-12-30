@@ -513,6 +513,7 @@ struct SkipStats {
   static inline int64_t typoTermsExamined = 0;
   static inline int64_t typoPairSampleDocs = 0;  // documents in blocks read to sample neighboring words
   static inline int64_t quoteListsRead = 0;      // of the words that end an open quote, again for each span
+  static inline int64_t pinSpliceProbes = 0;     // ranked rows checked for replacement
   static inline int64_t quoteCheckLiteralLists{};
   static inline int64_t quoteCheckRowDocs{};
   static inline int64_t quoteCheckTextDocs{};
@@ -540,6 +541,7 @@ struct SkipStats {
 
   static void reset() {
     typoTermsExamined = typoPairSampleDocs = quoteListsRead = 0;
+    pinSpliceProbes = 0;
     quoteCheckLiteralLists = quoteCheckRowDocs = quoteCheckTextDocs = quoteCheckPostingDocs = 0;
     pairPositionsHeld = 0;
     typoDocsByReading = {};

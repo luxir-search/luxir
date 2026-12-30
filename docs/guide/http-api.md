@@ -257,7 +257,8 @@ Resolved explain runs ordinary search preparation: it acquires readers,
 respects freshness, validates semantics, and may do dictionary, weight, and
 cache work. It requires a usable collection but does not execute result
 collection, calculators, or document emission, so it does not validate
-retrieval fully.
+retrieval fully. Use `explain_pins` on a search list to include
+[pin results](searching.md#pinned-results) in its search response.
 
 ## Errors
 

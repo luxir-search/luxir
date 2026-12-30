@@ -1451,6 +1451,15 @@ struct Highlight {
   std::optional<bool> escape_html;
   Format format = Format::TAGGED;
 };
+namespace Pin_ {
+enum class Ignore { NONE = 0, SELECTIONS = 1, FILTERS = 2 };
+}
+struct Pin {
+  using Ignore = Pin_::Ignore;
+  std::string_view id;
+  std::optional<int64_t> at;
+  Ignore ignore = Ignore::NONE;
+};
 struct TopDocs {                                                 // all indirect/span/opt-scalar
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> row_ops;
   ::hpp_proto::optional_indirect_view<Query> query;
@@ -1470,6 +1479,8 @@ struct TopDocs {                                                 // all indirect
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> decorate;
   ::hpp_proto::optional_indirect_view<MatchedQueries> matched_queries;
   ::hpp_proto::optional_indirect_view<Highlight> highlight;
+  std::span<const Pin> pins;
+  std::optional<bool> explain_pins;
 };
 struct Fusion {                                                  // needs TopDocs, RrfFusion, LinearFusion
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> row_ops;
@@ -1572,8 +1583,20 @@ struct GroupTable {
   std::span<const ArrVal> ranks;
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> ops;
 };
+namespace PinResult_ {
+enum class DropReason { NONE = 0, UNAVAILABLE = 1, FILTER = 2, SELECTION = 3, GROUP = 4 };
+}
+struct PinResult {
+  using DropReason = PinResult_::DropReason;
+  std::string_view id;
+  std::optional<int64_t> at;
+  DropReason dropped = DropReason::NONE;
+  std::optional<int64_t> reserved;
+};
 struct DocList {                                                // needs Column (map by value)
   std::optional<std::int64_t> found;
+  std::optional<std::int64_t> found_pinned;
+  std::span<const PinResult> pins;
   std::optional<std::int64_t> found_docs;
   std::optional<std::int64_t> found_groups;
   std::optional<std::int64_t> found_complete;
