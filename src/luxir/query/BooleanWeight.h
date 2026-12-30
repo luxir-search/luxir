@@ -6250,7 +6250,8 @@ public:
   constexpr static int32_t kWindowWords = kWindowSize / 64;
   constexpr static size_t kBs1MinClauses = 16;
   // Zeroing the score row costs about as much as a few hundred postings, so
-  // it pays only when the clauses average at least 4096/16 = 256 per window.
+  // it pays only when the clauses being filled average at least 4096/16 = 256
+  // per window.
   constexpr static int32_t kDenseFillMaxWindowsPerPosting = 16;
   // The identity avoids streaming the largest postings list by probing it
   // once per doc from the smaller terms. A df ratio alone misprices that
@@ -6317,6 +6318,9 @@ private:
 
   int32_t maxDoc;
   int64_t aggregateClauseCost;
+  // Postings of the essential clauses of the current partition. Zero when the
+  // clause costs were not retained.
+  int64_t essentialClauseCost = 0;
   DomainWindow domain;
   int32_t windowStart = 0;
   int32_t windowEnd = 0;
@@ -6650,6 +6654,13 @@ private:
     splitIndex = computeWindowSplit();
     nextPartitionMcs = computeNextPartitionMcs();
     markEssentialScorers();
+    essentialClauseCost = 0;
+    if (!clauseCosts.empty()) {
+      for (size_t i = splitIndex; i < scorers.size(); i++) {
+        essentialClauseCost += std::min<int64_t>(
+            clauseCosts[(size_t) windowOrder[i]], maxDoc);
+      }
+    }
     std::fill(compactThresholdReady.begin(), compactThresholdReady.end(), false);
     if (exactUniformConstant) {
       skipCount(SkipStats::maxScoreExactConstantPartitions);
@@ -7043,14 +7054,16 @@ private:
     windowBits[(size_t) (index >> 6)] |= 1ULL << (index & 63);
   }
 
-  bool useDenseFill() const {
-    return aggregateClauseCost >= maxDoc / kDenseFillMaxWindowsPerPosting;
+  // The cost is that of the clauses the fill streams. A common clause that is
+  // not essential adds nothing to the row, so it must not count toward it.
+  bool useDenseFill(int64_t filledClauseCost) const {
+    return filledClauseCost >= maxDoc / kDenseFillMaxWindowsPerPosting;
   }
 
   // Unfiltered accumulation of the essential clauses, or of every clause, into
   // a zeroed row: no first-touch branch, which is unpredictable while clauses
   // overlap. 0 + score == score and the clause order is unchanged, so the sums
-  // match addWindowScore bit for bit.
+  // match addWindowScore bit for bit (but for a -0 score, which becomes +0).
   void fillDense(bool allClauses) {
     std::fill_n(windowScores.data(), windowEnd - windowStart, 0.0f);
     int32_t blockDocs[Postings::DOCS_BLOCK_SIZE];
@@ -7259,7 +7272,7 @@ private:
     // Filtered fills can reject nearly every posting before it reaches the
     // row, so only unfiltered fills take the zeroed-row path.
     if (filter == nullptr && windowFilter == nullptr && exclusionScorers.empty()
-        && useDenseFill()) {
+        && useDenseFill(essentialClauseCost)) {
       fillDense(false);
       return;
     }
@@ -7289,7 +7302,7 @@ private:
 
   LUXIR_NOINLINE void fillBs1Candidates() {
     clearWindowBits();
-    if (useDenseFill()) {
+    if (useDenseFill(aggregateClauseCost)) {
       fillDense(true);
       return;
     }
