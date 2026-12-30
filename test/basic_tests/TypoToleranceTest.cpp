@@ -2302,6 +2302,7 @@ void TypoToleranceTest::checkScorers(const Oracle::Query& q, const Oracle::Rules
   std::mt19937 rng((uint32_t)this->rng());
   Oracle oracle(docs, q, limits);
   Typed typed(q, limits);
+  typed.words.rules.splitSample = 1 << 20;  // samples have tests of their own, the reference counts every document
   std::optional<Geometry> geometry;
   if (q.closeness > 0.0f) geometry.emplace(q, typed.written);
   std::vector<api::FieldProximity> settings;
@@ -5481,6 +5482,7 @@ TEST_F(TypoToleranceTest, requests) {
       q.omissions = 0;
       Oracle oracle(docs, q, rules());
       Typed typed(q, rules());
+      typed.words.rules.splitSample = 1 << 20;  // as in checkScorers
       TypoQuery query(typed.words, q.tie, q.minMatch, q.omissions);
       numbered.push_back(&query);
       std::vector<std::optional<Oracle::Match>> matches;
