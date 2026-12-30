@@ -7902,7 +7902,7 @@ TEST_F(TermScorerTest, queryPrepDirectTermMaterializationMatchesWindows) {
 // member is the segment's final document: the eligibility cursor must stop
 // at the segment end instead of probing the bitset past its size.
 TEST_F(TermScorerTest, queryPrepDomainDrivenBitsetReachesSegmentEnd) {
-  const int32_t N = 300;
+  const int32_t N = 301;
   TestIndex testIndex;
   TestField f(testIndex, "body_w");
   f.startIndexing();
@@ -7915,7 +7915,7 @@ TEST_F(TermScorerTest, queryPrepDomainDrivenBitsetReachesSegmentEnd) {
   auto poolFree = testIndex.pool.rewindScopeGuard();
   Query::Context qContext(testIndex.pool, *testIndex.reader);
   auto& segment = qContext.topReader.segments()[0];
-  auto domain = makeEveryNthDocSet(segment.maxDoc(), 1, false);
+  auto domain = makeEveryNthDocSet(segment.maxDoc(), 2, false);
 
   TermQuery query("body_w", "filler");
   auto* weight = query.createWeight(qContext, 0);
@@ -7923,7 +7923,7 @@ TEST_F(TermScorerTest, queryPrepDomainDrivenBitsetReachesSegmentEnd) {
       *weight, nullptr, segment, domain.get(),
       Query::SupplierExecutionMode::ORDINARY,
       QueryPrep::MaterializeMode::DOMAIN_DRIVEN);
-  EXPECT_EQ((int64_t)segment.maxDoc(), matches->card());
+  expectDocSetEqual(matches.get(), domain.get(), segment.maxDoc());
 }
 
 // "+a b" without scores: the optional clause is a pure score add under a

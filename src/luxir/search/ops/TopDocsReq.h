@@ -2101,12 +2101,18 @@ public:
           ? supplier->exactDocSet() : nullptr;
       int64_t rawCost = implicitMatches
           ? seg.maxDoc() : supplier == nullptr ? 0 : supplier->cost();
+      std::optional<double> estimatedMatches;
+      if (supplier != nullptr && reusableRaw == nullptr) {
+        auto work = supplier->membershipWork(seg.maxDoc());
+        if (work.knownMatches) estimatedMatches = work.matches;
+      }
       auto selection = op.domainVariants.selectOffer(
           rawCost, seg.maxDoc(), baseDomain, result.filters,
           implicitMatches, reusableRaw != nullptr,
           op.topCount == 0
               || (op.weight->isConstantScoring()
-                  && !op.sortPlan.useFieldSort));
+                  && !op.sortPlan.useFieldSort),
+          estimatedMatches);
       DomainVariantPlan::CostedOffer selected;
       [[maybe_unused]] bool admitted = false;
       if constexpr (Structural) {
@@ -2152,6 +2158,18 @@ public:
             result.inheritBases = op.domainVariants.produceSharedBases<Structural>(
                 std::move(rawMatches), result.filters,
               Structural ? &op.req.memoryTracker : nullptr);
+          } else if (selected.materializeSharedMatches) {
+            auto rawMatches = [&] {
+              auto scratch = pool.rewindScopeGuard();
+              auto docs = QueryPrep::materialize(supplier, pool, seg, baseDomain.get());
+              op.req.control.check();
+              return DomainHandle(std::move(docs)).scoped(seg);
+            }();
+            if constexpr (Structural) rawMatches = DomainVariantPlan::account(
+                std::move(rawMatches), op.req.memoryTracker, "routed query matches");
+            result.inheritBases = op.domainVariants.produceSharedBases<Structural>(
+                std::move(rawMatches), result.filters,
+                Structural ? &op.req.memoryTracker : nullptr);
           } else {
             // Capture M in the existing ranking walk. Bulk paths fall back to
             // scorer-driven collection because their in-window filtering does

@@ -443,6 +443,14 @@ public:
     return leadsBeside(segment, 0, 0, Paths(query).omissible() + 1).docs;
   }
 
+  // The share of a segment that has all words, taken as independent. None if words may be missing.
+  std::optional<double> matchShare(IndexReader::Segment& segment) const {
+    if (Paths(query).omissible() > 0) return std::nullopt;
+    double share = 1;
+    for (int64_t docs : placeCosts(segment)) share *= std::min(1.0, (double)docs / segment.maxDoc());
+    return share;
+  }
+
   // Places beside those of an edge of which every match with it has one. None if there are not
   // enough of them, or they are in no fewer documents than there are.
   struct Leads {
@@ -1380,6 +1388,15 @@ public:
       : weight(weight), segment(segment), scratch(scratch), docs(docs), mode(mode) {}
 
   int64_t cost() override { return docs; }
+
+  MembershipWork membershipWork(int32_t maxDoc) override {
+    auto work = Query::ScorerSupplier::membershipWork(maxDoc);
+    if (auto share = weight.matchShare(segment)) {
+      work.matches = *share * maxDoc;
+      work.knownMatches = true;
+    }
+    return work;
+  }
 
   // The scorer can start over: a phrase cannot, and scores go forward only.
   bool resets() const { return !weight.needsScores() && !weight.readsPositions(); }
