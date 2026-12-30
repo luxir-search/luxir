@@ -102,12 +102,14 @@ bool luxir::GRPCServer::run() {
     nameThisThread("luxir_grpc_main");
 
     // requestedPort 0 picks a free port (tests); the actual port is stored in
-    // serverPort.
+    // serverPort.  Below 0 there is no TCP listener.
+    bool listenTcp = requestedPort >= 0;
     std::string server_address = bindHost + ":" + std::to_string(requestedPort);
 
     std::shared_ptr<grpc::ServerCredentials> credentials;
     try {
       credentials = serverCredentials(tls);
+      if (!unixPath.empty()) prepareUnixSocket(unixPath);
     } catch (const std::exception& e) {
       LOG_ERROR("GRPCServer: {}", e.what());
       startupFailed.store(true);
@@ -124,7 +126,8 @@ bool luxir::GRPCServer::run() {
     grpc::ServerBuilder builder;
     // There is no authentication: TLS (when configured) protects the transport,
     // and the admin service lives on its own listener so it can be firewalled.
-    builder.AddListeningPort(server_address, credentials, &serverPort);
+    if (listenTcp) builder.AddListeningPort(server_address, credentials, &serverPort);
+    if (!unixPath.empty()) builder.AddListeningPort(unixSocketAddress(unixPath), credentials);
 
     // gRPC's own default (4 MiB) is far below the HTTP buffered-body limit and
     // rejects ordinary update batches.  The send size stays at gRPC's default
@@ -180,15 +183,25 @@ bool luxir::GRPCServer::run() {
       this->server = builder.BuildAndStart();
     }
     if (!server) {
-      LOG_ERROR("GRPCServer failed to listen on {}", server_address);
+      LOG_ERROR("GRPCServer failed to listen on {}{}{}", listenTcp ? server_address : "",
+                listenTcp && !unixPath.empty() ? " and " : "",
+                unixPath.empty() ? "" : unixSocketAddress(unixPath));
       startupFailed.store(true);
       released = true;
       startLatch.count_down();
       startLatchThreads.count_down(nthreads);
       return false;
     }
-    LOG_INFO("GRPCServer listening on {}:{} ({}{}, max receive message size {} bytes)",
-             bindHost, serverPort, listenerRoleName(role), tls.enabled() ? ", TLS" : "", maxReceive);
+    if (!unixPath.empty()) {
+      unixSocket = UnixSocketFile::claim(unixPath, unixMode);
+      LOG_INFO("GRPCServer listening on {} (mode {:04o}, {}{}, max receive message size {} bytes)",
+               unixSocketAddress(unixPath), (unsigned)unixMode, listenerRoleName(role),
+               tls.enabled() ? ", TLS" : "", maxReceive);
+    }
+    if (listenTcp) {
+      LOG_INFO("GRPCServer listening on {}:{} ({}{}, max receive message size {} bytes)",
+               bindHost, serverPort, listenerRoleName(role), tls.enabled() ? ", TLS" : "", maxReceive);
+    }
 
     threads.reserve(nthreads);
     for (int i=0; i<nthreads; i++) {
@@ -1669,6 +1682,7 @@ void luxir::GRPCServer::shutdown() {
   else server->Shutdown();
 
   GRPC_DEBUG("server->Shutdown() returned.");
+  if (unixSocket) unixSocket->remove();
 
   // A call whose client has gone does not hold up the server's Shutdown, but its request can still be running
   // and then replies on the completion queue. Each queue stays open until every call is done with it.

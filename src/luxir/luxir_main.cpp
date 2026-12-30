@@ -315,6 +315,9 @@ int luxir_main(int argc, char** argv, void (*addPlugins)(PluginRegistry&)) {
 
     GRPCServer server(node, srv.grpc.resolveThreads(), srv.grpc.port);
     server.listen(srv.host, dataRole, srv.tls);
+    if (!srv.grpc.unix_socket.empty()) {
+      server.listenUnix(srv.grpc.unix_socket, unixSocketMode(srv.grpc.unix_socket_mode));
+    }
     std::optional<GRPCServer> adminServer;
     if (split) {
       adminServer.emplace(node, 1, srv.admin.grpc_port);

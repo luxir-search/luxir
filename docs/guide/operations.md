@@ -1000,6 +1000,9 @@ Luxir listens on four ports: a data and an admin listener per protocol.
 | HTTP/JSON admin | 9402 | `--server.admin.host` | `--server.admin.http.port` (HTTP port plus two) |
 | gRPC admin | 9403 | `--server.admin.host` | `--server.admin.grpc.port` (gRPC port plus two) |
 
+The gRPC data listener can listen on a
+[Unix domain socket](#unix-domain-socket) instead of its port.
+
 Both hosts default to `127.0.0.1`. The data listeners serve search, update,
 and the read-only views clients need (collection lists, schema reads, health).
 The admin listeners serve collection lifecycle, schema changes, cache control,
@@ -1007,6 +1010,55 @@ The admin listeners serve collection lifecycle, schema changes, cache control,
 use; the data listeners answer those with 404 `wrong_listener` (gRPC:
 `UNIMPLEMENTED`). Disable HTTP with `--no-http`. `--server.admin.combined`
 serves both halves on the data listeners, for single-host development only.
+
+### gRPC only
+
+`--grpc-only` (the same as `--no-http`) starts neither HTTP/JSON listener. gRPC
+serves indexing, search, schema and collection administration, statistics,
+cache control and the standard health service, on the same data and admin
+listeners as before. A gRPC-only node does without the things only HTTP offers:
+
+- Prometheus `/metrics`, collection listing and tenant administration.
+- Serving as a replication source or peer. A follower can still run with
+  `--grpc-only`, since it connects out to its source over HTTP. With a Unix
+  socket and no gRPC port, set `--replication.follower-id` so that a restarted
+  follower keeps its name.
+
+### Unix domain socket
+
+For a client on the same host, or a sidecar container sharing a volume with
+Luxir (for example a Kubernetes `emptyDir`):
+
+```bash
+./luxir --grpc-only --server.admin.combined \
+  --server.grpc.unix-socket=/run/luxir/luxir.sock
+```
+
+The option takes a path or a `unix:///path` address, and clients connect to
+`unix:///run/luxir/luxir.sock`. The socket belongs to the gRPC data listener:
+it serves what that listener serves, with TLS when `--tls.cert` is set. A
+socket path is not a certificate name, so a TLS client must say which name to
+verify (in gRPC C++, `ChannelArguments::SetSslTargetNameOverride`). With a
+socket configured, the data listener opens no TCP port unless
+`--server.grpc.port` is also given, in which case it listens on both.
+
+The socket does not affect the other listeners. The command above has no
+network listener at all: `--grpc-only` drops HTTP, and
+`--server.admin.combined` serves administration on the data listener, so anyone
+who can open the socket can also create and delete collections. Without
+`--server.admin.combined`, the admin gRPC listener stays on TCP (port 9403 by
+default).
+
+- The parent directory must already exist and be writable.
+- A socket file left by a process that did not shut down cleanly is removed at
+  startup. Startup fails if the path holds anything else, or a socket that
+  still accepts connections. A graceful shutdown removes the socket.
+- The socket's mode is `0660`; change it with
+  `--server.grpc.unix-socket-mode`. A client needs write permission on the
+  socket, so it must run as the same user or group. In a Kubernetes Pod, set
+  `securityContext.fsGroup` so that containers running as different users
+  share the group of the files on the volume.
+- Linux limits socket paths to 107 bytes.
 
 ### HTTP connection limits
 

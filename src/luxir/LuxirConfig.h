@@ -135,8 +135,12 @@ struct ServerConfig {
 
   struct Grpc {
     // <0 means "derive from the HTTP port" (http.port + 1), resolved in normalize().
-    // An explicit --server.grpc.port / -p overrides.
+    // An explicit --server.grpc.port overrides.  With unix_socket set it is not
+    // derived, and <0 means no TCP listener.
     int port = -1;
+    // Unix domain socket to listen on (a path or unix: address; empty = none).
+    std::string unix_socket;
+    std::string unix_socket_mode = "0660";  // octal
     int threads = 0;  // 0 = auto
     // Max size of one received gRPC message (a unary request or one message of
     // a stream).  Larger messages fail with RESOURCE_EXHAUSTED before they are
