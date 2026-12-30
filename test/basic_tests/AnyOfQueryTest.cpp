@@ -132,8 +132,9 @@ TEST(AnyOfQueryBuilderTest, canonicalTermShapes) {
       builder.createAnyOfQuery(emptyCanonical)));
 }
 
-// Large term lists sort on an inline key prefix. The order must stay plain
-// byte order across shared prefixes, short terms, NULs and high bytes.
+// Large term lists sort on an inline key taken past their shared prefix. The
+// order must stay plain byte order across shared prefixes, short terms, NULs
+// and high bytes, with and without a namespace in front of every term.
 TEST(AnyOfQueryBuilderTest, largeTermListsSortInByteOrder) {
   auto schema = Schema::createDefaultSchema();
   MemPool pool;
@@ -142,25 +143,28 @@ TEST(AnyOfQueryBuilderTest, largeTermListsSortInByteOrder) {
   const std::vector<std::string> stems = {
       "", "a", std::string("a\0", 2), "abcdefg", "abcdefgh", "abcdefghi",
       "\x7f", "\xc3\xa9"};
-  std::vector<std::string> owned;
-  for (int i = 0; i < 40; i++) {
-    for (const auto& stem : stems) {
-      owned.push_back(stem + std::to_string((i * 37) % 40));
-      owned.push_back(stem);
+  for (const std::string space : {"", "t", "tenant-42/role:"}) {
+    std::vector<std::string> owned;
+    for (int i = 0; i < 40; i++) {
+      for (const auto& stem : stems) {
+        owned.push_back(space + stem + std::to_string((i * 37) % 40));
+        owned.push_back(space + stem);
+      }
     }
+    std::vector<std::string_view> input(owned.begin(), owned.end());
+
+    std::vector<std::string_view> expected = input;
+    std::sort(expected.begin(), expected.end());
+    expected.erase(std::unique(expected.begin(), expected.end()), expected.end());
+
+    api::Val values;
+    values.kind.emplace<api::ArrStr>().v = input;
+    CanonicalValueSet canonical = builder.canonicalizeFieldValues(
+        "brand_s", ValueSequence(values, "AnyOfQuery values"));
+    auto terms = canonical.terms();
+    EXPECT_EQ(expected, std::vector<std::string_view>(terms.begin(), terms.end()))
+        << "namespace: " << space;
   }
-  std::vector<std::string_view> input(owned.begin(), owned.end());
-
-  std::vector<std::string_view> expected = input;
-  std::sort(expected.begin(), expected.end());
-  expected.erase(std::unique(expected.begin(), expected.end()), expected.end());
-
-  api::Val values;
-  values.kind.emplace<api::ArrStr>().v = input;
-  CanonicalValueSet canonical = builder.canonicalizeFieldValues(
-      "brand_s", ValueSequence(values, "AnyOfQuery values"));
-  auto terms = canonical.terms();
-  EXPECT_EQ(expected, std::vector<std::string_view>(terms.begin(), terms.end()));
 }
 
 TEST(AnyOfQueryBuilderTest, numericIntervalsCoalesceAndValueCountIsLimited) {
