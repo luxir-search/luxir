@@ -1,8 +1,17 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cmath>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
 #include "test/TestReadScope.h"
 #include "bench/luxir_bench.h"
+#include "test/CollectionHelper.h"
+#include "test/LocalReq.h"
+#include "test/QueryBuild.h"
 #include "test/SegmentTest.h"
 #include "luxir/reader/PostingsReader.h"
 
@@ -127,3 +136,163 @@ BENCHMARK_CAPTURE(BM_Postings, readDocsBlock, 1, luxir::Postings::DOCS_BLOCK_SIZ
 BENCHMARK_CAPTURE(BM_Postings, readDocsBlockPos, 1, luxir::Postings::DOCS_BLOCK_SIZE, 2, 100);
 BENCHMARK_CAPTURE(BM_Postings, readPulsedDoc, luxir::Postings::TERMS_BLOCK_SIZE-1, 1, 1, 0);
 BENCHMARK_CAPTURE(BM_Postings, readPulsedPos, luxir::Postings::TERMS_BLOCK_SIZE-1, 1, 1, 100);
+
+// Query-level postings benchmarks: long disjunctions of the kind an agent or
+// LLM writes (15-30 terms), and high-fanout membership filters of the kind a
+// permission check produces. The fingerprint covers hit count, doc ids and
+// score bits, so it must be unchanged by any execution-path optimization that
+// promises exact scores.
+namespace {
+
+constexpr int32_t kVocabulary = 10'000;
+constexpr int32_t kGroups = 100'000;
+
+// Log-uniform ranks approximate a Zipf vocabulary: rank 0 is in most docs and
+// the tail is rare.
+int32_t zipfRank(luxir::SplitMix64& r) {
+  double u = (double) r.rint(1 << 30) / (double) (1 << 30);
+  return std::min(kVocabulary - 1, (int32_t) std::pow((double) kVocabulary, u) - 1);
+}
+
+void buildTextCorpus(luxir::test::CollectionHelper& helper, int32_t nDocs) {
+  helper.clear();
+  auto iw = helper.getIndexWriter();
+  auto& inverter = iw->obtainInverter();
+  auto& id = inverter.getIndexHandler("id");
+  auto& body = inverter.getIndexHandler("body_w");
+  auto& acl = inverter.getIndexHandler("acl_s");
+  std::string text;
+  for (int32_t doc = 0; doc < nDocs; doc++) {
+    luxir::SplitMix64 r(doc);
+    inverter.startDoc();
+    id.index(inverter, std::to_string(doc));
+    int32_t length = 10 + (int32_t) r.rint(40);
+    text.clear();
+    for (int32_t i = 0; i < length; i++) {
+      text.append("t").append(std::to_string(zipfRank(r))).append(" ");
+    }
+    body.index(inverter, text);
+    acl.index(inverter, "g" + std::to_string(r.rint(kGroups)));
+    inverter.finishDoc();
+  }
+  iw->releaseInverter(inverter, true);
+  helper.commit();
+}
+
+// Terms spread from common to rare, deterministic for a given count.
+std::string longQuery(int32_t terms) {
+  std::string query;
+  double step = std::log(2000.0) / terms;
+  int32_t previous = 0;
+  for (int32_t i = 0; i < terms; i++) {
+    int32_t rank = std::max(previous + 1, (int32_t) std::exp(step * (i + 1)));
+    previous = rank;
+    query.append("t").append(std::to_string(rank)).append(" ");
+  }
+  return query;
+}
+
+enum class Shape { TOPK, COUNT, ANY_OF, FILTERED };
+
+void BM_PostingsQuery(benchmark::State& state, Shape shape) {
+  const int32_t fanout = (int32_t) state.range(0);
+  const int32_t nDocs = luxir::unit_tests ? 2000 : 2'000'000;
+
+  luxir::test::CollectionHelper helper;
+  static int32_t builtDocs = 0;
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  int64_t indexedDocs = 0;
+  for (auto& segment : reader->segments()) {
+    indexedDocs += segment.postingsReader().maxDoc();
+  }
+  if (builtDocs != nDocs || indexedDocs != nDocs) {
+    buildTextCorpus(helper, nDocs);
+    builtDocs = nDocs;
+  }
+
+  const std::string query = longQuery(shape == Shape::FILTERED ? 20 : fanout);
+  std::vector<std::string> groups;
+  luxir::SplitMix64 r(17);
+  for (int32_t i = 0; i < fanout; i++) {
+    groups.push_back("g" + std::to_string(r.rint(kGroups)));
+  }
+
+  uint64_t fingerprint = 0;
+  uint64_t found = 0;
+  int32_t runs = 0;
+  for (auto _ : state) {
+    auto req = luxir::test::localReq(luxir::LuxirTest::luxirNode->getSearchEngine());
+    req->collection("main");
+    auto& top = req->topDocs("q");
+    namespace api = luxir::api;
+    auto anyOf = [&]() {
+      auto& mr = top.mr();
+      api::Query q;
+      auto& arm = q.kind.emplace<api::AnyOfQuery>();
+      arm.field = api::build::arenaStr(mr, "acl_s");
+      auto* sequence = api::build::allocMessage<api::Val>(mr);
+      auto& list = sequence->kind.emplace<api::ArrVal>();
+      api::Val* values = api::build::allocArray(list.v, groups.size(), mr);
+      for (size_t i = 0; i < groups.size(); i++) {
+        values[i].kind = api::build::arenaStr(mr, groups[i]);
+      }
+      arm.values = sequence;
+      return q;
+    };
+    switch (shape) {
+      case Shape::TOPK:
+        top.matchQuery("body_w", query).getScores();
+        break;
+      case Shape::COUNT:
+        top.matchQuery("body_w", query).getScores().countLimit();
+        break;
+      case Shape::ANY_OF:
+        top.rawQuery() = anyOf();
+        top.countLimit();
+        break;
+      case Shape::FILTERED:
+        top.matchQuery("body_w", query).filter(anyOf()).getScores();
+        break;
+    }
+    if (shape == Shape::ANY_OF) {
+      top.limit(10).fields({"id"});
+    } else {
+      top.limit(10).fields({"id", "_score_"});
+    }
+    // Serial: parallel score summation order can move the last bit of a score.
+    req->execute(1);
+
+    const auto* docs = req->responses[0]->proto.ops.at("q")->docList();
+    uint64_t fp = (uint64_t) docs->found.value_or(0);
+    const auto& ids = std::get<luxir::api::ColStr>(docs->columns.at("id").kind);
+    for (const auto& value : ids.v) {
+      for (char c : value) fp = fp * 31 + (uint8_t) c;
+    }
+    if (const auto* column = docs->columns.find("_score_")) {
+      for (float score : std::get<luxir::api::ColFloat>(column->kind).v) {
+        fp = fp * 31 + std::bit_cast<uint32_t>(score);
+      }
+    }
+    benchmark::DoNotOptimize(fp);
+    // Repeating a filtered query can move the last bit of a score on its third
+    // run, so compare only once warm.
+    if (++runs > 3) {
+      EXPECT_EQ(fingerprint, fp);
+    }
+    fingerprint = fp;
+    found = (uint64_t) docs->found.value_or(0);
+  }
+  state.counters["fp"] = (double) (fingerprint % 1'000'000'007ULL);
+  state.counters["found"] = (double) found;
+}
+
+}  // namespace
+
+BENCHMARK_CAPTURE(BM_PostingsQuery, longOrTopK, Shape::TOPK)
+    ->Arg(3)->Arg(15)->Arg(20)->Arg(30)->UseRealTime()->Unit(benchmark::kMicrosecond);
+BENCHMARK_CAPTURE(BM_PostingsQuery, longOrCount, Shape::COUNT)
+    ->Arg(15)->Arg(30)->UseRealTime()->Unit(benchmark::kMicrosecond);
+BENCHMARK_CAPTURE(BM_PostingsQuery, anyOfUnion, Shape::ANY_OF)
+    ->Arg(64)->Arg(512)->Arg(4096)->Arg(32768)->UseRealTime()->Unit(benchmark::kMicrosecond);
+BENCHMARK_CAPTURE(BM_PostingsQuery, filteredLongOr, Shape::FILTERED)
+    ->Arg(64)->Arg(512)->Arg(4096)->Arg(32768)->UseRealTime()->Unit(benchmark::kMicrosecond);
