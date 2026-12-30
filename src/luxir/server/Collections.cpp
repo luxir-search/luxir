@@ -889,8 +889,8 @@ Collections::WriterInitialization Collections::initWriter(const CollectionId& na
     auto& manifest = opened.manifest;
     if (!manifest.bytes) throw std::runtime_error("catalog selects an empty index directory");
     if (startup) {
-      const auto& listing = manifest.listingOf(*col->shard->dir);
-      observed = CorruptionMarker::read(*col->shard->dir, listing);
+      auto& dir = *col->shard->dir;
+      observed = manifest.avoidListing(dir) ? CorruptionMarker::read(dir) : CorruptionMarker::read(dir, manifest.listingOf(dir));
       arena.execute([&] { verifyFiles(*col->shard->dir, Manifest::files(manifest.bytes), verifyOnOpen, observed.suspects); });
     }
   }
