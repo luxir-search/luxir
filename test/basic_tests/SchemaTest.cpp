@@ -1261,7 +1261,7 @@ TEST_F(SchemaTest, identicalDefinitionsKeepIntroductionHistory) {
 
 // A name that is no longer declared gets the definition of a template, however old that is.
 TEST_F(SchemaTest, droppedDeclarationHasTheTemplateSinceThen) {
-  constexpr std::string_view TEMPLATE = R"("templates":{"_t":{"type":"text","analyzer":"whitespace","variants":{"e":{"type":"text","analyzer":"english"}}}})";
+  constexpr std::string_view TEMPLATE = R"("templates":{"_t":{"type":"text","analyzer":"whitespace","variants":{"e":{"type":"text","analyzer":"english","endpos":true}}}})";
   auto binding = [](uint64_t gen) { return SchemaBinding(api::SchemaReference{"t0", "", {0, 0, gen, 1}}); };
   auto define = [&](uint64_t gen, std::string_view fields, const Schema* previous) {
     return schemaJson(std::format("{{{}{}}}", TEMPLATE, fields))->withHistory(binding(gen), previous);
@@ -1274,8 +1274,8 @@ TEST_F(SchemaTest, droppedDeclarationHasTheTemplateSinceThen) {
   auto again = define(13, R"(,"fields":{"title_t":{"parent":"_t"}})", reopened.get());
   EXPECT_EQ(10u, declared->introduction("title_t"));
   for (const auto& schema : {dropped, later, reopened, again}) {
-    for (auto name : {"title_t", "title_t__e"}) EXPECT_EQ(11u, schema->introduction(name)) << name << " in " << schema->gen_;
-    for (auto name : {"same_t", "same_t__e", "other_t", "other_t__e"}) EXPECT_EQ(10u, schema->introduction(name)) << name << " in " << schema->gen_;
+    for (auto name : {"title_t", "title_t__e", "title_t__e__endpos_"}) EXPECT_EQ(11u, schema->introduction(name)) << name << " in " << schema->gen_;
+    for (auto name : {"same_t", "same_t__e", "same_t__e__endpos_", "other_t", "other_t__e"}) EXPECT_EQ(10u, schema->introduction(name)) << name << " in " << schema->gen_;
   }
   EXPECT_EQ(14u, define(14, R"(,"fields":{"title_t":{"type":"text","analyzer":"english"}})", again.get())->introduction("title_t"));
 
@@ -2145,7 +2145,24 @@ TEST_F(SchemaTest, variantLabelGrammarAndReservedDelimiter) {
     EXPECT_THROW(schemaJson(std::string("{\"fields\":{\"a\":{\"type\":\"text\",\"variants\":{\"") +
                             label + "\":\"string\"}}}}"), SchemaError);
   }
-  for (auto label : {"s", "S1", "my_label", "x_"}) EXPECT_TRUE(Schema::validVariantLabel(label));
+  for (auto label : {"s", "S1", "my_label"}) EXPECT_TRUE(Schema::validDeclaredVariantLabel(label));
+  for (auto label : {"x_", "endpos_", "cgram_"}) {
+    SCOPED_TRACE(label);
+    EXPECT_TRUE(Schema::validVariantLabel(label));
+    EXPECT_FALSE(Schema::validDeclaredVariantLabel(label));
+    try {
+      schemaJson(std::format(R"({{"fields":{{"a":{{"type":"text","variants":{{"{}":"string"}}}}}}}})", label));
+      FAIL() << "declared a reserved label";
+    } catch (const SchemaError& e) {
+      EXPECT_TRUE(std::string_view(e.what()).contains("reserved for generated fields")) << e.what();
+    }
+  }
+  for (auto label : {"en__endpos_", "endpos__cgram_"}) {
+    EXPECT_TRUE(Schema::validVariantLabel(label));
+    EXPECT_FALSE(Schema::validDeclaredVariantLabel(label));
+  }
+  for (auto label : {"en__s", "en___endpos_", "endpos___cgram_", "a__b__endpos_", "__endpos_", "self__endpos_"})
+    EXPECT_FALSE(Schema::validVariantLabel(label)) << label;
   EXPECT_THROW(schemaJson(R"({"fields":{"a":{"type":"text","variants":{"s":"int","S":"string"}}}})"), SchemaError);
   EXPECT_THROW(schemaJson(R"({"fields":{"a":{"type":"text","variants":{"s":"int","s":"string"}}}})"), SchemaError);
   EXPECT_FALSE(Schema::validFieldName("a__s"));
@@ -2197,6 +2214,13 @@ TEST_F(SchemaTest, variantPhysicalLengthsAndUnboundedSelfSelector) {
   b.field(longRoot).type = FieldClass::STRING;
   auto longSchema = b.build();
   EXPECT_EQ(longRoot, longSchema->resolveFor(longRoot + "__self", OpClass::VALUE).physicalName);
+
+  auto generated = schemaJson(R"({"templates":{"_t":{"type":"text",
+      "variants":{"v":{"type":"text","endpos":true}}}}})");
+  std::string withEnds = std::string(113, 'x') + "_t";
+  EXPECT_NO_THROW(generated->resolveInput(withEnds));
+  EXPECT_EQ(127u, generated->resolveFor(withEnds + "__v__endpos_", OpClass::VALUE).physicalName.size());
+  EXPECT_THROW(generated->resolveInput("x" + withEnds), RequestError);
 }
 
 TEST_F(SchemaTest, variantSparseJsonAndProtobufRoundTrips) {

@@ -254,6 +254,7 @@ public:
   static bool validFieldName(std::string_view name);
   static bool validTemplateName(std::string_view name);
   static bool validVariantLabel(std::string_view label);
+  static bool validDeclaredVariantLabel(std::string_view label);
 
   // Create the default schema with built-in fields.
   static std::shared_ptr<Schema> createDefaultSchema(bool newCollection = false);

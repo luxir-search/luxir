@@ -38,11 +38,6 @@ void TextFieldType::signatureProps(SignatureProps& out) const {
   out["analyzer"] = analyzer_->canonical;
 }
 
-void ValueEndsFieldType::signatureProps(SignatureProps& out) const {
-  IntFieldType::signatureProps(out);
-  out["value_ends_source"] = "\"" + sourceLabel + "\"";
-}
-
 void StrFieldType::signatureProps(SignatureProps& out) const {
   FieldType::signatureProps(out);
   if (flags_ & INDEX_DOCS) termSignatureProps(*this, out);

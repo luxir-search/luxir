@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "FieldSignature.h"
+#include "luxir/schema/GeneratedFieldName.h"
 
 namespace luxir {
 
 FieldSignature::FieldSignature(std::string_view name, FieldType& type) {
-  auto split = name.rfind("__");
+  auto split = labelSplit(name);
   logicalName = name.substr(0, split);
   label = split == std::string_view::npos ? "self" : std::string(name.substr(split + 2));
   if (auto* vector = dynamic_cast<const VectorFieldType*>(&type)) vectorEncoding = vector->encoding();

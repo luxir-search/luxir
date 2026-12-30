@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/query/QueryBuilder.h"
-#include "luxir/schema/ValueEndsName.h"
+#include "luxir/schema/GeneratedFieldName.h"
 
 namespace luxir {
 

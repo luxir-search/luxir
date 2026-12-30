@@ -12,6 +12,7 @@
 #include "luxir/query/FieldResolver.h"
 #include "luxir/query/ListPhraseMatcher.h"
 #include "luxir/reader/PosEnum.h"
+#include "luxir/schema/GeneratedFieldName.h"
 #include "luxir/search/Collector.h"
 #include "luxir/search/HighlightFragments.h"
 #include "luxir/search/SearchRequest.h"
@@ -430,7 +431,7 @@ class Highlighter final : public HitDecorator, private QueryVisitor {
     req.control.check();
     auto* type = req.schema->physical(physical);
     if (!isText(type)) return {};
-    auto root = physical.substr(0, physical.rfind("__"));
+    auto root = physical.substr(0, labelSplit(physical));
     if (spaceParentPath(root) != path || !isStoredText(req.schema->physical(root))) return {};
     auto it = fields.find(root);
     if (it == fields.end()) {

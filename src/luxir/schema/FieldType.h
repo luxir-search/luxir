@@ -524,12 +524,8 @@ public:
 
 class ValueEndsFieldType final : public IntFieldType {
 public:
-  const std::string sourceLabel;
-
-  ValueEndsFieldType(std::string_view name, flag_type flags, std::string_view source)
-      : IntFieldType(name, flags), sourceLabel(source) {}
+  using IntFieldType::IntFieldType;
   KeyProjection keyProjection() const override { return KeyProjection::NONE; }
-  void signatureProps(SignatureProps& out) const override;
 };
 
 class DecimalFieldType : public FieldType {

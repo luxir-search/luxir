@@ -1154,12 +1154,12 @@ variant can record the ends of its own analysis. New collections enable this
 for `_name` and `_names`; set it explicitly for a field based on `_t`.
 Set `"endpos": false` to turn it off. Omitting it keeps the inherited setting.
 
-The read-only integer field `title__endpos` exposes the ends recorded for
+The read-only integer field `title__endpos_` exposes the ends recorded for
 `title`. For a single value it gives the number of analyzed positions,
 including holes left by removed words. Retrieve it with
-`"fields":["id","title__endpos"]`, or filter with `title__endpos:[0 TO 3]`
+`"fields":["id","title__endpos_"]`, or filter with `title__endpos_:[0 TO 3]`
 for titles with at most three positions. The end for variant `title__en` is
-`title__endpos_en`.
+`title__en__endpos_`.
 
 For several values, the ends are absolute positions. For `["a b","c d"]` the
 ends are `[2,104]`. Subtract the preceding end and 100 to get each later
@@ -1244,6 +1244,9 @@ is shown below, followed by the rules for inheritance and customization.
 ### Variant names and constraints
 
 Labels are ASCII: a letter first, then letters, digits, or single underscores.
+Labels ending in `_` are reserved for generated fields. A generated name is
+the name of the text it comes from plus `__endpos_`: `title__endpos_` for `title`,
+and `title__en__endpos_` for its variant `title__en`.
 `self` is reserved case-insensitively, and labels differing only by case
 collide. Label lookup otherwise uses the authored case. `__` is reserved in
 authored field names, template names, labels, and final document keys after
@@ -1252,8 +1255,8 @@ field mapping. It is only used in requests to select a representation.
 field.
 
 Physical names are limited to 127 bytes. With variants, a template's maximum
-instance name length is `127 - 2 - longest label length`. The `__self`
-selector is not a physical name and does not consume that budget.
+instance name length is `127 - 2 - longest label length`, counting generated
+labels too. The `__self` selector does not consume that budget.
 
 `multi`, `stored`, `stored_copy`, and `stored_resource` belong to the logical field. A variant
 may not set them or declare nested `variants` or `defaults`. There is one stored
