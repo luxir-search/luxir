@@ -7667,8 +7667,9 @@ public:
   // An exhaustive window adds them in that order, and so does a pruned window
   // whose non-essential clauses are the leading ones: its essential sums come
   // first and its sweeps run from the last non-essential clause down.
+  // The candidates have passed the exclusions already.
   bool supportsExactCandidateScoring() const override {
-    return exclusionScorers.empty() && requiredScorers.empty();
+    return requiredScorers.empty();
   }
 
   bool scoresInAnyOrder() const override {
@@ -12411,10 +12412,10 @@ class BooleanQuery::Weight final : public Query::Weight {
         // partition order, and an unmatched term contributes nothing.
         plan.windowScores = WindowScores::EXACT_NONNEGATIVE;
       }
-      // A pure scored disjunction rescores candidates exactly, which the
+      // A scored disjunction rescores candidates exactly, which the
       // exact-count composition needs from its scoring bulk.
       if (needsScores && use == BulkUse::EXACT_CANDIDATE_SCORING
-          && prohibited.empty() && mandatoryShapeSuppliers.empty()) {
+          && mandatoryShapeSuppliers.empty()) {
         plan.supportsExactCandidateScoring = BulkAnswer::YES;
       }
       return plan;
