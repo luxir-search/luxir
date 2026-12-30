@@ -2801,13 +2801,16 @@ public:
       headSort = parseSorts(topDocsReq.collapse->head_sort);
     }
 
-    // Reserve room for the first step's threshold. Materialization can use
-    // a page heap if the ranking stream can certify the threshold directly.
-    // Without a page, a count certifies it. Gates that always open read none.
-    int64_t topCount = pageEnd;
+    // Plan the ranked prefix before sizing the collector for the step count.
+    // Pins and reranking will use max(pageEnd + explicitPinsAfterPage, rerankWindow + pins).
+    const int64_t rowsToKeep = pageEnd;
+    // The heap can also certify the step threshold. Materialization can drop
+    // that extra capacity when the ranking stream can tally matches directly.
+    // With no ranked rows, a count certifies it. Always-open gates need none.
+    int64_t topCount = rowsToKeep;
     if (list && list->enough > 0) {
-      if (limit > 0) {
-        topCount = std::max(pageEnd, std::min(list->enough, maxDoc));
+      if (rowsToKeep > 0) {
+        topCount = std::max(rowsToKeep, std::min(list->enough, maxDoc));
       } else if (countLimit == 0) {
         countLimit = -1;
         if (groupKeys) groupKeys->getNumber = true;
@@ -2867,7 +2870,7 @@ public:
         && countLimit <= quoteDepth && !collapse && !diversify
         && !req.resolvedFields && !req.testForcePrepare && !routedFilters
         && filters.size() == explicitFilters.size()
-        && !parsedSorts.useFieldSort && pageEnd <= quoteDepth && list->enough <= quoteDepth
+        && !parsedSorts.useFieldSort && rowsToKeep <= quoteDepth && list->enough <= quoteDepth
         && offset <= quoteDepth && offset < maxDoc
         && (specifiedLimit < 0 || specifiedLimit <= quoteDepth - offset)
         && !TopDocsReq::disableOpenQuoteTryForTests && !TopDocsReq::forgetFirstDocsForTests
@@ -3022,7 +3025,7 @@ public:
     auto* qr = luxir::arenaCreate<TopDocsReq>(
         req.arena, req, view(), name, topDocsReq, *planningContext,
         query, resultQuery, filters, std::move(domainVariants), requirements,
-        topCount, pageEnd, reportCount, list,
+        pageEnd, rowsToKeep, topCount, reportCount, list,
         std::move(parsedSorts), collapse, diversify, std::move(headSort),
         scoreProfile, (requestFlags & Query::NEED_SCORES) != 0,
         TopDocsReq::Preparation{

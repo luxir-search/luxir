@@ -3453,26 +3453,30 @@ TEST_F(InstantQueryTest, shortRelaxStepKeepsAllHits) {
     for (int parallel : {-2, -1}) for (bool further : {false, true}) {
       for (auto [word, hits] : cases) {
         SCOPED_TRACE(std::format("{} hits, merged={}, max_parallel={}, further={}", hits, merged, parallel, further));
-        auto run = [&](int limit) {
+        auto run = [&](int offset, int limit) {
           auto text = further ? std::format(R"("q":"{0}one {0}two {0}six ","fields":["body_w"])", word)
               : std::format(R"("q":"computer {} ","fields":["title_name"],"typos":false)", word);
           return runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{{},
             "relax":{{"typos_below":20,"missing_below":20,"max_missing":{}}}}}}},
-            "limit":{},"count_limit":0,"get_scores":true,"fields":["id"]}})", text, 1 + further, limit), parallel);
+            "offset":{},"limit":{},"count_limit":0,"get_scores":true,"fields":["id"]}})",
+              text, 1 + further, offset, limit), parallel);
         };
-        auto compact = run(10);
-        auto full = run(24);
+        constexpr int offset = 3, limit = 7, pageEnd = offset + limit;
+        auto compact = run(offset, limit);
+        auto full = run(0, 24);
         ASSERT_OK(compact);
         ASSERT_OK(full);
-        // Ten documents with all words fill the page.
-        EXPECT_EQ(selectionStep(*compact), further + (hits < (further ? 20 : 10)));
+        // The shortcut needs enough hits to cover the offset as well.
+        EXPECT_EQ(selectionStep(*compact), further + (hits < (further ? 20 : pageEnd)));
         EXPECT_EQ(selectionStep(*full), further + (hits < 20));
         auto list = [](const LocalReq& req) -> const TopDocsReq& {
           auto& root = static_cast<RootOp::Calc*>(req.rootCalc.get())->getOp();
           return static_cast<const TopDocsReq&>(*root.subOps.at("q"));
         };
         auto step = [&](const LocalReq& req) -> const ListStep& { return *list(req).step; };
-        EXPECT_EQ(10, list(*compact).topCount);
+        EXPECT_EQ(pageEnd, list(*compact).pageEnd);
+        EXPECT_EQ(pageEnd, list(*compact).rowsToKeep);
+        EXPECT_EQ(pageEnd, list(*compact).topCount);
         std::vector<segdoc> first;
         for (auto* req : {&*compact, &*full}) {
           ASSERT_EQ(selectionStep(*req) > 0, step(*req).first.has_value());
@@ -3485,12 +3489,12 @@ TEST_F(InstantQueryTest, shortRelaxStepKeepsAllHits) {
         const auto& want = *full->docList();
         const auto& got = *compact->docList();
         expectSameCounts(want, got);
-        ASSERT_EQ(got.row_count, 10);
+        ASSERT_EQ(got.row_count, limit);
         auto ids = [](const api::DocList& list) { return std::get<api::ColStr>(list.columns.at("id").kind).v; };
         auto scores = [](const api::DocList& list) { return std::get<api::ColFloat>(list.columns.at("_score_").kind).v; };
         auto bits = [](float score) { return std::bit_cast<uint32_t>(score); };
-        EXPECT_TRUE(std::ranges::equal(ids(want).first(10), ids(got)));
-        EXPECT_TRUE(std::ranges::equal(scores(want).first(10), scores(got), {}, bits, bits));
+        EXPECT_TRUE(std::ranges::equal(ids(want).subspan(offset, limit), ids(got)));
+        EXPECT_TRUE(std::ranges::equal(scores(want).subspan(offset, limit), scores(got), {}, bits, bits));
       }
     }
   }

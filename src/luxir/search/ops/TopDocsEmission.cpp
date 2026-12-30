@@ -337,11 +337,11 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
       settings.rowColumns = extra;
       settings.foundComplete = calc.foundComplete();
       auto emit = [&](auto& rows) { emitPage(settings, calc, rows); };
-      if (mergeableCollector->useFieldSort) calc.withPage(*mergeableCollector, *mergeableCollector->groupFieldCollector, emit);
-      else calc.withPage(*mergeableCollector, *mergeableCollector->groupScoreCollector, emit);
+      if (mergeableCollector->useFieldSort) calc.withRankedRows(*mergeableCollector, *mergeableCollector->groupFieldCollector, emit);
+      else calc.withRankedRows(*mergeableCollector, *mergeableCollector->groupScoreCollector, emit);
     } else if (mergeableCollector->useFieldSort) {
       auto& collector = *mergeableCollector->fieldCollector;
-      calc.withPage(*mergeableCollector, collector, [&](auto& rows) {
+      calc.withRankedRows(*mergeableCollector, collector, [&](auto& rows) {
         emitDocs(pageRows(rows.sort(), qr.pageEnd), collector.totalHits(), false, false);
       });
     } else {
@@ -362,7 +362,7 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
       } else if (foundGte) {
         found = std::max(limit, calc.foundComplete().value_or(0));
       }
-      calc.withPage(*mergeableCollector, collector, [&](auto& rows) {
+      calc.withRankedRows(*mergeableCollector, collector, [&](auto& rows) {
         auto docs = pageRows(rows.sort(), qr.pageEnd);
         if constexpr (std::is_same_v<decltype(docs), std::span<TopDocsCollector::ScoreDoc>>) {
           if (SkipStats::enabled) Signal::emit("topDocsSorted", &docs);
@@ -543,7 +543,7 @@ bool TopDocsReq::finishOpenQuote(CalcBase& calc) {
   // An exhausted heap has every phrase hit. With exact-count children it
   // can hand on the page once the hits also close every step gate.
   bool taken = exhausted ? (!hasChildren || confirmed >= (exactCount ? step->enough : asked))
-                         : confirmed >= std::max({pageEnd, step->enough, bound});
+                         : confirmed >= std::max({rowsToKeep, step->enough, bound});
   if (taken && !exhausted && quoteCountWeight
       && (quoteCountWeight->needsPrepare() || quoteCountWeight->consumesDomain())) taken = false;
   bool countPhrase = taken && exactCount && (!exhausted || hasChildren);
@@ -617,11 +617,11 @@ bool TopDocsReq::endStep(CalcBase& calc) {
     if (preparation.withoutSelections) return false;
     return *threshold == step->enough ? few : fewerThan(calc, *threshold);
   };
-  // If the documents of step 0 fill the page, and only the page is asked for, nothing
-  // from behind them gets there.
-  bool full = step->step == 0 && pageEnd > 0 && !sortPlan.useFieldSort && !collapse && !diversify
+  // When step 0 fills the ranked prefix and no count or domain is requested,
+  // a gate that only adds rows behind it can stay closed.
+  bool full = step->step == 0 && rowsToKeep > 0 && !sortPlan.useFieldSort && !collapse && !diversify
       && !requirements.needsCount() && !reportCount && !requirements.needExactDomain && !preparation.withoutSelections
-      && !fewerThan(calc, pageEnd);
+      && !fewerThan(calc, rowsToKeep);
   bool again = false, counted = false;
   for (size_t gate = 0; gate < step->gates.size(); ++gate) {
     if (full && step->gates[gate].behindFirst) continue;

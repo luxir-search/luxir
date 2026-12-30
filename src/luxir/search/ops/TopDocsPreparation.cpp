@@ -103,7 +103,7 @@ TopDocsReq::TopDocsReq(
     std::string_view name, const ReqTopDocs& topDocsProto,
     Query::PlanningContext& planning, Query* query, Query* resultQuery,
     std::span<ParsedFilter> filters, DomainVariantPlan&& domainVariants,
-    CollectionRequirements requirements, int64_t topCount, int64_t pageEnd,
+    CollectionRequirements requirements, int64_t pageEnd, int64_t rowsToKeep, int64_t topCount,
     bool reportCount, ListStep* step, SortPlan&& sortPlan,
     CollapsePlan* collapse, DiversifyPlan* diversify, std::optional<SortPlan>&& headSort,
     Query::ScoreProfile scoreProfile, bool requestNeedsScores,
@@ -111,7 +111,7 @@ TopDocsReq::TopDocsReq(
   : SearchOp(req, view, name), preparation(preparation), topDocsProto(topDocsProto),
     planning(planning), query(query), resultQuery(resultQuery), filters(filters),
     domainVariants(std::move(domainVariants)), requirements(requirements),
-    topCount(topCount), pageEnd(pageEnd), reportCount(reportCount), step(step),
+    pageEnd(pageEnd), rowsToKeep(rowsToKeep), topCount(topCount), reportCount(reportCount), step(step),
     sortPlan(std::move(sortPlan)), collapse(collapse),
     diversify(diversify), headSort(std::move(headSort)), scoreProfile(scoreProfile),
     requestNeedsScores(requestNeedsScores) {}
@@ -442,13 +442,13 @@ void TopDocsReq::materialize() {
       && !preparation.estimateCount
       && (requirements.needsCount() || requirements.needExactDomain);
   // A list that could keep every match has no competitive work to save.
-  int64_t remainingPage = topCount;
+  int64_t remainingCapacity = topCount;
   bool splitPositionalRanking = preparation.splitPositionalRanking
       && !cacheFirstTopKCount && weight != nullptr
       && !weight->needsPrepare() && !weight->consumesDomain() && !weight->isConstantScoring()
       && std::ranges::any_of(view->segments(), [&](auto& segment) {
-           remainingPage -= weight->countShortcut(segment, nullptr).maxMatches;
-           return remainingPage < 0;
+           remainingCapacity -= weight->countShortcut(segment, nullptr).maxMatches;
+           return remainingCapacity < 0;
          });
   countsInRanking &= !splitPositionalRanking;
   bool exactCountTopK = selected.exactCountTopK && !countsInRanking && !splitPositionalRanking;
@@ -644,13 +644,13 @@ void TopDocsReq::materialize() {
 
   // A step that another may follow needs a hit threshold independently of the size
   // of its score heap. Use the ranking stream to certify enough hits.
-  if (!openQuote && step && pageEnd > 0 && topCount > pageEnd
+  if (!openQuote && step && rowsToKeep > 0 && topCount > rowsToKeep
       && !requirements.needsCount() && !requirements.needExactDomain
       && !sortPlan.useFieldSort && collapse == nullptr && diversify == nullptr
       && filters.empty() && !preparation.routedFilters && !topDocsProto.min_score
       && weight && weight->allowsPruning() && weight->tallies()
       && !weight->needsPrepare() && !weight->isConstantScoring()) {
-    topCount = pageEnd;
+    topCount = rowsToKeep;
   }
   if (step && step->any() && step->step == 0 && topCount > 0 && !collapse && !diversify) {
     stepDocs = req.requestPool.make_span<segdoc>((size_t)std::min(step->enough, view->maxDoc()));

@@ -150,10 +150,10 @@ private:
   bool buildsSeparateExactDomain() const;
   bool mayRerouteMainWeight() const;
   bool mayComposeExactCountTopK() const;
-  // Materialization can give a score heap just the page and hold score
-  // pruning until it has seen enough matches to know whether another step follows.
+  // If the ranking heap cannot certify the gate threshold, tally matches
+  // before allowing score pruning.
   bool countsStepHits() const {
-    return step && topCount == pageEnd && topCount > 0
+    return step && topCount > 0
         && topCount < std::min<int64_t>(step->enough, view->maxDoc());
   }
   bool mayLackWords() const;
@@ -182,8 +182,9 @@ public:
   // Logical variant routes with their weights and uses filled in at materialization.
   DomainVariantPlan domainVariants;
   CollectionRequirements requirements;
-  int64_t topCount; // Collection depth: the page end, the step threshold, or the quote try.
-  int64_t pageEnd;  // offset + page size, capped by maxDoc.
+  const int64_t pageEnd;    // Offset + page size, capped by maxDoc. Zero for count-only lists.
+  const int64_t rowsToKeep; // Ranked prefix needed before paging.
+  int64_t topCount;         // Collector capacity, including room for step counts or a quote try.
   bool reportCount; // The response has the count; otherwise a needed one only decides on the step.
   ListStep* step;   // Only for a list at the root of the request.
   const SimpleQueryWords* openQuote = nullptr;  // This collection is the word-only try.
@@ -258,7 +259,7 @@ public:
              std::string_view name, const ReqTopDocs& topDocsProto,
              Query::PlanningContext& planning, Query* query, Query* resultQuery,
              std::span<ParsedFilter> filters, DomainVariantPlan&& domainVariants,
-             CollectionRequirements requirements, int64_t topCount, int64_t pageEnd,
+             CollectionRequirements requirements, int64_t pageEnd, int64_t rowsToKeep, int64_t topCount,
              bool reportCount, ListStep* step, SortPlan&& sortPlan, CollapsePlan* collapse, DiversifyPlan* diversify,
              std::optional<SortPlan>&& headSort, Query::ScoreProfile scoreProfile,
              bool requestNeedsScores, Preparation preparation);
@@ -962,12 +963,12 @@ public:
     // Takes the front from the rows of the list and the documents of its first step.
     void followFirstStep(MergeableCollector& list);
 
-    // Calls fn with the rows of the page, from the front too if there is one.
+    // Supply the ranking, repairing its prefix when the list has a front.
     template <typename Collector, typename Fn>
-    void withPage(MergeableCollector& list, Collector& collector, Fn&& fn) {
+    void withRankedRows(MergeableCollector& list, Collector& collector, Fn&& fn) {
       if (front && thisOp().followsFirstStep()) followFirstStep(list);
       auto* data = front && !list.useFieldSort ? front->getData() : nullptr;
-      if (data != nullptr) fn(data->pageOf(list, thisOp().pageEnd));
+      if (data != nullptr) fn(data->prefixOf(list, thisOp().rowsToKeep));
       else fn(collector);
     }
 
