@@ -6249,6 +6249,9 @@ public:
   constexpr static int32_t kWindowSize = DocsEnumMeta::L1_DOCS;
   constexpr static int32_t kWindowWords = kWindowSize / 64;
   constexpr static size_t kBs1MinClauses = 16;
+  // Zeroing the score row costs about as much as a few hundred postings, so
+  // it pays only when the clauses average at least 4096/16 = 256 per window.
+  constexpr static int32_t kDenseFillMaxWindowsPerPosting = 16;
   // The identity avoids streaming the largest postings list by probing it
   // once per doc from the smaller terms. A df ratio alone misprices that
   // trade because dense word-encoded postings stream cheaply. Bound the
@@ -6287,8 +6290,9 @@ private:
   std::span<bool> compactThresholdReady;
   std::span<uint64_t> windowBits;
   // One shared per-window score accumulation row for all fill modes.
-  // Never cleared: a slot is valid only under a set window bit, and
-  // addWindowScore overwrites on the first touch of a window.
+  // A slot is valid only under a set window bit. fillDense zeroes the row
+  // before accumulating; the other fills never clear it and addWindowScore
+  // overwrites on the first touch of a window.
   // Clauses add into it in fill order, so the sum's rounding depends on
   // which clauses are essential in a window. Score bits are not guaranteed
   // identical across execution paths.
@@ -7039,6 +7043,38 @@ private:
     windowBits[(size_t) (index >> 6)] |= 1ULL << (index & 63);
   }
 
+  bool useDenseFill() const {
+    return aggregateClauseCost >= maxDoc / kDenseFillMaxWindowsPerPosting;
+  }
+
+  // Unfiltered accumulation of the essential clauses, or of every clause, into
+  // a zeroed row: no first-touch branch, which is unpredictable while clauses
+  // overlap. 0 + score == score and the clause order is unchanged, so the sums
+  // match addWindowScore bit for bit.
+  void fillDense(bool allClauses) {
+    std::fill_n(windowScores.data(), windowEnd - windowStart, 0.0f);
+    int32_t blockDocs[Postings::DOCS_BLOCK_SIZE];
+    float blockScores[Postings::DOCS_BLOCK_SIZE];
+    for (size_t i = scorers.size(); i-- > 0; ) {
+      if (!allClauses && !isEssential[i]) {
+        continue;
+      }
+      auto* scorer = scorers[i];
+      if (scorer->docId() < windowStart) {
+        scorer->advance(windowStart);
+      }
+      int32_t n;
+      while ((n = scorer->fillScoreBlock(blockDocs, blockScores,
+                                         Postings::DOCS_BLOCK_SIZE, windowEnd)) > 0) {
+        for (int32_t j = 0; j < n; j++) {
+          int32_t index = blockDocs[j] - windowStart;
+          windowScores[(size_t) index] += blockScores[j];
+          setWindowBit(index);
+        }
+      }
+    }
+  }
+
   LUXIR_INLINE void addWindowScore(int32_t index, float score) {
     uint64_t& word = windowBits[(size_t) (index >> 6)];
     uint64_t mask = 1ULL << (index & 63);
@@ -7220,6 +7256,13 @@ private:
   // block fills below cannot skip docs.
   LUXIR_NOINLINE void fillEssentialCandidates(DocSet* filter, const FixedBitSet* domainBits) {
     clearWindowBits();
+    // Filtered fills can reject nearly every posting before it reaches the
+    // row, so only unfiltered fills take the zeroed-row path.
+    if (filter == nullptr && windowFilter == nullptr && exclusionScorers.empty()
+        && useDenseFill()) {
+      fillDense(false);
+      return;
+    }
     int32_t blockDocs[Postings::DOCS_BLOCK_SIZE];
     float blockScores[Postings::DOCS_BLOCK_SIZE];
     for (size_t i = scorers.size(); i-- > 0; ) {
@@ -7246,6 +7289,10 @@ private:
 
   LUXIR_NOINLINE void fillBs1Candidates() {
     clearWindowBits();
+    if (useDenseFill()) {
+      fillDense(true);
+      return;
+    }
     int32_t blockDocs[Postings::DOCS_BLOCK_SIZE];
     float blockScores[Postings::DOCS_BLOCK_SIZE];
     for (size_t i = scorers.size(); i-- > 0; ) {
