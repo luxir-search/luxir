@@ -175,6 +175,30 @@ TEST_F(FacetBucketFanoutTest, jointProducersRepeatNoColumnPasses) {
   EXPECT_GT(stats.overBudget.load(), 0u);
 }
 
+// Buckets of few documents are built as doc arrays, not bitsets: a pass of
+// bucket ranges holds as many as their counts allow. A segment with more
+// buckets than the domain budget holds as bitsets takes one column pass.
+TEST_F(FacetBucketFanoutTest, sparseBucketsShareOneColumnPass) {
+  constexpr int SPARSE = 40000;
+  static_assert(SPARSE * (SPARSE / 8) > FACET_BUCKET_PARALLEL_DOMAIN_BYTES / 2);
+  std::vector<Doc> docs;
+  for (int i = 0; i < SPARSE; i++) {
+    docs.push_back(flatdoc("id", "k" + std::to_string(i), "k_i", i, "u_s", "u" + std::to_string(i % 97)));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT);
+  SearchOverridesGuard blocks(forcedFacetBucketBlockBuckets);
+  forcedFacetBucketBlockBuckets = SPARSE;
+  forcedFacetBucketFanout = FacetBucketFanout::BUCKETS;
+  std::string json = R"j({"ops":{"f":{"field_facet":{"field":"k_i","limit":-1,)j"
+      R"j("ops":{"c":"cardinality(u_s)"}}}}})j";
+  std::string serial = run(json, 1);
+  stats.buckets = stats.columnPasses = 0;
+  EXPECT_EQ(serial, run(json, -1));
+  EXPECT_EQ(1u, stats.buckets.load());
+  // The other segments have no k_i and are each passed once.
+  EXPECT_EQ((size_t)SEGMENTS + 1, stats.columnPasses.load());
+}
+
 // A growing child starts with a probe block of one bucket, which has no bucket
 // ranges: its segments fan out, and double sums still round as in a serial run.
 TEST_F(FacetBucketFanoutTest, probeBucketRunsBySegment) {
