@@ -1004,8 +1004,16 @@ struct from<JSON, luxir::api::Synonyms> {
   template <auto Opts>
   static void op(luxir::api::Synonyms& value,
                  hpp_proto::concepts::is_non_owning_context auto& ctx, auto& it, auto& end) {
+    if constexpr (!check_ws_handled(Opts)) {
+      if (skip_ws<Opts>(ctx, it, end)) return;
+    }
+    constexpr auto O = ws_handled<Opts>();
     decltype(auto) entries = ::hpp_proto::detail::as_modifiable(ctx, value.entries);
-    util::parse_repeated<Opts>(false, entries, ctx, it, end);
+    if (*it == '"') {
+      const size_t at = entries.size();
+      entries.resize(at + 1);
+      util::from_json<O>(entries[at], ctx, it, end);
+    } else util::parse_repeated<O>(false, entries, ctx, it, end);
   }
 };
 template <>
@@ -1015,6 +1023,7 @@ struct to<JSON, luxir::api::Synonyms> {
     serialize<JSON>::template op<Opts>(value.entries, std::forward<Args>(args)...);
   }
 };
+
 template <>
 struct from<JSON, luxir::api::NormalizerDef> {
   template <auto Opts>

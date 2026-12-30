@@ -3114,6 +3114,7 @@ Node-wide S3 client counters and credential gauges.
 | <a id="field-luxir.schemadef.merge_policy"></a>[`merge_policy`](#field-luxir.schemadef.merge_policy) | 6 | [`MergePolicyDef`](#message-luxir.mergepolicydef) | singular | Selects a registered merge policy and its params. The default is "log" with the node's --indexing.merge-factor. A request that supplies an unknown policy or invalid param fails. A mode=set update that omits merge\_policy keeps it without re-checking it. Stored schemas with invalid policies load with a warning and use the default policy. Changes apply to subsequent merge decisions. |
 | <a id="field-luxir.schemadef.append_only"></a>[`append_only`](#field-luxir.schemadef.append_only) | 8 | [`SchemaDef.AppendOnly`](#message-luxir.schemadef.appendonly) | singular | Makes the collection append-only: documents bring no ids and nothing is deleted, so no write ever looks up existing documents. Absent in a SET request keeps the current setting; present with enabled=false clears it. Documents indexed before it was enabled keep their ids. With id\_mode GENERATE the engine still assigns ids, which needs no lookup; id\_mode REQUIRE cannot be combined with it. |
 | <a id="field-luxir.schemadef.segment_overlays"></a>[`segment_overlays`](#field-luxir.schemadef.segment_overlays) | 7 | [`SegmentOverlayDef`](#message-luxir.segmentoverlaydef) | repeated | Per-segment overlays of kinds plugins register (for example term filters). Merges build them for the segments they write; a flushed segment and one written before the overlay was defined have none until a merge rewrites them. Entries are keyed by name: mode=set sets the named overlays and keeps the others, and an entry with an empty kind removes that name. A request that supplies an unknown kind or an invalid param fails. Stored schemas whose kind the binary lacks load with a warning: nothing builds that overlay, and the overlays already built are kept. The next commit drops from the segments the overlays whose definition was removed or changed. |
+| <a id="field-luxir.schemadef.synonyms"></a>[`synonyms`](#field-luxir.schemadef.synonyms) | 10 | map&lt;`string`, [`Synonyms`](#message-luxir.synonyms)&gt; | map | Named synonym sets used where an instant query names them. SET replaces the named entries. An empty list defines an empty set. |
 
 <a id="message-luxir.schemadef.appendonly"></a>
 
@@ -3166,6 +3167,7 @@ A merge writes its documents sorted by these keys, first key most significant: p
 | <a id="field-luxir.schemarequest.wait_for_replicas_timeout_ms"></a>[`wait_for_replicas_timeout_ms`](#field-luxir.schemarequest.wait_for_replicas_timeout_ms) | 6 | `uint64` | optional | absent = 30000 |
 | <a id="field-luxir.schemarequest.wait_for_bucket"></a>[`wait_for_bucket`](#field-luxir.schemarequest.wait_for_bucket) | 7 | `bool` | singular | Updates only: as CommitParams.wait\_for\_bucket. |
 | <a id="field-luxir.schemarequest.wait_for_bucket_timeout_ms"></a>[`wait_for_bucket_timeout_ms`](#field-luxir.schemarequest.wait_for_bucket_timeout_ms) | 8 | `uint64` | optional | absent = 30000 |
+| <a id="field-luxir.schemarequest.expected_generation"></a>[`expected_generation`](#field-luxir.schemarequest.expected_generation) | 9 | `uint64` | optional | Update only. Require the current schema generation to have this value. |
 
 <a id="message-luxir.schemaresponse"></a>
 
@@ -3180,6 +3182,7 @@ A merge writes its documents sorted by these keys, first key most significant: p
 | <a id="field-luxir.schemaresponse.replicas"></a>[`replicas`](#field-luxir.schemaresponse.replicas) | 3 | [`ReplicaResult`](#message-luxir.replicaresult) | singular |  |
 | <a id="field-luxir.schemaresponse.warnings"></a>[`warnings`](#field-luxir.schemaresponse.warnings) | 4 | [`Warning`](#message-luxir.warning) | repeated | Settings a schema update dropped without naming them, e.g. "index\_sort\_cleared" when a REPLACE\_ALL omits the current index\_sort. |
 | <a id="field-luxir.schemaresponse.bucket"></a>[`bucket`](#field-luxir.schemaresponse.bucket) | 5 | [`BucketResult`](#message-luxir.bucketresult) | singular |  |
+| <a id="field-luxir.schemaresponse.generation"></a>[`generation`](#field-luxir.schemaresponse.generation) | 6 | `uint64` | optional | generation of the returned schema |
 
 <a id="message-luxir.scrubstats"></a>
 

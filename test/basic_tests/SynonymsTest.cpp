@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <array>
 #include <initializer_list>
 #include <limits>
 #include <random>
@@ -110,6 +111,27 @@ TEST_F(SynonymsTest, longestKeepsCoincidentAndCrossingSources) {
   EXPECT_EQ(marked, match(hyphen, synonyms, {"plain"}));
 }
 
+TEST_F(SynonymsTest, repeatedAndEqualReadingsExpandAnEntryOnce) {
+  SynonymEntry entry;
+  for (int i = 0; i < 256; ++i) {
+    entry.from.push_back(i % 2 ? "HP" : "hp");
+    entry.from.push_back(i % 2 ? "Laptop" : "laptop");
+  }
+  const Synonyms synonyms(std::vector{std::move(entry)});
+  const Unit units[]{{"hp"}};
+  std::pmr::monotonic_buffer_resource arena;
+  const std::array fields{ResolvedWeightedField{"plain", &resolver.resolve("plain", OpClass::SEARCH)}};
+  memtrack::AllocScope track;
+  auto read = readTypedText(units, fields, nullptr, resolver, arena, {}, {}, false, false, nullptr, {}, {}, &synonyms);
+  auto bytes = track.bytes();
+  ASSERT_NE(nullptr, read.words.synonyms);
+  ASSERT_EQ(1u, read.words.synonyms->targets.size());
+  EXPECT_EQ("laptop", read.words.synonyms->targets.front().target.front());
+  if (memtrack::counting_enabled) {
+    EXPECT_LT(bytes, 1024 * 1024);
+  }
+}
+
 TEST_F(SynonymsTest, gapsAndAnalysisGroups) {
   const Synonyms synonyms({{{"STATE of ART"}, {"design"}}, {{"state art"}, {"craft"}}, {{"art"}, {"paint"}}});
   const Unit units[]{{"state"}, {"of"}, {"art"}};
@@ -118,7 +140,7 @@ TEST_F(SynonymsTest, gapsAndAnalysisGroups) {
   const Unit noGap[]{{"state"}, {"art"}};
   const std::vector<SynonymMatch> adjacent{{0, 0, 2, 1, 0}};
   EXPECT_EQ(adjacent, match(noGap, synonyms, {"stopped"}));
-  const Unit retained[]{{"state"}, {"art"}};
+  const Unit retained[]{{"state", true}, {"art"}};
   const TypedText::Source withSilent[]{{"state", 0}, {"of"}, {"art", 1}};
   const std::vector<SynonymMatch> gap{{0, 0, 2, 0, 0}, {1, 1, 2, 2, 0}};
   EXPECT_EQ(gap, match(retained, synonyms, {"stopped", "exact"}, withSilent));
@@ -203,9 +225,10 @@ std::vector<ReferenceWord> referenceWords(std::span<const TypedText::Unit> units
 
 std::vector<SynonymMatch> reference(std::span<const TypedText::Unit> units, const Synonyms& synonyms) {
   std::vector<SynonymMatch> all, kept;
+  if (synonyms.getParts().empty()) return kept;
+  auto entries = synonyms.getParts().front().set->getEntries();
   for (int32_t group = 0; group < 4; ++group) {
     auto text = referenceWords(units, group);
-    auto entries = synonyms.getEntries();
     for (size_t entry = 0; entry < entries.size(); ++entry) {
       for (size_t side = 0; side < entries[entry].from.size(); ++side) {
         std::string_view input = entries[entry].from[side];

@@ -1474,10 +1474,12 @@ static void handleSetSchema(GenericCallData& call, grpc::ByteBuffer& readBuf) {
         auto state = std::make_shared<State>();
         auto& proto = request->proto;
         auto target = LuxirNode::target(proto.tenant, proto.collection);
-        auto [id, snapshot, created] = call.server.getLuxirNode().updateSchema(target, *proto.schema, proto.mode);
+        auto [id, snapshot, created] = call.server.getLuxirNode().updateSchema(target, *proto.schema, proto.mode,
+                                                                             proto.expected_generation);
         auto members = created ? ReplicationSource::Members::SUBSCRIBED : ReplicationSource::Members::SERVING;
         auto wait = call.server.getLuxirNode().getCommitWaits().preparePublication(std::move(id), snapshot->id, options, members);
         snapshot->schema->toProto(&state->response.schema.emplace(), state->arena);
+        state->response.generation = snapshot->schema->gen_;
         state->response.commit = api::build::arenaStr(state->arena, snapshot->id.token());
         state->response.warnings = snapshot->schema->responseWarnings(state->arena);
         respondPublished(call, state, std::move(wait), stop);
@@ -1505,6 +1507,7 @@ static void handleGetSchema(GenericCallData& call, grpc::ByteBuffer& readBuf) {
         LuxirNode::target(request.proto.tenant, request.proto.collection));
     auto schema = collection->getSchema();
     schema->toProto(&response.schema.emplace(), respArena);
+    response.generation = schema->gen_;
 
     grpc::ByteBuffer buf = serializeToByteBuffer(response);
     call.respondRaw(std::move(buf), 1);

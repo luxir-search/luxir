@@ -247,6 +247,78 @@ With your own lengths, those are exact: words nobody uses get no earlier help.
 [`?explain=resolved`](http-api.md#explain-modes) shows the fields and weights that a
 request ends up with.
 
+## Synonyms
+
+Use synonyms in an `instant_query` when people search for the same thing by
+different names. An equal list lets every side find every other side. Use an
+object for one-way matching. The typed word can still match as written.
+Both `from` and `to` accept a string or a list of strings. A side can be a
+word or a phrase.
+
+```http
+POST /collections/furniture/_update
+
+{
+  "docs": [
+    {"id":"1","title_t":"Leather couch"},
+    {"id":"2","title_t":"Velvet sofa"},
+    {"id":"3","title_t":"Ceiling light"}
+  ],
+  "commit": {}
+}
+```
+
+```http
+POST /collections/furniture/_search
+
+{
+  "query": {"instant_query": {
+    "q": "couch",
+    "fields": ["title_t"],
+    "synonyms": [
+      ["couch","sofa"],
+      {"from":["ceiling lamp","overhead lamp"],"to":"ceiling light","weight":0.7}
+    ]
+  }},
+  "fields": ["id"],
+  "highlight": {"fields":["title_t"]}
+}
+```
+
+This finds the couch and the sofa, and highlights the word each title has.
+Change `q` to `ceiling lamp` to find the ceiling light. Fields read both sides
+using their own analysis by default. If the query names an analyzer, it reads
+the source and the field's analyzer reads the target. A phrase target needs a
+field with positions. Its words match in order, including gaps left by stop
+words. In each group of fields that reads the source
+the same way, a longer source takes precedence over sources it contains.
+Sources that overlap without containing each other can both apply.
+
+The word at the caret can be a source as soon as it reads as the complete
+source, so `couch` works before the user types a space. The beginning `cou`
+still behaves as a prefix. Quotes, exclusions, and filters typed into the box
+keep their usual meanings. A spelling correction or an automatic split does
+not open a synonym entry. Entries do not chain. If `usa` finds `united states
+of america`, that phrase cannot open another entry in the same search. Include
+spellings such as `u.s.a.` as their own sides unless the field reads them alike.
+A word that [`optional_between`](query-reference.md#optional-between-its-neighbors)
+lets a document leave out needs its neighbors as typed or corrected. So `couch and
+lamp` finds a sofa lamp only once the list relaxes.
+
+A synonym counts as a match from the first round, with no typo, spacing, or
+missing-word penalty. The target's rarity can contribute up to what the
+source's words contribute together. Use an entry `weight` in `(0, 1]` to
+lower the score from that entry. `factors.synonyms` applies another multiplier
+to all synonym matches. Both default to `1`. A single-word synonym target
+protects the typed word from free correction whenever it exists in a live
+document. A phrase protects the word only if the index sample finds it.
+
+Use `{"field":"title_t","synonyms":false}` to skip synonyms in a field.
+Use `"synonyms":[]` to use none in this request. To reuse entries across
+searches, [store a set in the schema](schema.md#synonym-sets) and include its
+name in the array alongside any inline entries. Add `?explain=resolved` to a
+search to see which entries apply and how each field reads the targets.
+
 ## Write the correction yourself
 
 The [`fuzzy`](query-reference.md#fuzzy) query finds the terms near one word of one

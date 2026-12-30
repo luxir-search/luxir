@@ -732,24 +732,28 @@ static void setInstantFactors(SimpleQueryOptions& options, const api::InstantFac
   if (settings.synonyms) factors.synonyms = discount(*settings.synonyms, "synonyms", "\"synonyms\": []");
 }
 
-static const Synonyms* parseSynonyms(google::protobuf::Arena& arena, const api::Synonyms& wire) {
+static const Synonyms* parseSynonyms(google::protobuf::Arena& arena, const Schema& schema, const api::Synonyms& wire) try {
   if (wire.entries.empty()) return nullptr;
+  std::vector<Synonyms::Part> parts;
   std::vector<SynonymEntry> entries;
-  entries.reserve(wire.entries.size());
-  auto sides = [](std::span<const std::string_view> input) {
-    return std::vector<std::string>(input.begin(), input.end());
+  auto flush = [&](size_t end) {
+    if (entries.empty()) return;
+    size_t first = end - entries.size();
+    parts.push_back({.set = std::make_shared<SynonymSet>(std::exchange(entries, {}), first), .firstEntry = first});
   };
-  for (const auto& entry : wire.entries) {
+  for (size_t i = 0; i < wire.entries.size(); ++i) {
+    const auto& entry = wire.entries[i];
     if (const auto* name = std::get_if<std::string_view>(&entry.kind)) {
-      throw RequestError(std::format("unknown synonym set {}", *name));
-    }
-    if (const auto* equal = std::get_if<api::ArrStr>(&entry.kind)) {
-      entries.push_back({sides(equal->v)});
-    } else if (const auto* rule = std::get_if<api::SynonymRule>(&entry.kind); rule && !rule->to.empty()) {
-      entries.push_back({sides(rule->from), sides(rule->to), rule->weight.value_or(1.0)});
-    } else throw RequestError(std::format("Synonym entry {} needs a target", entries.size() + 1));
+      flush(i);
+      auto set = schema.synonymSets.find(*name);
+      if (set == schema.synonymSets.end()) throw RequestError(std::format("unknown synonym set '{}'", *name));
+      parts.push_back({set->second, *name});
+    } else entries.push_back(SynonymSet::readEntry(entry, i + 1));
   }
-  return arenaCreate<Synonyms>(arena, std::move(entries));
+  flush(wire.entries.size());
+  return arenaCreate<Synonyms>(arena, std::move(parts));
+} catch (const RequestError& error) {
+  throw RequestError(std::format("instant_query: {}", error.what()), error.code);
 }
 
 luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQuery& iq, StepSlot steps) {
@@ -760,7 +764,7 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
   options.searchBox = true;
   options.weighByOrder = true;
   options.hasPopularity = !iq.popularity.empty();
-  if (iq.synonyms) options.synonyms = parseSynonyms(context.arena, *iq.synonyms);
+  if (iq.synonyms) options.synonyms = parseSynonyms(context.arena, schema, *iq.synonyms);
   if (iq.prefix && iq.prefix->length_weight) {
     throw RequestError("Set 'prefix.length_weight' on an instant_query field entry.");
   }

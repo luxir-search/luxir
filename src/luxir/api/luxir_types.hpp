@@ -1348,6 +1348,17 @@ struct SegmentOverlayDef {
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> params;
   int32_t min_docs = 0;
 };
+struct SynonymRule {
+  std::span<const std::string_view> from;
+  std::span<const std::string_view> to;
+  std::optional<double> weight = {};
+};
+struct SynonymEntry {
+  std::variant<std::monostate, std::string_view, ArrStr, SynonymRule> kind;
+};
+struct Synonyms {
+  std::span<const SynonymEntry> entries;
+};
 struct SchemaDef {                                                // needs StoredResourceDef, MergePolicyDef, SegmentOverlayDef
   using IdMode = luxir::api::SchemaDef_::IdMode;
   using IndexSort = luxir::api::SchemaDef_::IndexSort;
@@ -1360,6 +1371,7 @@ struct SchemaDef {                                                // needs Store
   std::optional<MergePolicyDef> merge_policy;
   std::optional<AppendOnly> append_only;
   std::span<const SegmentOverlayDef> segment_overlays;
+  map_view<std::string_view, Synonyms> synonyms = {};
 };
 struct ColVal { std::span<const Val> v; };                        // span<incomplete Val> OK
 struct ColVector { std::span<const Vector> v; };
@@ -1367,7 +1379,8 @@ struct ArrVector { std::span<const Vector> v; };
 struct SchemaResponse {
   std::string_view commit; std::optional<SchemaDef> schema; std::optional<ReplicaResult> replicas;
   std::span<const Warning> warnings;
-  std::optional<BucketResult> bucket = {}; };  // needs SchemaDef
+  std::optional<BucketResult> bucket = {};
+  std::optional<uint64_t> generation = {}; };  // needs SchemaDef
 struct SchemaRequest {                                           // needs SchemaDef
   using Mode = luxir::api::SchemaRequest_::Mode;
   std::string_view collection;
@@ -1378,6 +1391,7 @@ struct SchemaRequest {                                           // needs Schema
   bool wait_for_bucket = false;
   std::optional<uint64_t> wait_for_bucket_timeout_ms = {};
   Mode mode = Mode::SET;                                      // align 4 (enum)
+  std::optional<uint64_t> expected_generation = {};
 };
 struct CreateCollectionRequest {
   std::string_view name; std::optional<SchemaDef> schema; std::string_view tenant;
@@ -1882,17 +1896,6 @@ struct InstantFactors {
   std::optional<double> missing;
   std::optional<double> whole_word;
   std::optional<double> synonyms = {};
-};
-struct SynonymRule {
-  std::span<const std::string_view> from;
-  std::span<const std::string_view> to;
-  std::optional<double> weight = {};
-};
-struct SynonymEntry {
-  std::variant<std::monostate, std::string_view, ArrStr, SynonymRule> kind;
-};
-struct Synonyms {
-  std::span<const SynonymEntry> entries;
 };
 struct InstantQuery {                                          // needs Qualifier,Typos,Relax,InstantPrefix
   using Operator = luxir::api::Match_::Operator;

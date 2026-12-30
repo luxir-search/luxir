@@ -4555,6 +4555,10 @@ message SchemaDef {
   // The next commit drops from the segments the overlays whose definition
   // was removed or changed.
   repeated SegmentOverlayDef segment_overlays = 7;
+
+  // Named synonym sets used where an instant query names them. SET replaces
+  // the named entries. An empty list defines an empty set.
+  map<string, Synonyms> synonyms = 10;
 }
 
 // A merge policy selection (SchemaDef.merge_policy) and the size limits the
@@ -4627,6 +4631,8 @@ message SchemaRequest {
   // Updates only: as CommitParams.wait_for_bucket.
   bool wait_for_bucket = 7;
   optional uint64 wait_for_bucket_timeout_ms = 8; // absent = 30000
+  // Update only. Require the current schema generation to have this value.
+  optional uint64 expected_generation = 9;
 }
 
 message SchemaResponse {
@@ -4637,4 +4643,5 @@ message SchemaResponse {
   // "index_sort_cleared" when a REPLACE_ALL omits the current index_sort.
   repeated Warning warnings = 4;
   BucketResult bucket = 5;
+  optional uint64 generation = 6; // generation of the returned schema
 }

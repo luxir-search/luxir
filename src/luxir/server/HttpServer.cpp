@@ -141,7 +141,7 @@ static constexpr const char* kTooManyUpdates = "too_many_updates";
 // The HTTP status for a classified failure: the error's kind decides, except
 // for conditions with an HTTP idiom of their own.
 static http::status httpStatusFor(const ErrorInfo& info) {
-  if (info.code == "commit_incarnation_mismatch") return http::status::conflict;
+  if (info.code == "commit_incarnation_mismatch" || info.code == kSchemaGenerationConflict) return http::status::conflict;
   // A storage plugin's refusal of an update for the collection's writer
   // (an update gate, or a writer precondition): another node, or another
   // generation of this node's writer, writes the collection now.
@@ -2306,7 +2306,18 @@ private:
             return;
           }
         }
-        handleSchemaSet(std::move(req.body()), coll, mode);
+        std::optional<uint64_t> expectedGeneration;
+        if (const std::string* generation = findParam(params, "expected_generation")) {
+          uint64_t value = 0;
+          const char* last = generation->data() + generation->size();
+          auto [end, error] = std::from_chars(generation->data(), last, value);
+          if (error != std::errc{} || end != last) {
+            respondError(ErrorInfo::of(ErrorKind::INVALID_REQUEST, "expected_generation must be an unsigned integer"));
+            return;
+          }
+          expectedGeneration = value;
+        }
+        handleSchemaSet(std::move(req.body()), coll, mode, expectedGeneration);
         break;
       }
       case Route::PLUGIN:
@@ -3434,7 +3445,7 @@ private:
   }
 
   void handleSchemaSet(std::string body, const std::string& coll,
-                       luxir::api::SchemaRequest_::Mode mode) {
+                       luxir::api::SchemaRequest_::Mode mode, std::optional<uint64_t> expectedGeneration) {
     struct SchemaSetState {
       std::string body;
       std::pmr::monotonic_buffer_resource resource;
@@ -3459,15 +3470,17 @@ private:
     // updateSchema persists (fsync) under the publication mutex, and may
     // create the collection: control-executor work.
     auto shardPin = makeShardPin();
-    enqueue(node_.getControlExecutor(), [self = shared_from_this(), state, shardPin, mode, wait, target = LuxirNode::target(tenant_, coll)] {
+    enqueue(node_.getControlExecutor(), [self = shared_from_this(), state, shardPin, mode, wait, expectedGeneration,
+                                         target = LuxirNode::target(tenant_, coll)] {
       try {
-        auto [id, snapshot, created] = self->node_.updateSchema(target, state->def, mode);
+        auto [id, snapshot, created] = self->node_.updateSchema(target, state->def, mode, expectedGeneration);
         auto members = created ? ReplicationSource::Members::SUBSCRIBED : ReplicationSource::Members::SERVING;
         self->respondPublished(shardPin, std::move(id), snapshot->id, wait, members,
             [snapshot](const CommitWaits::PublicationResult& result) {
               std::pmr::monotonic_buffer_resource arena;
               api::SchemaResponse response;
               snapshot->schema->toProto(&response.schema.emplace(), arena);
+              response.generation = snapshot->schema->gen_;
               response.commit = api::build::arenaStr(arena, snapshot->id.token());
               result.apply(response);
               response.warnings = snapshot->schema->responseWarnings(arena);

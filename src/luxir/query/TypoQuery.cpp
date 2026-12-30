@@ -1714,14 +1714,13 @@ void TypoQuery::visitImpl(QueryVisitor& visitor, Context& context, float boost) 
     if (hasPhrase && edge.first >= quoteFirst && edge.first < quoteEnd) continue;
     for (const Spelling& s : edge.spellings) {
       for (size_t f = 0; f < typed.fields.size(); f++) {
-        if (s.kind == Spelling::Kind::NEIGHBORS || s.kind == Spelling::Kind::SYNONYM
-            || s.in(f) == Spelling::Presence::ABSENT) continue;
+        if (s.kind == Spelling::Kind::NEIGHBORS || s.in(f) == Spelling::Presence::ABSENT) continue;
         float weight = checkedBoostProduct(boost, typed.fields[f].weight * s.discount);
         if (s.kind == Spelling::Kind::COMPLETION) {
           s.prefixes[f]->visit(visitor, context, weight);
           continue;
         }
-        if (s.kind != Spelling::Kind::SPLIT) {
+        if (!s.phraseTerms()) {
           visitor.term(typed.fields[f].name, s.term, weight);
           continue;
         }

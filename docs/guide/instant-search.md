@@ -302,6 +302,14 @@ Do this for the title only. In a long text, the stem of a misspelled word is oft
 there by accident, and then the word is no longer corrected. `_t` has stems for English.
 Documents that are in the collection before it has the variant need to be indexed again.
 
+## Synonyms
+
+Give `instant_query` a `synonyms` array to find another name for what the user
+typed. For example, `"synonyms":[["usa","united states of america"]]` lets
+each side find the other, even with the caret right after `usa`. Add a set name
+to the array to use entries from the schema. See [Synonyms](typo-tolerance.md#synonyms)
+for a runnable search, ranking and field settings.
+
 ## The box in the browser
 
 Send one request per key. Waiting for a pause in the typing only makes the page feel

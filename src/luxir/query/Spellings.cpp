@@ -963,14 +963,45 @@ class Chooser {
     for (const auto& target : typed.synonyms->targets) {
       pollReadRequest();
       auto restore = scratch.rewindScopeGuard();
-      const auto& dictionaries = groups[(size_t)target.group].dictionaries;
+      auto& dictionaries = groups[(size_t)target.group].dictionaries;
+      const bool explain = !target.entryLabel.empty() && context.planningContext().proofNotes;
+      std::string from, to;
+      if (explain) {
+        for (auto term : target.source) {
+          if (!from.empty()) from += ' ';
+          from += term;
+        }
+        for (size_t i = 0; i < target.target.size(); ++i) {
+          if (i > 0) to += ' ';
+          to += target.target[i];
+          if (!target.positions.empty()) to += std::format("@{}", target.positions[i]);
+        }
+      }
+      static constexpr std::string_view none = " (no live document)";
+      auto report = [&](size_t f, std::string_view status) {
+        if (typed.fields[f].group != target.group || !typed.synonyms->enabled[f]) return;
+        note("instant_query synonyms: {} for '{}' at [{}..{}) in '{}': '{}'{}", target.entryLabel, from,
+             target.first, target.end, typed.fields[f].name, to, status);
+      };
       // Configured terms are exact seeks, as for the typed words.
       Spelling s = lookUp<true>((size_t)target.group, target.target.front(), true);
-      if (s.count == 0) continue;
+      if (s.count == 0) {
+        if (explain) for (size_t f = 0; f < typed.fields.size(); ++f) report(f, none);
+        continue;
+      }
       s.kind = Spelling::Kind::SYNONYM;
       s.synonymSource = target.source;
       s.discount = (float)(target.weight * typed.rules.factors.synonyms);
       if (target.target.size() == 1) {
+        if (explain) {
+          for (size_t f = 0; f < typed.fields.size(); ++f) {
+            bool present = s.docFreq[f] > 0 && std::ranges::any_of(dictionaries, [&](Dictionary& d) {
+              return d.field == f && d.terms->seek(s.term)
+                  && context.hasLivePosting(d.segment, d.record, *d.terms, d.deletes);
+            });
+            report(f, present ? "" : none);
+          }
+        }
         s.docFreq = pool.copy_span(s.docFreq);
       } else {
         s.second = target.target.back();
@@ -980,15 +1011,21 @@ class Chooser {
         auto unseen = pool.make_span_zeroed<bool>(typed.fields.size());
         auto counted = pool.make_span_zeroed<CountedSplit>(typed.fields.size());
         for (size_t f = 0; f < freq.size(); ++f) {
-          if (s.docFreq[f] == 0) continue;
           // A field without positions cannot verify a phrase. Other fields can
           // still supply the target.
-          if (std::ranges::none_of(dictionaries, [&](const Dictionary& d) {
+          if (s.docFreq[f] == 0 || std::ranges::none_of(dictionaries, [&](const Dictionary& d) {
                 return d.field == f && FieldType::hasPositions(d.record.flags);
-              })) continue;
+              })) {
+            if (explain) report(f, none);
+            continue;
+          }
           int64_t parts = 16 * splitParts();
           PairCount count(scratch, s.docFreq[f], parts, false);
           count.readSample(context, s, typed.fields[f].name, parts, nullptr);
+          if (explain) {
+            report(f, count.least() > 0 ? "" : count.most() == 0 ? none
+                : " (not seen in the sample: the typed word may still be corrected)");
+          }
           if (count.most() == 0) continue;
           freq[f] = count.estimate();
           unseen[f] = freq[f] == 0;
@@ -2415,7 +2452,11 @@ public:
     auto offers = earlier ? earlier->synonyms : typed.synonyms ? findSynonyms() : std::span<const Spellings::SynonymOffer>{};
     std::set<std::pair<int32_t, int32_t>> protectedSources;
     for (const auto& offer : offers) {
-      if (offer.spelling.synonymSource.size() == 1) protectedSources.emplace(offer.first, offer.end);
+      // A term offer has a live witness. For a phrase, only a live hit in
+      // the sample gives it a positive count; unsampled matches can still score.
+      if (offer.spelling.count > 0 && offer.spelling.synonymSource.size() == 1) {
+        protectedSources.emplace(offer.first, offer.end);
+      }
     }
     auto protectedSource = [&](int32_t first, int32_t end) {
       return !protectedSources.empty() && protectedSources.contains({first, end});

@@ -147,8 +147,13 @@ static std::shared_ptr<Schema> compileSchemaChange(const api::SchemaDef& def, ap
   return schema;
 }
 
-std::shared_ptr<const CommitSnapshot> Collection::updateSchema(const api::SchemaDef& def, api::SchemaRequest_::Mode mode) {
+std::shared_ptr<const CommitSnapshot> Collection::updateSchema(const api::SchemaDef& def, api::SchemaRequest_::Mode mode,
+                                                               std::optional<uint64_t> expectedGeneration) {
   return shard->requireIndexWriter()->updateSchema([&](const Schema* current) {
+    if (expectedGeneration && current->gen_ != *expectedGeneration) {
+      throw ApiError(ErrorKind::FAILED_PRECONDITION, kSchemaGenerationConflict,
+                     std::format("Expected schema generation {}, current generation is {}", *expectedGeneration, current->gen_));
+    }
     return compileSchemaChange(def, mode, current);
   }, /*request=*/true);
 }

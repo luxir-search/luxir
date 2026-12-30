@@ -685,6 +685,52 @@ TEST_F(InstantQueryTest, relaxationGatesAreIndependent) {
   }
 }
 
+TEST_F(InstantQueryTest, valueOnlyListsKeepTheirLoweringWhenNoSynonymApplies) {
+  helper.clear();
+  constexpr const char* words[]{"red", "blue", "green", "yellow"};
+  std::vector<Doc> docs;
+  for (int i = 0; i < 48; ++i) {
+    docs.push_back(flatdoc("id", std::to_string(i), "sku_ss", vecs(words[rng() % 4], words[rng() % 4])));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef schema;
+  ASSERT_TRUE(api::read_json(schema, R"({"synonyms":{"unused":[["hp","hewlett"]],"hasRed":[["red","ruby"]]}})", arena));
+  helper.collection().updateSchema(schema, api::SchemaRequest::Mode::SET);
+  for (int i = 0; i < 24; ++i) {
+    bool enabled = i % 2 == 0;
+    bool idField = i >= 4 && i % 5 == 0;
+    std::string text = i < 4 ? "red blue" : std::format("{} {}", words[rng() % 4], words[rng() % 4]);
+    if (idField) text = std::format("{} {}", rng() % 48, rng() % 48);
+    if (i % 3 == 2) text += ' ';
+    auto search = [&](std::string_view synonyms) {
+      return run(std::format(R"({{"instant_query":{{"fields":[{{"field":"{}","synonyms":{}}}],
+        "operator":"{}","prefix":{},"relax":{}{}}}}})", idField ? "id" : "sku_ss", enabled,
+        i % 4 == 3 ? "or" : "and", i % 3 != 0, i % 4 < 2 ? "false" : R"({"typos_below":99,"max_missing":1})",
+        synonyms), text, true);
+    };
+    auto baseline = search("");
+    ASSERT_OK(baseline);
+    for (auto settings : {R"(,"synonyms":[])", enabled ? R"(,"synonyms":["unused"])" : R"(,"synonyms":["hasRed"])"}) {
+      SCOPED_TRACE(::testing::Message() << text << " " << i << " " << settings);
+      auto actual = search(settings);
+      ASSERT_OK(actual);
+      EXPECT_EQ(ranked(*baseline), ranked(*actual));
+      EXPECT_EQ(baseline->getMatchCount(), actual->getMatchCount());
+      auto* a = static_cast<RootOp::Calc*>(baseline->rootCalc.get());
+      auto* b = static_cast<RootOp::Calc*>(actual->rootCalc.get());
+      for (; a && b; a = static_cast<RootOp::Calc*>(a->earlier.get()), b = static_cast<RootOp::Calc*>(b->earlier.get())) {
+        auto* left = static_cast<TopDocsReq*>(a->getOp().subOps.at("q"));
+        auto* right = static_cast<TopDocsReq*>(b->getOp().subOps.at("q"));
+        EXPECT_EQ(left->requirements.countLimit, right->requirements.countLimit);
+        ASSERT_TRUE(left->resultQuery && right->resultQuery);
+        EXPECT_TRUE(left->resultQuery->equals(*right->resultQuery));
+      }
+      EXPECT_EQ(a == nullptr, b == nullptr);
+    }
+  }
+}
+
 // "always" is there without a run that counts, and finds what waiting for any count finds.
 TEST_F(InstantQueryTest, alwaysWaitsForNoCount) {
   helper.clear();

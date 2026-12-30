@@ -30,6 +30,7 @@ struct TypedSynonym {
   std::span<const std::string_view> target;
   std::span<const int32_t> positions;
   double weight;
+  std::string_view entryLabel = {};  // resolved explain only
 
   bool operator==(const TypedSynonym& other) const {
     return group == other.group && first == other.first && end == other.end && weight == other.weight
