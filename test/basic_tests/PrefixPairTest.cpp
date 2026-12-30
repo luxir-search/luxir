@@ -614,7 +614,7 @@ TEST_F(PrefixPairTest, windowsAndSets) {
   for (int round = 0; round < 6; round++) {
     index(1 + rng() % 2);
     if (HasFatalFailure()) return;
-    for (auto docs : {Docs::WINDOWS, Docs::WHOLE, Docs::DOMAIN}) {
+    for (auto docs : {Docs::WINDOWS, Docs::WHOLE, Docs::IN_DOMAIN}) {
       PrefixPair::docsForTests = docs;
       for (auto& segment : reader->segments()) {
         SCOPED_TRACE(std::format("round {}, documents {}, segment {}", round, (int)docs, segment.ord));

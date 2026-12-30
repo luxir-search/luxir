@@ -839,10 +839,10 @@ public:
       // Who has gone past what was expected of him goes on for as long again.
       if (some > std::max(ahead * window - spent, spent)) return nullptr;
       if (!drains && leads != 1 && least < some / 2 && spent + window < some * WAIT) return nullptr;
-      how = some < all ? Docs::DOMAIN : Docs::WHOLE;
+      how = some < all ? Docs::IN_DOMAIN : Docs::WHOLE;
     }
     if (how == Docs::WINDOWS) return nullptr;
-    bool within = how == Docs::DOMAIN && mostIn(leads) < segment.maxDoc();
+    bool within = how == Docs::IN_DOMAIN && mostIn(leads) < segment.maxDoc();
     return set = readSet(within ? leads : 0);
   }
 

@@ -1242,7 +1242,7 @@ struct SplitReference {
       base += (size_t)segment.maxDoc();
       const Block& rarer = hasFirst.size() <= hasSecond.size() ? hasFirst : hasSecond;
       for (size_t at = 0; at < rarer.size(); at += BLOCK) {
-        halves.blocks.emplace_back(rarer.begin() + (int64_t)at, rarer.begin() + (int64_t)std::min(at + BLOCK, rarer.size()));
+        halves.blocks.emplace_back(rarer.begin() + (int64_t)at, rarer.begin() + (int64_t)std::min<size_t>(at + BLOCK, rarer.size()));
       }
       firstDocs += (double)hasFirst.size();
       secondDocs += (double)hasSecond.size();
@@ -2751,7 +2751,7 @@ TEST_F(TypoToleranceTest, proximityWithAnyFactors) {
       if (rng() % 2) {
         auto& last = q.places.back();
         auto text = una::utf8to32u(last.word);
-        last.word = una::utf32to8(text.substr(0, std::min(text.size(), 1 + rng() % 3)));
+        last.word = una::utf32to8(text.substr(0, std::min<size_t>(text.size(), 1 + rng() % 3)));
         last.unfinished = true;
       }
       // Closeness is tested with fields of one group.
@@ -3187,7 +3187,7 @@ TEST_F(TypoToleranceTest, begunSplitsHoweverTheyAreRead) {
       }
     }
     indexProximityScorers(docs.size() / (1 + rng() % 2) + 1);
-    for (auto from : {Docs::AUTO, Docs::WINDOWS, Docs::WHOLE, Docs::DOMAIN}) {
+    for (auto from : {Docs::AUTO, Docs::WINDOWS, Docs::WHOLE, Docs::IN_DOMAIN}) {
       PrefixPair::docsForTests = from;
       for (int32_t before : {0, 1, 2}) {
         Oracle::Query q{.places = {{"bladeru", before, Oracle::Link::SPACE, false, true}},
@@ -4105,7 +4105,7 @@ TEST_F(TypoToleranceTest, completionScorers) {
       size_t caret = i % 2 ? q.places.size() - 1 : q.places.size() - 2;
       auto& place = q.places[caret];
       auto text = una::utf8to32u(place.word);
-      place.word = una::utf32to8(text.substr(0, std::min(text.size(), 1 + rng() % 3)));
+      place.word = una::utf32to8(text.substr(0, std::min<size_t>(text.size(), 1 + rng() % 3)));
       place.unfinished = true;
       place.needed = q.omissions != 0;
       randomPrefixLengthWeights(q, weights);

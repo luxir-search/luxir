@@ -43,9 +43,11 @@ void buildIndex(CollectionHelper& collection, int segments, bool sparse, bool la
   numeric.index = api::FieldDef::IndexMode::RANGE;
   schema.set(collection.collection());
   collection.getIndexWriter()->setMergeFactor(segments + 2);
+  // Enough chunks that the open does not bring in the column with its own reads.
+  const int docs = 3000 * (int)(minCacheChunk() / 4096);
   for (int segment = 0; segment < segments; ++segment) {
     std::vector<Doc> batch;
-    for (int doc = 0; doc < 3000; ++doc) {
+    for (int doc = 0; doc < docs; ++doc) {
       auto id = std::format("s{}d{}", segment, doc);
       // Only the first segment holds "rare".
       std::string word = segment == 0 && doc % 5 == 0 ? "beta rare" : doc % 2 ? "alpha" : "beta";

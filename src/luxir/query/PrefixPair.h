@@ -94,7 +94,7 @@ public:
 
   // How the documents are found, for tests. AUTO keeps those that were counted, and else
   // chooses by the price.
-  enum class Docs { AUTO, WINDOWS, WHOLE, DOMAIN };
+  enum class Docs { AUTO, WINDOWS, WHOLE, IN_DOMAIN };
   static inline Docs docsForTests = Docs::AUTO;
 
   // So many positions at a time, or four times as many when that holds the whole pair.

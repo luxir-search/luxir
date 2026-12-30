@@ -425,6 +425,7 @@ TEST(KnnScanWindowTest, selectiveWalksReadOnlyTheirChunks) {
   }
   struct Case { const char *field, *filterField, *filterValue; };
   for (uint64_t chunk : {4u << 10, 16u << 10, 64u << 10}) {
+    if (chunk < minCacheChunk()) continue;
     auto config = cachedConfig(path, std::to_string(chunk));
     for (auto c : {Case{"dense_v", "r_s", "y"}, Case{"dense_v", "c_s", "c3"}, Case{"sparse_v", "r_s", "y"},
                    Case{"sparse_v", "c_s", "c3"}, Case{"multi_vs", "c_s", "c3"}}) {
@@ -444,7 +445,7 @@ TEST(KnnScanWindowTest, selectiveWalksReadOnlyTheirChunks) {
           bool kept = filter == "r_s" ? i % 500 == 1 : i % 7 == 3;
           if (kept && vectors > 0) {
             uint64_t begin = column.offset + (uint64_t)(rank * kVectorBytes);
-            uint64_t last = std::min(begin + (uint64_t)(vectors * kVectorBytes) + kReadViewSlack, column.file->size()) - 1;
+            uint64_t last = std::min<uint64_t>(begin + (uint64_t)(vectors * kVectorBytes) + kReadViewSlack, column.file->size()) - 1;
             for (uint64_t at = begin / chunk; at <= last / chunk; at++) wanted.insert(at);
           }
           rank += vectors;

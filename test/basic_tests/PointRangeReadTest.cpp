@@ -208,7 +208,7 @@ protected:
 TEST_F(PointRangeReadTest, SmallShapesReadOnlyTheirLeaves) {
   for (int segments : {1, 4}) {
     CollectionHelper collection(node, std::format("points{}", segments));
-    ASSERT_NO_FATAL_FAILURE(buildIndex(collection, segments));
+    ASSERT_NO_FATAL_FAILURE(buildIndex(collection, segments, DOCS * (int)(minCacheChunk() / 4096)));
     auto writer = collection.getIndexWriter();
     auto shared = std::shared_ptr<Directory>(writer, &writer->dir);
     auto direct = std::make_shared<IndexReader>(*shared);
