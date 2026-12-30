@@ -532,6 +532,34 @@ public:
     return pool.make<ExistsQuery>(field);
   }
 
+  // std::sort in byte order. Large membership lists (permission filters run
+  // to thousands of values) compare an inline 8-byte prefix first, so most
+  // comparisons neither call memcmp nor chase the term bytes.
+  static void sortTerms(std::vector<std::string_view>& terms) {
+    if (terms.size() < 64) {
+      std::sort(terms.begin(), terms.end());
+      return;
+    }
+    struct Keyed {
+      uint64_t prefix;
+      std::string_view term;
+    };
+    std::vector<Keyed> keyed;
+    keyed.reserve(terms.size());
+    for (std::string_view term : terms) {
+      // Big-endian and zero padded: unequal prefixes order as the terms do.
+      uint64_t prefix = 0;
+      for (size_t i = 0; i < 8; i++) {
+        prefix = (prefix << 8) | (i < term.size() ? (uint8_t) term[i] : 0);
+      }
+      keyed.push_back({prefix, term});
+    }
+    std::sort(keyed.begin(), keyed.end(), [](const Keyed& a, const Keyed& b) {
+      return a.prefix != b.prefix ? a.prefix < b.prefix : a.term < b.term;
+    });
+    for (size_t i = 0; i < terms.size(); i++) terms[i] = keyed[i].term;
+  }
+
   CanonicalValueSet canonicalizeFieldValues(
       std::string_view field, ValueSequence values,
       bool preserveInputOrder = false) {
@@ -611,7 +639,7 @@ public:
         }
       }
     }
-    std::sort(terms.begin(), terms.end());
+    sortTerms(terms);
     terms.erase(std::unique(terms.begin(), terms.end()), terms.end());
     auto stored = pool.copy_span(std::span<std::string_view>(terms));
     if (preserveInputOrder) {
