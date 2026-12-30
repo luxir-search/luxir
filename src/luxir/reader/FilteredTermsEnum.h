@@ -163,6 +163,15 @@ public:
 };
 
 // Accepts every term that begins with `prefix`.
+class EmptyTermsEnum final : public ScanTermsEnum {
+protected:
+  bool seekStart() override { return false; }
+  Status accept() override { return Status::END; }
+
+public:
+  using ScanTermsEnum::ScanTermsEnum;
+};
+
 class PrefixTermsEnum final : public IntervalTermsEnum {
   std::string_view prefix;
 

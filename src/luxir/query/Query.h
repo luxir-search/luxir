@@ -93,6 +93,7 @@ enum class QueryKind : uint8_t {
   TO_PARENT,
   PHRASE_PREFIX,
   TYPO,
+  SOURCE_VERIFIED,
   TEST,
 };
 

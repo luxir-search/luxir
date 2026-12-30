@@ -9,6 +9,7 @@
 #include <set>
 #include <type_traits>
 
+#include "luxir/query/SourceVerifiedQuery.h"
 #include "luxir/query/AllQuery.h"
 #include "luxir/query/AutomatonQuery.h"
 #include "luxir/query/BooleanQuery.h"
@@ -87,13 +88,26 @@ FilteredTermsEnum* AutomatonQuery::createFilteredEnum(MemPool& pool, TermsEnum& 
     case automaton::ByteDfaKind::NORMAL:
       return pool.make<DfaIntersectEnum>(pool, te, dfa, scanPlan);
     case automaton::ByteDfaKind::NONE:
-      assert(false);
+      // Only values longer than any term can match, and there are none here.
+      assert(longValues);
+      return pool.make<EmptyTermsEnum>(te);
   }
   return nullptr;
 }
 
 Query::Weight* AutomatonQuery::createWeight(
     Context& context, int32_t flags, float multiplier) {
+  if (longValues && part == Part::WHOLE
+      && (context.topReader.field(field).segFlags() & FieldSegmentFlags::MAY_HAVE_FITTED)) {
+    Query*& verified = MultiTermQuery::Weight::sharedRewrite(context, *this);
+    if (verified == nullptr) verified = rewriteLongValues(context);
+#ifndef NDEBUG
+    if (context.logicalValidationActive()) {
+      verified->validateLogical(context.planningContext(), multiplier);
+    }
+#endif
+    return context.buildChildWeight(*this, *verified, flags, multiplier);
+  }
   if (!hasScoredRewrite()) {
     return MultiTermQuery::createWeight(context, flags, multiplier);
   }
@@ -843,5 +857,9 @@ void TermInSetQuery::visitImpl(QueryVisitor& visitor, Context&, float boost) con
 // ALL and NONE have a complete, empty term picture.
 void AllQuery::visitImpl(QueryVisitor&, Context&, float) const {}
 void MatchNoDocsQuery::visitImpl(QueryVisitor&, Context&, float) const {}
+
+Query::Weight* SourceVerifiedQuery::createWeight(Context& context, int32_t flags, float multiplier) {
+  return context.pool.make<SourceVerifiedQuery::Weight>(context, *this, flags, multiplier);
+}
 
 } // namespace luxir

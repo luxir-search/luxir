@@ -144,6 +144,21 @@ public:
     return stateCount != 0;
   }
 
+  // True when every extension of a string that reached `state` is accepted,
+  // the string itself included.
+  bool acceptsAll(State state) const {
+    if (!isMatch(state)) return false;
+    auto total = [this](State from, State to) {
+      auto ranges = transitions(from);
+      return ranges.size() == 1 && ranges[0].min == 0 && ranges[0].max == 255 && ranges[0].dest == to;
+    };
+    if (total(state, state)) return true;
+    auto ranges = transitions(state);
+    if (ranges.size() != 1) return false;
+    State next = ranges[0].dest;
+    return isMatch(next) && total(state, next) && total(next, next);
+  }
+
   bool matches(std::string_view bytes) const {
     State state = start();
     for (unsigned char byte : bytes) {

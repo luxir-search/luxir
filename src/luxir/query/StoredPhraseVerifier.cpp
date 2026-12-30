@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/query/ListPhraseMatcher.h"
+#include "luxir/query/VerifiedScorer.h"
 
 #include "luxir/analysis/TextTokenWalk.h"
 #include "luxir/reader/SourceReader.h"
@@ -12,7 +13,7 @@ namespace luxir {
 
 namespace {
 
-class StoredPhraseVerifier {
+class StoredPhraseVerifier final : public StoredVerifier {
   StoredFieldsReader reader;
   const PhraseQuery::StoredSource& source;
   int32_t fid;
@@ -38,7 +39,7 @@ public:
     if (reader.sourceBacked(fid) && segment.source()) fallback.emplace(*segment.source());
   }
 
-  bool matches(int32_t doc) {
+  bool matches(int32_t doc) override {
     termPositions.clear();
     TextTokenWalk walk;
     auto analyze = [&](std::span<const std::string_view> values) {
@@ -72,154 +73,6 @@ public:
   }
 };
 
-// Approximation: the conjunction's matches. Verification: the stored
-// source. Iteration, scores and score bounds come from the conjunction;
-// bounds stay valid because verification only removes docs.
-class VerifiedPhraseScorer final : public Query::Scorer {
-  Query::Scorer* child;
-  StoredPhraseVerifier* verifier;
-  int32_t checkedDoc = -1;
-  bool checkedMatch = false;
-
-  bool verify(int32_t doc) {
-    if (doc == checkedDoc) return checkedMatch;
-    checkedDoc = doc;
-    checkedMatch = doc != PostingsReader::END && verifier->matches(doc);
-    return checkedMatch;
-  }
-
-  int32_t nextVerified(int32_t doc) {
-    while (doc != PostingsReader::END && !verify(doc)) doc = child->next();
-    return doc;
-  }
-
-public:
-  VerifiedPhraseScorer(Query::Scorer* child, StoredPhraseVerifier* verifier) : child(child), verifier(verifier) {}
-
-  int32_t next() override { return nextVerified(child->next()); }
-  int32_t advance(int32_t target) override { return nextVerified(child->advance(target)); }
-  int32_t docId() override { return child->docId(); }
-
-  int32_t approximationNext() override { return child->next(); }
-  int32_t approximationAdvance(int32_t target) override { return child->advance(target); }
-  int32_t approximationDocId() override { return child->docId(); }
-  bool matches() override { return verify(child->docId()); }
-  // A stored read and analysis are much more expensive than postings checks.
-  float matchCost() override { return child->matchCost() + 1000.0f; }
-
-  int32_t advanceWindow(int32_t min, int32_t max) override {
-    if (min >= max) return max;
-    int32_t doc = child->advanceWindow(min, max);
-    while (doc < max) {
-      if (verify(doc)) return doc;
-      doc = child->advanceWindow(doc + 1, max);
-    }
-    return doc;
-  }
-
-  int32_t advanceApproximationWindow(int32_t min, int32_t max) override {
-    return child->advanceWindow(min, max);
-  }
-
-  [[gnu::cold]] void prepareMembership() override { child->prepareMembership(); }
-
-  [[gnu::cold]] void reset() override {
-    child->reset();
-    checkedDoc = -1;
-    checkedMatch = false;
-  }
-
-  float score() override { return child->score(); }
-  void setMinCompetitiveScore(float minScore) override { child->setMinCompetitiveScore(minScore); }
-  float getMaxScore(int32_t upTo) override { return child->getMaxScore(upTo); }
-  float refineMaxScore(int32_t upTo) override { return child->refineMaxScore(upTo); }
-  ScoreBounds getScoreBounds(int32_t upTo) override { return child->getScoreBounds(upTo); }
-  ScoreBounds refineScoreBounds(int32_t upTo) override { return child->refineScoreBounds(upTo); }
-  int32_t advanceShallow(int32_t target) override { return child->advanceShallow(target); }
-};
-
-class VerifiedPhraseSupplier final : public Query::ScorerSupplier {
-  Query::ScorerSupplier* childSupplier;
-  const PhraseQuery& query;
-  const PhraseQuery::StoredSource& source;
-  IndexReader::Segment& segment;
-  const DecodedFieldRecord& resource;
-  int32_t fid;
-  google::protobuf::Arena& arena;
-
-  static Query::ScorerShape wrappedShape(const Query::ScorerShape& child) {
-    return {
-      .matchState = child.matchState,
-      .directKind = Query::DirectScorerKind::OTHER,
-      .reportedTwoPhase = Query::ReportedTwoPhase::YES,
-      .windowFillClause = Query::ClauseShape::NONE,
-      .termDisjunctionClause = Query::ClauseShape::NONE,
-      .termConjunctionClause = Query::ClauseShape::NONE,
-      .independentTerm = Query::IndependentTermAccess::UNSUPPORTED,
-      .docsOnly = Query::DocsOnlyAccess::UNSUPPORTED,
-      .directDocSet = Query::DirectDocSetAccess::UNSUPPORTED,
-    };
-  }
-
-  class Plan final : public Query::ScorerPlan {
-    Query::ScorerPlan* childPlan;
-    VerifiedPhraseSupplier& supplier;
-
-  protected:
-    Query::Scorer* buildScorer(MemPool& targetPool) override {
-      Query::Scorer* childScorer = childPlan->build(targetPool);
-      if (childScorer == nullptr) return nullptr;
-      auto* verifier = luxir::arenaCreate<StoredPhraseVerifier>(
-          supplier.arena, supplier.query, supplier.source, supplier.segment, supplier.resource, supplier.fid);
-      return targetPool.make<VerifiedPhraseScorer>(childScorer, verifier);
-    }
-
-  public:
-    [[gnu::cold]] bool supportsReset() const noexcept override {
-      return childPlan->supportsReset();
-    }
-
-    Plan(const Query::PlanContext& planContext, const Query::ScorerShape& shape,
-         int64_t cost, Query::ScorerPlan* childPlan, VerifiedPhraseSupplier& supplier)
-      : Query::ScorerPlan(planContext, shape, cost),
-        childPlan(childPlan), supplier(supplier) {}
-  };
-
-public:
-  VerifiedPhraseSupplier(Query::ScorerSupplier* childSupplier, const PhraseQuery& query,
-                         const PhraseQuery::StoredSource& source, IndexReader::Segment& segment,
-                         const DecodedFieldRecord& resource, int32_t fid, google::protobuf::Arena& arena)
-    : childSupplier(childSupplier), query(query), source(source), segment(segment),
-      resource(resource), fid(fid), arena(arena) {}
-
-  int64_t cost() override { return childSupplier->cost(); }
-
-  Query::ScorerShape describeScorer(const Query::PlanContext& buildContext) const override {
-    return wrappedShape(childSupplier->describeScorer(buildContext));
-  }
-
-  Query::UnresolvedSupplierCause unresolvedScorerCause(
-      const Query::PlanContext& buildContext) const override {
-    return childSupplier->unresolvedScorerCause(buildContext);
-  }
-
-  bool fillExpansionMemo(const Query::PlanContext& buildContext) override {
-    return childSupplier->fillExpansionMemo(buildContext);
-  }
-
-  Query::ScorerPlan* resolve(MemPool& planPool, const Query::PlanContext& planContext) override {
-    Query::ScorerPlan* childPlan = childSupplier->resolve(planPool, planContext);
-    assert(childPlan != nullptr);
-    return planPool.make<Plan>(planContext, wrappedShape(childPlan->shape()),
-                               childPlan->cost(), childPlan, *this);
-  }
-
-  Query::PlanContext makePlanContext(const Query::Demand& demand) const override {
-    return childSupplier->makePlanContext(demand);
-  }
-};
-
-
 } // namespace
 
 Query::ScorerSupplier* PhraseQuery::Weight::storedSupplier(
@@ -232,7 +85,10 @@ Query::ScorerSupplier* PhraseQuery::Weight::storedSupplier(
   if (!resource || !resource->stored()) return nullptr;
   int32_t fid = reader.openStoredMetadata(*resource)->fieldId(source.field);
   if (fid < 0) return nullptr;
-  return targetPool.make<VerifiedPhraseSupplier>(child, query, source, segment, *resource, fid, *arena);
+  auto create = [this, &source, &segment, resource, fid] {
+    return luxir::arenaCreate<StoredPhraseVerifier>(*arena, query, source, segment, *resource, fid);
+  };
+  return targetPool.make<VerifiedSupplier<decltype(create)>>(child, create);
 }
 
 } // namespace luxir

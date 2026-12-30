@@ -729,7 +729,7 @@ public:
   Query* createWildcardQuery(const ResolvedFieldHandle& target, std::string_view pattern,
                              bool caseInsensitive = false) {
     auto field = poolCopy(target.physicalName);
-    return makeAutomatonQuery(AutomatonQuery::Kind::WILDCARD, field, pattern, caseInsensitive,
+    return makePatternQuery(AutomatonQuery::Kind::WILDCARD, target, field, pattern, caseInsensitive,
         compileQueryPattern("Wildcard", target, pattern, caseInsensitive, automaton::compileWildcard));
   }
 
@@ -742,8 +742,8 @@ public:
   Query* createRegexQuery(const ResolvedFieldHandle& target, std::string_view pattern,
                           bool caseInsensitive = false) {
     auto field = poolCopy(target.physicalName);
-    return makeAutomatonQuery(AutomatonQuery::Kind::REGEX, field, pattern, caseInsensitive,
-                              compileQueryPattern("Regex", target, pattern, caseInsensitive, automaton::compileRegex));
+    return makePatternQuery(AutomatonQuery::Kind::REGEX, target, field, pattern, caseInsensitive,
+        compileQueryPattern("Regex", target, pattern, caseInsensitive, automaton::compileRegex));
   }
 
   // A regex compiled as createRegexQuery compiles it, for callers that test
@@ -846,11 +846,63 @@ private:
     return out;
   }
 
+  // Where a pattern on `target` can reach a long value of a STRING field whose
+  // values can be read back, what checks those values; else null.
+  const LongValuePattern* longValuePattern(const ResolvedFieldHandle& target,
+                                           const TermPattern& compiled) {
+    FieldType& type = *target.fieldType;
+    if (type.type() != FieldType::STRING || type.longTerms == TermPolicy::REJECT
+        || !target.flatPrefix.empty() || type.isPluginOutput()) {
+      return nullptr;
+    }
+    const auto& source = *(target.owner ? target.owner->primary.get() : target.fieldType);
+    // A source holds the values of root documents' keys, unless the schema
+    // filters it.
+    bool stored = source.hasStoredPhraseSource();
+    if (!stored && (!target.path.empty() || !schema.source.filter.empty()
+        || (source.type() != FieldType::STRING && source.type() != FieldType::TEXT))) {
+      return nullptr;
+    }
+    // Exact, prefix and match-all shapes are decided by the terms, unless
+    // their literal outgrows what a term keeps.
+    bool general = compiled.kind == automaton::ByteDfaKind::NORMAL
+        || compiled.kind == automaton::ByteDfaKind::NONE;
+    if (!compiled.fittedPrefix
+        && !(general && compiled.dfa.maxAcceptedLength() >= (int32_t)PackedTerm::MIN_FITTED_LEN)) {
+      return nullptr;
+    }
+    std::string_view literal = compiled.fittedPrefix ? std::string_view(*compiled.fittedPrefix)
+        : std::string_view(compiled.literal);
+    // A hashed term may keep a few bytes less than its budget, to end on a
+    // whole character.
+    literal = literal.substr(0, type.longTerms == TermPolicy::HASH128
+        ? PackedTerm::HASH128_PREFIX_LEN - 3 : PackedTerm::MIN_FITTED_LEN);
+    auto* values = pool.make<LongValuePattern>();
+    values->storedField = poolCopy(target.logicalName);
+    if (stored) values->resource = poolCopy(source.storedResource_);
+    values->type = &type;
+    values->keptPrefix = poolCopy(literal);
+    if (compiled.fittedPrefix) values->fittedPrefix = poolCopy(*compiled.fittedPrefix);
+    return values;
+  }
+
+  Query* makePatternQuery(AutomatonQuery::Kind queryKind, const ResolvedFieldHandle& target,
+                          std::string_view field, std::string_view pattern, bool caseInsensitive,
+                          TermPattern compiled) {
+    const auto* longValues = longValuePattern(target, compiled);
+    return makeAutomatonQuery(queryKind, field, pattern, caseInsensitive, std::move(compiled), 0,
+                              longValues);
+  }
+
   Query* makeAutomatonQuery(AutomatonQuery::Kind queryKind, std::string_view field,
                             std::string_view pattern, bool caseInsensitive, TermPattern compiled,
-                            int32_t maxExpansions = 0) {
-    if (compiled.fittedPrefix) return pool.make<PrefixQuery>(field, poolCopy(*compiled.fittedPrefix), maxExpansions);
-    if (compiled.kind == automaton::ByteDfaKind::NONE) return pool.make<MatchNoDocsQuery>();
+                            int32_t maxExpansions = 0, const LongValuePattern* longValues = nullptr) {
+    if (compiled.fittedPrefix && !longValues) return pool.make<PrefixQuery>(field, poolCopy(*compiled.fittedPrefix), maxExpansions);
+    // Values longer than any term are classified as none, but can be verified.
+    if (compiled.kind == automaton::ByteDfaKind::NONE
+        && !(longValues && compiled.dfa.maxAcceptedLength() >= 0)) {
+      return pool.make<MatchNoDocsQuery>();
+    }
     bool normal = compiled.kind == automaton::ByteDfaKind::NORMAL;
     std::string_view patternCopy = poolCopy(pattern);
     std::string_view exactOrPrefixCopy = normal ? std::string_view() : poolCopy(compiled.literal);
@@ -858,9 +910,10 @@ private:
                          poolCopy(compiled.commonSuffix),
                          normal ? compiled.afterLiteral : compiled.dfa.start()};
     automaton::ByteDfaView frozen = compiled.dfa.freeze(pool);
-    return pool.make<AutomatonQuery>(field, queryKind, caseInsensitive, patternCopy, frozen,
-                                     compiled.kind, exactOrPrefixCopy, scanPlan,
-                                     compiled.fittedPolicy, maxExpansions);
+    auto* query = pool.make<AutomatonQuery>(field, queryKind, caseInsensitive, patternCopy, frozen,
+        compiled.kind, exactOrPrefixCopy, scanPlan, compiled.fittedPolicy, maxExpansions);
+    query->verifyLongValues(longValues);
+    return query;
   }
 
   // Expand simple Unicode case from the supplied literal without field

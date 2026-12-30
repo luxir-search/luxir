@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/query/SourceVerifiedQuery.h"
 #include "ExistsQuery.h"
 #include "luxir/query/ReadDeclarer.h"
 
@@ -69,6 +70,11 @@ void PhraseQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, i
     }
   }
   if (storedSource) reads.child(storedSource->conjunction, planning, flags, multiplier);
+}
+
+void SourceVerifiedQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
+                                       float multiplier) const {
+  reads.child(*candidates, planning, flags, multiplier);
 }
 
 // A scan reads the field's dictionary whole. The terms it finds, and their

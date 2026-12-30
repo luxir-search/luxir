@@ -8,6 +8,7 @@
 #include "test/QueryBuild.h"
 #include "test/TestUtils.h"
 #include "luxir/query/SimpleQueryLowering.h"
+#include "luxir/reader/Postings.h"
 #include "luxir/server/JsonRequest.h"
 
 using namespace luxir;
@@ -724,4 +725,165 @@ TEST_F(FieldVariantsQueryTest, knnGeoAndExistsUsePrimaryUnlessExplicit) {
     EXPECT_EQ((std::vector<std::string>{"v1"}), ids(*req));
   }
   EXPECT_EQ((std::vector<std::string>{"v1"}), hits(R"({"geo_distance":{"field":"point__self","lat":10,"lon":20,"radius_meters":100}})"));
+}
+
+// Values too long to be indexed whole: patterns that reach into the part the
+// term does not keep are decided by the stored value.
+TEST_F(FieldVariantsQueryTest, longValuePatternsReadStoredValues) {
+  SchemaBuilder b;
+  auto& url = b.field("url");
+  url.type = api::FieldDef::FieldClass::STRING;
+  url.stored = true;
+  auto& cut = b.field("cut");
+  cut.type = api::FieldDef::FieldClass::STRING;
+  cut.stored = true;
+  cut.long_terms = api::FieldDef::LongTerms::TRUNCATE;
+  auto& name = b.field("name");
+  name.type = api::FieldDef::FieldClass::TEXT;
+  name.stored = true;
+  b.analyzer(name, "unicode_word", {"nfkc_cf"});
+  auto& folded = b.variant(name, "s");
+  folded.type = api::FieldDef::FieldClass::STRING;
+  b.normalizer(folded, {"nfkc_cf"});
+  b.set(helper.collection());
+
+  std::string pad(300, 'x');
+  std::map<std::string, std::string> values{
+    {"short", "http://google.test/"},
+    {"early", "http://google.test/" + pad},
+    {"late", "http://" + pad + "google/end"},
+    {"upper", "HTTP://" + pad + "GOOGLE/END"},
+    {"none", "http://" + pad + "other"},
+    // Long enough to be checked, short enough to be its own term.
+    {"medium", std::string(240, 'x') + "google/end"},
+  };
+  for (const auto& [id, value] : values) {
+    ASSERT_TRUE(helper.index(flatdoc("id", id, "url", value, "cut", value, "name", value),
+                             UpdateMessage::COMMIT).success);
+  }
+
+  auto lower = [](std::string s) {
+    std::ranges::transform(s, s.begin(), [](char c) { return c >= 'A' && c <= 'Z' ? (char)(c + 32) : c; });
+    return s;
+  };
+  auto matching = [&](const std::function<bool(const std::string&)>& test) {
+    std::vector<std::string> out;
+    for (const auto& [id, value] : values) if (test(value)) out.push_back(id);
+    return out;
+  };
+  auto without = [&](const std::vector<std::string>& excluded) {
+    std::vector<std::string> out;
+    for (const auto& [id, value] : values) if (!std::ranges::contains(excluded, id)) out.push_back(id);
+    return out;
+  };
+  // Ends past what the hashed term keeps.
+  std::string tail = std::string(40, 'x') + "google";
+
+  auto check = [&] {
+    for (std::string field : {"url", "cut", "name__s"}) {
+      SCOPED_TRACE(field);
+      bool folds = field == "name__s";
+      auto has = [&](std::string_view part) {
+        return matching([&](const std::string& v) {
+          return (folds ? lower(v) : v).find(part) != std::string::npos;
+        });
+      };
+      auto ends = [&](std::string_view part) {
+        return matching([&](const std::string& v) { return (folds ? lower(v) : v).ends_with(part); });
+      };
+      auto wildcard = [&](std::string_view pattern, std::string_view extra = "") {
+        return std::format(R"({{"wildcard":{{"field":"{}","pattern":"{}"{}}}}})", field, pattern, extra);
+      };
+      auto regex = [&](std::string_view pattern) {
+        return std::format(R"({{"regex":{{"field":"{}","pattern":"{}"}}}})", field, pattern);
+      };
+      EXPECT_EQ(has("google"), hits(wildcard("*google*")));
+      EXPECT_EQ(ends("/end"), hits(wildcard("*/end")));
+      EXPECT_EQ(has("google"), hits(regex(".*google.*")));
+      EXPECT_EQ(has(tail), hits(wildcard("*" + tail + "*")));
+      EXPECT_EQ(without(has("google")), hits(std::format(
+          R"({{"boolean":{{"required":[{{"exists":{{"field":"url"}}}}],"prohibited":[{}]}}}})", wildcard("*google*"))));
+      EXPECT_EQ(matching([&](const std::string& v) { return lower(v).find("google") != std::string::npos; }),
+                hits(wildcard("*GooGle*", R"(,"case_insensitive":true)")));
+      // A literal prefix longer than the kept one no longer widens.
+      auto prefix = "http://" + pad + "g";
+      auto starts = matching([&](const std::string& v) { return (folds ? lower(v) : v).starts_with(prefix); });
+      EXPECT_EQ(starts, hits(wildcard(prefix + "*")));
+      // A whole value as the pattern.
+      EXPECT_EQ(folds ? (std::vector<std::string>{"late", "upper"}) : (std::vector<std::string>{"late"}),
+                hits(wildcard(folds ? "http://" + pad + "google/e?d" : values["late"])));
+      // The hash digits are not part of the value.
+      EXPECT_TRUE(hits(regex("http://x+[0-9][0-9a-z]{20}")).empty());
+
+      auto req = run(std::format(R"({{"query":{},"fields":["id"],"limit":-1}})", wildcard("*google*")));
+      EXPECT_EQ(0, std::ranges::count(req->respWarnings(), std::string_view("fitted_terms"),
+                                      &api::Warning::code));
+      auto counted = localReq(helper.getSearchEngine());
+      counted->collection("main").topDocs("q").wildcardQuery(field, "*google*").limit(0).countLimit();
+      counted->execute(false);
+      ASSERT_TRUE(counted->ok()) << counted->errorMsg();
+      EXPECT_EQ((int64_t)has("google").size(), counted->getMatchCount());
+      auto filtered = run(std::format(R"({{"query":{{"all":true}},"filter":[{}],"fields":["id"],"limit":-1}})",
+                                      wildcard("*google*")));
+      EXPECT_EQ(has("google"), ids(*filtered));
+    }
+  };
+  check();
+  CollectionHelper::UpdateBuilder merge;
+  merge.commit(true, 1);
+  ASSERT_TRUE(helper.submit(merge).success);
+  check();
+}
+
+// A field that is not stored is read from the source; without one the terms
+// answer, with a warning.
+TEST_F(FieldVariantsQueryTest, longValuePatternsReadSourceOfUnstoredFields) {
+  auto add = [&](std::string_view id) {
+    return helper.index(flatdoc("id", std::string(id), "url_s", std::string(300, 'x') + "google"),
+                        UpdateMessage::COMMIT).success;
+  };
+  auto query = R"({"query":{"wildcard":{"field":"url_s","pattern":"*google"}},"fields":["id"],"limit":-1})";
+  auto warnings = [](const LocalReq& req) {
+    return std::ranges::count(req.respWarnings(), std::string_view("fitted_terms"), &api::Warning::code);
+  };
+  ASSERT_TRUE(add("before"));
+  auto none = run(query);
+  EXPECT_TRUE(ids(*none).empty());
+  EXPECT_EQ(1, warnings(*none));
+
+  SchemaBuilder b;
+  b.storedResource(Postings::SOURCE_RESOURCE);
+  b.set(helper.collection());
+  ASSERT_TRUE(add("after"));
+  auto some = run(query);
+  EXPECT_EQ((std::vector<std::string>{"after"}), ids(*some));
+  // The first segment has no source.
+  EXPECT_EQ(1, warnings(*some));
+}
+
+TEST_F(FieldVariantsQueryTest, longValuePatternsOnMultiValuedAndSourceBackedFields) {
+  SchemaBuilder b;
+  b.storedResource(Postings::SOURCE_RESOURCE);
+  b.storedResource(Postings::STORED_DEFAULT_RESOURCE).stored_copy = false;
+  auto& tags = b.field("tags");
+  tags.type = api::FieldDef::FieldClass::STRING;
+  tags.multi = api::FieldDef::MultiMode::DEFAULT;
+  tags.stored = true;
+  b.set(helper.collection());
+  std::string pad(300, 'x');
+  ASSERT_TRUE(helper.indexAll(std::array{
+    flatdoc("id", "both", "tags", std::vector<std::string>{"a tail", pad + "tail"}),
+    flatdoc("id", "long", "tags", std::vector<std::string>{"head", pad + "tail"}),
+    flatdoc("id", "no", "tags", std::vector<std::string>{"head", pad}),
+  }, UpdateMessage::COMMIT).success);
+  auto req = run(R"({"query":{"wildcard":{"field":"tags","pattern":"*tail"}},"fields":["id"],"limit":-1})");
+  EXPECT_EQ((std::vector<std::string>{"both", "long"}), ids(*req));
+  // A doc matching by a short and a long value scores once.
+  auto scored = localReq(helper.getSearchEngine());
+  scored->collection("main").topDocs("q").wildcardQuery("tags", "*tail").fields({"id", "_score_"}).getScores().limit(-1);
+  scored->execute(false);
+  ASSERT_EQ(2u, scored->getDocs().size()) << scored->errorMsg();
+  const auto* scores = std::get_if<api::ColFloat>(&scored->docList()->columns.find("_score_")->kind);
+  ASSERT_NE(nullptr, scores);
+  for (float score : scores->v) EXPECT_EQ(1.0f, score);
 }
