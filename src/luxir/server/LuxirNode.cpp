@@ -101,15 +101,20 @@ void LuxirNode::checkWriterPrecondition(const CollectionId& id, std::string_view
 }
 
 // One arena slot per thread that enters the task arena from outside: each
-// HTTP shard the configured server runs, plus the embedding (main or test)
-// thread, and each light thread of the search scheduler (as many as workers).
+// HTTP shard of the configured listeners (the admin one has a single shard), plus
+// the embedding (main or test) thread, and each light thread of the search
+// scheduler (as many as workers).
 // gRPC threads never enter: they enqueue their work.
 static int lightSearchThreads(const LuxirConfig& config, int workers) {
   return config.search.cheap_max_us > 0 ? workers : 0;
 }
 static int reservedArenaSlots(const LuxirConfig& config, int workers) {
   const auto& server = config.server;
-  return (server.http.enabled ? server.http.resolveThreads() : 0) + 1 + lightSearchThreads(config, workers);
+  int shards = 0;
+  if (server.http.enabled) {
+    shards = server.http.resolveThreads() * (server.search.http_port ? 2 : 1) + (server.admin.combined ? 0 : 1);
+  }
+  return shards + 1 + lightSearchThreads(config, workers);
 }
 
 // TBB's global pool lends at most max_allowed_parallelism - 1 workers to all

@@ -2418,14 +2418,17 @@ TEST_F(HttpApiTest, expectContinueReleasesTheBody) {
   LuxirNode node(config);
   HttpServer localServer(node, 2, 0);
   localServer.start();
+  HttpServer searchServer(node, 1, 0);
+  searchServer.listen("127.0.0.1", ListenerRole::SEARCH);
+  searchServer.start();
 
   // The status of each response, sending the body only after a 100; 0 for a
   // response that does not arrive.
-  auto exchange = [&](const char* contentType, std::string body) {
+  auto exchange = [&](const char* contentType, std::string body, HttpServer& server) {
     net::io_context cioc;
     beast::tcp_stream stream(cioc);
     tcp::resolver resolver(cioc);
-    stream.connect(resolver.resolve("127.0.0.1", std::to_string(localServer.getPort())));
+    stream.connect(resolver.resolve("127.0.0.1", std::to_string(server.getPort())));
     http::request<http::string_body> request{http::verb::post, "/collections/expect/_update", 11};
     request.set(http::field::host, "127.0.0.1");
     request.set(http::field::content_type, contentType);
@@ -2454,11 +2457,12 @@ TEST_F(HttpApiTest, expectContinueReleasesTheBody) {
   };
 
   EXPECT_EQ(std::vector<unsigned>({100, 200}),
-            exchange("application/json", R"({"docs":[{"id":"e1","title_w":"expectcontinue"}],"commit":{}})"));
+            exchange("application/json", R"({"docs":[{"id":"e1","title_w":"expectcontinue"}],"commit":{}})", localServer));
   EXPECT_EQ(std::vector<unsigned>({100, 200}),
             exchange("application/x-ndjson", R"({"id":"e2","title_w":"expectcontinue"})" "\n"
-                                             R"({"_end_":{"commit":{}}})" "\n"));
-  EXPECT_EQ(std::vector<unsigned>({413}), exchange("application/json", std::string(8192, ' ')));
+                                             R"({"_end_":{"commit":{}}})" "\n", localServer));
+  EXPECT_EQ(std::vector<unsigned>({413}), exchange("application/json", std::string(8192, ' '), localServer));
+  EXPECT_EQ(std::vector<unsigned>({404}), exchange("application/x-ndjson", R"({"id":"e3"})" "\n", searchServer));
 
   HttpReq query(localServer.getPort());
   query.collection("expect").matchQuery("title_w", "expectcontinue").fields({"id"}).limit(10).withStats().execute();
