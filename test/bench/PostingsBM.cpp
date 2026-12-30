@@ -146,6 +146,8 @@ namespace {
 
 constexpr int32_t kVocabulary = 10'000;
 constexpr int32_t kGroups = 100'000;
+// A namespace longer than the 8-byte sort key of a membership list.
+constexpr std::string_view kScope = "tenant-42/role:";
 
 // Log-uniform ranks approximate a Zipf vocabulary: rank 0 is in most docs and
 // the tail is rare.
@@ -161,6 +163,7 @@ void buildTextCorpus(luxir::test::CollectionHelper& helper, int32_t nDocs) {
   auto& id = inverter.getIndexHandler("id");
   auto& body = inverter.getIndexHandler("body_w");
   auto& acl = inverter.getIndexHandler("acl_s");
+  auto& scope = inverter.getIndexHandler("scope_s");
   std::string text;
   for (int32_t doc = 0; doc < nDocs; doc++) {
     luxir::SplitMix64 r(doc);
@@ -172,7 +175,9 @@ void buildTextCorpus(luxir::test::CollectionHelper& helper, int32_t nDocs) {
       text.append("t").append(std::to_string(zipfRank(r))).append(" ");
     }
     body.index(inverter, text);
-    acl.index(inverter, "g" + std::to_string(r.rint(kGroups)));
+    std::string group = std::to_string(r.rint(kGroups));
+    acl.index(inverter, "g" + group);
+    scope.index(inverter, std::string(kScope) + group);
     inverter.finishDoc();
   }
   iw->releaseInverter(inverter, true);
@@ -192,7 +197,17 @@ std::string longQuery(int32_t terms) {
   return query;
 }
 
-enum class Shape { TOPK, COUNT, ANY_OF, FILTERED };
+// One term in most docs and `rare` terms in few: once the common term stops
+// being essential, the windows hold only a handful of postings.
+std::string commonAndRareQuery(int32_t rare) {
+  std::string query = "t1 ";
+  for (int32_t i = 0; i < rare; i++) {
+    query.append("t").append(std::to_string(3000 + 500 * i)).append(" ");
+  }
+  return query;
+}
+
+enum class Shape { TOPK, COUNT, ANY_OF, ANY_OF_SCOPED, FILTERED, COMMON_AND_RARE };
 
 void BM_PostingsQuery(benchmark::State& state, Shape shape) {
   const int32_t fanout = (int32_t) state.range(0);
@@ -210,11 +225,14 @@ void BM_PostingsQuery(benchmark::State& state, Shape shape) {
     builtDocs = nDocs;
   }
 
-  const std::string query = longQuery(shape == Shape::FILTERED ? 20 : fanout);
+  const std::string query = shape == Shape::COMMON_AND_RARE
+      ? commonAndRareQuery(fanout)
+      : longQuery(shape == Shape::FILTERED ? 20 : fanout);
+  const bool scoped = shape == Shape::ANY_OF_SCOPED;
   std::vector<std::string> groups;
   luxir::SplitMix64 r(17);
   for (int32_t i = 0; i < fanout; i++) {
-    groups.push_back("g" + std::to_string(r.rint(kGroups)));
+    groups.push_back((scoped ? std::string(kScope) : "g") + std::to_string(r.rint(kGroups)));
   }
 
   uint64_t fingerprint = 0;
@@ -229,7 +247,7 @@ void BM_PostingsQuery(benchmark::State& state, Shape shape) {
       auto& mr = top.mr();
       api::Query q;
       auto& arm = q.kind.emplace<api::AnyOfQuery>();
-      arm.field = api::build::arenaStr(mr, "acl_s");
+      arm.field = api::build::arenaStr(mr, scoped ? "scope_s" : "acl_s");
       auto* sequence = api::build::allocMessage<api::Val>(mr);
       auto& list = sequence->kind.emplace<api::ArrVal>();
       api::Val* values = api::build::allocArray(list.v, groups.size(), mr);
@@ -241,12 +259,14 @@ void BM_PostingsQuery(benchmark::State& state, Shape shape) {
     };
     switch (shape) {
       case Shape::TOPK:
+      case Shape::COMMON_AND_RARE:
         top.matchQuery("body_w", query).getScores();
         break;
       case Shape::COUNT:
         top.matchQuery("body_w", query).getScores().countLimit();
         break;
       case Shape::ANY_OF:
+      case Shape::ANY_OF_SCOPED:
         top.rawQuery() = anyOf();
         top.countLimit();
         break;
@@ -254,7 +274,7 @@ void BM_PostingsQuery(benchmark::State& state, Shape shape) {
         top.matchQuery("body_w", query).filter(anyOf()).getScores();
         break;
     }
-    if (shape == Shape::ANY_OF) {
+    if (shape == Shape::ANY_OF || shape == Shape::ANY_OF_SCOPED) {
       top.limit(10).fields({"id"});
     } else {
       top.limit(10).fields({"id", "_score_"});
@@ -296,3 +316,7 @@ BENCHMARK_CAPTURE(BM_PostingsQuery, anyOfUnion, Shape::ANY_OF)
     ->Arg(64)->Arg(512)->Arg(4096)->Arg(32768)->UseRealTime()->Unit(benchmark::kMicrosecond);
 BENCHMARK_CAPTURE(BM_PostingsQuery, filteredLongOr, Shape::FILTERED)
     ->Arg(64)->Arg(512)->Arg(4096)->Arg(32768)->UseRealTime()->Unit(benchmark::kMicrosecond);
+BENCHMARK_CAPTURE(BM_PostingsQuery, anyOfScopedUnion, Shape::ANY_OF_SCOPED)
+    ->Arg(4096)->Arg(32768)->UseRealTime()->Unit(benchmark::kMicrosecond);
+BENCHMARK_CAPTURE(BM_PostingsQuery, commonAndRareTopK, Shape::COMMON_AND_RARE)
+    ->Arg(2)->Arg(3)->Arg(5)->UseRealTime()->Unit(benchmark::kMicrosecond);
