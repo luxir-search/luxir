@@ -141,10 +141,13 @@ public:
   const std::filesystem::path privateTemps;
   explicit Directory(std::filesystem::path temps = {}) : privateTemps(std::move(temps)) {}
 
-  // TODO: add a prefix option?
   // Appends; the appended range is sorted by name.  Sizes are a best-effort
   // snapshot and entries vanishing mid-scan are skipped, never thrown.
   virtual void listFiles(std::vector<FileInfo> &target) = 0;
+  // listFiles for the names that start with namePrefix. A remote directory
+  // asks its store for only those: a full listing there takes a request per
+  // thousand files.
+  virtual void listPrefix(std::string_view namePrefix, std::vector<FileInfo>& target);
 
   // Open a file for reading; null for absence unless allowDeferredMissing is set. After
   // an open with a nonzero options.size, InputFile::size() makes no request:

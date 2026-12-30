@@ -155,6 +155,10 @@ public:
     return listing;
   }
 
+  // Whether an open should do without the full listing: none was needed so
+  // far, and the directory is remote, where it takes many requests.
+  bool avoidListing(const Directory& dir) const { return !listed && (dir.capabilities() & Directory::REMOTE); }
+
   // Only STATE selects a root. Scans are recovery fallback, never publication:
   // a healthy tip is read without listing the directory.
   static Manifest load(Directory& dir, const IncarnationState* claimed = nullptr) {

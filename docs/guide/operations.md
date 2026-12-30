@@ -1122,7 +1122,9 @@ eligible for removal after their retention window and any follower pins expire.
 The first sweep after startup (a writer's at open, a follower's after its first
 advance) holds older manifests and their files for one full retention window;
 later sweeps do not extend it. Writer startup sweeps unreferenced index files
-from fenced, older epochs; it leaves files of newer epochs alone. While older
+from fenced, older epochs; it leaves files of newer epochs alone. On a bucket
+that sweep runs after the writer accepts updates, since listing a large index
+takes many requests; closing the collection waits for it. While older
 manifests exist it holds all of these files for that window, including output
 a crash left before any commit referenced it. Each restart begins a new window,
 so a writer that keeps restarting sooner than that frees none of them.
