@@ -154,6 +154,23 @@ TEST_F(SimpleQueryTest, phraseAndPrefix) {
   EXPECT_EQ(2u, docs.size());  // d1 (runner), d2 (running, runs)
 }
 
+TEST_F(SimpleQueryTest, unicodePhraseDelimiters) {
+  auto req = localReq(helper.getSearchEngine());
+  req->collection("main").topDocs("q")
+      .simpleQuery("title_un:\u201Eblade runner\u201C~bad", {"body_un"}, {"title_un"})
+      .fields({"id"}).limit(-1);
+  req->execute();
+  ASSERT_TRUE(req->ok()) << req->errorMsg();
+  auto docs = req->getDocs();
+  ASSERT_EQ(1u, docs.size());
+  EXPECT_TRUE(hasId(docs, "d1"));
+  EXPECT_TRUE(req->hasWarning("phrase_slop_malformed"));
+
+  docs = search("-\u00BBblade runner\"", {"title_un"});
+  EXPECT_EQ(2u, docs.size());
+  EXPECT_FALSE(hasId(docs, "d1"));
+}
+
 TEST_F(SimpleQueryTest, fuzzyTerm) {
   // "bladee" is one edit from both "blade" (deletion) and "bladed" (substitution)
   auto docs = search("bladee~1", {"title_un"});
@@ -525,15 +542,15 @@ TEST_F(SimpleQueryTest, typosSetting) {
     return req;
   };
   auto error = [&](std::vector<int32_t> lengths, bool off = false) {
-    auto req = run("blade", api::Typos{.lengths = lengths, .off = off});
+    auto req = run("blade", api::Typos{.lengths = api::TypoLengths{lengths}, .off = off});
     EXPECT_FALSE(req->ok());
     return req->errorMsg();
   };
   EXPECT_NE(std::string::npos, error({4, 8, 15}).find("takes one or two lengths, like [4,8]; got 3"));
-  EXPECT_NE(std::string::npos, error({0}).find("lengths must be >= 1 (got 0)"));
-  EXPECT_NE(std::string::npos, error({4, -1}).find("lengths must be >= 1 (got -1)"));
-  EXPECT_NE(std::string::npos, error({8, 4}).find("must not be below the one for one edit (got [8,4])"));
-  EXPECT_NE(std::string::npos, error({4}, true).find("takes 'off' or 'lengths', not both"));
+  EXPECT_NE(std::string::npos, error({0}).find("use positive lengths"));
+  EXPECT_NE(std::string::npos, error({4, -1}).find("use positive lengths"));
+  EXPECT_NE(std::string::npos, error({8, 4}).find("give one length or two in nondecreasing order"));
+  EXPECT_NE(std::string::npos, error({4}, true).find("write false alone"));
 
   // Off is the request without the setting.
   for (auto q : {"blade story", "+runs -blade", "zzz:blade", "\"blade runner\"", "blad~", ""}) {
@@ -553,7 +570,7 @@ TEST_F(SimpleQueryTest, plainWordsMayBeSpelledDifferently) {
     std::string ids;
     auto docs = search(q, {"title_un", "body_un", "tag_s"}, [&](api::SimpleQuery& sq) {
       sq.operator_ = Operator::AND;
-      sq.typos = api::Typos{.lengths = lengths};
+      sq.typos = api::Typos{.lengths = api::TypoLengths{lengths}};
     });
     for (std::string_view id : {"d1", "d2", "d3"}) if (hasId(docs, id)) ids += id;
     return ids;
@@ -691,7 +708,7 @@ TEST_F(SimpleQueryTest, typosOnlyAddDocuments) {
     int32_t minMatch = (int32_t)pick(5);
     SCOPED_TRACE(std::format("{} whole={} op={} min_match={}", q, whole, (int)op, minMatch));
     Scores off = run(q, whole, op, minMatch, {});
-    Scores exact = run(q, whole, op, minMatch, api::Typos{.lengths = never});
+    Scores exact = run(q, whole, op, minMatch, api::Typos{.lengths = api::TypoLengths{never}});
     Scores on = run(q, whole, op, minMatch, api::Typos{});
     for (const auto& [id, score] : off) {
       ASSERT_TRUE(exact.contains(id)) << id;
@@ -800,7 +817,7 @@ TEST_F(SimpleQueryTest, minMatchCountsWordsBesideClauses) {
     auto& cur = req->collection("random").topDocs("q").simpleQuery(q, {"title_un", "body_un"}).fields({"id"}).limit(-1);
     auto& sq = std::get<api::SimpleQuery>(cur.rawQuery().kind);
     const int32_t never[] = {100};
-    sq.typos = api::Typos{.lengths = never};
+    sq.typos = api::Typos{.lengths = api::TypoLengths{never}};
     sq.min_match = minMatch;
     req->execute();
     ASSERT_TRUE(req->ok()) << req->errorMsg();
@@ -1159,7 +1176,7 @@ TEST_F(TypedInputTest, randomInputFollowsTheGuide) {
     if (how == INSTANT) {
       auto fields = fmt::format(R"({{"field":"title_un","prefix":{}}})", fieldCompletes);
       settings = fmt::format(R"("fields":[{}],"operator":"{}","qualifiers":{},
-                                "prefix":{},"relax":{{"below":1000,"missing":0}})",
+                                "prefix":{},"relax":{{"typos_below":1000,"max_missing":0}})",
                              fields, all ? "and" : "or", qualifiers, completes);
       // A caret at zero when we did not mark a word.
       fmt::format_to(std::back_inserter(settings), R"(,"caret":{})", caret.value_or(0));

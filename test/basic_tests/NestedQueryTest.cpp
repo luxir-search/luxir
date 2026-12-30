@@ -14,6 +14,7 @@
 #include "luxir/query/ImpactsIndex.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/search/OwnershipRelation.h"
+#include "luxir/server/JsonRequest.h"
 #include "luxir/server/JsonResponse.h"
 #include <glaze/glaze.hpp>
 
@@ -483,6 +484,49 @@ TEST_F(NestedQueryTest, aScoredJoinAnswersFacetsThatExcludeAListFilter) {
   EXPECT_EQ(1, result["ops"]["q"]["found"].get<int64_t>());
   // The facet leaves the id filter out, so it counts every root the join matches.
   EXPECT_EQ(4u, result["ops"]["q"]["ops"]["ids"]["buckets"].get_array().size());
+}
+
+// Which spellings a text has depends on the whole reader, but not which rows have them.
+TEST_F(NestedQueryTest, correctedTextWorksWhereAJoinTakesUnscoredRows) {
+  auto typed = [](std::string_view field) {
+    return std::format(R"({{"simple_query":{{"q":"quikc","fields":["{}"],"typos":true}}}})", field);
+  };
+  auto sameItem = [&](std::string_view clause) {
+    return std::format(R"({{"to_parent":{{"path":"items","query":{{"boolean":{{"required":["color:red"],"{}":[{}]}}}}}}}})",
+                       clause, typed("text"));
+  };
+  auto boolean = [](std::string_view clause, std::string_view query) {
+    return std::format(R"({{"boolean":{{"required":["*:*"],"{}":[{}]}}}})", clause, query);
+  };
+  std::string simple = typed("items.text");
+  std::string instant = R"({"instant_query":{"q":"quikc","fields":["items.text"],"prefix":false}})";
+  std::vector<std::pair<std::string, std::string>> queries;  // with the ids of the results
+  for (const auto& query : {simple, instant, boolean("filter", simple)}) queries.emplace_back(query, "abcf");
+  queries.emplace_back(boolean("prohibited", simple), "de");
+  for (const auto& query : {sameItem("filter"), boolean("filter", sameItem("filter"))}) queries.emplace_back(query, "abf");
+  queries.emplace_back(sameItem("prohibited"), "");
+  for (bool deleted : {false, true}) {
+    if (deleted) {
+      ASSERT_TRUE(helper.deleteById("b", UpdateMessage::COMMIT).success);
+    }
+    for (auto [query, ids] : queries) {
+      if (deleted) std::erase(ids, 'b');
+      for (auto more : {R"("sort":"id")", R"("sort":"id","get_scores":true)", R"("limit":0)",
+                        R"("sort":"id","ops":{"n":{"field_facet":{"field":"id"}}})"}) {
+        for (int repeat = 0; repeat < 3; repeat++) {
+          SCOPED_TRACE(std::format("{} {} deleted {} repeat {}", query, more, deleted, repeat));
+          auto req = localReq(helper.getSearchEngine());
+          parseQueryRequest(std::format(R"({{"query":{},"fields":["id"],"count_limit":-1,{}}})", query, more), req->rawRequest(), req->mr);
+          req->collection("main").execute(1);
+          ASSERT_OK(req);
+          EXPECT_EQ((int64_t)ids.size(), req->getMatchCount());
+          std::string got;
+          for (auto& doc : req->getDocs()) got += std::get<std::string>(*find(doc, "id"));
+          EXPECT_EQ(std::string_view(more).starts_with("\"limit") ? "" : ids, got);
+        }
+      }
+    }
+  }
 }
 
 TEST_F(NestedQueryTest, rootOnlyParsingPinsNoOtherViewOrRelation) {

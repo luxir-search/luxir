@@ -1139,6 +1139,12 @@ public:
   Query::Weight* createWeight(Query::Context& context, int32_t flags,
                               float multiplier = 1.0f) override;
 
+  static void refuseRawMembership(Query::SupplierExecutionMode mode) {
+    if (mode == Query::SupplierExecutionMode::RAW_MEMBERSHIP) {
+      throw std::logic_error("raw membership cannot consume a selection among live documents");
+    }
+  }
+
   class Weight final : public Query::Weight {
     KnnQuery& query;
     float boost;
@@ -1221,7 +1227,7 @@ public:
       Query::ScorerSupplier* scorerSupplierImpl(
           MemPool& target, IndexReader::Segment& segment,
           Query::SupplierExecutionMode executionMode) override {
-        unused(executionMode);
+        refuseRawMembership(executionMode);
         if ((size_t)segment.ord >= perSegHits.size()) return nullptr;
         auto& hits = perSegHits[(size_t)segment.ord];
         if (hits.empty()) return nullptr;
@@ -2298,7 +2304,8 @@ public:
     Query::ScorerSupplier* scorerSupplierImpl(
         MemPool& target, IndexReader::Segment& segment,
         Query::SupplierExecutionMode executionMode) override {
-      unused(target, segment, executionMode);
+      unused(target, segment);
+      refuseRawMembership(executionMode);
       return nullptr;
     }
 

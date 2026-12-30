@@ -93,6 +93,9 @@ locations, browse `src/luxir/<area>/`.
        steps hand on is in its `ListStep`, which has a record of its own
      - Ordinary preparation is shared with HTTP `?explain=resolved`;
        `?explain=request` only parses and serializes
+   - `SearchScheduler`: Places searches by what others of their shape
+     (`searchShape`) recently cost: cheap ones run at once, on the receiving
+     thread or a light thread; the rest queue for a worker, collections in turn
    - `EmitDocs`: `ReturnField` separates the requested output key from the physical
      read source. Wildcard discovery returns logical primaries only.
    - `Highlighter`: built-in hit decorator for TopDocs and Fusion. Binds query
@@ -138,8 +141,13 @@ locations, browse `src/luxir/<area>/`.
      `query/SimilarTerms.h` merges them over a reader's segments, and `Spellings`
      (`query/Spellings.h`) chooses with it the terms that may stand for typed words. `TypoQuery`
      (`query/TypoQuery.h`) finds and scores the documents that have them.
+     `TextCeilingsKernel` tells it for 64 documents at a time which ones can still get into a
+     list (`TextCeilingsKernelBody.inl`, included once per instruction set).
      Where some may lack a word (`ListStep::words`), `ListFront` (`search/ops/ListFront.h`)
      keeps them behind those that were in the list in its first step.
+     `MatchCounts` (`query/MatchCounts.h`) tells for a document how many words are missing and
+     how much was changed, and `MatchKeys` (`search/MatchKeys.h`) gives a list's `sort` and
+     `fields` these numbers.
    - `TermHeads` is that table: how a dictionary's terms begin, as columns of bytes that
      `TermHeadsKernel` compares a vector register at a time (`TermHeadsKernelBody.inl` is
      the scan, included once per instruction set). Its builder takes the terms in order.

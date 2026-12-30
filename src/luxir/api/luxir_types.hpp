@@ -72,7 +72,7 @@ struct GeoBoxQuery; struct GeoDistanceQuery; struct GeoLatLon; struct GeoRing; s
 struct DisMaxQuery; struct PluginQuery; struct PluginOp;
 struct SparseQuery;
 struct RankFeatureQuery;
-struct MatchPhrasePrefixQuery; struct InstantQuery; struct InstantField; struct SimpleField; struct FieldProximity; struct Proximity; struct InstantPrefix; struct Popularity;
+struct MatchPhrasePrefixQuery; struct InstantQuery; struct InstantField; struct SimpleField; struct FieldProximity; struct Proximity; struct InstantPrefix; struct Popularity; struct Recency;
 struct Warning; struct Error;
 struct ExecutionProfile; struct ExecutionProfileOp; struct ExecutionProfilePiece;
 struct TermFilter; struct FieldFacet; struct CompositeFacet; struct CompositeSource; struct CalendarGap; struct RangeFacet; struct QueryBucket; struct QueryFacet;
@@ -90,9 +90,9 @@ struct CreateCollectionRequest; struct CreateCollectionResponse;
 struct DeleteCollectionRequest; struct DeleteCollectionResponse; struct ListCollectionsResponse; struct ListTenantsResponse;
 struct StatsRequest; struct StatsResponse; struct StatsTotals; struct CollectionStats;
 struct ShardStats; struct IndexStats; struct IndexLockStats; struct CommitPhaseStats; struct DeleteLookupStats; struct SegmentStats; struct ColumnZoneStats; struct FieldBytesStats; struct RowSpaceStats; struct AuxStats;
-struct QueryCacheStats; struct IndexRamStats; struct ArenaStats; struct JemallocStats; struct FieldMetadataStats; struct FuzzyTablesStats; struct WordRowsStats; struct MemoryPressureStats; struct MemoryStats; struct ScrubStats; struct InflightRequestStats; struct UncleanExitStats;
+struct QueryCacheStats; struct IndexRamStats; struct ArenaStats; struct JemallocStats; struct FieldMetadataStats; struct FuzzyTablesStats; struct SegmentTableStats; struct MemoryPressureStats; struct MemoryStats; struct ScrubStats; struct InflightRequestStats; struct UncleanExitStats;
 struct HistogramStats; struct ActivityStats; struct TransportStats; struct UpdateAdmissionStats; struct ServiceStats; struct SystemStats;
-struct HostStats; struct SearchFanoutStats; struct OutcomeStats; struct CollectionActivityStats; struct ProcessIoStats;
+struct HostStats; struct SearchFanoutStats; struct SearchSchedulingStats; struct OutcomeStats; struct CollectionActivityStats; struct ProcessIoStats;
 struct ProcessStats; struct CpuTimes; struct HostCpuStats; struct HostMemoryStats; struct NetworkInterfaceStats;
 struct TcpStats; struct DiskStats; struct FilesystemStats; struct PressureStats; struct CgroupStats;
 struct CgroupMemoryStats; struct CgroupCpuStats; struct CgroupTaskStats;
@@ -140,6 +140,10 @@ BOOST_DESCRIBE_ENUM(Operator, AND, OR)
 namespace MultiMatchQuery_ {
 enum class Mode { COMBINED = 0, PER_FIELD = 1 };
 BOOST_DESCRIBE_ENUM(Mode, COMBINED, PER_FIELD)
+}
+namespace Relax_ {
+enum class Drop : std::int32_t { ANY = 0, LAST = 1, FIRST = 2 };
+BOOST_DESCRIBE_ENUM(Drop, ANY, LAST, FIRST)
 }
 namespace CalendarGap_ {
 enum class Unit { UNKNOWN = 0, DAY = 1, WEEK = 2, MONTH = 3, QUARTER = 4, YEAR = 5 };
@@ -500,7 +504,7 @@ struct FuzzyTablesStats {
   uint64_t lookups_with_table = 0;
   uint64_t lookups_without_table = 0;
 };
-struct WordRowsStats {
+struct SegmentTableStats {
   uint64_t tables = 0;
   uint64_t bytes = 0;
   uint64_t max_bytes = 0;
@@ -562,7 +566,8 @@ struct MemoryStats {
   std::optional<JemallocStats> jemalloc;
   FieldMetadataStats field_metadata;
   FuzzyTablesStats fuzzy_tables;
-  WordRowsStats word_rows;
+  SegmentTableStats word_rows;
+  SegmentTableStats column_codes;
   MemoryPressureStats pressure;
   uint64_t node_budget_bytes = 0;
   uint64_t search_request_limit_bytes = 0;
@@ -878,6 +883,18 @@ struct SearchFanoutStats {
   uint64_t siblings_only = 0;
   uint64_t saturated = 0;
 };
+struct SearchSchedulingStats {
+  uint64_t receiver = 0;
+  uint64_t light = 0;
+  uint64_t queued = 0;
+  uint64_t light_waiting = 0;
+  uint64_t queue_waiting = 0;
+  uint64_t queue_running = 0;
+  uint64_t light_threads = 0;
+  HistogramStats light_wait;
+  HistogramStats queue_wait;
+  HistogramStats receiver_held;
+};
 struct ServiceStats {
   std::string_view version;
   std::string_view cpu_target;
@@ -913,6 +930,7 @@ struct ServiceStats {
   ActivityStats vector_build;
   ActivityStats fuzzy_table_build;
   ActivityStats word_rows_build;
+  ActivityStats column_codes_build;
   ActivityStats reader_refresh;
   ActivityStats reader_wait;
   uint64_t control_threads = 0;
@@ -920,6 +938,7 @@ struct ServiceStats {
   uint64_t control_queued = 0;
   uint64_t control_completed = 0;
   SearchFanoutStats search_fanout;
+  SearchSchedulingStats search_scheduling;
   bool read_only = false;
 };
 struct ProcessStats {
@@ -1749,17 +1768,19 @@ struct Qualifier {
   std::span<const WeightedField> fields;
   bool filter = false;
 };
+struct TypoLengths { std::span<const int32_t> v; };
 struct Typos {
-  std::span<const int32_t> lengths;
+  std::optional<TypoLengths> lengths;
   bool off = false;
-  std::optional<std::string_view> no_edits = {};
-  std::span<const std::string_view> no_edit_words = {};
+  std::optional<ArrStr> no_edits = {};
+  std::optional<ArrStr> no_edit_words = {};
 };
 struct Proximity {
   bool off = false;
   std::optional<float> weight = {};
   std::optional<float> start = {};
   std::optional<float> whole = {};
+  std::optional<bool> missing = {};
 };
 struct FieldProximity {
   bool off = false;
@@ -1775,6 +1796,7 @@ struct SimpleField {
   std::optional<float> weight;
   std::optional<FieldProximity> proximity = {};
   std::optional<Typos> typos = {};
+  std::optional<bool> spacing = {};
 };
 struct SimpleQuery {                                           // needs Qualifier,Typos
   using Operator = luxir::api::Match_::Operator;
@@ -1786,14 +1808,30 @@ struct SimpleQuery {                                           // needs Qualifie
   std::optional<Proximity> proximity = {};
   Operator operator_ = Operator::OPERATOR_UNSPECIFIED;
   int32_t min_match = 0;
+  std::optional<bool> spacing = {};
+  std::optional<ArrStr> optional_between = {};
 };
 struct Popularity {
   std::string_view field;
   double reference = 0;
   std::optional<double> strength;
 };
+struct Recency {
+  std::string_view field;
+  std::string_view half_life;
+  std::optional<double> strength;
+};
+namespace InstantPrefix_ {
+enum class CaretTypos : std::int32_t { ALL = 0, WHOLE = 1, NONE = 2 };
+}
+struct PrefixLengthWeight {
+  std::variant<std::monostate, double, bool> kind;
+};
 struct InstantPrefix {
+  using CaretTypos = InstantPrefix_::CaretTypos;
   bool off = false;
+  std::optional<CaretTypos> typos = {};
+  std::optional<PrefixLengthWeight> length_weight = {};
 };
 struct InstantField {
   std::string_view field;
@@ -1801,11 +1839,24 @@ struct InstantField {
   std::optional<InstantPrefix> prefix = {};
   std::optional<FieldProximity> proximity = {};
   std::optional<Typos> typos = {};
+  std::optional<bool> spacing = {};
+};
+struct RelaxThreshold {
+  std::variant<std::monostate, int64_t, bool> kind;
 };
 struct Relax {
-  std::optional<int64_t> below;
-  std::optional<int32_t> missing;
+  using Drop = Relax_::Drop;
+  std::optional<RelaxThreshold> typos_below;
+  std::optional<RelaxThreshold> missing_below;
+  std::optional<int32_t> max_missing;
+  std::optional<Drop> drop;
   bool off = false;
+};
+struct InstantFactors {
+  std::optional<double> typos;
+  std::optional<double> spacing;
+  std::optional<double> missing;
+  std::optional<double> whole_word;
 };
 struct InstantQuery {                                          // needs Qualifier,Typos,Relax,InstantPrefix
   using Operator = luxir::api::Match_::Operator;
@@ -1814,6 +1865,7 @@ struct InstantQuery {                                          // needs Qualifie
   std::string_view analyzer;
   map_view<std::string_view, Qualifier> qualifiers;
   std::span<const Popularity> popularity;
+  std::span<const Recency> recency;
   std::optional<Relax> relax;
   std::optional<Typos> typos;
   std::optional<float> tie;
@@ -1821,6 +1873,9 @@ struct InstantQuery {                                          // needs Qualifie
   std::optional<InstantPrefix> prefix = {};
   std::optional<Proximity> proximity = {};
   Operator operator_ = Operator::OPERATOR_UNSPECIFIED;
+  std::optional<bool> spacing = {};
+  std::optional<InstantFactors> factors = {};
+  std::optional<ArrStr> optional_between = {};
 };
 struct RangeQuery {                                            // needs Val
   using Relation = luxir::api::RangeQuery_::Relation;
@@ -1935,7 +1990,7 @@ LUXIR_TD(PrefixQuery) LUXIR_TD(WildcardQuery) LUXIR_TD(RegexQuery) LUXIR_TD(Fuzz
 LUXIR_TD(GeoBoxQuery) LUXIR_TD(GeoDistanceQuery) LUXIR_TD(GeoLatLon) LUXIR_TD(GeoRing) LUXIR_TD(GeoPolygon) LUXIR_TD(GeoPolygonQuery) LUXIR_TD(ExprQuery) LUXIR_TD(WeightedField) LUXIR_TD(Qualifier) LUXIR_TD(Typos) LUXIR_TD(Relax) LUXIR_TD(PhraseOptions) LUXIR_TD(MultiMatchQuery) LUXIR_TD(DisMaxQuery) LUXIR_TD(PluginQuery) LUXIR_TD(PluginOp)
 LUXIR_TD(SparseQuery) LUXIR_TD(RankFeatureQuery) LUXIR_TD(RankFeatureSaturation)
 LUXIR_TD(RankFeatureLog) LUXIR_TD(RankFeatureSigmoid)
-LUXIR_TD(MatchPhrasePrefixQuery) LUXIR_TD(InstantQuery) LUXIR_TD(InstantField) LUXIR_TD(Popularity)
+LUXIR_TD(MatchPhrasePrefixQuery) LUXIR_TD(InstantQuery) LUXIR_TD(InstantField) LUXIR_TD(Popularity) LUXIR_TD(Recency)
 LUXIR_TD(Warning) LUXIR_TD(Error) LUXIR_TD(ExecutionProfile) LUXIR_TD(ExecutionProfileOp)
 LUXIR_TD(ExecutionProfilePiece) LUXIR_TD(TermFilter) LUXIR_TD(FieldFacet) LUXIR_TD(CalendarGap) LUXIR_TD(RangeFacet)
 LUXIR_TD(QueryBucket) LUXIR_TD(QueryFacet)
@@ -1959,7 +2014,7 @@ LUXIR_TD(ReplicationStatus) LUXIR_TD(ReplicationCollectionStatus) LUXIR_TD(Follo
 LUXIR_TD(S3ClientStats)
 LUXIR_TD(ShardStats) LUXIR_TD(IndexStats) LUXIR_TD(IndexLockStats) LUXIR_TD(CommitPhaseStats) LUXIR_TD(DeleteLookupStats) LUXIR_TD(SnapshotFreshnessStats) LUXIR_TD(SegmentStats) LUXIR_TD(ColumnZoneStats) LUXIR_TD(FieldBytesStats) LUXIR_TD(RowSpaceStats) LUXIR_TD(AuxStats)
 LUXIR_TD(RangeCacheStats) LUXIR_TD(QueryCacheStats) LUXIR_TD(StorageRamStats) LUXIR_TD(IndexRamStats) LUXIR_TD(ArenaStats)
-LUXIR_TD(JemallocStats) LUXIR_TD(FieldMetadataStats) LUXIR_TD(FuzzyTablesStats) LUXIR_TD(WordRowsStats) LUXIR_TD(MemoryPressureStats) LUXIR_TD(MemoryStats) LUXIR_TD(ScrubStats) LUXIR_TD(InflightRequestStats) LUXIR_TD(UncleanExitStats)
+LUXIR_TD(JemallocStats) LUXIR_TD(FieldMetadataStats) LUXIR_TD(FuzzyTablesStats) LUXIR_TD(SegmentTableStats) LUXIR_TD(MemoryPressureStats) LUXIR_TD(MemoryStats) LUXIR_TD(ScrubStats) LUXIR_TD(InflightRequestStats) LUXIR_TD(UncleanExitStats)
 LUXIR_TD(HistogramStats) LUXIR_TD(ActivityStats) LUXIR_TD(TransportStats) LUXIR_TD(UpdateAdmissionStats) LUXIR_TD(ServiceStats) LUXIR_TD(HostStats) LUXIR_TD(SystemStats) LUXIR_TD(ProcessIoStats) LUXIR_TD(ProcessStats) LUXIR_TD(CpuTimes) LUXIR_TD(HostCpuStats) LUXIR_TD(HostMemoryStats) LUXIR_TD(NetworkInterfaceStats) LUXIR_TD(TcpStats) LUXIR_TD(DiskStats) LUXIR_TD(FilesystemStats) LUXIR_TD(PressureStats) LUXIR_TD(CgroupStats) LUXIR_TD(CgroupMemoryStats) LUXIR_TD(CgroupCpuStats) LUXIR_TD(CgroupTaskStats)
 LUXIR_TD(CacheControlRequest) LUXIR_TD(CacheControlResponse) LUXIR_TD(CacheEntryDump) LUXIR_TD(CacheValueDump)
 LUXIR_TD(ShardCacheControl) LUXIR_TD(CollectionCacheControl)
@@ -1988,7 +2043,7 @@ LUXIR_ENTRY(RangeQuery) LUXIR_ENTRY(GeoBoxQuery) LUXIR_ENTRY(GeoDistanceQuery) L
 LUXIR_ENTRY(WeightedField) LUXIR_ENTRY(Qualifier) LUXIR_ENTRY(Typos) LUXIR_ENTRY(Relax) LUXIR_ENTRY(PhraseOptions) LUXIR_ENTRY(MultiMatchQuery) LUXIR_ENTRY(DisMaxQuery) LUXIR_ENTRY(PluginQuery) LUXIR_ENTRY(PluginOp)
 LUXIR_ENTRY(SparseQuery) LUXIR_ENTRY(RankFeatureQuery) LUXIR_ENTRY(RankFeatureSaturation)
 LUXIR_ENTRY(RankFeatureLog) LUXIR_ENTRY(RankFeatureSigmoid)
-LUXIR_ENTRY(MatchPhrasePrefixQuery) LUXIR_ENTRY(InstantQuery) LUXIR_ENTRY(InstantField) LUXIR_ENTRY(Popularity)
+LUXIR_ENTRY(MatchPhrasePrefixQuery) LUXIR_ENTRY(InstantQuery) LUXIR_ENTRY(InstantField) LUXIR_ENTRY(Popularity) LUXIR_ENTRY(Recency)
 LUXIR_ENTRY(Warning) LUXIR_ENTRY(Error) LUXIR_ENTRY(ExecutionProfile) LUXIR_ENTRY(ExecutionProfileOp)
 LUXIR_ENTRY(ExecutionProfilePiece) LUXIR_ENTRY(TermFilter) LUXIR_ENTRY(FieldFacet)
 LUXIR_ENTRY(CalendarGap) LUXIR_ENTRY(RangeFacet) LUXIR_ENTRY(QueryBucket) LUXIR_ENTRY(QueryFacet)
@@ -2016,7 +2071,7 @@ LUXIR_ENTRY(CollectionStats) LUXIR_ENTRY(ShardStats) LUXIR_ENTRY(IndexStats) LUX
 LUXIR_ENTRY(IndexLockStats) LUXIR_ENTRY(CommitPhaseStats) LUXIR_ENTRY(DeleteLookupStats)
 LUXIR_ENTRY(SegmentStats) LUXIR_ENTRY(ColumnZoneStats) LUXIR_ENTRY(FieldBytesStats) LUXIR_ENTRY(RowSpaceStats) LUXIR_ENTRY(AuxStats) LUXIR_ENTRY(RangeCacheStats) LUXIR_ENTRY(QueryCacheStats)
 LUXIR_ENTRY(StorageRamStats) LUXIR_ENTRY(IndexRamStats) LUXIR_ENTRY(ArenaStats)
-LUXIR_ENTRY(JemallocStats) LUXIR_ENTRY(FieldMetadataStats) LUXIR_ENTRY(FuzzyTablesStats) LUXIR_ENTRY(WordRowsStats) LUXIR_ENTRY(MemoryStats) LUXIR_ENTRY(ScrubStats) LUXIR_ENTRY(InflightRequestStats) LUXIR_ENTRY(UncleanExitStats)
+LUXIR_ENTRY(JemallocStats) LUXIR_ENTRY(FieldMetadataStats) LUXIR_ENTRY(FuzzyTablesStats) LUXIR_ENTRY(SegmentTableStats) LUXIR_ENTRY(MemoryStats) LUXIR_ENTRY(ScrubStats) LUXIR_ENTRY(InflightRequestStats) LUXIR_ENTRY(UncleanExitStats)
 LUXIR_ENTRY(HistogramStats) LUXIR_ENTRY(ActivityStats) LUXIR_ENTRY(TransportStats) LUXIR_ENTRY(UpdateAdmissionStats) LUXIR_ENTRY(ServiceStats) LUXIR_ENTRY(HostStats) LUXIR_ENTRY(SystemStats) LUXIR_ENTRY(ProcessIoStats) LUXIR_ENTRY(ProcessStats) LUXIR_ENTRY(CpuTimes) LUXIR_ENTRY(HostCpuStats) LUXIR_ENTRY(HostMemoryStats) LUXIR_ENTRY(NetworkInterfaceStats) LUXIR_ENTRY(TcpStats) LUXIR_ENTRY(DiskStats) LUXIR_ENTRY(FilesystemStats) LUXIR_ENTRY(PressureStats) LUXIR_ENTRY(CgroupStats) LUXIR_ENTRY(CgroupMemoryStats) LUXIR_ENTRY(CgroupCpuStats) LUXIR_ENTRY(CgroupTaskStats)
 LUXIR_ENTRY(CacheControlRequest) LUXIR_ENTRY(CacheControlResponse) LUXIR_ENTRY(CacheEntryDump) LUXIR_ENTRY(CacheValueDump)
 LUXIR_ENTRY(ShardCacheControl) LUXIR_ENTRY(CollectionCacheControl)

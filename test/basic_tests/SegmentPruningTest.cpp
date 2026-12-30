@@ -774,6 +774,15 @@ TEST_F(SegmentPruningTest, booleanProofsFollowNormalizedMatchCounts) {
   check(R"({"boolean":{"required":["tag_s:b"]}})", 2);
 }
 
+TEST_F(SegmentPruningTest, filtersBelowAScoreFactorProveSegmentsEmpty) {
+  indexThreeSegments();
+  for (std::string_view filter : {"price_i:[11 TO 13]", "tag_s:b"}) {
+    SCOPED_TRACE(filter);
+    EXPECT_EQ(2, prunedBy(std::format(R"({{"query":{{"instant_query":{{"q":"common ","fields":["body_t"],"relax":false,
+        "popularity":{{"field":"price_i","reference":20}}}}}},"filter":["{}"],"limit":10,"count_limit":0}})", filter)));
+  }
+}
+
 TEST_F(SegmentPruningTest, routedAnyProvesOnlySegmentsWithoutAnySource) {
   indexThreeSegments();
   // The facet resets to a. Both outputs exclude segment c. The list needs

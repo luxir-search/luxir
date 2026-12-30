@@ -60,6 +60,12 @@ Query::Context& TopDocsReq::decoratorQueryContext() {
   return *weightContext;
 }
 
+std::vector<ExtraColumn> TopDocsReq::extraColumns() {
+  auto columns = rowColumns();
+  matchKeys->addColumns(topDocsProto.fields, columns);
+  return columns;
+}
+
 void TopDocsReq::bindDecorators() {
   HitDecorator::QuerySource bound{resultQuery, decoratorQueryContext()};
   for (auto& decorator : decorators) decorator.bind(*view, {&bound, 1});

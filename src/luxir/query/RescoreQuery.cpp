@@ -3,7 +3,23 @@
 
 #include "luxir/query/RescoreQuery.h"
 
+#include "luxir/query/BooleanQuery.h"
+#include "luxir/search/ColumnCodes.h"
+
 namespace luxir {
+
+// A factor changes no match. Below it the filters are beside the clause that
+// skips by score, which gets the floors of this factor.
+Query* RescoreQuery::takeFilters(MemPool& pool, std::span<Query*> filter, std::span<Query*> prohibited) const {
+  if (!hasScoreFactor() || !(child->getKind() == QueryKind::TYPO || child->hasPositionalPrices())) return nullptr;
+  auto required = pool.make_span<Query*>(1);
+  required[0] = child;
+  auto* filtered = pool.make<BooleanQuery>(required, std::span<Query*>{}, pool.copy_span(prohibited), pool.copy_span(filter));
+  filtered->markPlannerGenerated();
+  auto* query = pool.make<RescoreQuery>(filtered, program, constantOutput);
+  query->markPlannerGenerated();
+  return query;
+}
 
 uint32_t RescoreQuery::factorNode(const ValueProgram& program) {
   const ValueNode& root = program.root();
@@ -37,21 +53,149 @@ inline LUXIR_INLINE double RescoreQuery::scalarFactor(const ScalarValueResult& r
   return type == ValueType::DOUBLE ? result.doubleValue : (double)result.intValue;
 }
 
+// The factors of a product, and the codes of the columns that they read.
+struct RescoreQuery::FactorParts {
+  struct Part {
+    uint32_t node;
+    uint32_t column = UINT32_MAX;  // the only one that it reads, if that has codes
+    const ColumnCodes* codes = nullptr;
+  };
+  std::vector<Part> parts;
+
+  // No parts if there are no codes, or if there is no bound.
+  FactorParts(const BoundValueProgram& expression, uint32_t factor, ValueFieldInfos fields, const Codes& codes, double scored) {
+    const auto& program = expression.program;
+    auto split = [&](auto&& self, uint32_t index) -> void {
+      const auto& node = program.nodes[index];
+      if (node.kind == ValueNodeKind::FUNCTION && node.opcode == ValueOpcode::MUL) {
+        for (uint8_t i = 0; i < node.childCount; i++) self(self, node.children[i]);
+      } else {
+        parts.push_back({index});
+      }
+    };
+    split(split, factor);
+    bool coded = false;
+    for (Part& part : parts) {
+      if (factorCeiling(expression.bounds(part.node)) < 0.0f) {
+        parts.clear();
+        return;
+      }
+      size_t columns = 0;
+      bool others = false;
+      program.walkNodes(part.node, [&](uint32_t index) {
+        const auto& node = program.nodes[index];
+        if (node.kind == ValueNodeKind::COLUMN) {
+          columns++;
+          part.column = index;
+        }
+        others |= node.kind == ValueNodeKind::DOCID || node.plugin != nullptr;
+      });
+      if (columns != 1 || others || program.nodes[part.column].source) {
+        part.column = UINT32_MAX;
+        continue;
+      }
+      const auto* info = fields[part.column].at(*expression.segment);
+      if (info) part.codes = codes.search.find(codes.reader, *expression.segment, *info, scored);
+      coded |= part.codes != nullptr;
+    }
+    if (!coded) parts.clear();
+  }
+};
+
 class RescoreQuery::DocumentFloors final : public ScoreFloorProvider {
+public:
+  // Where codes are found, for so many matches, if somebody asks for ceilings.
+  struct Coming {
+    MemPool& pool;
+    ValueFieldInfos fields;
+    Codes codes;
+    double matches;
+  };
+
+private:
   BoundValueProgram& expression;
   uint32_t factor;
-  const float& floor;
+  const float& outputFloor;
   float multiplier;
   std::span<ScalarValueResult> values;
+  mutable std::optional<Coming> coming;
+  mutable std::span<const FactorParts::Part> parts;
+  mutable std::span<Coded> coded;  // by column
+  bool worked = false;
+
+  [[gnu::noinline]] void findCodes() const {
+    auto& pool = coming->pool;
+    FactorParts from(expression, factor, coming->fields, coming->codes, coming->matches);
+    coming.reset();
+    parts = pool.copy_span(std::span(from.parts));
+    std::vector<uint32_t> columns;
+    for (const auto& part : parts) {
+      if (part.codes && !std::ranges::contains(columns, part.column)) columns.push_back(part.column);
+    }
+    coded = pool.make_span<Coded>(columns.size());
+  }
 
 public:
-  DocumentFloors(BoundValueProgram& expression, uint32_t factor,
-                 const float& floor, float multiplier, std::span<ScalarValueResult> values)
-      : expression(expression), factor(factor), floor(floor), multiplier(multiplier), values(values) {}
+  DocumentFloors(BoundValueProgram& expression, uint32_t factor, const float& floor, float multiplier,
+                 std::span<ScalarValueResult> values, const Coming& coming)
+      : expression(expression), factor(factor), outputFloor(floor), multiplier(multiplier), values(values), coming(coming) {}
+
+  float floor() const override {
+    return outputFloor > 0.0f ? Query::unscaleScoreFloor(outputFloor, multiplier) : 0.0f;
+  }
+
+  bool hasCeilings() const override {
+    if (coming) findCodes();
+    return !coded.empty();
+  }
+
+  // Holds for any function of the column: it is asked for its bounds with the
+  // values of each code.
+  std::span<const Coded> ceilings() override {
+    if (std::exchange(worked, true)) return coded;
+    std::vector<std::array<double, 256>> products;
+    std::vector<uint32_t> columns;
+    double rest = 1.0;
+    for (const auto& part : parts) {
+      const double most = factorCeiling(expression.bounds(part.node));
+      if (!part.codes) {
+        rest *= most;
+        continue;
+      }
+      size_t c = (size_t)(std::ranges::find(columns, part.column) - columns.begin());
+      if (c == columns.size()) {
+        columns.push_back(part.column);
+        products.emplace_back().fill(0.0);  // no document has the other codes
+        std::fill_n(products[c].begin(), part.codes->known().size() + 1, 1.0);
+        coded[c].byDoc = part.codes->byDoc();
+      }
+      auto known = part.codes->known();
+      for (size_t code = 0; code <= known.size(); code++) {
+        std::optional<BoundValueProgram::StoredRange> values;
+        if (code < known.size()) {
+          if (known[code].min > known[code].max) {
+            products[c][code] = 0.0;
+            continue;
+          }
+          values = {known[code].min, known[code].max};
+        }
+        double ceiling = factorCeiling(expression.boundsForColumnValues(part.node, part.column, values));
+        products[c][code] *= ceiling < 0.0 ? most : std::min(most, ceiling);
+      }
+    }
+    for (size_t c = 0; c < coded.size(); c++) {
+      for (size_t code = 0; code < products[c].size(); code++) {
+        double product = products[c][code] * (c == 0 ? rest : 1.0);
+        // Zero stays what it is: no document has the code, or its factor is zero.
+        coded[c].highest[code] = product == 0.0 ? 0.0f
+            : std::nextafter((float)std::min(product, (double)std::numeric_limits<float>::max()), std::numeric_limits<float>::infinity());
+      }
+    }
+    return coded;
+  }
 
   bool floors(std::span<const int32_t> docs, std::span<float> out) override {
-    if (!(floor > 0.0f)) return false;
-    float unboostedFloor = Query::unscaleScoreFloor(floor, multiplier);
+    float unboostedFloor = floor();
     if (!(unboostedFloor > 0.0f)) return false;
     ValueType type = expression.program.nodes[factor].type;
     while (!docs.empty()) {
@@ -73,21 +217,26 @@ public:
 Query::Scorer* RescoreQuery::Supplier::Plan::buildScorer(MemPool& pool) {
   BoundValueProgram* expression = nullptr;
   float* documentFloor = nullptr;
-  auto makeFloors = [&](Query::Scorer& child) -> ScoreFloorProvider* {
-    expression = bindExpression(pool, *program, *segment, fieldInfos);
+  // A child gets floors only if every match has a factor and a score, so a
+  // field that may be missing fails this gate.
+  auto ceilingFor = [&](Query::Scorer& child) {
+    if (expression == nullptr) expression = bindExpression(pool, *program, *segment, fieldInfos);
     ScoreBounds input = child.getScoreBounds(PostingsReader::END);
     ScoreBounds output = outputBounds(expression->boundsForScore(scoreEnvironment(input)), multiplier);
-    // The floor provider needs a factor for every match, so a field that may be missing fails this gate.
-    if (!std::isfinite(output.lo) || !std::isfinite(output.hi)
-        || factorCeiling(expression->bounds(batchFactor)) < 0.0f) return nullptr;
-    documentFloor = pool.make<float>(-std::numeric_limits<float>::infinity());
-    return pool.make<DocumentFloors>(*expression, batchFactor, *documentFloor, multiplier,
-        pool.make_span<ScalarValueResult>(BoundValueProgram::SCALAR_BLOCK_SIZE));
+    return std::isfinite(output.lo) && std::isfinite(output.hi) ? factorCeiling(expression->bounds(factor)) : -1.0f;
   };
-  auto* child = batchFactor == UINT32_MAX ? childPlan->build(pool) : childPlan->build(pool, makeFloors);
+  auto makeFloors = [&](Query::Scorer& child) -> ScoreFloorProvider* {
+    if (ceilingFor(child) < 0.0f) return nullptr;
+    documentFloor = pool.make<float>(-std::numeric_limits<float>::infinity());
+    return pool.make<DocumentFloors>(*expression, factor, *documentFloor, multiplier,
+        pool.make_span<ScalarValueResult>(BoundValueProgram::SCALAR_BLOCK_SIZE),
+        DocumentFloors::Coming{pool, fieldInfos, codes, (double)childPlan->cost()});
+  };
+  auto* child = batches ? childPlan->build(pool, makeFloors) : childPlan->build(pool);
   if (child == nullptr) return nullptr;
   if (expression == nullptr) expression = bindExpression(pool, *program, *segment, fieldInfos);
-  return pool.make<Scorer>(child, expression, multiplier, needsChildScore, pruning, documentFloor);
+  float ceiling = factor != UINT32_MAX && childPlan->shape().competitiveFloorPays ? ceilingFor(*child) : -1.0f;
+  return pool.make<Scorer>(child, expression, multiplier, needsChildScore, pruning, documentFloor, ceiling);
 }
 
 class RescoreQuery::BulkScorer final : public luxir::BulkScorer {
@@ -120,6 +269,8 @@ class RescoreQuery::BulkScorer final : public luxir::BulkScorer {
   int32_t pendingRead = 0;
   int32_t pendingNext = PostingsReader::END;
   float pendingCeiling = 0.0f;
+  // Until the first window tells how many matches the filter leaves.
+  std::optional<DocumentFloors::Coming> floors;
 
   struct ScoredRange {
     int32_t min;
@@ -248,11 +399,8 @@ class RescoreQuery::BulkScorer final : public luxir::BulkScorer {
   float childFloor(float floor) {
     if (floor != previousFloor) {
       previousFloor = floor;
-      translatedFloor = std::numeric_limits<float>::lowest();
-      if (ceiling > 0.0f && floor > 0.0f) {
-        float unboostedFloor = Query::unscaleScoreFloor(floor, multiplier);
-        translatedFloor = Query::unscaleScoreFloor(unboostedFloor, constant.value_or(ceiling));
-      }
+      translatedFloor = ceiling > 0.0f && floor > 0.0f
+          ? RescoreQuery::childFloor(floor, multiplier, constant.value_or(ceiling)) : std::numeric_limits<float>::lowest();
     }
     return translatedFloor;
   }
@@ -282,9 +430,14 @@ public:
     return producer == Producer::TALLY && child->attachTally(tally);
   }
 
-  void tryDocumentFloors(MemPool& pool) {
-    child->attachScoreFloors(pool.make<DocumentFloors>(
-        *expression, factor, previousFloor, multiplier, factors));
+  void tryDocumentFloors(MemPool& pool, ValueFieldInfos fields, const Codes& codes, double matches) {
+    floors.emplace(pool, fields, codes, matches);
+  }
+
+  [[gnu::cold]] void attachFloors(DocSet* filter) {
+    if (filter != nullptr) floors->matches *= (double)filter->card() / std::max(1, maxDoc);
+    child->attachScoreFloors(floors->pool.make<DocumentFloors>(*expression, factor, previousFloor, multiplier, factors, *floors));
+    floors.reset();
   }
 
   int32_t scoreNextWindow(ScoreWindow& out, DocSet* filter, int32_t min,
@@ -303,6 +456,7 @@ public:
       }
       if (pendingRead < pending.size) return finishBatch(out, filter, min, max, floor);
     }
+    if (floors) attachFloors(filter);
     ScoredRange range{min, max, ceiling};
     // Keep the producer on bounded ranges while the collector fills its
     // heap or holds the floor back to count matches.
@@ -495,7 +649,9 @@ luxir::BulkScorer* RescoreQuery::Supplier::buildBulk(MemPool& targetPool, const 
   auto* bulk = targetPool.make<BulkScorer>(child, expression, multiplier,
       finite ? ceiling : 0.0f, state.factor, constant, factors,
       validator, childBounds.hi, segment->maxDoc(), termProducer, tallying, zones);
-  if (tallying && ceiling > 0.0f && !factors.empty()) bulk->tryDocumentFloors(targetPool);
+  if (tallying && ceiling > 0.0f && !factors.empty()) {
+    bulk->tryDocumentFloors(targetPool, fieldInfos, codes, (double)childSupplier->cost());
+  }
   return bulk;
 }
 

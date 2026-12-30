@@ -19,7 +19,8 @@ namespace luxir {
 namespace {
 
 // Names the value language reads itself, which no function may take.
-constexpr std::array<std::string_view, 7> RESERVED = {"col", "let", "ln", "score", "_score", "_score_", "_docid_"};
+constexpr std::array<std::string_view, 10> RESERVED = {"col", "let", "ln", "score", "_score", "_score_", "_docid_",
+                                                       "_missing_", "_typos_", "_spacing_"};
 
 // The node's binding: the evaluator passes a node of its own program.
 PluginValueBinding& binding(BoundValueProgram& program, const ValueNode& node) {
@@ -43,6 +44,16 @@ void evalPluginBatch(BoundValueProgram& program, const ValueNode& node, std::spa
 ValueBounds pluginBounds(const ValueNode& node, std::span<const ValueBounds> args) {
   (void)args;
   return ValueBounds::unbounded(node.type, true);
+}
+
+ValueFunction callRow() {
+  ValueFunction row;
+  row.evalPoint = evalPluginPoint;
+  row.evalBatch = evalPluginBatch;
+  row.boundsPropagate = pluginBounds;
+  row.natures = NaturePolicy::RAW;
+  row.pure = false;  // reads the document: never folded as a constant
+  return row;
 }
 
 std::string argumentsText(size_t min, size_t max) {
@@ -106,6 +117,11 @@ std::string_view ValueCallContext::string(size_t i) const {
   return a.text;
 }
 
+const ValueFunction& engineValueFunction() {
+  static const ValueFunction row = callRow();
+  return row;
+}
+
 PluginValueFunctionRegistry& PluginValueFunctionRegistry::global() {
   static PluginValueFunctionRegistry instance;
   return instance;
@@ -130,15 +146,10 @@ void PluginValueFunctionRegistry::add(std::string name, std::unique_ptr<const Pl
   }
   if (!function) throw std::invalid_argument("value function '" + name + "' is null");
   if (rows.contains(name)) throw std::invalid_argument("duplicate value function '" + name + "'");
-  auto [it, added] = rows.emplace(std::move(name), Row{std::move(function), ValueFunction{}});
+  auto [it, added] = rows.emplace(std::move(name), Row{std::move(function), callRow()});
   ValueFunction& row = it->second.row;
   row.name = it->first;
-  row.evalPoint = evalPluginPoint;
-  row.evalBatch = evalPluginBatch;
-  row.boundsPropagate = pluginBounds;
   row.maxArity = VALUE_MAX_ARITY;
-  row.natures = NaturePolicy::RAW;
-  row.pure = false;  // reads the document: never folded as a constant
   row.plugin = it->second.function.get();
 }
 

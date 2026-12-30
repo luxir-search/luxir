@@ -121,6 +121,8 @@ public:
   // Explicit registrations let tests inject topology and load on this thread.
   static inline thread_local Registration* localForTests = nullptr;
   static LoadClass classify(uint32_t hot, LoadTopology topology);
+  // The load by now, for one who only looks. It is no FANOUT_DECISION, so there is no sample.
+  static LoadClass look();
   // One snapshot supplies both the budget and the FANOUT_DECISION sample.
   static FanoutBudget fanoutBudget(uint64_t grainNs);
   static void sample() {

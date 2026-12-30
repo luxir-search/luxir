@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/search/ProtobufSearchParser.h"
+#include "luxir/search/MatchKeys.h"
 #include "luxir/search/NamedQueries.h"
 #include "luxir/search/Highlighter.h"
 
@@ -37,6 +38,7 @@
 #include "luxir/query/BoostQuery.h"
 #include "luxir/query/ConstantScoreQuery.h"
 #include "luxir/query/FittedTerms.h"
+#include "luxir/query/SimpleQueryLowering.h"
 #include "luxir/search/RangeFacetGrid.h"
 #include "luxir/query/BooleanQuery.h"
 #include "luxir/query/ForcePrepareQuery.h"
@@ -820,7 +822,7 @@ public:
           inheritedFacetMeasure = nullptr;
           addSubs(*qr, topDocs.collapse->ops, depth, OpsPlacement::GROUP_BUCKET,
                   &qr->groupOps);
-        } else {
+        } else if (qr->requirements.needExactDomain) {
           addSubs(*qr, topDocs.ops, depth, OpsPlacement::TOP_DOCS);
         }
         return qr;
@@ -1824,13 +1826,30 @@ public:
   // edge or sorts them as a literal; `mode` picks the value of a multi-valued
   // field (min/max stay on the column path; sum/avg/median reduce through
   // the value-expression path, a bare field becoming e.g. sum(field)).
-  SortPlan parseSorts(std::span<const luxir::api::SortSpec> sorts) {
+  //
+  // `keys` are those of the list, where a sort may name them. What they leave
+  // tied is up to the score. With `keysFirst` a sort that names none gets them in
+  // front, if the list has an instant_query and no order of groups `byMetrics`.
+  SortPlan parseSorts(std::span<const luxir::api::SortSpec> sorts, MatchKeys* keys = nullptr, bool keysFirst = false,
+                      bool byMetrics = false) {
     using Mode = api::SortSpec_::SortMode;
     SortPlan out;
     if (sorts.empty()) return out;
     out.useFieldSort = true;
     out.rankNeedsScores = false;
     CoerceContext literalContext = coerceContext(*req.timeZone);
+    std::vector<std::string> texts;  // by clause
+    bool missingNamed = false;
+    std::optional<size_t> firstKey;  // the clause that reads the first one
+    auto keyValue = [&](MatchKey key) -> const PluginValueCall& {
+      missingNamed |= key == MatchKey::MISSING;
+      if (!firstKey) firstKey = out.clauses.size();
+      return keys->valueOf(key);
+    };
+    auto insertKey = [&](size_t at, MatchKey key) {
+      out.clauses.emplace(out.clauses.begin() + (ptrdiff_t)at, keys->orderBy(key), SortField::ASC);
+      texts.insert(texts.begin() + (ptrdiff_t)at, std::string(nameOf(key)) + " asc");
+    };
     for (const auto& sortSpec : sorts) {
       ValueExprOptions options{req.schema.get(), sortSpec.vars};
       options.fieldResolver = &parseView.fields;
@@ -1842,6 +1861,7 @@ public:
       // column.
       if (sortSpec.mode == Mode::MIN) options.pluginMode = ValueCallMode::MIN;
       if (sortSpec.mode == Mode::MAX) options.pluginMode = ValueCallMode::MAX;
+      if (keys) options.matchKey = keyValue;
       ValueProgram* program = ValueExprParser(options, req.arena).parse(sortSpec.expr);
       const ValueNode* root = &program->root();
       bool scoreRoot = root->kind == ValueNodeKind::SCORE;
@@ -1850,6 +1870,7 @@ public:
       SortField::SortOrder order =
         sortSpec.dir == luxir::api::SortSpec_::SortDir::DESC || defaultDesc
           ? SortField::DESC : SortField::ASC;
+      texts.push_back(std::format("{} {}", sortSpec.expr, order == SortField::DESC ? "desc" : "asc"));
 
       if (root->source && (valueArray(root->type) || root->type == ValueType::COLUMN_ONLY)) {
         throw std::runtime_error(fmt::format(
@@ -1860,7 +1881,8 @@ public:
       Mode mode = sortSpec.mode;
       std::string_view modeName = sortModeName(mode);
       bool reducing = mode == Mode::SUM || mode == Mode::AVG || mode == Mode::MEDIAN;
-      if (reducing && root->plugin != nullptr) {
+      bool matchKey = root->function == &engineValueFunction();
+      if (reducing && root->plugin != nullptr && !matchKey) {
         throw std::runtime_error(fmt::format(
             "sort '{}': mode '{}' cannot reduce plugin function {}(), which picks one value; "
             "use mode min or max", sortSpec.expr, modeName, root->text));
@@ -1870,7 +1892,7 @@ public:
           missing != nullptr ? missingEdge(*missing) : FieldComparator::MISSING_LAST;
       bool literal = missing != nullptr && !edge.has_value();
 
-      if (root->kind == ValueNodeKind::SCORE || root->kind == ValueNodeKind::DOCID) {
+      if (root->kind == ValueNodeKind::SCORE || root->kind == ValueNodeKind::DOCID || matchKey) {
         if (mode != Mode::MODE_UNSET || missing != nullptr) {
           throw std::runtime_error(fmt::format(
               "sort '{}': mode and missing apply to field values; '{}' has exactly one "
@@ -1923,6 +1945,8 @@ public:
         out.rankNeedsScores = true;
       } else if (root->kind == ValueNodeKind::DOCID) {
         out.clauses.emplace_back(SortClause::DOC, order);
+      } else if (matchKey) {
+        out.clauses.emplace_back(keys->orderBy(*matchKeyNamed(root->text)), order);
       } else if (root->kind == ValueNodeKind::CONSTANT) {
         throw std::runtime_error(fmt::format(
             "sort expression '{}' reads as the numeric constant {}; to sort a numeric-looking "
@@ -1972,14 +1996,38 @@ public:
       }
     }
 
-    bool scoreDesc = out.clauses[0].getKind() == SortClause::SCORE
-      && out.clauses[0].getOrder() == SortField::DESC;
+    const SortClause& leading = out.clauses[0];
+    bool scoreDesc = leading.getKind() == SortClause::SCORE && leading.getOrder() == SortField::DESC;
     bool canonicalScore = out.clauses.size() == 1 && scoreDesc;
     bool canonicalScoreDoc = out.clauses.size() == 2 && scoreDesc
       && out.clauses[1].getKind() == SortClause::DOC
       && out.clauses[1].getOrder() == SortField::ASC;
     // Explicit doc asc is the implicit tie for both documents and groups.
     if (canonicalScore || canonicalScoreDoc) out.useFieldSort = false;
+
+    bool named = firstKey.has_value();
+    if (named && !missingNamed && keys->hasMissing()) {
+      // One that lacks a word and has the others as typed is not better than one that
+      // has all with a correction.
+      insertKey(*firstKey, MatchKey::MISSING);
+    } else if (!named && keysFirst && out.useFieldSort && keys->comeFirst(byMetrics)) {
+      // Scores tell of corrections already.
+      bool byScore = leading.getKind() == SortClause::SCORE
+          || (leading.getKind() == SortClause::EXPR && leading.getValueProgram().needsScore);
+      if (!byScore) insertKey(0, MatchKey::TYPOS);
+      insertKey(0, MatchKey::MISSING);
+    }
+    if (out.clauses.back().getKind() == SortClause::MATCH) {
+      out.clauses.emplace_back(SortClause::SCORE, SortField::DESC);
+      texts.push_back("score desc");
+      out.rankNeedsScores = true;
+    }
+    if (texts.size() > sorts.size()) {
+      std::string all = "sort";
+      for (const auto& text : texts) all += (&text == &texts.front() ? " " : ", ") + text;
+      if (!named) all += "; name a match key to write another order";
+      keys->note(all);
+    }
     return out;
   }
 
@@ -2430,6 +2478,21 @@ public:
     return derived;
   }
 
+  bool facetChildrenOnly(const OpsMap& ops, int depth = 1) const {
+    if (depth >= maxOpDepth) return ops.empty();
+    for (const auto& [name, child] : ops) {
+      if (!std::visit([&](const auto& op) {
+        using Op = std::decay_t<decltype(op)>;
+        if constexpr (std::is_same_v<Op, api::FieldFacet> || std::is_same_v<Op, api::RangeFacet>
+            || std::is_same_v<Op, api::QueryFacet> || std::is_same_v<Op, api::CompositeFacet>) {
+          return facetChildrenOnly(op.ops, depth + 1);
+        }
+        return false;
+      }, child->kind)) return false;
+    }
+    return true;
+  }
+
   Query* foldListFilters(Query* query, std::span<Query*> filters) {
     if (filters.empty()) return query;
     auto mandatory = req.requestPool.make_span<Query*>(1);
@@ -2684,9 +2747,11 @@ public:
     // filters carve out (browse / filter-only search). Boolean normalization
     // eliminates the match-all when filters fold in beside it.
     if (list) list->startParse();
-    StepSlot steps = list ? StepSlot{.list = list}
+    std::vector<TypedBox> boxes;
+    parseContext.boxes = &boxes;
+    StepSlot steps = list ? StepSlot{.list = list, .required = true}
         : StepSlot{.fixed = placement == TopDocsPlacement::FUSION_SOURCE
-              ? "the list is a source of a fusion" : "the list is not at the root of the request"};
+              ? "the list is a source of a fusion" : "the list is not at the root of the request", .required = true};
     auto& warnings = req.record->warnings;
     size_t warned = warnings.size(), noted = req.resolvedFields ? req.resolvedFields->size() : 0;
     Query* query = topDocsReq.query.has_value()
@@ -2699,23 +2764,18 @@ public:
       assert(list->step == 0);
       list->startParse();
       names->clear();
+      boxes.clear();
       warnings.resize(warned);
       if (req.resolvedFields) req.resolvedFields->resize(noted);
-      query = parser.parse(*topDocsReq.query, {.fixed = "the list requires more than one query with steps"});
+      query = parser.parse(*topDocsReq.query, {.fixed = "the list requires more than one query with steps", .required = true});
     }
+    parseContext.boxes = nullptr;
+    if (list) list->addsUp(scoresAdded(*query));
+    const auto* quote = list && list->openQuote.words ? &list->openQuote : nullptr;
+    auto* matchKeys = luxir::arenaCreate<MatchKeys>(req.arena, req, name, boxes);
+    if (placement == TopDocsPlacement::ROW_OP) refuseMatchKeys(topDocsReq.fields, "row_ops lists");
+    else if (placement != TopDocsPlacement::FUSION_SOURCE) matchKeys->useIn(topDocsReq.fields);
     Query* resultQuery = topDocsReq.query || selectedRows ? query : nullptr;
-    // A minimum score turns the query's score into part of its membership,
-    // so the cut-off wraps the query before filters fold in beside it: every
-    // ranking, count, and ops-domain route below then sees the same matches.
-    if (topDocsReq.min_score.has_value()) {
-      if (!std::isfinite(*topDocsReq.min_score)) {
-        throw std::runtime_error(
-            "top_docs '" + std::string(name) + "': min_score must be finite");
-      }
-      query = req.requestPool.make<MinScoreQuery>(
-          query, *topDocsReq.min_score);
-    }
-    Query* domainQuery = query;
     int64_t offset = topDocsReq.offset;
     if (offset < 0) {
       throw std::runtime_error(
@@ -2731,9 +2791,19 @@ public:
     if (limit > 0 && placement != TopDocsPlacement::FUSION_SOURCE) {
       pageEnd = offset >= maxDoc ? maxDoc : offset + std::min(limit, maxDoc - offset);
     }
+    // The keys are read by the documents of the list, and rows are lists of others.
+    bool takesKeys = placement != TopDocsPlacement::ROW_OP && placement != TopDocsPlacement::FUSION_SOURCE;
+    auto parsedSorts = parseSorts(topDocsReq.sort, takesKeys ? matchKeys : nullptr,
+        takesKeys && (topDocsReq.collapse || limit > 0),
+        topDocsReq.collapse && !topDocsReq.collapse->sort.empty());
+    std::optional<SortPlan> headSort;
+    if (topDocsReq.collapse && !topDocsReq.collapse->head_sort.empty()) {
+      headSort = parseSorts(topDocsReq.collapse->head_sort);
+    }
+
     // Reserve room for the first step's threshold. Materialization can use
     // a page heap if the ranking stream can certify the threshold directly.
-    // Without a page, a count certifies it.
+    // Without a page, a count certifies it. Gates that always open read none.
     int64_t topCount = pageEnd;
     if (list && list->enough > 0) {
       if (limit > 0) {
@@ -2791,18 +2861,45 @@ public:
           domainVariants);
     }
 
+    constexpr int64_t quoteDepth = ListStep::OpenQuote::DEPTH;
+    bool tryQuote = quote && placement == TopDocsPlacement::ROOT_OP && list->step == 0
+        && !list->triedOpenQuote && limit > 0
+        && countLimit <= quoteDepth && !collapse && !diversify
+        && !req.resolvedFields && !req.testForcePrepare && !routedFilters
+        && filters.size() == explicitFilters.size()
+        && !parsedSorts.useFieldSort && pageEnd <= quoteDepth && list->enough <= quoteDepth
+        && offset <= quoteDepth && offset < maxDoc
+        && (specifiedLimit < 0 || specifiedLimit <= quoteDepth - offset)
+        && !TopDocsReq::disableOpenQuoteTryForTests && !TopDocsReq::forgetFirstDocsForTests
+        && std::ranges::all_of(quote->analyzed->phrase, &TypedText::Phrase::unfinished)
+        && facetChildrenOnly(topDocsReq.ops) && topDocsReq.row_ops.empty()
+        && std::ranges::none_of(list->gates, [](const auto& gate) { return !gate.below; })
+        && (countLimit >= 0 || !topDocsReq.min_score);
+    bool exactQuoteTry = tryQuote && countLimit == -1;
+    auto withMinScore = [&](Query* child) -> Query* {
+      if (!topDocsReq.min_score) return child;
+      if (!std::isfinite(*topDocsReq.min_score)) {
+        throw std::runtime_error("top_docs '" + std::string(name) + "': min_score must be finite");
+      }
+      return req.requestPool.make<MinScoreQuery>(child, *topDocsReq.min_score);
+    };
+    query = withMinScore(tryQuote ? quote->words : query);
+    Query* domainQuery = query;
+    if (tryQuote) topCount = quoteDepth;
+    else if (list && list->confirmedQuoteRows) topCount = 0;
+
     // By default TopDocs filters are ordinary Boolean filter clauses, so one
     // query tree owns both matching and preparation. Keep the routed filter
     // metadata on TopDocsReq; the toggle preserves the former passive domain
     // path as the benchmark baseline.
     CollectionRequirements requirements{
-      .needRankedDocs = limit > 0,
-      .countLimit = countLimit,
-      .needExactDomain = !topDocsReq.ops.empty()
+      .needRankedDocs = topCount > 0,
+      .countLimit = tryQuote ? 0 : countLimit,
+      .needExactDomain = !exactQuoteTry && !topDocsReq.ops.empty()
     };
     bool countClauseDisabled =
         BooleanQuery::disableFilterClauseCountForTests
-        && limit == 0 && requirements.needsCount();
+        && !requirements.needRankedDocs && requirements.needsCount();
     bool foldFilters = !routedFilters && !filters.empty()
         && !disableTopDocsFilterFold
         && !countClauseDisabled;
@@ -2826,10 +2923,11 @@ public:
       domainQuery = req.requestPool.make<ForcePrepareQuery>(domainQuery);
     }
 
-    auto parsedSorts = parseSorts(topDocsReq.sort);
-    std::optional<SortPlan> headSort;
-    if (topDocsReq.collapse && !topDocsReq.collapse->head_sort.empty()) {
-      headSort = parseSorts(topDocsReq.collapse->head_sort);
+    Query* quoteCountQuery = nullptr;
+    if (tryQuote && estimateCount) {
+      auto clauses = req.requestPool.make_span<Query*>(filters.size());
+      std::ranges::transform(filters, clauses.begin(), &ParsedFilter::query);
+      quoteCountQuery = foldListFilters(withMinScore(resultQuery), clauses);
     }
     auto* planningContext = createPlanningContext(name);
     // One unconditional serial pass validates the complete effective query,
@@ -2837,6 +2935,8 @@ public:
     // Folded filters are already children of query; passive filters remain
     // separate roots and must be visited explicitly.
     query->validateLogical(*planningContext);
+    if (quoteCountQuery) quoteCountQuery->validateLogical(*planningContext);
+    else if (tryQuote) resultQuery->validateLogical(*planningContext);
     if (domainQuery != query && req.testForcePrepare) {
       // The test-only domain product has its own ForcePrepareQuery root. Its
       // child is already in the effective tree, but the wrapper itself is a
@@ -2878,7 +2978,7 @@ public:
     // iterators. Ranked requests need scores only when their normalized sort
     // plan consumes score (default ranking, SCORE, or a score-dependent EXPR).
     int32_t requestFlags = 0;
-    if (limit > 0 && (placement != TopDocsPlacement::ROW_OP || topDocsReq.query || selectedRows)
+    if (requirements.needRankedDocs && (placement != TopDocsPlacement::ROW_OP || topDocsReq.query || selectedRows)
         && (topDocsReq.get_scores || parsedSorts.rankNeedsScores
             || (headSort && headSort->rankNeedsScores))) {
       requestFlags |= Query::NEED_SCORES;
@@ -2916,7 +3016,7 @@ public:
     bool pureCountShape = placement != TopDocsPlacement::ROW_OP
         && collapse == nullptr && diversify == nullptr
         && !QueryPrep::disableWholeMembershipPlanForTests
-        && limit == 0 && requirements.needsCount()
+        && !requirements.needRankedDocs && requirements.needsCount()
         && !requirements.needExactDomain && !parsedSorts.useFieldSort
         && (foldFilters || filters.empty());
     auto* qr = luxir::arenaCreate<TopDocsReq>(
@@ -2937,15 +3037,28 @@ public:
             .splitPositionalRanking = splitPositionalRanking,
             .boundedCount = boundedCount,
             .pureCountShape = pureCountShape,
-            .estimateCount = estimateCount,
+            .estimateCount = estimateCount && !tryQuote,
+            .quoteCountQuery = quoteCountQuery,
         });
+    matchKeys->plan(*planningContext);
+    qr->matchKeys = matchKeys;
+    if (tryQuote) {
+      qr->openQuote = quote->analyzed;
+      if (!list->record) list->record = &req.openRecord(name);
+      qr->quoteRun = list->record->addQueryProfile(name);
+    }
     req.addMaterializationStep(*qr);
     if (list && list->any()) {
-      qr->stepRun = list->record->addQueryProfile(name);
-      if (list->enough > 0 && req.resolvedFields) {
-        req.resolvedFields->push_back(std::format(
-            "op {}: step {} of the query; the next one runs for fewer than {} {}{}",
-            name, list->step, list->enough, collapse ? "groups" : "documents",
+      if (!tryQuote) qr->stepRun = list->record->addQueryProfile(name);
+      if (list->mayAdvance() && req.resolvedFields) {
+        std::string when;
+        for (const auto& gate : list->gates) {
+          if (!gate.mayOpen()) continue;
+          when += when.empty() ? " " : ", ";
+          when += gate.below ? std::format("for fewer than {} {}", *gate.below, collapse ? "groups" : "documents") : "always";
+          if (!gate.setting.empty()) when += std::format(" ({})", gate.setting);
+        }
+        req.resolvedFields->push_back(std::format("op {}: step {} of the query; the next one runs{}{}", name, list->step, when,
             withoutSelections ? " without selections, or none with them" : ""));
       }
     }
@@ -2970,6 +3083,14 @@ public:
       firstQuery = qr;
     }
     return qr;
+  }
+
+  static void refuseMatchKeys(std::span<const std::string_view> fields, std::string_view where) {
+    for (auto field : fields) {
+      if (matchKeyNamed(field)) {
+        throw RequestError(std::format("fields '{}' is not available in {}. Use it in the sort or fields of a list.", field, where));
+      }
+    }
   }
 
   std::span<ParsedFilter> parseFilters(
@@ -3127,6 +3248,7 @@ public:
     if (offset < 0) {
       throw std::runtime_error(fusionPrefix(name) + "offset must be >= 0");
     }
+    refuseMatchKeys(fusionProto.fields, "a fusion");
     if (fusionProto.sources.empty()) {
       throw std::runtime_error(fusionPrefix(name) + "requires at least one source");
     }

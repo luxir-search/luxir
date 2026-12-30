@@ -89,8 +89,11 @@ marks the words that were found, so users see why a result is there.
   document, so it finds *Dune*. The same goes for a word that is rare beside a
   similar one.
 - **Split and joined words:** `bladerunner` finds *Blade Runner*, and `wifi`,
-  `wi-fi` and `wi fi` find each other. Only a word that is common itself is not
-  split: one in more than 1,000 documents that are also more than 1 in 800.
+  `wi-fi` and `wi fi` find each other. A word in more than 1,000 documents that
+  are also more than 1 in 800 is not split. When both halves are very common
+  in the same field, a word already in the index is split only if the pair
+  appears in at least 1,000 times as many documents. That applies once the word
+  is finished: while it is typed, `thema` also finds *The Matrix*.
 - **Numbers in text** are words like any others. `fahrenheit 452` does not find
   *Fahrenheit 451*, as three digits are too short, but `1948` finds a title with
   *1984* if no document has 1948. `"no_edits": "digits"` keeps every digit as it was
@@ -117,6 +120,20 @@ one letter away: `startrek` finds *Star Trek* before *Starred*, which is two let
 away. The same holds while the second word is still being typed, as in `bladeru`. The
 [reference](query-reference.md#typos) has the exact rules.
 
+Initials are a matter of spacing too. `jrr tolkien` finds *J. R. R. Tolkien* and `h m s
+pinafore` finds *HMS Pinafore*: such a word counts a half. The letters have to stand
+directly beside the name, once that is typed. `ymca` finds *Y.M.C.A.*, in full if the
+index has no *YMCA*.
+
+A word for `&` is no mistake: `procter and gamble` finds *Procter & Gamble*. The
+[reference](query-reference.md#optional-between-its-neighbors) says when, and how to list
+other words than `and`.
+
+Two words that exist can still be wrong together. If nothing matches `harry poter`,
+although some document has the name *Poter*, then *Potter* counts in full: it follows
+*Harry* far more often than *Poter* does. If a document has both words as typed, *Potter*
+counts a fifth as usual. [Few results](query-reference.md#few-results) has the exact rule.
+
 ### What is never corrected
 
 | Typed | Why |
@@ -142,7 +159,9 @@ away.
 Titles, names, brands and categories belong in `_name` fields, or in `_un` fields
 if accents should count. For long text, stemming is often worth more than
 corrections. Then have both: a [variant](schema.md#field-variants) indexes the same
-value a second time.
+value a second time. That is not meant for a box that searches while people type, where
+only [the title](instant-search.md#find-other-endings-of-a-word) should have such a
+variant.
 
 **String and id fields match as typed**, as a whole value. List them beside the text
 fields to let people paste a part number into the same box. With
@@ -192,6 +211,9 @@ POST /collections/library/_search
 `found_complete` counts the results that have every word. Zero tells a page to say
 "No results for all the words. Similar:" above the list.
 It is left out if counting stopped early (`count_limit`) before it came to such a document.
+For each result, `_missing_`, `_typos_` and `_spacing_` in `fields` tell
+[how it has the text](searching.md#match-keys). A list by a field instead of the score
+compares the first two before the field.
 
 It also corrects in two rounds: first only words that no document has, and the
 others only if the list stays short. So a good list is not diluted by guesses.
@@ -208,12 +230,16 @@ for.
 | Correct short words too | `"typos": [4,8]` |
 | Never change a digit: `rxt3080` finds `rtx3080`, `rtx3085` does not | `"typos": {"no_edits": "digits"}` |
 | Leave product codes alone, letters too | `"typos": {"no_edits": "digit_words"}` |
+| Keep the first letter and every digit | `"typos": {"no_edits": ["first_letter", "digits"]}` |
 | Leave certain words alone, such as brands | `"typos": {"no_edit_words": ["nike"]}` |
-| No corrections in one field | `{"field": "sku_name", "typos": false}` in `fields` |
-| No corrections: `wifi` finds only *WiFi*, but `wi-fi` still finds both | `instant_query` with `"typos": false` |
+| Leave letters as typed in one field | `{"field": "sku_name", "typos": false}` in `fields` |
+| Keep splits and joins with letters as typed | `instant_query` with `"typos": false`, or `simple_query` with `"typos": false, "spacing": true` |
+| Turn splits, joins and changes to marks off | `"spacing": false`, or in a field's entry |
+| Need the `and` of `procter and gamble` | `"optional_between": []` |
 | Let users ask for exact words | nothing to do: quotes |
-| Every result must have all the words | `instant_query` with `"relax": false` |
-| Look for more only below 5 results | `"relax": {"below": 5}` |
+| Every result must have all the words | `instant_query` with `"relax": {"max_missing": 0}` |
+| Change what letter corrections cost | `instant_query` with [score factors](query-reference.md#score-factors) such as `"factors": {"typos": 0.3}` |
+| Look for more only below 5 results | `"relax": {"typos_below": 5, "missing_below": 5}` |
 | Popular documents first among similar ones | [`popularity`](query-reference.md#instant-query) of `instant_query` |
 | Titles before other fields | weights such as `title_name^3`, or in `instant_query` their order |
 

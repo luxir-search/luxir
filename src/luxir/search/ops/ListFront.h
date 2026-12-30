@@ -14,11 +14,11 @@
 namespace luxir {
 
 // The documents of a list that have all words, where others may lack some (see
-// ListStep::words). By a field they come before the others. By score they compete freely,
-// but those that were in the list in its first step are guarded: one that lacks a word
-// comes after the last of them, whatever their scores. All documents compete behind this
-// line. It is a matter of documents: in a list of groups one that is not the first of its
-// group sets it as well.
+// ListStep::words). They compete freely, but those that were in the list in its first step
+// are guarded: one that lacks a word comes after the last of them, whatever their scores.
+// All documents compete behind this line. It is a matter of documents: in a list of groups
+// one that is not the first of its group sets it as well. A list by a field compares the
+// missing words itself (see MatchKeys), and wants only the number of these documents.
 //
 // The list is collected like any other one, whatever is around the query that has the
 // words, and that gives its counts and the domains of its operations. If the documents

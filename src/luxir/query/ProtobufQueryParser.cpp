@@ -4,6 +4,7 @@
 #include "luxir/query/ProtobufQueryParser.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -490,6 +491,8 @@ luxir::Query* ProtobufQueryParser::parseBoolean(const Clauses& booleanQuery, Ste
     }
   }
   auto previousProhibited = context.prohibited;
+  auto* boxes = std::exchange(context.boxes, nullptr);
+  auto restoreBoxes = scope_guard([&]() noexcept { context.boxes = boxes; });
   auto prohibited = [&] {
     context.prohibited = true;
     auto restore = scope_guard([&]() noexcept { context.prohibited = previousProhibited; });
@@ -499,7 +502,8 @@ luxir::Query* ProtobufQueryParser::parseBoolean(const Clauses& booleanQuery, Ste
   return pool.make<luxir::BooleanQuery>(required, optional, prohibited, filter, minMatch);
 }
 
-luxir::Query* ProtobufQueryParser::parse(const SimpleQueryNode& node, StepSlot) {
+luxir::Query* ProtobufQueryParser::parse(const SimpleQueryNode& node, StepSlot steps) {
+  bool here = !node.path || *node.path == context.fields.path();
   auto lower = [&]() -> Query* {
     if (node.clauses) return parseBoolean(*node.clauses, {});
     if (node.unit) return parse(*node.unit);
@@ -512,7 +516,8 @@ luxir::Query* ProtobufQueryParser::parse(const SimpleQueryNode& node, StepSlot) 
       auto weights = pool.make_span<float>(clauses.size());
       for (size_t i = 0; i < clauses.size(); i++) {
         const auto& field = quote.fields[i];
-        clauses[i] = field.exact ? parse(*field.exact) : builder.createOpenPhrasePrefix(field.name, quote.text);
+        clauses[i] = field.exact ? parse(*field.exact)
+            : builder.createOpenPhrasePrefix(field.name, quote.text, field.prefixLengthWeight);
         weights[i] = field.weight;
       }
       if (clauses.empty()) return builder.matchNoDocs();
@@ -522,15 +527,37 @@ luxir::Query* ProtobufQueryParser::parse(const SimpleQueryNode& node, StepSlot) 
       }
       return luxir::DisMaxQuery::make(pool, clauses, quote.tie);
     }
-    const auto& [typed, minMatch, tie, layout, proximity, minRemaining] = *node.words;
+    const auto& [typed, minMatch, tie, layout, proximity, minRemaining, phrases] = *node.words;
     if (proximity && layout && context.fields.explains()) {
       if (auto* reader = context.view.get()) TypoQuery::noteProximity(context.fields, *reader, typed, *proximity);
     }
     const auto* scoring = layout ? proximity : nullptr;
-    return relaxing ? relaxing->add(typed, tie, minMatch, minRemaining, layout, scoring)
-                    : pool.make<TypoQuery>(typed, tie, minMatch, 0, nullptr, layout, scoring);
+    Query* words = relaxing ? relaxing->add(typed, tie, minMatch, minRemaining, layout, scoring)
+                            : pool.make<TypoQuery>(typed, tie, minMatch, 0, nullptr, layout, scoring);
+    if (phrases.empty()) return words;
+    auto clauses = pool.make_span<Query*>(typed.fields.size());
+    for (size_t i = 0; i < clauses.size(); ++i) {
+      const auto& field = typed.fields[i];
+      const auto& phrase = phrases[(size_t)field.group];
+      auto terms = pool.copy_span(phrase.terms);
+      Query* exact = pool.make<PhraseQuery>(field.name, terms, phrase.positions);
+      clauses[i] = phrase.unfinished
+          ? pool.make<PhrasePrefixQuery>(field.name, terms.first(terms.size() - 1), phrase.positions,
+                terms.back(), 0, 0, PhraseAnchors{}, std::string_view{}, exact)
+          : exact;
+    }
+    words->planQuietly();
+    if (here && steps.list && context.list && context.list->query
+        && std::holds_alternative<api::InstantQuery>(context.list->query->kind)) {
+      steps.list->openQuote = {words, node.words};
+    }
+    auto* predicate = DisMaxQuery::make(pool, clauses, 1.0f);
+    auto required = pool.make_span<Query*>(1);
+    auto filters = pool.make_span<Query*>(1);
+    required.front() = words;
+    filters.front() = predicate;
+    return pool.make<BooleanQuery>(required, std::span<Query*>{}, std::span<Query*>{}, filters);
   };
-  bool here = !node.path || *node.path == context.fields.path();
   return here ? lower() : inPath(*node.path, {RowReduction::MAXIMUM}, lower);
 }
 
@@ -543,40 +570,55 @@ static float tieOf(std::optional<float> tie, std::string_view label, float defau
   return value;
 }
 
-// A field can opt into correction even when the query's default is off.
+// The words that are optional between their neighbors.
+static std::span<const std::string_view> optionalBetween(const std::optional<api::ArrStr>& settings,
+                                                         std::string_view query, bool usual) {
+  static constexpr std::string_view USUAL[] = {"and"};
+  if (!settings) return usual ? std::span<const std::string_view>(USUAL) : std::span<const std::string_view>{};
+  for (auto entry : settings->v) {
+    if (entry.empty() || entry.find_first_of(" \t\r\n") != std::string_view::npos) {
+      throw RequestError(std::format("{} 'optional_between' got '{}'. Write each entry as one word, such as 'and'.", query, entry));
+    }
+  }
+  return settings->v;
+}
+
+// A field can opt into correction even when the query's default is off. Returns whether
+// letter corrections and spacing are both on, for the query or for any of its fields.
 template <class Request>
-void setTypoOptions(SimpleQueryOptions& options, const Request& request, bool defaultsOn) {
-  FieldTypoPolicy defaults{{.off = !defaultsOn}};
-  if (request.typos) defaults = fieldTypoPolicy(*request.typos, options.query);
-  bool overrideOn = false;
+bool setTypoOptions(SimpleQueryOptions& options, const Request& request, bool defaultsOn) {
+  FieldTypoOptions fields{{{.off = !defaultsOn}}, request.spacing, defaultsOn};
+  fields.defaults = fields.resolve(request.typos ? &*request.typos : nullptr, {}, options.query);
+  const auto& defaults = fields.defaults;
+  bool corrects = !defaults.corrections.off;
+  bool spaces = !defaults.corrections.spacingOff;
   bool overrides = false;
   for (const auto& f : request.fields) {
-    if (f.typos) {
-      auto policy = fieldTypoPolicy(*f.typos, options.query);
-      overrideOn |= !policy.corrections.off;
+    if (f.typos || f.spacing) {
+      auto policy = fields.resolve(f.typos ? &*f.typos : nullptr, f.spacing, options.query);
+      corrects |= !policy.corrections.off;
+      spaces |= !policy.corrections.spacingOff;
       overrides |= policy.corrections != defaults.corrections
           || !std::ranges::equal(policy.noEditWords, defaults.noEditWords);
     }
   }
-  if (overrides && (overrideOn || !defaults.corrections.off)) options.fieldTypos = defaults;
-  if (defaultsOn || overrideOn || !defaults.corrections.off) {
-    options.words.emplace();
-    if (defaults.corrections.off && !overrideOn) {
-      options.words->loosest = Reading::TYPED;
-      options.words->replaceMissing = false;
-    } else {
-      options.words->lengths = defaults.corrections.lengths;
-      options.words->noEdits = defaults.corrections.noEdits;
-      options.noEditWords = defaults.noEditWords;
-    }
+  if (overrides && (corrects || spaces)) options.fieldTypos = fields;
+  options.optionalBetween = optionalBetween(request.optional_between, options.query, defaultsOn || corrects);
+  if (defaultsOn || corrects || spaces) {
+    auto& rules = options.words.emplace();
+    rules.loosest = corrects ? Reading::CORRECTED : spaces ? Reading::SPACING : Reading::TYPED;
+    rules.replaceMissing = corrects || spaces;
+    rules.corrections = defaults.corrections;
+    if (!defaults.corrections.off) options.noEditWords = defaults.noEditWords;
   }
+  return corrects && spaces;
 }
 
 static std::optional<TypedProximity> proximityOptions(const std::optional<api::Proximity>& settings,
                                                       std::string_view query, bool enabled) {
   if (!settings) return enabled ? std::optional(TypedProximity{}) : std::nullopt;
   const auto& p = *settings;
-  if (p.off && (p.weight || p.start || p.whole)) {
+  if (p.off && (p.weight || p.start || p.whole || p.missing)) {
     throw RequestError(std::format("{} 'proximity' takes 'off' or settings, not both", query));
   }
   for (auto value : {p.start, p.whole}) {
@@ -589,7 +631,8 @@ static std::optional<TypedProximity> proximityOptions(const std::optional<api::P
     throw RequestError(std::format("{} 'proximity' weight must be finite and >= 0", query));
   }
   if (p.off || weight == 0.0f) return std::nullopt;
-  return TypedProximity{weight, p.start, p.whole};
+  return TypedProximity{.weight = weight, .start = p.start, .whole = p.whole,
+                        .missing = p.missing.value_or(TypedProximity{}.missing)};
 }
 
 // Envelope validation errors freely: the never-fails contract covers the
@@ -612,6 +655,9 @@ SimpleQueryOptions ProtobufQueryParser::typedOptions(const Request& request, std
   options.proximity = proximityOptions(request.proximity, query,
       std::is_same_v<Request, api::InstantQuery>);
   options.reader = context.view.get();
+  if (auto* req = context.view.owner()) {
+    options.multiTermLimits = &req->multiTermBudget.getLimits();
+  }
   options.qualifiers = request.qualifiers;
   options.operator_ = request.operator_;
   queryAnalyzer(request.analyzer);  // an unknown name is an error even with no TEXT clause
@@ -620,7 +666,7 @@ SimpleQueryOptions ProtobufQueryParser::typedOptions(const Request& request, std
   return options;
 }
 
-luxir::Query* ProtobufQueryParser::parseSimpleQuery(const luxir::api::SimpleQuery& sq) {
+luxir::Query* ProtobufQueryParser::parseSimpleQuery(const luxir::api::SimpleQuery& sq, StepSlot steps) {
   SimpleQueryOptions options = typedOptions(sq, "simple_query");
   if (sq.min_match < 0) {
     throw std::runtime_error("simple_query 'min_match' must not be negative");
@@ -629,18 +675,60 @@ luxir::Query* ProtobufQueryParser::parseSimpleQuery(const luxir::api::SimpleQuer
   // per-field expansion.
   options.min_match = sq.min_match;
   setTypoOptions(options, sq, false);
-  if (options.proximity && !options.words) {
+  if (!options.words && (options.proximity || !options.optionalBetween.empty())) {
     options.literalOnly = true;
     options.words.emplace();
     options.words->loosest = Reading::TYPED;
     options.words->replaceMissing = false;
+    options.words->corrections.spacingOff = true;
   }
 
-  if (Query* typed = parseTyped(sq.q, options)) return typed;
+  Query* typed = parseTyped(sq.q, options);
+  if (context.boxes) context.boxes->push_back({.query = typed, .required = steps.required});
+  if (typed) return typed;
   // nothing parsed (e.g. all-whitespace q)
   QueryBuilder builder(
       pool, schema, context.coerceContext, context.opName, context.warnings, &context.fields);
   return builder.matchNoDocs();
+}
+
+// `ordered`: a query that can change letters and spacing pays no less for letters.
+static void setInstantFactors(SimpleQueryOptions& options, const api::InstantFactors& settings, bool ordered) {
+  using Factors = TypedWords::Factors;
+  auto& factors = options.words->factors;
+  auto discount = [](double value, std::string_view name, std::string_view toggle) {
+    if (value == 0.0) throw RequestError(std::format("factors.{} is zero. Use {}.", name, toggle));
+    if (!(value > 0.0 && value <= 1.0 && (float)value > 0.0f)) {
+      throw RequestError(std::format("Write factors.{} as a positive number at most 1, such as 0.5.", name));
+    }
+    return (float)value;
+  };
+  double typos = settings.typos.value_or(Factors::DEFAULT_TYPOS);
+  double spacing = settings.spacing.value_or(Factors::DEFAULT_SPACING);
+  factors.readings[(size_t)Reading::CORRECTED] = discount(typos, "typos", "\"typos\": false");
+  factors.readings[(size_t)Reading::SPACING] = discount(spacing, "spacing", "\"spacing\": false");
+  if (ordered && typos > spacing) {
+    auto shown = [](double value, bool given) { return std::format("{}{}", value, given ? "" : ", the default"); };
+    throw RequestError(std::format("factors.typos ({}) exceeds factors.spacing ({}). Set typos to at most {}, raise "
+                                   "spacing to at least {}, or turn one of them off.",
+                                   shown(typos, settings.typos.has_value()), shown(spacing, settings.spacing.has_value()),
+                                   spacing, typos));
+  }
+  if (settings.missing) {
+    double missing = *settings.missing;
+    factors.omissions[1] = discount(missing, "missing", "\"max_missing\": 0 in relax");
+    factors.omissions[2] = (float)(missing * missing);
+    if (factors.omissions[2] == 0.0f) {
+      throw RequestError("factors.missing is too small to price two omissions. Use a larger number, such as 0.1.");
+    }
+  }
+  if (settings.whole_word) {
+    double whole = *settings.whole_word;
+    if (!(whole >= 1.0 && whole <= std::numeric_limits<float>::max())) {
+      throw RequestError("Write factors.whole_word as a finite score factor of at least 1. Use 1 for no extra credit.");
+    }
+    factors.wholeWord = (float)whole;
+  }
 }
 
 luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQuery& iq, StepSlot steps) {
@@ -650,27 +738,75 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
   options.tie = tieOf(iq.tie, options.query, 0.0f);
   options.searchBox = true;
   options.weighByOrder = true;
+  options.hasPopularity = !iq.popularity.empty();
+  if (iq.prefix && iq.prefix->length_weight) {
+    throw RequestError("Set 'prefix.length_weight' on an instant_query field entry.");
+  }
   if (iq.caret && *iq.caret < 0) throw RequestError("instant_query 'caret' must not be negative");
   if (!iq.prefix || !iq.prefix->off) {
     options.caret = iq.caret ? fuzzy_units::prefixBytes(iq.q, *iq.caret) : iq.q.size();
   }
-  setTypoOptions(options, iq, true);
+  bool ordered = setTypoOptions(options, iq, true);
+  if (iq.factors) setInstantFactors(options, *iq.factors, ordered);
+  if (iq.prefix && iq.prefix->typos) {
+    if (iq.prefix->off) {
+      throw RequestError("Write 'prefix': false alone to finish every word, or set 'prefix.typos' to keep completing.");
+    }
+    using Wire = api::InstantPrefix::CaretTypos;
+    switch (*iq.prefix->typos) {
+      case Wire::ALL: break;
+      case Wire::WHOLE: options.words->correctBeginnings = false; break;
+      case Wire::NONE: options.noEditAtCaret = true; break;
+      default: throw RequestError("Write 'prefix.typos' as true, 'whole', or false.");
+    }
+  }
   TypoQuery::Relax relax;
   if (iq.relax) {
-    if (iq.relax->off && (iq.relax->below || iq.relax->missing)) {
-      throw RequestError("instant_query 'relax' takes 'off' or what it does, not both");
+    const auto& settings = *iq.relax;
+    auto threshold = [](const auto& wire, std::string_view key, ListStep::Threshold fallback) -> ListStep::Threshold {
+      if (!wire) return fallback;
+      if (auto* count = std::get_if<int64_t>(&wire->kind)) return *count;
+      if (auto* always = std::get_if<bool>(&wire->kind); always && *always) return std::nullopt;
+      throw RequestError(std::format("Write 'relax.{}' as a count or 'always'.", key));
+    };
+    if (settings.off && (settings.typos_below || settings.missing_below || settings.max_missing || settings.drop)) {
+      throw RequestError("Write 'relax': false by itself to keep the first step.");
     }
-    relax.below = iq.relax->off ? 0 : iq.relax->below.value_or(relax.below);
-    relax.missing = iq.relax->missing.value_or(relax.missing);
-    if (relax.below != 0 && !steps.list) {
-      throw RequestError(std::format("instant_query 'relax' cannot be on here: {}. It works for one query that the list "
-                                     "of a request requires, with 'relax' false for any other one there. Without it, "
-                                     "every correction is allowed at once", steps.fixed));
+    relax.typosBelow = settings.off ? ListStep::Threshold{0}
+        : threshold(settings.typos_below, "typos_below", relax.typosBelow);
+    relax.missingBelow = settings.off ? ListStep::Threshold{0}
+        : threshold(settings.missing_below, "missing_below", relax.missingBelow);
+    relax.maxMissing = settings.max_missing.value_or(relax.maxMissing);
+    using Wire = api::Relax::Drop;
+    using Drop = TypoQuery::Relax::Drop;
+    switch (settings.drop.value_or(Wire::ANY)) {
+      case Wire::ANY: relax.drop = Drop::ANY; break;
+      case Wire::LAST: relax.drop = Drop::LAST; break;
+      case Wire::FIRST: relax.drop = Drop::FIRST; break;
+      default: throw RequestError("Write 'relax.drop' as 'any', 'last', or 'first'.");
+    }
+    if ((relax.typosBelow != 0 || (relax.missingBelow != 0 && relax.maxMissing != 0)) && !steps.list) {
+      throw RequestError(std::format("instant_query 'relax' cannot be on here: {}. Leave 'relax' out to allow every "
+                                     "correction, or write 'relax': false to correct only words that are nowhere.",
+                                     steps.fixed));
     }
   }
   if (iq.popularity.size() > 1) throw RequestError("instant_query takes only one 'popularity' for now");
-  ValueProgram* popularity = iq.popularity.empty() ? nullptr : parsePopularity(iq.popularity.front());
+  std::string factors = iq.popularity.empty() ? std::string{} : parsePopularity(iq.popularity.front());
+  if (!iq.recency.empty()) {
+    int64_t now = context.coerceContext.dateMathNowEpochMillis.value_or(currentEpochMillis());
+    for (const auto& recency : iq.recency) {
+      std::string factor = parseRecency(recency, now);
+      if (factor.empty()) continue;
+      if (!factors.empty()) factors += " * ";
+      factors += factor;
+    }
+  }
+  ValueProgram* rescore = factors.empty() ? nullptr
+      : parseScore(api::build::arenaStr(pool, std::format("score * ({})", factors)), {});
 
+  Query* typed = nullptr;
+  int32_t takers = steps.list ? steps.list->takers : 0;
   Query* query = TypoSteps::build(context, steps, options.query, relax, [&](TypoSteps& queries) -> Query* {
     // Who types has not asked for a syntax, so nothing here adds a warning, now or
     // when the query is planned.
@@ -680,15 +816,23 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
       context.warnings = warnings;
       relaxing = nullptr;
     });
-    Query* typed = parseTyped(iq.q, options);
+    typed = parseTyped(iq.q, options, steps);
     if (!typed) return pool.make<luxir::AllQuery>();
     typed->planQuietly();
-    // Filters and exclusions alone score 0, and popularity could not order that.
+    // Filters and exclusions alone score 0, so multiplying could not order them.
     auto profile = luxir::scoreProfile(*typed);
     bool scoresNothing = profile.kind != Query::ScoreProfile::Kind::VARIABLE && profile.value == 0.0f;
     return scoresNothing ? pool.make<luxir::ConstantScoreQuery>(typed, 1.0f) : typed;
   });
-  return popularity ? rescored(query, popularity) : query;
+  if (context.boxes) {
+    context.boxes->push_back({.query = typed, .instant = true, .relaxes = steps.list && steps.list->takers > takers,
+                              .required = steps.required});
+  }
+  if (rescore && steps.list && steps.list->openQuote.words) {
+    auto& words = steps.list->openQuote.words;
+    words = rescored(words, rescore);
+  }
+  return rescore ? rescored(query, rescore) : query;
 }
 
 // The query for typed text, or null if nothing in it says what to search for.
@@ -697,13 +841,13 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
 // that a user types would fail a request, depending on the queries around it.
 // That is safe: its nesting is bounded, and as it holds no query of its own
 // kind, a path from the root of the request gets this allowance at most once.
-luxir::Query* ProtobufQueryParser::parseTyped(std::string_view q, const SimpleQueryOptions& options) {
+luxir::Query* ProtobufQueryParser::parseTyped(std::string_view q, const SimpleQueryOptions& options, StepSlot steps) {
   SimpleQueryResult result = luxir::parseSimpleQuery(q, options, pool, options.caret);
   for (const auto& w : result.warnings) context.warn(w.code, w.message);
   if (!result.root || (result.silent && options.searchBox)) return nullptr;
   int left = std::exchange(context.nestingBudget, SIMPLE_QUERY_UNIT_NESTING);
   auto restore = scope_guard([&]() noexcept { context.nestingBudget = left; });
-  return parse(result.root);
+  return parse(result.root, steps);
 }
 
 // Parse the expr string into an api::Query subtree, splice that expansion
@@ -736,9 +880,12 @@ Query* ProtobufQueryParser::inPath(std::string_view path, RowReduction reduction
   auto& source = context.view.reader();
   auto& relation = req->ownershipRelation(*source, *destination);
   auto* planning = req->createPlanningContext(*source);
-  auto* collapse = context.collapse;
-  auto restore = scope_guard([&]() noexcept { context.collapse = collapse; });
-  context.collapse = nullptr;
+  auto* collapse = std::exchange(context.collapse, nullptr);
+  auto* boxes = std::exchange(context.boxes, nullptr);
+  auto restore = scope_guard([&]() noexcept {
+    context.collapse = collapse;
+    context.boxes = boxes;
+  });
   auto* child = lower();
   return child ? pool.make<ToParentQuery>(child, *planning, relation, reduction) : nullptr;
 }
@@ -877,7 +1024,49 @@ luxir::Query* ProtobufQueryParser::rescored(Query* child, ValueProgram* program)
   return pool.make<luxir::RescoreQuery>(child, program, constant);
 }
 
-ValueProgram* ProtobufQueryParser::parsePopularity(const luxir::api::Popularity& popularity) {
+namespace {
+
+// Round-trip a double through the value parser, which treats a literal
+// without a decimal point or exponent as an int64.
+constexpr int factorDigits = std::numeric_limits<double>::max_digits10 - 1;
+
+std::string factorColumn(std::string_view field) {
+  std::string column = "col(\"";
+  for (char c : field) {
+    if (c == '"' || c == '\\') column += '\\';
+    column += c;
+  }
+  column += "\")";
+  return column;
+}
+
+int64_t recencyHalfLifeMillis(std::string_view halfLife) {
+  if (halfLife.empty()) throw RequestError("instant_query recency requires a 'half_life'");
+  constexpr int64_t second = 1000, minute = 60 * second, hour = 60 * minute, day = 24 * hour;
+  int64_t unit = 0;
+  switch (halfLife.back()) {
+    case 's': unit = second; break;
+    case 'm': unit = minute; break;
+    case 'h': unit = hour; break;
+    case 'd': unit = day; break;
+    case 'w': unit = 7 * day; break;
+    case 'y': unit = 365 * day; break;
+    case 'M': throw RequestError("instant_query recency months have no fixed length. Use days.");
+  }
+  int64_t amount = 0;
+  const char* end = halfLife.data() + halfLife.size() - 1;
+  auto [ptr, ec] = std::from_chars(halfLife.data(), end, amount);
+  if (unit == 0 || ec != std::errc{} || ptr != end || amount <= 0
+      || amount > std::numeric_limits<int64_t>::max() / unit) {
+    throw RequestError(std::format("instant_query recency 'half_life' must be a positive whole number "
+                                   "followed by s, m, h, d, w or y and fit in milliseconds (got '{}')", halfLife));
+  }
+  return amount * unit;
+}
+
+} // namespace
+
+std::string ProtobufQueryParser::parsePopularity(const luxir::api::Popularity& popularity) {
   auto fail = [](std::string_view what) { throw RequestError(std::format("instant_query popularity {}", what)); };
   if (popularity.field.empty()) fail("requires a 'field'");
   if (!std::isfinite(popularity.reference) || popularity.reference <= 0.0) {
@@ -893,16 +1082,37 @@ ValueProgram* ProtobufQueryParser::parsePopularity(const luxir::api::Popularity&
   if (!number || !target.fieldType->hasColumn()) {
     fail(std::format("field '{}' must be numeric and have a column", popularity.field));
   }
-  std::string name;
-  for (char c : popularity.field) {
-    if (c == '"' || c == '\\') name += '\\';
-    name += c;
-  }
+  if (strength == 0.0) return {};
+  std::string column = factorColumn(popularity.field);
   // Values of rows below the documents are an array too.
   bool many = target.fieldType->multiValued() || target.path != context.fields.path();
-  auto expr = std::format(R"x(score * (1 + {} * log1p(max(def({}(col("{}")), 0), 0))))x",
-                          strength / std::log1p(popularity.reference), many ? "max" : "", name);
-  return parseScore(api::build::arenaStr(pool, expr), {});
+  if (many) column = std::format("max({})", column);
+  return std::format("(1 + {:.{}e} * log1p(max(def({}, 0), 0)))",
+                     strength / std::log1p(popularity.reference), factorDigits, column);
+}
+
+std::string ProtobufQueryParser::parseRecency(const luxir::api::Recency& recency, int64_t now) {
+  if (recency.field.empty()) throw RequestError("instant_query recency requires a 'field'");
+  int64_t halfLife = recencyHalfLifeMillis(recency.half_life);
+  double strength = recency.strength.value_or(0.5);
+  if (!std::isfinite(strength) || strength < 0.0) {
+    throw RequestError("instant_query recency 'strength' must be finite and >= 0");
+  }
+  const auto& target = context.fields.resolve(recency.field, OpClass::VALUE, context.opName);
+  if (target.fieldType->type() != FieldType::DATE) {
+    throw RequestError(std::format("instant_query recency field '{}' must be a date (index it as a date field)",
+                                   recency.field));
+  }
+  if (!target.fieldType->hasColumn()) {
+    throw RequestError(std::format("instant_query recency field '{}' must have a column", recency.field));
+  }
+  if (strength == 0.0) return {};
+
+  int64_t ticksPerMillis = dateUnitNanos(DateUnit::MILLIS) / dateUnitNanos(DateFieldType::unitOf(*target.fieldType));
+  // The closest of several dates counts, and no date adds nothing.
+  return std::format("(1 + {:.{}e} * exp_decay({}, {}, {:.{}e}, 0, 0.5, 0))", strength, factorDigits,
+                     factorColumn(recency.field), now * ticksPerMillis,
+                     (double)halfLife * (double)ticksPerMillis, factorDigits);
 }
 
 namespace {
@@ -1081,17 +1291,17 @@ Query* StepSlot::build(ParseContext& context, std::string_view type, std::string
   if (list) {
     list->takers++;
     if (!list->record) list->record = &context.view.owner()->openRecord(list->name);
-    auto [query, enough] = make(list);
-    if (enough > 0 && list->step + 1 >= MAX_STEPS) {
+    auto form = make(list);
+    if (ListStep::mayOpen(form.gates) && list->step + 1 >= MAX_STEPS) {
       throw ApiError(ErrorKind::INTERNAL, "internal",
                      std::format("query type '{}' has more than {} steps", type, MAX_STEPS));
     }
-    list->enough = enough;
-    return query;
+    list->setGates(form.gates);
+    return form.query;
   }
-  auto [query, enough] = make(nullptr);
-  if (enough > 0) context.fields.note(std::format("op {}: only {}: {}", context.opName, fixedForm, fixed));
-  return query;
+  auto form = make(nullptr);
+  if (ListStep::mayOpen(form.gates)) context.fields.note(std::format("op {}: only {}: {}", context.opName, fixedForm, fixed));
+  return form.query;
 }
 
 luxir::Query* ProtobufQueryParser::parse(const luxir::api::Query& pquery, StepSlot steps) {
@@ -1118,7 +1328,7 @@ luxir::Query* ProtobufQueryParser::parse(const luxir::api::Query& pquery, StepSl
       return parseLeaf(g, [&](const auto& target) { return parseGeoPolygon(g, target); });
     },
     [&](const luxir::api::FuzzyQuery& f) -> luxir::Query* { return parseLeaf(f, [&](const auto& target) { return parseFuzzy(f, target); }); },
-    [&](const luxir::api::SimpleQuery& s) -> luxir::Query* { return parseSimpleQuery(s); },
+    [&](const luxir::api::SimpleQuery& s) -> luxir::Query* { return parseSimpleQuery(s, steps); },
     [&](const luxir::api::InstantQuery& i) -> luxir::Query* { return parseInstantQuery(i, steps); },
     [&](const luxir::api::ExprQuery& e) -> luxir::Query* { return parseExpr(e, pquery, steps); },
     [&](bool) -> luxir::Query* { return pool.make<luxir::AllQuery>(); },  // the `all` arm

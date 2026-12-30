@@ -83,10 +83,10 @@ class ProtobufQueryParser {
   template <class Clauses> Query* parseBoolean(const Clauses& booleanQuery, StepSlot steps);
   // Request is a SimpleQuery or an InstantQuery.
   template <class Request> SimpleQueryOptions typedOptions(const Request& request, std::string_view query);
-  Query* parseSimpleQuery(const luxir::api::SimpleQuery& sq);
+  Query* parseSimpleQuery(const luxir::api::SimpleQuery& sq, StepSlot steps);
   Query* parseInstantQuery(const luxir::api::InstantQuery& iq, StepSlot steps);
-  Query* parseTyped(std::string_view q, const SimpleQueryOptions& options);
-  Query* parse(const SimpleQueryNode& node, StepSlot = {});
+  Query* parseTyped(std::string_view q, const SimpleQueryOptions& options, StepSlot steps = {});
+  Query* parse(const SimpleQueryNode& node, StepSlot steps = {});
   Query* parseExpr(const luxir::api::ExprQuery& exprQuery, const luxir::api::Query& node, StepSlot steps);
   Query* parseConstantScore(const luxir::api::ConstantScoreQuery& constantScoreQuery, StepSlot steps);
   Query* parseToParent(const luxir::api::ToParentQuery& query);
@@ -94,7 +94,8 @@ class ProtobufQueryParser {
   Query* parseRescore(const luxir::api::RescoreQuery& rescoreQuery, StepSlot steps);
   ValueProgram* parseScore(std::string_view expr, decltype(luxir::api::RescoreQuery::vars) vars);
   Query* rescored(Query* child, ValueProgram* program);
-  ValueProgram* parsePopularity(const luxir::api::Popularity& popularity);
+  std::string parsePopularity(const luxir::api::Popularity& popularity);
+  std::string parseRecency(const luxir::api::Recency& recency, int64_t now);
   Query* parseMultiMatch(const luxir::api::MultiMatchQuery& query);
   Query* parseDisMax(const luxir::api::DisMaxQuery& query);
   Query* parseSparse(const luxir::api::SparseQuery& query, const ResolvedFieldHandle& target);

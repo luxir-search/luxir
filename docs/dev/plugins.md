@@ -303,7 +303,8 @@ resolved normally. A selection made only of extras does not project default
 fields; an empty selection still does. If default or wildcard discovery finds
 a field whose output name matches an extra, the request fails: use an explicit
 field list to omit that physical field or select the extra by name. `_score_`
-and `_version_` are reserved output names and cannot be extras. Duplicate extra
+and `_version_` are reserved output names and cannot be extras. A decorator cannot be
+called `_missing_`, `_typos_` or `_spacing_` either. Duplicate extra
 names are a plugin error (`std::logic_error`); field clashes are `RequestError`s.
 All checks run during resolution, before any column or loader is created.
 A plugin can also return a scalar or a `Map`. Nested op
@@ -766,7 +767,7 @@ function call. `missing`, `mode` and the direction stay the sort's options.
 Lookups try the built-in functions first; a plugin name must be lowercase
 `[a-z0-9_]`, not start with a digit, and not name a built-in function, an
 aggregate or a reserved word (`col`, `let`, `ln`, `score`, `_score`, `_score_`,
-`_docid_`). Registration closes when the registries freeze.
+`_docid_`, `_missing_`, `_typos_`, `_spacing_`). Registration closes when the registries freeze.
 
 - `PluginValueFunction::make(ValueCallContext&)` runs once per call when the request
   parses. The context checks the arity (`arity`) and reads arguments: `field(i)`
@@ -833,6 +834,11 @@ Rules:
   throws. Built-ins cannot be replaced.
 - Put expensive shared state (a word set, a dictionary) in the factory, which is shared by
   every field using the definition; stages are per chain and not thread-safe.
+- Set the factory's `version` to a stable string. Change it whenever the component's
+  code, defaults, or data can change the terms or positions it emits for the same
+  input. Include the version of any external analysis data in that string. A factory
+  with an empty version makes the field's analysis fingerprint unknown and prevents
+  postings-assisted reuse of stored text. Luxir trusts the declared version.
 - Follow the token borrow contract in `Analyzer.h`: a filter never writes the bytes it was
   given, it copies into its own buffer and repoints `token.text`. Set `normalizing = true`
   and override `normalizeTerm` only if the transformation is safe to apply to a multiterm

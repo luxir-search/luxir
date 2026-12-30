@@ -372,6 +372,11 @@ struct IngestConfig {
 };
 
 struct SearchConfig {
+  // A search over HTTP or gRPC runs at once if others like it recently took a
+  // thread for at most this long; the rest wait for a worker, and collections
+  // take turns (SearchScheduler). 0 turns this off: HTTP searches then all run
+  // on their connection's thread, and gRPC ones on workers in order of arrival.
+  int64_t cheap_max_us = 2000;
   // Process-wide fan-out policy, installed by LuxirConfig::apply().
   int64_t fanout_grain_us = 50;
   int64_t fanout_sibling_grain_us = 1000;
@@ -398,9 +403,14 @@ struct SearchConfig {
   // included. -1 = auto: a sixteenth of max_ram_mb, or unlimited when that is;
   // 0 builds none.
   int64_t fuzzy_tables_max_bytes = -1;
-  // Includes builds and readers pinning retired tables. Auto uses a sixteenth
-  // of the node budget, or 256 MiB with no node limit. Zero builds none.
+  // Includes builds and readers pinning retired tables. Auto uses an eighth
+  // of the node budget, but at least 256 MiB, or half of the budget if that is
+  // less. 256 MiB with no node limit. Zero builds none.
   int64_t word_rows_max_bytes = -1;
+  // One byte per document and numeric column that factors on typed text read
+  // (ColumnCodes), builds included. -1 = auto: a sixteenth of max_ram_mb, or
+  // unlimited when that is; 0 builds none.
+  int64_t column_codes_max_bytes = -1;
   // Term-dictionary expansion guards for prefix, wildcard, regex, string
   // range, and fuzzy queries (see MultiTermLimits). Zero is unlimited; a
   // request can never raise or disable them.
@@ -494,7 +504,9 @@ struct LuxirConfig {
 
   std::string log_level = "info";
   LogConfig log;
-  size_t queryCacheBytes = 64ULL * 1024 * 1024;
+  // Of each collection. -1 = auto: a 32nd of max_ram_mb, but 64 MiB at least and
+  // 256 MiB at most, which is also the value without a limit; 0 caches nothing.
+  int64_t queryCacheBytes = -1;
   FipsConfig fips;
   ServerConfig server;
   StoreConfig store;

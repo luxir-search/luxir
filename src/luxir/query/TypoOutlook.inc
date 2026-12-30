@@ -6,11 +6,12 @@
 // them, and to pass over their blocks once.
 //
 // It is held against what there is to save, which is to read and score matches. How
-// many of them are ahead is told by the windows that were read. A look has to cost
-// less than the matches it is about, and all looks together no more than they saved
-// and a small share of the matches read: a query that nothing can be passed over
-// for loses only that share. Without a look windows are taken to have the most that
-// there is in the segment.
+// many of them are ahead is told by the windows that were read, and how many of them
+// are scored by the clauses beside the text and the codes of a factor, which both may
+// leave few. A look has to cost less than the matches it is about, and is taken only if
+// those before it cost no more than they saved and a small share of the matches read: a
+// query that nothing can be passed over for loses only that share and one look. Without
+// a look windows are taken to have the most that there is in the segment.
 template<class Pricing>
 class Outlook {
   // From afar windows are as wide as those that are read. From close up they are as
@@ -26,6 +27,8 @@ class Outlook {
   static constexpr double BLOCK = 0.25;
   static constexpr double NORM_WORD = 0.125;
   static constexpr double SHARE = 1.0 / 32;
+  static constexpr double READ = 1.0 / 16;  // a match that is read and not scored
+  static constexpr double ASK = 0.25;       // to ask those of 64 documents for the most they can have
 
   using Limits = Prices::Limits;
 
@@ -37,10 +40,12 @@ class Outlook {
 
   Pricing& prices;
   int32_t maxDoc;
+  double scoredShare;  // of the matches, by the clauses beside the text
   bool singlePlace;
   size_t many = FIRST;
   Account far;
   std::array<Account, 2> close;  // coarse parts, or word masks for one place
+  Account ceilings;
   Windows windows;
   bool looked = false;  // at these windows
   int32_t passed = 0;   // the documents before this one cannot have floor
@@ -60,12 +65,21 @@ class Outlook {
     return out;
   }
 
+  // What a match costs on average. Before it is gathered it may be one of those that the
+  // ceilings drop, which have no price.
+  double worth(bool gathered) const {
+    double left = gathered || matchesRead == 0 ? 1.0 : 1.0 - ceilings.saved / (double)matchesRead;
+    return READ + (1.0 - READ) * scoredShare * left;
+  }
+
   // Whether to look at docs documents side by side, so many of which are to be read.
   // Then it is paid.
   bool affords(Account& account, uint32_t lanes, double toRead, int64_t docs, int64_t mostBlocks,
-               size_t masks = 0) {
+               size_t masks = 0, bool gathered = false) {
+    double each = worth(gathered);
+    bool pays = each * (account.saved + (double)matchesRead * SHARE) > account.spent;
+    double most = pays ? each * toRead : 0.0;
     double cost = (double)prices.countTerms(lanes) * TERM;
-    double most = std::min(toRead, account.saved + (double)matchesRead * SHARE - account.spent);
     if (cost <= most) cost += (double)prices.countBlocks(lanes, mostBlocks) * BLOCK * (double)docs / maxDoc;
     if (masks) cost += (double)masks * (double)((docs + 63) / 64) * NORM_WORD;
     if (cost > most && !TypoQuery::lookAheadForTests) return false;
@@ -82,6 +96,7 @@ class Outlook {
     looked = affords(far, lanes, expect(windows.end - doc), windows.end - doc, mostBlocks, prices.farMasks());
     if (!looked) return;
     prices.look(windows, Outline::FAR, lanes, mostBlocks, byLimit(wide), nullptr, floor);
+    if (many == FIRST && prices.mayLack(lanes)) prices.settle();
     for (size_t w = 0; w < windows.count(); w++) {
       if (prices.lanesFrom(limitsOf(wide, w), floor) == 0) far.saved += expect(1 << WIDE);
     }
@@ -109,8 +124,8 @@ public:
     }
   };
 
-  Outlook(Pricing& prices, int32_t maxDoc, bool singlePlace)
-      : prices(prices), maxDoc(maxDoc), singlePlace(singlePlace) {}
+  Outlook(Pricing& prices, int32_t maxDoc, double scoredShare, bool singlePlace)
+      : prices(prices), maxDoc(maxDoc), scoredShare(scoredShare), singlePlace(singlePlace) {}
 
   // How many matches so many documents have, going by those that were read.
   double expect(int64_t docs) const {
@@ -121,6 +136,17 @@ public:
     docsRead += docs;
     matchesRead += matches;
   }
+
+  // Whether to ask which matches of a window cannot reach the floor. All of them are read
+  // by then, so only prices can be saved.
+  bool affordsCeilings(size_t words, int64_t matches) {
+    double cost = (double)std::min((int64_t)words, matches) * ASK;
+    bool pays = scoredShare * (ceilings.saved + (double)matchesRead * SHARE) > ceilings.spent;
+    if ((!pays || cost > scoredShare * (double)matches) && !TypoQuery::lookAheadForTests) return false;
+    ceilings.spent += cost;
+    return true;
+  }
+  void savedByCeilings(int64_t matches) { ceilings.saved += (double)matches; }
 
   // The first window that can have floor, or what is left of it from this document
   // on. It is empty if there is none, and longer if nothing was looked at. Who reads
@@ -157,8 +183,8 @@ public:
     size_t masks = gathered ? prices.closeMasks() : 0;
     bool fine = masks && prices.groupTerms();
     // A coarse look that saves nothing cannot spend the fine look's budget.
-    if (!affords(close[fine], lanes, docs, size, mostBlocks, masks)) {
-      if (!fine || !affords(close[0], lanes, docs, size, mostBlocks)) return false;
+    if (!affords(close[fine], lanes, docs, size, mostBlocks, masks, gathered != nullptr)) {
+      if (!fine || !affords(close[0], lanes, docs, size, mostBlocks, 0, gathered != nullptr)) return false;
       fine = false;
       masks = 0;
     }

@@ -273,6 +273,8 @@ TEST_F(FunctionScoreTest, decayFunctionsMatchElasticsearch) {
   EXPECT_EQ(eval("gauss_decay(geo_distance(loc_p, 0, 0), 0, 100000)"),
             eval("gauss_decay(geo_distance(locs_p, 0, 0), 0, 100000)"));
   expectValues("exp_decay(10, 0, 10)", {0.5, 0.5, 0.5});
+  expectValues("exp_decay(v_d, 100, 50, 0, 0.5, 0)", {esExp(90, 50, 0.5), esExp(30, 50, 0.5), 0.0});
+  expectValues("linear_decay(vals_ds, 35, 20, 0, 0.5, 0.25)", {esLinear(5, 20, 0.5), esLinear(35, 20, 0.5), 0.25});
   expectParseError("gauss_decay(v_d, x_i, 10)", "argument 2 must be a constant numeric scalar");
   expectParseError("gauss(v_d, 0, 10)", "unknown value function");
   expectParseError("linear(v_d, 0, 10)", "unknown value function");
@@ -294,6 +296,7 @@ TEST_F(FunctionScoreTest, decayFunctionsMatchElasticsearch) {
   expectParseError("gauss_decay(v_d, 0, 0)", "scale must be positive");
   expectParseError("gauss_decay(v_d, 0, 1, -1)", "offset must be non-negative");
   expectParseError("exp_decay(v_d, 0, 1, 0, 1)", "decay must be strictly between");
+  expectParseError("exp_decay(v_d, 0, 1, 0, 0.5, 2)", "missing value must be between 0 and 1");
   expectParseError("linear_decay(v_d, 0, x_i)", "argument 3 must be a constant numeric scalar");
   expectParseError("geo_distance(v_d, 0, 0)", "not a GEO_POINT value");
   expectParseError("geo_distance(loc_p, 91, 0)", "latitude");

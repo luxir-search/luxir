@@ -122,7 +122,8 @@ public:
   // SchemaDef.index_sort: the order merges write their documents in (see
   // SegmentMerger). Null keeps arrival order.
   IndexSortPtr indexSort;
-  // Introduction generations for declared concrete and template representations.
+  // Introduction generations for declared concrete and template representations, and for names
+  // that are no longer declared and have a template's definition since another version.
   std::map<std::string, api::SchemaVersion, std::less<>> introducedGen;
   // SchemaDef.id_mode: what a document without an id does.
   api::SchemaDef::IdMode idMode = api::SchemaDef::IdMode::ALLOW_MISSING;

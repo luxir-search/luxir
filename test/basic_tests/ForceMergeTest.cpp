@@ -187,7 +187,7 @@ TEST_F(ForceMergeTest, waitForMergesComposesWithMaxSegments) {
 
   ASSERT_EQ(std::future_status::ready, force.wait_for(10s));
   EXPECT_TRUE(force.get());
-  EXPECT_FALSE(writer->testMergeRunning());
+  EXPECT_TRUE(eventually([&] { return !writer->testMergeRunning(); }));
   EXPECT_EQ(1u, helper.durableSegmentCount());
 }
 
@@ -271,7 +271,7 @@ TEST_F(ForceMergeTest, targetAboveOneSelectsSmallestLiveSegmentsAndPolicyRecover
   ASSERT_TRUE(addSegment(helper, "policy-", 1));
   EXPECT_TRUE(commit(helper, 0, /*waitForMerges=*/true).success);
   writer->testDrain();  // Publishing the merged layout queues a policy check.
-  EXPECT_FALSE(writer->testMergeRunning());
+  EXPECT_TRUE(eventually([&] { return !writer->testMergeRunning(); }));
 }
 
 // A max_segments commit rewrites its own flushes once: the policy merges those
@@ -308,7 +308,7 @@ TEST_F(ForceMergeTest, policyMergesYieldToPendingForceMerge) {
   iw.mergeSegments();
   EXPECT_EQ(1, merges.load());
   EXPECT_EQ(1u, readDurableIndexInfo(dir)->segments.size());
-  EXPECT_FALSE(iw.testMergeRunning());
+  EXPECT_TRUE(eventually([&] { return !iw.testMergeRunning(); }));
 }
 
 TEST_F(ForceMergeTest, dirtySingletonRewritesAndCleanSingletonStillPublishes) {

@@ -118,6 +118,12 @@ too: `shiing` finds *The Shining* only in a `_name` field. These fields also rec
 where a value ends. With that, a title that is exactly what was typed can come before
 longer ones.
 
+**Keep the text stored**, as it is unless you set `"stored": false`. To see how close
+the words stand to each other, a search reads the text of a few documents again.
+Without it, everything that begins with the last letter has to be looked up in the
+index, which takes longer in a large collection. The same is true after the analyzer
+of a field has changed, until its documents are indexed again.
+
 **Put the most important field first.** Without weights the fields count 1, 1/3, 1/5
 and so on, in their order. A word counts in its best field only, so a film doesn't
 rise because a name is in the title and in the cast. Give weights,
@@ -138,6 +144,163 @@ letters fit many documents, and among those people nearly always want a well-kno
 one. `reference` is a value that counts as popular. A document with that value gets
 three times the score of one with none, and the effect grows slowly above it.
 `strength` changes how much it matters.
+
+A short title counts for more than a long one, also while its first word is still
+being typed: `har` finds *Harvey* before *Harry Potter and the Philosopher's Stone*.
+If you use `popularity` and would rather have well-known titles first there, write the
+title in `fields` as
+
+```json
+{"field": "title_name", "prefix": {"length_weight": "adaptive"}}
+```
+
+The more rarely the typed letters are a word on their own, the less the title's length
+then counts, and popularity decides more. Well-known titles come up after fewer letters,
+less known short ones after more. A number instead of `"adaptive"` says how much the
+length counts for a word that is still being typed in that field: `0` not at all, `1` as
+for a finished word. The default is `0.5`. This is the length normalization of BM25:
+the number is multiplied with its `b`.
+
+If you give other fields about the same weight as the title, set `length_weight` there
+too. Otherwise short values in those fields, such as names of authors, keep the
+advantage that the titles have given up: `pri` then finds books by *Primo Levi* before
+*Pride and Prejudice*.
+
+**Add recency** if newer documents should come a little higher and you have a date,
+such as a release date:
+
+```json
+"recency": {"field": "released_dt", "half_life": "365d"}
+```
+
+A document of today gets half as much score again, one from a year ago a quarter, and
+one without a date nothing. The distance from now counts in both directions, so a film
+that comes out next month is treated like one of last month. `strength` is the most
+that it can add, `0.5` unless you set it.
+
+New documents are seldom popular yet, and popularity counts more by default. Where new
+ones should come before old favorites that match as well, as in news, make recency
+stronger and popularity weaker. With `2` and `0.5`, a document of today that nobody has
+seen comes before a popular one that is older than about one `half_life`.
+
+Two entries can give a slight preference for newer films and a stronger one for
+those just released:
+
+```json
+"recency": [
+  {"field": "released_dt", "half_life": "5y", "strength": 0.2},
+  {"field": "released_dt", "half_life": "30d", "strength": 0.5}
+]
+```
+
+### Find other endings of a word
+
+Somebody types `aa batteries`, and the title is *Rechargeable AA Battery*. Corrections
+are of little help here. They are for words that are spelled wrong, so they stop once
+there are enough results, and `batteries` is too many letters away from `battery`
+anyway. What helps is a second index of the title with the stems of its words, as both
+words have the stem `battery`.
+
+It is worth having where people describe what they look for, as with products, help
+pages and articles. Leave it out where they know the titles word for word, such as those
+of books, films and songs. There it adds little, and it can do harm: `earing` has the
+stem `ear`, so it counts as a word that is there, and *Silver Earring* comes behind
+*Ear Plugs*.
+
+The second index is a [variant](schema.md#field-variants) of the title:
+
+```http
+POST /collections/_create
+
+{
+  "name": "products",
+  "schema": {
+    "fields": {
+      "title_name": {
+        "parent": "_name",
+        "variants": {
+          "s": {"parent": "_s"},
+          "stem": {"parent": "_t","endpos": true}
+        }
+      }
+    }
+  }
+}
+```
+
+`s` is the variant that `_name` has anyway, for facets and sorting. It has to be named
+again, as `variants` replaces those of the parent. Documents need no new field:
+
+```http
+POST /collections/products/_update
+
+{
+  "docs": [
+    {"id":"1","title_name":"Rechargeable AA Battery","description_un":"Four cells for toys and remote controls"},
+    {"id":"2","title_name":"Wall Charger","description_un":"Fills four AA batteries overnight"},
+    {"id":"3","title_name":"LED Flashlight","description_un":"Runs a night on two AA batteries"}
+  ],
+  "commit": {}
+}
+```
+
+The search asks the variant last, with a quarter of the title's weight:
+
+```http
+POST /collections/products/_search
+
+{
+  "query": {
+    "instant_query": {
+      "q": "aa batteries",
+      "fields": [
+        {"field": "title_name","weight": 1},
+        {"field": "description_un","weight": 0.33},
+        {"field": "title_name__stem","weight": 0.25,"prefix": false,"typos": false}
+      ]
+    }
+  },
+  "fields": ["title_name"],
+  "highlight": {"fields": ["title_name"],"max_fragments": 0}
+}
+```
+
+```json
+{
+  "docs": [
+    {
+      "title_name": "Rechargeable AA Battery",
+      "_highlight_": {
+        "title_name": [
+          "Rechargeable <em>AA</em> <em>Battery</em>"
+        ]
+      }
+    },
+    {
+      "title_name": "Wall Charger"
+    },
+    {
+      "title_name": "LED Flashlight"
+    }
+  ]
+}
+```
+
+**Write out all the weights.** As soon as one field has a weight, those without one count
+`1`, and no longer 1/3 or 1/5. With a weight for the variant alone, the description would
+count as much as the title, and the battery would come last here.
+
+- **The low weight** keeps a title that has the word as typed before one that has another
+  form of it.
+- **`prefix` and `typos` are off** in the variant because the title itself completes and
+  corrects words already. Stems are often shorter than what people type, so doing it
+  there again would mostly take time.
+- **The price** is an index that grows by a few percent, and somewhat more work for each
+  search.
+
+Do this for the title only. In a long text, the stem of a misspelled word is often
+there by accident, and then the word is no longer corrected. `_t` has stems for English.
+Documents that are in the collection before it has the variant need to be indexed again.
 
 ## The box in the browser
 
@@ -328,13 +491,23 @@ can contain names or other private things.
 | Wish | Setting |
 |---|---|
 | No completion, only finished words | `"prefix": false`, or in a field's entry |
-| No corrections | `"typos": false` |
-| Digits have to be right: `rtx 3080` is not `rtx 3090` | `"typos": {"no_edits": "digits"}` |
-| Every result has all the words | `"relax": false` |
+| Correct the unfinished word only to a whole word | `"prefix": {"typos": "whole"}` |
+| Leave letters as typed | `"typos": false` |
+| Leave spacing as typed | `"spacing": false`, or in a field's entry |
+| Need the `and` of `procter and gamble` | `"optional_between": []` |
+| Digits have to be right: `rtx 3080` is not `rtx 3090` | `"typos": {"no_edits": ["digits"]}` |
+| Every result has all the words | `"relax": {"max_missing": 0}` |
+| Allow dropping only the last typed words | `"relax": {"drop": "last"}` |
+| Never add more to a list with few results | `"relax": false` |
 | Popularity matters less, or more | `"strength"` in `popularity`, default `2` |
-| Popularity decides alone | a [`sort`](searching.md#sorting) by that field |
+| Popularity decides between results that are equally close to the text | a [`sort`](searching.md#sorting) by that field |
+| Popularity decides alone | a sort by that field and then `_missing_` |
+| Recent dates matter more, or for longer | `"strength"` or `"half_life"` in `recency` |
+| `batteries` also finds titles with *Battery* | a [second index of the title](#find-other-endings-of-a-word) with word stems |
 | Matches in several fields count together | `"tie": 0.3` |
+| Give a whole word at the caret no extra credit | `"factors": {"whole_word": 1}` |
 | Where the words stand does not matter | `"proximity": false` |
+| Only hits that have every typed word earn proximity credit | `"proximity": {"missing": false}` |
 | Last names count as much as first names | `"proximity": {"start": 0}` |
 | Any one of the words is enough | `"operator": "or"` |
 
@@ -349,7 +522,7 @@ trying another value needs no change to the index.
 | Algolia | Typesense | Meilisearch | Luxir |
 |---|---|---|---|
 | `searchableAttributes`, in order | `query_by`, `query_by_weights` | `searchableAttributes`, `attributesToSearchOn` | `fields`: their order, or weights |
-| `customRanking` | `sort_by` after `_text_match` | a rule such as `votes:desc` | `popularity`; or [`rescore`](query-reference.md#rescore) for a formula |
+| `customRanking` | `sort_by` after `_text_match` | a rule such as `votes:desc` | `popularity`, `recency`, or [`rescore`](query-reference.md#rescore) for a formula |
 | `typoTolerance` | `num_typos` | `typoTolerance.enabled` | `typos` |
 | `minWordSizefor1Typo`, `minWordSizefor2Typos` | `min_len_1typo`, `min_len_2typo` | `minWordSizeForTypos` | `"typos": [4,8]` |
 | `disableTypoToleranceOnAttributes` | `num_typos`, one for each field | `disableOnAttributes` | `"typos": false` in the field's entry |
@@ -365,14 +538,25 @@ The main difference is the ranking. Algolia and Meilisearch compare results by o
 criterion after the other, such as the number of typos, and the next one only decides
 between results that are equal so far. Typesense makes one number of the text
 criteria and compares your own fields after it. Luxir has one score for everything:
-correcting a word that exists lowers it to a fifth, and popularity multiplies it. So a famous film
-with one corrected letter can come before an unknown one that has the word as typed.
-To let a number of your own decide only between results that match about equally well,
-sort by a rounded score first:
+correcting a word that exists lowers it to a fifth, and popularity multiplies it. Popularity
+alone does not make up for a corrected letter: a value as high as `reference` makes the score
+three times as high, and it would take five times. Only together with a better match, such as a
+rarer word or a shorter title, can a famous film with a corrected letter come before an unknown
+one that has the word as typed. Such films are looked for only if fewer than 20 results have
+[all words as typed](query-reference.md#few-results).
+
+For a strict order like theirs, name the criteria in `sort`:
+
+```json
+"sort": ["_missing_", "_typos_", "votes_i desc"]
+```
+
+Results that lack no word come first, then those with fewer changed letters, and votes decide
+between results that are equal in both. [Match keys](searching.md#match-keys) has all of them. A
+`sort` by `votes_i` alone compares the same two first. Neither looks at which field has the words,
+how rare they are or how close together. To have your own number decide only between results that
+match about equally well in all of that, sort by a rounded score instead:
 
 ```json
 "sort": [{"expr": "floor(log(score) * 4)", "dir": "desc"}, "votes_i desc"]
 ```
-
-Synonyms at search time, results pinned to a position and rules that react to certain
-texts are not available yet.

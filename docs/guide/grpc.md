@@ -90,10 +90,12 @@ One request contains:
 - `profile`: include instrumented per-segment execution details on the final
   response; string field facets are currently instrumented.
 - `max_parallel`: `0` (the default) adaptively uses idle cores after earning
-  work credit; `1` and `-2` run serially on an arena worker; `-1` publishes every
-  sibling regardless of credit and load. Other values are rejected. Every
-  gRPC search starts on an arena worker, keeping completion queues available
-  for other calls on the same HTTP/2 connection. The adaptive grain is
+  work credit; `1` and `-2` run serially; `-1` publishes every
+  sibling regardless of credit and load. Other values are rejected. No gRPC
+  search runs on the thread that receives it, which keeps completion queues
+  available for other calls on the same HTTP/2 connection. Cheap ones run at
+  once on a light thread; the others wait for a worker (see
+  [execution settings](operations.md#threads-and-streaming-backpressure)). The adaptive grain is
   `--search.fanout-grain-us` (default 50 us); `-1` pins `0` to serial execution.
   `--search.fanout-sibling-grain-us` sets the minimum share with only idle SMT
   siblings (default 1000 us); `-1` disables publication in that tier.

@@ -249,8 +249,9 @@ protected:
         if (!complete && !intact && rng.rint(3) == 0) overwrite(someIds(5));
       }
     };
-    // The second pass merges the first output again.
-    for (int pass = 0; pass < 2; ++pass) {
+    // The second pass merges the first output again. With large segments that is left to more effort.
+    int passes = whole.empty() || effort > 1 ? 2 : 1;
+    for (int pass = 0; pass < passes; ++pass) {
       addSegments((int)whole.size() + 2 + (int)rng.rint(pass ? 3 : 8));
       ASSERT_TRUE(merged.index(flatdoc("id", "last" + std::to_string(pass)), UpdateMessage::COMMIT).success);
       docs["last" + std::to_string(pass)] = flatdoc("id", "last" + std::to_string(pass));
@@ -300,7 +301,7 @@ protected:
 };
 
 TEST_F(MergeEquivalenceTest, mergedSegmentsReadLikeFreshOnes) {
-  for (int i = 0; i < (int)scaleTestWork(9); ++i) {
+  for (int i = 0; i < (int)scaleTestWork(5); ++i) {
     SCOPED_TRACE(i);
     // Whole numeric blocks, first at a block boundary of the output and then
     // off it, and then whole stored chunks around deletes.

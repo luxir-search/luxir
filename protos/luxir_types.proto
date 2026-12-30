@@ -56,11 +56,13 @@ message SearchRequest {
   // Return execution details for instrumented operations; see ExecutionProfile.
   bool profile = 7;
 
-  // Intra-request parallelism: 0 (default) starts on the receiving thread and
-  // adaptively uses idle cores after earning work credit. 1 runs serially on
-  // an arena worker; -1 publishes every sibling regardless of credit and load;
-  // -2 runs serially inline. gRPC and min_commit continuations start on arena
-  // workers for every value. search.fanout-grain-us defaults to 50 us;
+  // Intra-request parallelism: 0 (default) adaptively uses idle cores after
+  // earning work credit. It starts on the receiving HTTP thread if searches
+  // like it were cheap recently (search.cheap-max-us), else on a worker, once
+  // it has its turn. 1 runs serially off the receiving thread; -1 publishes
+  // every sibling regardless of credit and load; -2 runs serially inline. gRPC
+  // and min_commit continuations leave the receiving thread for every value.
+  // search.fanout-grain-us defaults to 50 us;
   // -1 disables adaptive publication. search.fanout-sibling-grain-us defaults
   // to 1000 us when only SMT siblings are idle; -1 disables that tier.
   // Other values of max_parallel are rejected.
@@ -214,8 +216,15 @@ message TopDocs {
   // A name containing '*' is a pattern expanded the same way: the matching
   // retrievable fields; matching nothing is not an error.  Explicitly
   // named fields win on collision and may name anything, vectors and engine
-  // fields included.
+  // fields included. _missing_, _typos_ and _spacing_ return how a document has
+  // the text of the list's InstantQuery or SimpleQuery.
   repeated string fields = 7;
+  // Empty sorts by score. With an InstantQuery, _missing_ and _typos_ are
+  // compared before a sort that names no match key, or _missing_ alone if its
+  // first clause reads the score. "score desc", alone or before _docid_, stays as
+  // it is, and so does the sort of a list with collapse.sort. If a sort
+  // names _typos_ or _spacing_ but not _missing_, that is compared directly before
+  // them, where a document can lack words.
   repeated SortSpec sort = 8;
 
   // Maximum documents per streaming batch. Nonpositive = default (100);
@@ -481,6 +490,9 @@ message SourceNormalization {
 }
 
 message SortSpec {
+  // A field, score, _docid_, or how a document has the text of the list's
+  // InstantQuery or SimpleQuery (_missing_, _typos_, _spacing_), or a numeric
+  // value expression of them.
   string expr = 1;
   map<string, Val> vars = 2;
 
@@ -1174,7 +1186,7 @@ message SimpleQuery {
   // Minimum number of top-level optional clauses that must match (mirrors
   // BooleanQuery.min_match).  Silently inapplicable when the parsed top
   // level cannot honor it (a single clause, required clauses from + or the
-  // AND operator).  With typos, a word that a field splits counts as its parts,
+  // AND operator). With spacing enabled, a word that a field splits counts as its parts,
   // so wi-fi can count as two, and the number is at most that of the clauses.
   int32 min_match = 4;
 
@@ -1211,25 +1223,35 @@ message SimpleQuery {
   // normalization.
   string analyzer = 6;
 
-  // Also finds plain words spelled a little differently, and words written
-  // together or apart. Quoted text, filters, excluded words and values of
-  // string and id fields are matched as typed. Works best without stemming.
+  // Also finds plain words spelled a little differently. Quoted text, filters,
+  // excluded words and values of string and id fields are matched as typed.
+  // Works best without stemming.
   // A list of fields with a text field in it cannot mix nested paths then.
   // Unset = false.
   Typos typos = 7;
 
   // Extra credit for nearby typed words. Unset = off.
   Proximity proximity = 8;
+
+  // Splits, joins and changes to marks. Unset follows effective field typos.
+  // With true, a list of fields cannot mix nested paths, as with typos.
+  optional bool spacing = 9;
+
+  // As InstantQuery.optional_between, but unset = ["and"] only if letter
+  // corrections are on, for the query or for any of its fields.
+  ArrStr optional_between = 10;
 }
 
 message SimpleField {
   string field = 1;
   // Must be finite and > 0. Unset = 1.
   optional float weight = 2;
-  // Overrides the query's typo settings for this field. False leaves words
-  // uncorrected and still allows the query's spacing changes.
+  // Overrides supplied members of the query's typo settings. True enables
+  // corrections with the query's settings.
   Typos typos = 3;
   FieldProximity proximity = 4;
+  // Overrides the query's spacing switch for this field.
+  optional bool spacing = 5;
 }
 
 // In JSON true, false, or an object. An empty object turns proximity on.
@@ -1243,6 +1265,10 @@ message Proximity {
   optional float start = 3;
   // Extra share for matching the whole value. From 0 to 1. Unset = 0.25.
   optional float whole = 4;
+  // Give proximity credit to hits that lack a word if at least two typed
+  // places remain. A final one-letter beginning does not count toward the
+  // two. Gaps left by missing words close up for proximity. Unset = true.
+  optional bool missing = 5;
 }
 
 // In JSON true, false, or an object. Applies to one physical field.
@@ -1289,16 +1315,15 @@ message InstantQuery {
   // As SimpleQuery.analyzer.
   string analyzer = 5;
 
-  // As in SimpleQuery, but unset = true. With false no word is replaced, not even
-  // one that no document has; wi-fi still finds wifi and wi fi. Explicit
-  // lengths apply as given to the word at the caret too.
+  // As in SimpleQuery, but unset = true. Explicit lengths apply as given
+  // to the word at the caret too.
   Typos typos = 6;
 
   // A word or phrase scores best + tie * (sum - best) over the fields. Unset =
   // 0. Must be in [0, 1].
   optional float tie = 7;
 
-  // Raises popular documents. Empty = the text alone decides. More than one is
+  // Raises popular documents. Empty = no popularity boost. More than one is
   // an error for now.
   repeated Popularity popularity = 8;
 
@@ -1319,6 +1344,41 @@ message InstantQuery {
 
   // Extra credit for nearby typed words. Unset = on.
   Proximity proximity = 12;
+
+  // Raises documents with dates close to now. Each entry multiplies the score.
+  repeated Recency recency = 13;
+
+  // Splits, joins and changes to marks. Unset = true.
+  optional bool spacing = 14;
+
+  // Score factors for this query.
+  InstantFactors factors = 15;
+
+  // Words that need not be there where their neighbors stand side by side: romeo
+  // and juliet is also met by a field with "romeo juliet", and so by "Romeo &
+  // Juliet", as a free-standing '&' is no word. No word is missing then, but the
+  // score is slightly lower than with it. The neighbors may have other marks and
+  // letters where corrections allow it. An unfinished word behind counts from its
+  // second letter on. A word stays as it is if it is quoted, excluded, or typed
+  // with '+' or a name, and beside another one of the list. Each entry is one
+  // word, analyzed for each field. A list in JSON. Unset = ["and"], empty = none.
+  ArrStr optional_between = 16;
+}
+
+message InstantFactors {
+  // For a letter correction of a word that already matches. Unset = 0.2.
+  // Positive and at most 1. It must not exceed spacing if letter corrections
+  // and spacing are both on, for the query or for any of its fields.
+  optional double typos = 1;
+  // For a paid split, join or change to marks. Positive and at most 1.
+  // Unset = 0.5.
+  optional double spacing = 2;
+  // Per missing word. Positive and at most 1. Unset = 0.1.
+  optional double missing = 3;
+  // Extra factor on the text score of a whole word at the caret, also of a
+  // corrected one.
+  // Finite and at least 1. Unset = 1.1.
+  optional double whole_word = 4;
 }
 
 message InstantField {
@@ -1326,15 +1386,43 @@ message InstantField {
   // Must be finite and > 0. Without one see InstantQuery.fields.
   optional float weight = 2;
   // With false, the word at the caret is finished in this field. Unset = true.
+  // {"length_weight":...} says how much the field's length counts for completions. Unset = 0.5.
   InstantPrefix prefix = 3;
   FieldProximity proximity = 4;
   // As SimpleField.typos. Omitted uses the query's settings.
   Typos typos = 5;
+  // Overrides the query's spacing switch for this field.
+  optional bool spacing = 6;
 }
 
-// In JSON true or false. A present message without fields is true.
+// In JSON true or false, {"typos": true | "whole" | false} on the query, or
+// {"length_weight": "adaptive" | number} on a field.
 message InstantPrefix {
   bool off = 1;
+  enum CaretTypos {
+    ALL = 0;
+    WHOLE = 1;
+    NONE = 2;
+  }
+  // Letter corrections at the caret. ALL includes corrected beginnings,
+  // WHOLE allows only corrections to whole indexed words, and NONE leaves
+  // the letters as typed, also in fields where that word is finished.
+  // Unset = ALL. Only valid on InstantQuery.prefix.
+  optional CaretTypos typos = 2;
+
+  // Only valid on InstantField.prefix for TEXT fields.
+  PrefixLengthWeight length_weight = 3;
+}
+
+// Scales BM25 b for completions. In JSON a number in [0, 1] or "adaptive".
+message PrefixLengthWeight {
+  oneof kind {
+    double weight = 1;
+    // For completions of a single unfinished word as typed, with popularity
+    // and length scoring, use the indexed whole-word document frequency divided
+    // by the prefix estimate, capped at 0.5. Otherwise use 0.5.
+    bool adaptive = 2;  // Must be true.
+  }
 }
 
 // Multiplies the score of its InstantQuery, and of nothing beside that query, by
@@ -1354,49 +1442,95 @@ message Popularity {
   optional double strength = 3;
 }
 
-// How an InstantQuery goes on while its list has few results. In the first step a
-// document has every word, as typed or with other spaces and marks, and a word is
-// corrected only if no document has it. The second step adds the documents with
-// any correction, or without one of the words, and the third those without two.
-// Documents that lack a word rank behind all that the first step has found. In
-// JSON true, false, or {"below": 20, "missing": 2}. A present message without
-// fields is true.
+// Multiplies the score of its InstantQuery by
+// 1 + strength * 0.5^(distance / half_life). Distance from the request's now
+// counts in either direction. Without a date the score stays the same.
+message Recency {
+  // Required: a date field with a column. The date nearest to now counts.
+  string field = 1;
+
+  // Required: a positive whole number followed by s, m, h, d, w or y.
+  // A day is 24 hours, a week 7 days and a year 365 days. The duration must fit
+  // in signed 64-bit milliseconds.
+  string half_life = 2;
+
+  // Unset = 0.5. Must be finite and >= 0.
+  optional double strength = 3;
+}
+
+// A result count, or "always" in JSON.
+message RelaxThreshold {
+  oneof kind {
+    int64 count = 1;
+    bool always = 2;  // Must be true.
+  }
+}
+
+// How an InstantQuery finds more results. The first step has the documents with
+// every word, and corrects only words that are nowhere. Both thresholds read
+// its count. A second missing word reads the count after the first one is
+// allowed. JSON also accepts true and false.
 message Relax {
-  bool off = 1;  // Only the first step, everywhere. Cannot be combined with the others.
+  bool off = 1;  // Only the first step. Use false in JSON.
 
-  // The list goes on while it has fewer results than this before facet selections
-  // and filters excluded from a facet's counts, or none with them. Unset = 20.
-  // 0 is the same as off.
-  optional int64 below = 2;
+  // Admit corrections of present words and deferred splits at the caret
+  // below this count. Unset = 20. Use 0 for never, or "always" in JSON to
+  // have them in the first step, whose count then includes them.
+  RelaxThreshold typos_below = 2;
 
-  // How many words of the whole input a document may lack at most, 0 to 2. Unset =
-  // 2. 0 still allows corrections of words that some document has. Words after '+'
-  // or a name, in quotes or parentheses, or beside '|' are never missing, and one
-  // of the plain words always stays.
-  optional int32 missing = 3;
+  // Allow a missing word below this count. Unset = 20. Use 0 for never, or
+  // "always" in JSON to allow max_missing words at once after the first
+  // step, whatever its count. Both counts are before facet selections and
+  // filters excluded from facet counts. An empty selected list also relaxes.
+  // Not used if the first step fills the page of a list by score without a
+  // count, facets, facet selections, collapse or diversify: nothing that
+  // lacks a word would be on that page. It is used if more than two scores
+  // are added up, such as beside two other scoring clauses.
+  RelaxThreshold missing_below = 3;
+
+  // Maximum missing words, 0 to 2. Unset = 2. The parts of a word that its
+  // analysis divides count one by one: wi-fi is two. Words required by syntax
+  // stay required, and at least one scoring match stays.
+  optional int32 max_missing = 4;
+
+  enum Drop {
+    ANY = 0;
+    LAST = 1;
+    FIRST = 2;
+  }
+  // Which words may be missing. Unset = ANY. With FIRST and LAST only the
+  // first or last word, or two words once two may be missing. Words that
+  // syntax requires, such as +word, are passed over.
+  optional Drop drop = 5;
+}
+
+// An explicit list, including an empty list that restores the default lengths.
+message TypoLengths {
+  repeated int32 v = 1;
 }
 
 // Typo tolerance for plain words. In JSON true, false, [4,8] or "4,8". A
 // present message without fields is true.
 message Typos {
-  bool off = 1;  // No typo tolerance. Cannot be combined with lengths.
+  bool off = 1;  // No letter corrections. Set lengths when enabling corrections.
 
   // Letters from which a word may differ by one edit and by two. One number:
   // never two edits. Each must be >= 1 and the second not below the first; more
   // than two are an error. Empty = 5 and 9, and 4 and 7 for a word at least 10
   // times as frequent as the typed one, or if that is nowhere. Numbers given
   // here apply exactly.
-  repeated int32 lengths = 2;
+  TypoLengths lengths = 2;  // A list in JSON.
 
-  // Unset lets digits change like letters. "digits" forbids inserting,
-  // removing, replacing or swapping any Unicode decimal digit in a
-  // correction. "digit_words" disables correction of typed words that
-  // contain one. Applies after analysis, including the unfinished word.
-  optional string no_edits = 3;
+  // A list of protections, also accepting one string in JSON. "digits"
+  // protects Unicode decimal digits from edits. "digit_words" protects entire
+  // typed words containing a digit. "first_letter" protects the first analyzed
+  // code point from removal, replacement, swaps and insertion before it.
+  // Applies at the caret too. An empty list clears inherited protections.
+  ArrStr no_edits = 3;
 
   // Words to leave as typed, analyzed for each field. Neither protection
   // disables exact completions or changes to spacing.
-  repeated string no_edit_words = 4;
+  ArrStr no_edit_words = 4;  // A list in JSON. An empty list clears inherited words.
 }
 
 // What a name typed as name:value in a SimpleQuery or an InstantQuery searches,
@@ -2687,6 +2821,7 @@ message ServiceStats {
   // Tables for fuzzy queries. Refused and stopped builds count as cancelled.
   ActivityStats fuzzy_table_build = 91;
   ActivityStats word_rows_build = 92;
+  ActivityStats column_codes_build = 93;
   // Reader opens: on publication (commits, schema updates, replicated
   // snapshots) and, when that open was skipped or failed, by a search.
   ActivityStats reader_refresh = 18;
@@ -2701,6 +2836,32 @@ message ServiceStats {
   uint64 control_queued = 62;    // tasks waiting for a thread
   uint64 control_completed = 63;
   SearchFanoutStats search_fanout = 26;
+  SearchSchedulingStats search_scheduling = 94;
+}
+
+// Where searches over HTTP and gRPC ran, since start. One is cheap if searches
+// of the same collection, operations, queries and fields recently took a
+// thread for at most search.cheap-max-us; cheap ones run at once. The others,
+// and those not seen before, wait for a worker, and collections take turns.
+// All zero when search.cheap-max-us is 0.
+message SearchSchedulingStats {
+  // Searches run on the HTTP thread that received them: cheap ones, and those
+  // with max_parallel -1 or -2.
+  uint64 receiver = 1;
+  // Cheap ones run on a light thread: gRPC, max_parallel 1, and after a
+  // min_commit wait.
+  uint64 light = 2;
+  // Searches that waited for a worker.
+  uint64 queued = 3;
+  uint64 light_waiting = 4;   // now waiting for a light thread
+  uint64 queue_waiting = 5;   // now waiting for a worker
+  uint64 queue_running = 6;   // now running on workers, at most server.workers
+  uint64 light_threads = 7;   // started so far, at most server.workers
+  HistogramStats light_wait = 8;     // waits for a light thread
+  HistogramStats queue_wait = 9;     // waits for a worker
+  // How long searches kept the HTTP thread that received them, during which
+  // its other connections wait.
+  HistogramStats receiver_held = 10;
 }
 
 // What the adaptive segment fan-out (max_parallel 0) decided, process-wide.
@@ -3066,11 +3227,11 @@ message FuzzyTablesStats {
   uint64 lookups_without_table = 7;
 }
 
-// Cached positional rows used for scoring proximity involving a completion.
-message WordRowsStats {
+// Tables of one kind that are held in memory, one for a segment and field.
+message SegmentTableStats {
   uint64 tables = 1;
   uint64 bytes = 2; // Charged tables and builds, including pinned old tables.
-  uint64 max_bytes = 3; // search.word-rows-max-bytes. Zero disables builds.
+  uint64 max_bytes = 3; // Zero disables builds.
   uint64 ready_bytes = 4;
   uint64 peak_bytes = 5;
   uint64 refused = 6;
@@ -3108,7 +3269,12 @@ message MemoryStats {
   uint64 search_node_request_limit_bytes = 42;
   uint64 search_node_request_rejected = 43;
   FuzzyTablesStats fuzzy_tables = 44;
-  WordRowsStats word_rows = 45;
+  // Positional rows for scoring proximity involving a completion.
+  // search.word-rows-max-bytes limits them.
+  SegmentTableStats word_rows = 45;
+  // A byte for each document that bounds what a numeric column adds to the score
+  // of typed text. search.column-codes-max-bytes limits them.
+  SegmentTableStats column_codes = 46;
 }
 
 // Node-wide memory pressure admission. used_bytes excludes reclaimable page

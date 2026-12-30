@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory_resource>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -26,7 +27,15 @@ struct TypedText {
     std::string_view text;  // without syntax: wi-fi, not +wi-fi or "wi-fi"
     bool barrier = false;   // nothing joins it with the unit after it
     bool needed = false;    // no document may lack it
+    bool literal = false;   // none of its words is optional between its neighbors
     size_t caret = 0;       // byte offset into text, 0 when all its words are finished
+  };
+
+  // A strict unit's positional reading, from the same tokens as its places.
+  struct Phrase {
+    std::span<const std::string_view> terms;
+    std::span<const int32_t> positions;
+    bool unfinished = false;
   };
 
   // What a unit has become. Without a place, no text field has a word for it.
@@ -48,6 +57,7 @@ struct TypedText {
   TypedWords words;  // with the rules that are usual
   std::span<const Result> units;
   const TypedLayout* layout = nullptr;
+  std::span<const Phrase> phrase = {};  // by analysis group, for the strict unit
 };
 
 struct FieldTypoPolicy {
@@ -55,15 +65,27 @@ struct FieldTypoPolicy {
   std::span<const std::string_view> noEditWords = {};
 };
 
-FieldTypoPolicy fieldTypoPolicy(const api::Typos& typos, std::string_view query);
+struct FieldTypoOptions {
+  FieldTypoPolicy defaults;
+  std::optional<bool> spacing;
+  bool instant;
+
+  FieldTypoPolicy resolve(const api::Typos* typos, std::optional<bool> fieldSpacing, std::string_view query) const;
+};
 
 // With fieldDefaults, group the fields by analysis and effective typo settings.
 // Without it, every group uses the same typo settings.
+// With noEditAtCaret the letters of the word at the caret stay in every field, also where
+// that word is finished.
+// optionalBetween has words that may be missing between their neighbors.
+// quoted is the ordinal of the one unit that uses strict words.
 // named analyzes text instead of the analyzers of the fields, if there is one.
 // The result is in the arena.
 TypedText readTypedText(std::span<const TypedText::Unit> units, std::span<const ResolvedWeightedField> fields,
                         const Analyzer* named, FieldResolver& resolver, std::pmr::memory_resource& arena,
                         std::span<const TypedText::Source> source = {},
-                        std::span<const std::string_view> noEditWords = {}, bool literalOnly = false, const FieldTypoPolicy* fieldDefaults = nullptr);
+                        std::span<const std::string_view> noEditWords = {}, bool noEditAtCaret = false,
+                        bool spacing = true, const FieldTypoOptions* fieldDefaults = nullptr,
+                        std::span<const std::string_view> optionalBetween = {}, std::optional<size_t> quoted = {});
 
 } // namespace luxir

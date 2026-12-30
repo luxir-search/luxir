@@ -66,10 +66,17 @@ public:
   template <typename Fn>
   decltype(auto) withArm(Fn&& fn) const {
     if (diverseFieldCollector) return fn(&MergeableCollector::diverseFieldCollector);
-    if (diverseScoreCollector) return fn(&MergeableCollector::diverseScoreCollector);
     if (groupFieldCollector) return fn(&MergeableCollector::groupFieldCollector);
-    if (groupScoreCollector) return fn(&MergeableCollector::groupScoreCollector);
     if (useFieldSort) return fn(&MergeableCollector::fieldCollector);
+    return withScoreArm(fn);
+  }
+
+  /// The same for one that sorts by score.
+  template <typename Fn>
+  decltype(auto) withScoreArm(Fn&& fn) const {
+    assert(!useFieldSort);
+    if (diverseScoreCollector) return fn(&MergeableCollector::diverseScoreCollector);
+    if (groupScoreCollector) return fn(&MergeableCollector::groupScoreCollector);
     return fn(&MergeableCollector::scoreCollector);
   }
 

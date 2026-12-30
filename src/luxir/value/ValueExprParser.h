@@ -18,6 +18,7 @@
 
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/query/FieldResolver.h"
+#include "luxir/query/MatchCounts.h"
 #include "luxir/query/ParseView.h"
 #include "luxir/util/Cursor.h"
 #include "luxir/util/proto.h"
@@ -42,6 +43,8 @@ struct ValueExprOptions {
   // The mode of a plugin function call that is the whole expression: a
   // sort's mode (min or max).
   ValueCallMode pluginMode = ValueCallMode::SINGLE;
+  // Gives the value of a match key, where a list has them.
+  std::function<const PluginValueCall&(MatchKey)> matchKey = {};
 };
 
 class ValueExprParser {
@@ -331,6 +334,17 @@ private:
       node.type = ValueType::INT64;
       node.sourcePos = pos;
       node.text = program->copyString(name);
+      return append(node);
+    }
+    if (auto key = matchKeyNamed(name)) {
+      if (!opts.matchKey) fail(pos, fmt::format("'{}' is not available here. Use it in the sort or fields of a list.", name));
+      ValueNode node;
+      node.kind = ValueNodeKind::FUNCTION;
+      node.function = &engineValueFunction();
+      node.plugin = &opts.matchKey(*key);
+      node.type = ValueType::INT64;
+      node.sourcePos = pos;
+      node.text = nameOf(*key);
       return append(node);
     }
     if (const Binding* binding = findBinding(name)) return binding->node;
@@ -833,7 +847,7 @@ private:
     std::string_view name = value::lex::scanIdentifier(*cur);
     if (name.empty()) fail(pos, "expected a variable name");
     for (std::string_view reserved : {"score", "_score", "_score_", "_docid_", "col"}) {
-      if (name == reserved) fail(pos, fmt::format("'{}' cannot be used as a variable name", name));
+      if (name == reserved || matchKeyNamed(name)) fail(pos, fmt::format("'{}' cannot be used as a variable name", name));
     }
     if (findBinding(name) != nullptr) fail(pos, fmt::format("variable '{}' is already defined", name));
     return program->copyString(name);

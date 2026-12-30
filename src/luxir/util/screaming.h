@@ -1092,6 +1092,17 @@ public:
 #endif
   }
 
+  // The bits at the set positions of mask, moved to the lowest ones in order.
+  static uint64_t extractBits(uint64_t bits, uint64_t mask) {
+#if defined(__BMI2__)
+    return _pext_u64(bits, mask);
+#else
+    uint64_t out = 0;
+    for (int at = 0; mask != 0; mask &= mask - 1, at++) out |= (uint64_t)((bits & mask & -mask) != 0) << at;
+    return out;
+#endif
+  }
+
   // The number of bytes taken up by a block, including its alignment padding
   // (every block occupies a multiple of BLOCK_ALIGN bytes - see the invariant
   // comment above; the builder's flushBucket writes matching padding).

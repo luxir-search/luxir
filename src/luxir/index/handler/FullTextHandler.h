@@ -263,6 +263,7 @@ public:
     fieldInfo.header.type = fieldType->type();
     fieldInfo.header.flags = fieldType->segmentFlags();
     fieldInfo.header.typeParameters = fieldType->segmentTypeParameters();
+    fieldInfo.header.analysisFingerprint = static_cast<const TextFieldType&>(*fieldType).analysisFingerprint();
 
     auto preparedNorms = NormsWriter::prepare(inverter.pool, inverter.getPostingsWriter(),
                                               space, normBytes, docs,
