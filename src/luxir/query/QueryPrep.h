@@ -282,15 +282,10 @@ public:
     if (docs->type == DocSet::ARRAY) {
       const int32_t* base = arrDocs.data();
       const int32_t* end = base + arrDocs.size();
-      const int32_t* it = screaming::gallopLowerBound(
+      const int32_t* first = screaming::gallopLowerBound(
           base + windowArrIdx, end, windowStart);
-      while (it != end && *it < windowEnd) {
-        int32_t relative = *it - windowStart;
-        windowBits[(size_t) (relative >> 6)]
-            |= 1ULL << (relative & 63);
-        ++it;
-      }
-      windowArrIdx = (int32_t) (it - base);
+      const int32_t* last = orArrayWindow(windowBits, windowStart, windowEnd, first, end);
+      windowArrIdx = (int32_t) (last - base);
       return;
     }
 
@@ -662,7 +657,9 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
       // Domain-driven materialization makes the selective eligibility set the
       // lead for either representation. The ordinary ARRAY path is already
       // filter-driven and shares this implementation.
+      ReadRequestPoll poll;
       auto consume = [&](int32_t target) {
+        poll();
         if (scorer->docId() < target && scorer->advance(target) == PostingsReader::END) {
           return false;
         }
