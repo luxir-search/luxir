@@ -496,10 +496,16 @@ Anywhere a query goes, it can be a structured object or an expression string.
 - Crash-safe commits: after a crash, Luxir reopens the last durable commit.
 - One writer per data directory, enforced by a lock; `--read-only` nodes serve
   a directory that another process is writing.
+- Index on a [shared filesystem](guide/operations.md#shared-filesystem) or on
+  [S3](guide/operations.md#direct-s3-writer-experimental) (experimental): a
+  writer can start, index, commit, and exit, and the next one with the same node
+  id continues from its last commit, on any machine. Only one writer at a time
+  can commit. While one is still running, a second one is refused on a shared
+  filesystem, and takes over on S3.
 - [Replication](guide/replication.md): followers keep a verified, continuously
   updated copy of a writer's collections and serve searches from it. Writes can
   wait until followers serve them, and reads can wait for a given commit.
-  Failover is manual (`luxir promote`).
+  `luxir promote` turns a follower's copy into a writer.
 - Background merging that parallelizes inside a single merge, admitted
   against a node-wide indexing-RAM budget. `--max-ram-mb` sizes the whole node
   from one number (25% of system or cgroup RAM by default).
@@ -518,7 +524,6 @@ Anywhere a query goes, it can be a structured object or an expression string.
 ## Status
 
 Luxir is pre-1.0 and moving fast; interfaces can change without
-back-compat. Each query runs on one node, and failover between replicas is
-manual. There is no distributed query execution or authentication. This page
-lists shipped capabilities; the [operations guide](guide/operations.md)
-states the deployment boundary and the current limitations.
+back-compat. There is no built-in authentication. This page lists shipped
+capabilities; the [operations guide](guide/operations.md) states the deployment
+boundary and the current limitations.

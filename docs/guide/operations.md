@@ -2,11 +2,9 @@
 
 Luxir runs as one process on one machine and hosts many isolated
 collections. Each query runs on one node.
-[Replication](replication.md) keeps followers that serve searches, with manual
-failover. Sharding across nodes, automatic failover, and scheduled backups are
-not built in yet; the
+[Replication](replication.md) keeps followers that serve searches. The
 [production boundary](#current-production-boundary) at the end of this page
-lists what is missing.
+lists what a deployment has to supply itself.
 
 The defaults are good for evaluation. Before you keep real data, decide on
 persistence and network isolation. The other settings on this page can stay
@@ -340,6 +338,12 @@ with `--store.option s3.write=true` and a stable `--node.id`. Use a fresh bucket
 prefix and the same node id when reopening it. Keep bucket sync and followers
 on separate storage. `--store.data-dir` holds disposable node-private scratch.
 The index and its authoritative metadata live in the bucket.
+
+The writer can exit after a commit, and the next one with the same node id
+continues from there. Starting one while another still runs is safe: the new
+one takes over, and the old one's commits fail from then on. Updates that the
+old one had accepted but not committed are lost, so count an update as stored
+only when its commit succeeds.
 
 An ordinary commit returns after the conditional STATE update. Search the
 prefix from an independent read-only node after it refreshes. Set
@@ -735,6 +739,9 @@ state and write temps. `write.lock`, `tmp`, `replication.json` and
 private roots containing `replication.json`. It excludes `fs` writers on the same
 root and refuses a second writer with the same node id. Run one `shared_fs` node
 per process: NFS locks are process-scoped.
+
+A writer can exit after a commit, and the next one with the same node id
+continues from there, on any machine that mounts the root.
 
 NFS requires NFSv4 with working server-side locks: no `nolock` or
 `local_lock=flock|all`. A node stalled past its NFSv4 lease between compare and
@@ -2695,15 +2702,15 @@ reopen of the same collection meanwhile fails with "changing".
 
 ## Current production boundary
 
-Before treating Luxir as a production service, account explicitly for the
-features it does not yet supply:
+Before treating Luxir as a production service, account explicitly for what it
+does not supply:
 
-- no automatic failover, leader election, or distributed query execution;
+- no leader election: nothing starts a new writer when one dies. On a
+  [shared filesystem](#shared-filesystem) or [S3](#direct-s3-writer-experimental),
+  start another with the same node id, and it continues from the last commit.
+  With followers, [promote one](replication.md#copy-restore-or-promote);
 - no built-in authentication or authorization (TLS and mutual TLS are built in; see [Security](security.md));
 - no scheduled backups or automatic restore (use `luxir pull` and `luxir promote`);
 - pre-1.0 wire and schema interfaces that may change.
 
-None of these can be enabled by configuration. The pieces those layers will
-build on are already in place: immutable commits, isolated collections,
-transport-independent request messages, and a node-wide scheduler and memory
-model.
+None of these can be enabled by configuration.
