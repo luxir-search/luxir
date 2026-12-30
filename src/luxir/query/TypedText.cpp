@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <format>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -18,6 +19,7 @@
 #include "luxir/query/TypedLayout.h"
 #include "luxir/schema/FieldType.h"
 #include "luxir/util/ApiError.h"
+#include "luxir/util/Cursor.h"
 
 namespace luxir {
 
@@ -73,6 +75,32 @@ FieldTypoPolicy FieldTypoOptions::resolve(const api::Typos* typos, std::optional
 
 namespace {
 
+// Both the typed input and an entry's source require a linear reading. Keep
+// increments even when a filter dropped a token at the end of a unit.
+bool readLinear(TokenChain& chain, TermPolicy longTerms, int32_t& position, auto&& put) {
+  const luxir::Token& token = chain.getToken();
+  PackedTerm::TermBuffer scratch;
+  chain.reset();
+  int32_t end = 0;
+  while (chain.tail->incrementToken()) {
+    int32_t start = chain.sourceOffset(token.startOffset, false);
+    if (token.positionIncrement == 0 || token.positionLength > 1 || start < end) return false;
+    end = chain.sourceOffset(token.endOffset, true);
+    if (end <= start) return false;
+    position += token.positionIncrement;
+    put(PackedTerm::fitTerm(longTerms, token.text, scratch).value_or(std::string_view{}),
+        token.text.size() > PackedTerm::MAX_LEN, start, end, position);
+  }
+  position += chain.end();
+  return true;
+}
+
+std::optional<std::string_view> valueForm(TokenChain* chain, TermPolicy policy, std::string& value,
+                                          PackedTerm::TermBuffer& scratch) {
+  if (chain) chain->normalizeTerm(value);
+  return PackedTerm::fitTerm(policy, value, scratch);
+}
+
 class Reader {
   using Word = TypedWords::Word;
   using Kind = Word::Kind;
@@ -103,6 +131,7 @@ class Reader {
     std::optional<Token> last = {};    // of the units before
     // The single letters typed one after the other, up to the last token.
     std::vector<std::pair<Token, TypedLayout::Word>> letters = {};
+    int32_t synonymAnalysis = -1;
   };
 
   struct Geometry {
@@ -128,6 +157,12 @@ class Reader {
   std::vector<TypedWords::Place> places;
   std::vector<Word> words;
   bool noEditAtCaret;
+  const Synonyms* synonyms;
+  std::vector<std::vector<Synonyms::Word>> synonymWords;
+  std::vector<TokenChain*> synonymTargetChains;
+  std::span<const bool> synonymFields;
+  size_t synonymAnalyses = 0;
+  int32_t synonymRun = 0;
 
   std::string_view keep(std::string_view text) { return api::build::arenaStr(arena, text); }
 
@@ -140,25 +175,13 @@ class Reader {
 
   // The tokens of a unit, or false if they are not simply one after the other.
   bool analyze(Group& group, std::string_view text) {
-    TokenChain& chain = *group.chain;
-    const luxir::Token& token = chain.getToken();
-    PackedTerm::TermBuffer scratch;
     group.tokens.clear();
-    chain.reset();
-    int32_t end = 0;
-    while (chain.tail->incrementToken()) {
-      int32_t start = chain.sourceOffset(token.startOffset, false);
-      if (token.positionIncrement == 0 || token.positionLength > 1 || start < end) return false;
-      end = chain.sourceOffset(token.endOffset, true);
-      if (end <= start) return false;
-      group.position += token.positionIncrement;
-      auto term = PackedTerm::fitTerm(group.longTerms, token.text, scratch);
-      group.tokens.push_back({text.substr((size_t)start, (size_t)(end - start)), term ? keep(*term) : std::string_view(),
-                              token.text.size() > PackedTerm::MAX_LEN ? Kind::VALUE : Kind::TYPED,
-                              start, end, group.position});
-    }
-    group.position += chain.end();
-    return true;
+    return readLinear(*group.chain, group.longTerms, group.position,
+                      [&](std::string_view form, bool longTerm, int32_t start, int32_t end, int32_t position) {
+      group.tokens.push_back({text.substr((size_t)start, (size_t)(end - start)),
+                              form.empty() ? form : keep(form), longTerm ? Kind::VALUE : Kind::TYPED,
+                              start, end, position});
+    });
   }
 
   bool analyze(Group& group, std::string_view text, size_t caret) {
@@ -278,6 +301,9 @@ class Reader {
       for (const Token& token : group.tokens) starts.push_back(token.start);
     }
     if (starts.empty() && caret != 0 && std::ranges::any_of(values, &Group::prefixValue)) starts.push_back(0);
+    if (!Strict && starts.empty() && synonyms && texts.empty() && std::ranges::any_of(values, [](const Group& group) {
+          return group.synonymAnalysis >= 0;
+        })) starts.push_back(0);
     std::ranges::sort(starts);
     starts.erase(std::ranges::unique(starts).begin(), starts.end());
     TypedText::Result unit{.first = (int32_t)places.size(), .places = (int32_t)starts.size()};
@@ -349,14 +375,17 @@ class Reader {
         group.last.reset();
       }
     }
-    for (const Group& group : values) {
+    for (Group& group : values) {
       std::string value(text);
-      if (group.chain) group.chain->normalizeTerm(value);
       PackedTerm::TermBuffer scratch;
-      auto term = PackedTerm::fitTerm(group.longTerms, value, scratch);
+      auto term = valueForm(group.chain, group.longTerms, value, scratch);
+      bool unfinished = term && atCaret >= unit.first && group.prefixValue && !value.empty() && value == *term;
+      auto form = term ? keep(*term) : std::string_view{};
+      if (!Strict && group.synonymAnalysis >= 0) {
+        synonymWords[(size_t)group.id].push_back({form, ++group.position, unit.first, unit.first + unit.places, synonymRun});
+      }
       if (!term) continue;
-      bool unfinished = atCaret >= unit.first && group.prefixValue && !value.empty() && value == *term;
-      words.push_back({.form = keep(*term), .group = group.id, .first = unit.first, .places = unit.places,
+      words.push_back({.form = form, .group = group.id, .first = unit.first, .places = unit.places,
                        .kind = Kind::VALUE, .unfinished = unfinished});
       if constexpr (Capture) geometry->words.emplace_back();
     }
@@ -366,15 +395,36 @@ class Reader {
 public:
   Reader(std::span<const ResolvedWeightedField> searched, const Analyzer* named, FieldResolver& resolver,
          std::pmr::memory_resource& arena, bool hasCaret, bool noEditAtCaret, bool spacing,
-         const FieldTypoOptions* defaults)
-      : arena(arena), noEditAtCaret(noEditAtCaret) {
+         const FieldTypoOptions* defaults, const Synonyms* synonyms)
+      : arena(arena), noEditAtCaret(noEditAtCaret), synonyms(synonyms) {
     auto isText = [](const FieldType& type) { return type.type() == FieldType::TEXT; };
-    auto grouped = groupFields(searched, [&](const FieldType& a, const FieldType& b) {
+    auto alike = [&](const FieldType& a, const FieldType& b, bool queryAnalysis) {
       if (a.type() != b.type() || a.longTerms != b.longTerms) return false;
-      if (isText(a)) return named || ((const TextFieldType&)a).analyzesLike((const TextFieldType&)b);
+      if (isText(a)) return (named && queryAnalysis) || ((const TextFieldType&)a).analyzesLike((const TextFieldType&)b);
       return a.type() != FieldType::STRING || ((const StrFieldType&)a).normalizesLike((const StrFieldType&)b);
+    };
+    auto grouped = groupFields(searched, [&](const FieldType& a, const FieldType& b) {
+      return alike(a, b, !synonyms);
     }, hasCaret);
+    FieldGroups analysis;
+    if (synonyms) {
+      analysis = hasCaret || named ? groupFields(searched, [&](const FieldType& a, const FieldType& b) {
+        return alike(a, b, true);
+      }) : grouped;
+    }
     if (defaults) grouped = groupByPolicy(searched, grouped, *defaults, named, resolver);
+    std::vector<bool> enabledGroups;
+    if (synonyms) {
+      synonymWords.resize(grouped.first.size());
+      synonymTargetChains.resize(grouped.first.size());
+      synonymAnalyses = analysis.first.size();
+      enabledGroups.resize(grouped.first.size());
+      auto* enabled = api::build::allocArray(synonymFields, searched.size(), arena);
+      for (size_t f = 0; f < searched.size(); ++f) {
+        enabled[f] = searched[f].synonyms.value_or(true);
+        if (enabled[f]) enabledGroups[(size_t)grouped.group[f]] = true;
+      }
+    }
     for (size_t f = 0; f < searched.size(); f++) {
       const auto& field = searched[f];
       float lengthWeight = field.fixedPrefixLengthWeight().value_or(TypedWords::Field::DEFAULT_PREFIX_LENGTH_WEIGHT);
@@ -385,10 +435,15 @@ public:
       const auto& field = searched[grouped.first[g]];
       bool text = isText(field.type());
       auto* chain = text ? &resolver.textChain(*field.target, named) : resolver.chain(*field.target);
-      bool prefixValue = field.prefix && (field.type().type() == FieldType::STRING || field.type().type() == FieldType::ID);
+      bool value = field.type().type() == FieldType::STRING || field.type().type() == FieldType::ID;
       bool groupSpacing = groupCorrections.empty() ? spacing : !groupCorrections[g].spacingOff;
-      (text ? texts : values).push_back({(int32_t)g, field.type().longTerms, chain, field.prefix, prefixValue,
-                                        groupSpacing});
+      bool hasSynonyms = synonyms && (text || value) && enabledGroups[g];
+      if (hasSynonyms) synonymTargetChains[g] = text && named ? resolver.chain(*field.target) : chain;
+      (text ? texts : values).push_back({.id = (int32_t)g, .longTerms = field.type().longTerms, .chain = chain,
+                                        .prefix = field.prefix, .prefixValue = field.prefix && value,
+                                        .spacing = groupSpacing,
+                                        .synonymAnalysis = hasSynonyms
+                                            ? analysis.group[grouped.first[g]] : -1});
     }
   }
 
@@ -420,16 +475,24 @@ public:
     std::vector<TypedText::Result> results(units.size());
     bool barrier = false;
     for (size_t i = 0; i < units.size(); i++) {
+      bool pipe = false;
       if constexpr (Capture) {
         while (nextSource < source.size() && source[nextSource].unit < 0) {
+          if (synonyms) {
+            if (source[nextSource].breakBefore || source[nextSource].pipe) ++synonymRun;
+            skipSynonymValue();
+          }
           silent(source[nextSource++], *geometry, primary);
         }
         assert(nextSource < source.size() && source[nextSource].unit == (int32_t)i);
+        pipe = source[nextSource].pipe;
+        if (synonyms && (source[nextSource].breakBefore || pipe)) ++synonymRun;
         beginSource(source[nextSource], *geometry, primary);
       }
       const auto& unit = units[i];
+      bool strict = Strict && i == quoted;
       bool apart;
-      if (Strict && i == quoted) {
+      if (strict) {
         apart = !analyzeStrict(unit, primary, phrase);
         if (!apart) results[i] = add<Capture, true>(unit.text, barrier, unit.caret, Capture ? &*geometry : nullptr);
       } else {
@@ -440,8 +503,15 @@ public:
       }
       if (apart) results[i] = {.apart = true};
       if constexpr (Capture) {
-        bool pipe = source[nextSource++].pipe;
+        ++nextSource;
         endSource(*geometry, primary, apart || pipe);
+      }
+      if (synonyms) {
+        if (!apart && !strict) {
+          recordSynonymWords(primary, Capture ? &*geometry : nullptr);
+          if (results[i].places == 0) skipSynonymValue();
+        }
+        if (apart || strict || unit.barrier || pipe) ++synonymRun;
       }
       if (units[i].needed) {
         for (int32_t p = 0; p < results[i].places; p++) places[(size_t)(results[i].first + p)].needed = true;
@@ -493,11 +563,162 @@ public:
       }
     }
     if (places.size() > 2 && !optionalBetween.empty()) markBetween(originals, units, results, optionalBetween);
+    auto matches = synonyms ? matchSynonyms(originals) : std::span<const SynonymMatch>{};
     return {{.places = keep(places), .fields = keep(fields), .words = keep(words),
-             .groupCorrections = keep(groupCorrections)}, keep(results), layout, phrase};
+             .groupCorrections = keep(groupCorrections), .synonyms = synonyms ? targetsFor(matches, originals) : nullptr},
+             keep(results), layout, phrase, matches};
   }
 
 private:
+  void skipSynonymValue() {
+    // A unit omitted from the text places still separates exact value words.
+    for (Group& group : values) {
+      if (group.synonymAnalysis >= 0) ++group.position;
+    }
+  }
+
+  // The word at the caret is a source if it is one as it stands, never as a beginning.
+  void recordSynonymWords(size_t primary, const Geometry* geometry) {
+    for (size_t g = 0; g < primary; ++g) {
+      const Group& group = texts[g];
+      if (group.synonymAnalysis < 0) continue;
+      auto& out = synonymWords[(size_t)group.id];
+      int32_t holes = geometry ? geometry->groups[g].holes : 0;
+      for (const Token& token : group.tokens) {
+        out.push_back({token.form, token.position + holes, token.first, token.first + token.places, synonymRun});
+      }
+    }
+  }
+
+  // Sources are read as plain units. A gap from a dropped word is part of the
+  // trie path. An overlapping or rejected token makes the side unusable.
+  static std::vector<Synonyms::Term> readSynonymSource(const Group& group, bool text, std::string_view source) {
+    std::vector<Synonyms::Term> terms;
+    int32_t position = 0;
+    Cursor cursor(source);
+    cursor.skipWs();
+    while (!cursor.atEnd()) {
+      size_t first = cursor.position();
+      while (!cursor.atEnd() && !cursor.wsLen()) cursor.advance();
+      auto unit = cursor.slice(first, cursor.position());
+      if (text) {
+        group.chain->setValue(unit);
+        if (!readLinear(*group.chain, group.longTerms, position,
+                        [&](std::string_view form, bool, int32_t, int32_t, int32_t at) {
+          terms.push_back({std::string(form), at});
+        })) return {};
+      } else {
+        std::string value(unit);
+        PackedTerm::TermBuffer scratch;
+        auto form = valueForm(group.chain, group.longTerms, value, scratch);
+        if (!form || form->empty()) return {};
+        terms.push_back({std::string(*form), ++position});
+      }
+      cursor.skipWs();
+    }
+    if (std::ranges::any_of(terms, [](const auto& term) { return term.form.empty(); })) return {};
+    return terms;
+  }
+
+  std::span<const SynonymMatch> matchSynonyms(std::span<const Group> originals) {
+    std::vector<std::optional<Synonyms::Compiled>> compiled(synonymAnalyses);
+    std::vector<SynonymMatch> matches;
+    auto match = [&](const Group& group, bool text) {
+      auto& words = synonymWords[(size_t)group.id];
+      if (words.empty()) return;
+      auto& trie = compiled[(size_t)group.synonymAnalysis];
+      if (!trie) trie.emplace(synonyms->compile([&](auto side) { return readSynonymSource(group, text, side); }));
+      trie->match(group.id, words, matches);
+    };
+    for (const Group& group : originals) match(group, true);
+    for (const Group& group : values) match(group, false);
+    return keep(matches);
+  }
+
+  const TypedSynonyms* targetsFor(std::span<const SynonymMatch> matches, std::span<const Group> originals) {
+    struct Target {
+      std::span<const std::string_view> terms;
+      std::span<const int32_t> positions;
+    };
+    std::map<std::pair<int32_t, std::string_view>, Target> readings;
+    std::vector<const Group*> groups(synonymWords.size());
+    std::vector<bool> text(groups.size());
+    for (const Group& group : originals) {
+      groups[(size_t)group.id] = &group;
+      text[(size_t)group.id] = true;
+    }
+    for (const Group& group : values) groups[(size_t)group.id] = &group;
+    auto read = [&](int32_t id, std::string_view raw) {
+      auto [at, added] = readings.try_emplace({id, raw});
+      if (!added) return at->second;
+      TokenChain* chain = synonymTargetChains[(size_t)id];
+      TermPolicy policy = groups[(size_t)id]->longTerms;
+      std::vector<std::string_view> terms;
+      std::vector<int32_t> positions;
+      if (text[(size_t)id]) {
+        int32_t position = 0, first = 0;
+        chain->setValue(raw);
+        if (!readLinear(*chain, policy, position, [&](std::string_view form, bool, int32_t, int32_t, int32_t p) {
+          if (terms.empty()) first = p;
+          positions.push_back(p - first);
+          terms.push_back(keep(form));
+        }) || std::ranges::any_of(terms, &std::string_view::empty)) return at->second;
+        if (!positions.empty() && positions.back() == (int32_t)positions.size() - 1) positions.clear();
+      } else {
+        std::string value(raw);
+        PackedTerm::TermBuffer scratch;
+        if (auto form = valueForm(chain, policy, value, scratch); form && !form->empty()) terms.push_back(keep(*form));
+      }
+      return at->second = {keep(terms), keep(positions)};
+    };
+
+    std::vector<TypedSynonym> targets;
+    int32_t group = -1;
+    size_t next = 0;
+    for (const auto& match : matches) {
+      const auto& entry = synonyms->getEntries()[match.entry];
+      const auto& input = synonymWords[(size_t)match.group];
+      if (group != match.group) {
+        group = match.group;
+        next = 0;
+      }
+      next = (size_t)screaming::gallopLowerBound((int64_t)next, (int64_t)input.size(), match.first,
+          [&](int64_t i) { return input[(size_t)i].first; });
+      auto word = input.begin() + (ptrdiff_t)next;
+      std::vector<std::string_view> source;
+      std::vector<int32_t> sourcePositions;
+      int32_t first = word->position;
+      for (; word != input.end() && word->first < match.end; ++word) {
+        source.push_back(word->form);
+        sourcePositions.push_back(word->position - first);
+      }
+      if (sourcePositions.back() == (int32_t)sourcePositions.size() - 1) sourcePositions.clear();
+      auto from = keep(source);
+      auto add = [&](const std::string& raw) {
+        auto target = read(match.group, raw);
+        if (target.terms.empty() || (std::ranges::equal(from, target.terms)
+            && std::ranges::equal(sourcePositions, target.positions))) return;
+        targets.push_back({match.group, match.first, match.end, from, target.terms, target.positions, entry.weight});
+      };
+      if (entry.to.empty()) {
+        for (size_t side = 0; side < entry.from.size(); ++side) if (side != match.side) add(entry.from[side]);
+      } else for (const auto& to : entry.to) add(to);
+    }
+    auto key = [](const TypedSynonym& target) { return std::tuple(target.end, target.end - target.first, target.group); };
+    std::ranges::sort(targets, [&](const auto& a, const auto& b) {
+      if (key(a) != key(b)) return key(a) < key(b);
+      if (!std::ranges::equal(a.target, b.target)) return std::ranges::lexicographical_compare(a.target, b.target);
+      if (!std::ranges::equal(a.positions, b.positions)) return std::ranges::lexicographical_compare(a.positions, b.positions);
+      return a.weight > b.weight;
+    });
+    targets.erase(std::ranges::unique(targets, [&](const auto& a, const auto& b) {
+      return key(a) == key(b) && std::ranges::equal(a.target, b.target) && std::ranges::equal(a.positions, b.positions);
+    }).begin(), targets.end());
+    auto* out = api::build::allocMessage<TypedSynonyms>(arena);
+    *out = {synonyms->identity(), synonymFields, keep(targets)};
+    return out;
+  }
+
   // Marks the places of listed words that may be missing between their neighbors. Something can
   // only be left out between two words that are not on the list, with nothing that divides them.
   void markBetween(std::span<Group> groups, std::span<const TypedText::Unit> units,
@@ -668,10 +889,12 @@ TypedText readTypedText(std::span<const TypedText::Unit> units, std::span<const 
                         const Analyzer* named, FieldResolver& resolver, std::pmr::memory_resource& arena,
                         std::span<const TypedText::Source> source, std::span<const std::string_view> noEditWords,
                         bool noEditAtCaret, bool spacing, const FieldTypoOptions* fieldDefaults,
-                        std::span<const std::string_view> optionalBetween, std::optional<size_t> quoted) {
+                        std::span<const std::string_view> optionalBetween, std::optional<size_t> quoted,
+                        const Synonyms* synonyms) {
+  if (synonyms && synonyms->getEntries().empty()) synonyms = nullptr;
   Reader reader(fields, named, resolver, arena,
                 std::ranges::any_of(units, [](const TypedText::Unit& unit) { return unit.caret != 0; }),
-                noEditAtCaret, spacing, fieldDefaults);
+                noEditAtCaret, spacing, fieldDefaults, synonyms);
   if (quoted) {
     return source.empty() ? reader.read<false, true>(units, {}, noEditWords, optionalBetween, *quoted)
                           : reader.read<true, true>(units, source, noEditWords, optionalBetween, *quoted);

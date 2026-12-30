@@ -1376,6 +1376,38 @@ message InstantQuery {
   // with '+' or a name, and beside another one of the list. Each entry is one
   // word, analyzed for each field. A list in JSON. Unset = ["and"], empty = none.
   ArrStr optional_between = 16;
+  // Words that stand for others: "synonyms": [["couch", "sofa"], {"from": ["hp", "h-p"],
+  // "to": "hewlett packard", "weight": 0.5}]. A document with the other words matches as
+  // if it had the typed ones, with no typo and nothing missing. Entries apply to words as
+  // they are typed, also to the last one, but not to its completions or to corrections,
+  // and not inside quotes, after an exclusion, or in filters. Of two entries for the same
+  // words, one inside the other, the longer applies. An empty list means none.
+  Synonyms synonyms = 17;
+}
+
+// Entries of synonyms. JSON writes the list itself.
+message Synonyms {
+  repeated SynonymEntry entries = 1;
+}
+
+message SynonymEntry {
+  oneof kind {
+    // The name of a stored set of entries.
+    string name = 1;
+    // Texts that all stand for each other. JSON: a list.
+    ArrStr equal = 2;
+    // One direction. JSON: an object.
+    SynonymRule rule = 3;
+  }
+}
+
+// Typing one of "from" also finds each of "to", not the other way round. Every field
+// reads the texts with its own analysis. JSON takes a text or a list for both.
+message SynonymRule {
+  repeated string from = 1;
+  repeated string to = 2;
+  // Multiplies the score of a match through this entry, above 0 and at most 1. Default 1.
+  optional double weight = 3;
 }
 
 message InstantFactors {
@@ -1392,6 +1424,9 @@ message InstantFactors {
   // corrected one.
   // Finite and at least 1. Unset = 1.1.
   optional double whole_word = 4;
+  // Extra factor on matches through an entry of synonyms, beside its weight.
+  // Above 0 and at most 1. Unset = 1.
+  optional double synonyms = 5;
 }
 
 message InstantField {
@@ -1406,6 +1441,8 @@ message InstantField {
   Typos typos = 5;
   // Overrides the query's spacing switch for this field.
   optional bool spacing = 6;
+  // False: the query's synonyms do not apply to this field.
+  optional bool synonyms = 7;
 }
 
 // In JSON true or false, {"typos": true | "whole" | false} on the query, or

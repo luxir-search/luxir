@@ -784,6 +784,12 @@ struct ReadWeightedField {
                 return bool(ctx.error);
               }
             }
+            if constexpr (requires { value.synonyms; }) {
+              if (key == "synonyms") {
+                util::from_json<V>(value.synonyms, ctx, vit, vend);
+                return bool(ctx.error);
+              }
+            }
             ctx.error = error_code::unknown_key;
           }
           return bool(ctx.error);
@@ -944,6 +950,69 @@ struct to<JSON, luxir::api::ArrStr> {
   template <auto Opts, class... Args>
   static void op(const luxir::api::ArrStr &value, Args &&...args) noexcept {
     serialize<JSON>::template op<Opts>(value.v, std::forward<Args>(args)...);
+  }
+};
+template <>
+struct from<JSON, luxir::api::SynonymEntry> {
+  template <auto Opts>
+  static void op(luxir::api::SynonymEntry& value,
+                 hpp_proto::concepts::is_non_owning_context auto& ctx, auto& it, auto& end) {
+    if constexpr (!check_ws_handled(Opts)) {
+      if (skip_ws<Opts>(ctx, it, end)) return;
+    }
+    static constexpr auto O = ws_handled<Opts>();
+    static constexpr auto V = opening_handled_off<ws_handled_off<Opts>()>();
+    if (*it == '"') {
+      util::from_json<O>(value.kind.emplace<std::string_view>(), ctx, it, end);
+    } else if (*it == '[') {
+      util::from_json<O>(value.kind.emplace<luxir::api::ArrStr>(), ctx, it, end);
+    } else {
+      auto& rule = value.kind.emplace<luxir::api::SynonymRule>();
+      std::string_view key;
+      decltype(auto) keyTarget = ::hpp_proto::detail::as_modifiable(ctx, key);
+      util::scan_object_fields<O, true>(ctx, it, end, keyTarget, [](auto&, auto&) {},
+          [&](auto& vit, auto& vend) {
+            if (key == "weight") {
+              util::from_json<V>(rule.weight, ctx, vit, vend);
+            } else if (key == "from" || key == "to") {
+              auto& list = key == "from" ? rule.from : rule.to;
+              decltype(auto) sides = ::hpp_proto::detail::as_modifiable(ctx, list);
+              if (*vit == '"') {
+                sides.resize(1);
+                util::from_json<V>(sides[0], ctx, vit, vend);
+              } else util::parse_repeated<V>(false, sides, ctx, vit, vend);
+            } else ctx.error = error_code::unknown_key;
+            return bool(ctx.error);
+          }, [](auto&, auto&) {});
+    }
+  }
+};
+template <>
+struct to<JSON, luxir::api::SynonymEntry> {
+  template <auto Opts, class... Args>
+  static void op(const luxir::api::SynonymEntry& value, Args&&... args) noexcept {
+    // An entry without a kind reads and writes as an empty object.
+    std::visit([&](const auto& arm) {
+      if constexpr (std::is_same_v<std::decay_t<decltype(arm)>, std::monostate>) {
+        serialize<JSON>::template op<Opts>(luxir::api::SynonymRule{}, std::forward<Args>(args)...);
+      } else serialize<JSON>::template op<Opts>(arm, std::forward<Args>(args)...);
+    }, value.kind);
+  }
+};
+template <>
+struct from<JSON, luxir::api::Synonyms> {
+  template <auto Opts>
+  static void op(luxir::api::Synonyms& value,
+                 hpp_proto::concepts::is_non_owning_context auto& ctx, auto& it, auto& end) {
+    decltype(auto) entries = ::hpp_proto::detail::as_modifiable(ctx, value.entries);
+    util::parse_repeated<Opts>(false, entries, ctx, it, end);
+  }
+};
+template <>
+struct to<JSON, luxir::api::Synonyms> {
+  template <auto Opts, class... Args>
+  static void op(const luxir::api::Synonyms& value, Args&&... args) noexcept {
+    serialize<JSON>::template op<Opts>(value.entries, std::forward<Args>(args)...);
   }
 };
 template <>
@@ -1215,9 +1284,10 @@ struct from<JSON, luxir::api::InstantFactors> {
           else if (key == "spacing") util::from_json<V>(value.spacing, ctx, vit, vend);
           else if (key == "missing") util::from_json<V>(value.missing, ctx, vit, vend);
           else if (key == "whole_word") util::from_json<V>(value.whole_word, ctx, vit, vend);
+          else if (key == "synonyms") util::from_json<V>(value.synonyms, ctx, vit, vend);
           else {
             ctx.error = error_code::unknown_key;
-            ctx.custom_error_message = "Use typos, spacing, missing, or whole_word in factors.";
+            ctx.custom_error_message = "Use typos, spacing, missing, whole_word, or synonyms in factors.";
           }
           return bool(ctx.error);
         }, [](auto&, auto&) {});

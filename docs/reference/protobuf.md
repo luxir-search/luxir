@@ -262,6 +262,9 @@ defaults and constraints are described in the comments and guides.
 - [`StoredResourceDef`](#message-luxir.storedresourcedef)
 - [`SwapCollectionsRequest`](#message-luxir.swapcollectionsrequest)
 - [`SwapCollectionsResponse`](#message-luxir.swapcollectionsresponse)
+- [`SynonymEntry`](#message-luxir.synonymentry)
+- [`SynonymRule`](#message-luxir.synonymrule)
+- [`Synonyms`](#message-luxir.synonyms)
 - [`SystemStats`](#message-luxir.systemstats)
 - [`TcpStats`](#message-luxir.tcpstats)
 - [`TermFilter`](#message-luxir.termfilter)
@@ -1970,6 +1973,7 @@ A request that was running when the previous process died.
 | <a id="field-luxir.instantfactors.spacing"></a>[`spacing`](#field-luxir.instantfactors.spacing) | 2 | `double` | optional | For a paid split, join or change to marks. Positive and at most 1. Unset = 0.5. |
 | <a id="field-luxir.instantfactors.missing"></a>[`missing`](#field-luxir.instantfactors.missing) | 3 | `double` | optional | Per missing word. Positive and at most 1. Unset = 0.1. |
 | <a id="field-luxir.instantfactors.whole_word"></a>[`whole_word`](#field-luxir.instantfactors.whole_word) | 4 | `double` | optional | Extra factor on the text score of a whole word at the caret, also of a corrected one. Finite and at least 1. Unset = 1.1. |
+| <a id="field-luxir.instantfactors.synonyms"></a>[`synonyms`](#field-luxir.instantfactors.synonyms) | 5 | `double` | optional | Extra factor on matches through an entry of synonyms, beside its weight. Above 0 and at most 1. Unset = 1. |
 
 <a id="message-luxir.instantfield"></a>
 
@@ -1985,6 +1989,7 @@ A request that was running when the previous process died.
 | <a id="field-luxir.instantfield.proximity"></a>[`proximity`](#field-luxir.instantfield.proximity) | 4 | [`FieldProximity`](#message-luxir.fieldproximity) | singular |  |
 | <a id="field-luxir.instantfield.typos"></a>[`typos`](#field-luxir.instantfield.typos) | 5 | [`Typos`](#message-luxir.typos) | singular | As SimpleField.typos. Omitted uses the query's settings. |
 | <a id="field-luxir.instantfield.spacing"></a>[`spacing`](#field-luxir.instantfield.spacing) | 6 | `bool` | optional | Overrides the query's spacing switch for this field. |
+| <a id="field-luxir.instantfield.synonyms"></a>[`synonyms`](#field-luxir.instantfield.synonyms) | 7 | `bool` | optional | False: the query's synonyms do not apply to this field. |
 
 <a id="message-luxir.instantprefix"></a>
 
@@ -2026,6 +2031,7 @@ Input of a search box, with the syntax of SimpleQuery, for a page that shows res
 | <a id="field-luxir.instantquery.spacing"></a>[`spacing`](#field-luxir.instantquery.spacing) | 14 | `bool` | optional | Splits, joins and changes to marks. Unset = true. |
 | <a id="field-luxir.instantquery.factors"></a>[`factors`](#field-luxir.instantquery.factors) | 15 | [`InstantFactors`](#message-luxir.instantfactors) | singular | Score factors for this query. |
 | <a id="field-luxir.instantquery.optional_between"></a>[`optional_between`](#field-luxir.instantquery.optional_between) | 16 | [`ArrStr`](#message-luxir.arrstr) | singular | Words that need not be there where their neighbors stand side by side: romeo and juliet is also met by a field with "romeo juliet", and so by "Romeo &amp; Juliet", as a free-standing '&amp;' is no word. No word is missing then, but the score is slightly lower than with it. The neighbors may have other marks and letters where corrections allow it. An unfinished word behind counts from its second letter on. A word stays as it is if it is quoted, excluded, or typed with '+' or a name, and beside another one of the list. Each entry is one word, analyzed for each field. A list in JSON. Unset = \["and"\], empty = none. |
+| <a id="field-luxir.instantquery.synonyms"></a>[`synonyms`](#field-luxir.instantquery.synonyms) | 17 | [`Synonyms`](#message-luxir.synonyms) | singular | Words that stand for others: "synonyms": \[\["couch", "sofa"\], {"from": \["hp", "h-p"\], "to": "hewlett packard", "weight": 0.5}\]. A document with the other words matches as if it had the typed ones, with no typo and nothing missing. Entries apply to words as they are typed, also to the last one, but not to its completions or to corrections, and not inside quotes, after an exclusion, or in filters. Of two entries for the same words, one inside the other, the longer applies. An empty list means none. |
 
 <a id="message-luxir.jemallocstats"></a>
 
@@ -3715,6 +3721,48 @@ Chunk settings for one stored-field group (a FieldDef stored\_resource). Every s
 |---|---|---|---|---|
 | <a id="field-luxir.swapcollectionsresponse.a"></a>[`a`](#field-luxir.swapcollectionsresponse.a) | 1 | `string` | singular |  |
 | <a id="field-luxir.swapcollectionsresponse.b"></a>[`b`](#field-luxir.swapcollectionsresponse.b) | 2 | `string` | singular |  |
+
+<a id="message-luxir.synonymentry"></a>
+
+### luxir.SynonymEntry
+
+[Source](../../protos/luxir_types.proto)
+
+<a id="oneof-luxir.synonymentry.kind"></a>
+
+**oneof `kind`:** at most one member can be set.
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.synonymentry.name"></a>[`name`](#field-luxir.synonymentry.name) | 1 | `string` | oneof [`kind`](#oneof-luxir.synonymentry.kind) | The name of a stored set of entries. |
+| <a id="field-luxir.synonymentry.equal"></a>[`equal`](#field-luxir.synonymentry.equal) | 2 | [`ArrStr`](#message-luxir.arrstr) | oneof [`kind`](#oneof-luxir.synonymentry.kind) | Texts that all stand for each other. JSON: a list. |
+| <a id="field-luxir.synonymentry.rule"></a>[`rule`](#field-luxir.synonymentry.rule) | 3 | [`SynonymRule`](#message-luxir.synonymrule) | oneof [`kind`](#oneof-luxir.synonymentry.kind) | One direction. JSON: an object. |
+
+<a id="message-luxir.synonymrule"></a>
+
+### luxir.SynonymRule
+
+Typing one of "from" also finds each of "to", not the other way round. Every field reads the texts with its own analysis. JSON takes a text or a list for both.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.synonymrule.from"></a>[`from`](#field-luxir.synonymrule.from) | 1 | `string` | repeated |  |
+| <a id="field-luxir.synonymrule.to"></a>[`to`](#field-luxir.synonymrule.to) | 2 | `string` | repeated |  |
+| <a id="field-luxir.synonymrule.weight"></a>[`weight`](#field-luxir.synonymrule.weight) | 3 | `double` | optional | Multiplies the score of a match through this entry, above 0 and at most 1. Default 1. |
+
+<a id="message-luxir.synonyms"></a>
+
+### luxir.Synonyms
+
+Entries of synonyms. JSON writes the list itself.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.synonyms.entries"></a>[`entries`](#field-luxir.synonyms.entries) | 1 | [`SynonymEntry`](#message-luxir.synonymentry) | repeated |  |
 
 <a id="message-luxir.systemstats"></a>
 

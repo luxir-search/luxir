@@ -8,6 +8,7 @@
 #include <string_view>
 
 #include "luxir/query/Closeness.h"
+#include "luxir/query/PhraseRow.h"
 #include "luxir/search/IndexReader.h"
 
 namespace luxir {
@@ -16,8 +17,8 @@ struct CachedTermInfo;
 class RequestMemTracker;
 class WordRowsSearch;
 
-// An admitted indexed label. A split has a second term, and a row of three letters one
-// between the two; a begun split takes the right term from the beginning. A corrected
+// An admitted indexed label. A phrase has first and last terms and may have
+// inner terms. A begun split takes the last term from a prefix. A corrected
 // union uses words.
 struct ClosenessLabel {
   enum class Shape : uint8_t { TERM, PREFIX, TERMS, SPLIT, BEGUN_SPLIT };
@@ -38,7 +39,10 @@ struct ClosenessLabel {
   CachedTermInfo* secondTerm = nullptr;
   bool literal = false;       // the exact spelling, allowing for a join or split
   bool corrected = false;     // corrected prefixes have no exact/finished member
-  std::string_view middle = {};
+  std::span<const std::string_view> inner = {};
+  std::span<const int32_t> positions = {};
+
+  PhraseRow row() const { return {term, second, inner, positions}; }
 
   Kinds kinds(bool begun) const {
     const auto whole = literal ? Kind::LITERAL : Kind::FINISHED;
@@ -68,7 +72,7 @@ struct PricedClosenessLabel {
 //
 // Routes provide the same absolute, inclusive extents, preserving stacks
 // (including different kinds at one extent), stop-word holes and gaps between
-// values. Splits contribute every adjacent pair, or row of three. The slot is
+// values. Phrases contribute their extent from first to last term. The slot is
 // sorted by (first,last). The separate [S,E) list includes empty values when
 // covered. Without ends, one open interval represents the field, whose
 // indexed value gaps still prevent cross-value links. A lead probe checks for
@@ -85,7 +89,8 @@ public:
   virtual bool singleEnds(std::span<int32_t> ends) = 0;
   virtual void row(int32_t doc) = 0;
   virtual std::span<const ClosenessValue> intervals() = 0;
-  virtual void slot(std::span<const PricedClosenessLabel> labels, Places& out) = 0;
+  // Returns the widest occurrence, or zero if there are none.
+  virtual int32_t slot(std::span<const PricedClosenessLabel> labels, Places& out) = 0;
   // The prefix positions from a word row or from postings named by stored text.
   // No route if the caller has to read the suffix lists itself.
   virtual std::optional<Route> tryDocumentPrefix(const ClosenessLabel& label, Places& out) = 0;

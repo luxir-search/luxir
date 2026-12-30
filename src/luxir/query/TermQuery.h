@@ -76,6 +76,16 @@ struct FieldBm25 {
     return made;
   }
 
+  static FieldBm25 withIdf(MemPool& pool, const CachedFieldInfo& field, float idf, Similarity similarity) {
+    // Segments decide norms, as in at(). STRING and ID never have norms.
+    FieldBm25 made{.scorer = pool.make<Similarity::BM25Scorer>(1.0f, similarity.k1, similarity.b, idf,
+        similarity.avgFieldLength(field.fieldStats), field.segInfos.type() == FieldType::TEXT)};
+    if (field.segInfos.hasNormFreeText()) {
+      made.normFree = pool.make<Similarity::BM25Scorer>(similarity.getNormFreeScorer(1.0f, idf));
+    }
+    return made;
+  }
+
   // For a segment that has the field: its norms, or null, and the scorer.
   std::pair<NormsReader*, const Similarity::BM25Scorer*> at(
       MemPool& pool, IndexReader::Segment& segment, const CachedFieldInfo& field) const {

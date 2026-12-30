@@ -73,12 +73,18 @@ class PostingClosenessSource final : public ClosenessSource {
   struct Ordinals {
     const Label* label;
     uint32_t left;
-    uint32_t middle;
+    uint32_t shortInner;  // the inner ordinal of an adjacent triple
     uint32_t exact;
     uint32_t first;
     uint32_t past;
     std::span<const uint32_t> terms;
     std::span<const std::string_view> words;  // these terms
+    std::span<const uint32_t> inner = {};
+    std::span<size_t> starts = {};  // forward cursors for a general row
+  };
+  struct PositionSeek {
+    std::span<const int32_t> positions;
+    const int32_t* next;
   };
   struct Walk {
     const Label* label;
@@ -102,6 +108,7 @@ class PostingClosenessSource final : public ClosenessSource {
   IndexReader::Segment& segment;
   const DecodedFieldRecord& field;
   const IndexReader::FrequentWords* frequent;
+  bool ends;
   bool begun;
   Route route;
   WordRowsSearch& rowSearch;
@@ -128,6 +135,7 @@ class PostingClosenessSource final : public ClosenessSource {
   std::vector<Union, MemPool::allocator<Union>>& unions;
   std::vector<ReadSlot, MemPool::allocator<ReadSlot>>& read;
   std::vector<ClosenessValue, MemPool::allocator<ClosenessValue>>& ranges;
+  std::span<PositionSeek> phraseScratch;
   std::optional<TermsEnum> dictionary;
   int32_t doc = -1;
   size_t readCount = 0;
@@ -208,8 +216,17 @@ class PostingClosenessSource final : public ClosenessSource {
     }
     Ordinals set{&label, NO_ORDINAL, NO_ORDINAL, NO_ORDINAL, 0, 0, {}, {}};
     bool pair = label.shape == Shape::SPLIT || label.shape == Shape::BEGUN_SPLIT;
-    if (pair) set.left = ordinal(label.term);
-    if (!label.middle.empty()) set.middle = ordinal(label.middle);
+    if (pair) {
+      set.left = ordinal(label.term);
+      if (label.row().shortConsecutive()) {
+        if (!label.inner.empty()) set.shortInner = ordinal(label.inner.front());
+      } else {
+        auto inner = pool.make_span<uint32_t>(label.inner.size());
+        std::ranges::transform(label.inner, inner.begin(), [&](auto term) { check(); return ordinal(term); });
+        set.inner = inner;
+        set.starts = pool.make_span<size_t>(label.inner.size() + 1);
+      }
+    }
     std::string_view word = pair ? label.second : label.term;
     const auto kinds = label.kinds(begun);
     if (label.shape == Shape::TERMS && kinds.completion) {
@@ -367,12 +384,49 @@ class PostingClosenessSource final : public ClosenessSource {
     return rowScratch;
   }
 
+  void readPhraseFromRows(const Label& label, const Ordinals& set, auto&& emit) {
+    if (set.left == NO_ORDINAL || set.exact == NO_ORDINAL || std::ranges::contains(set.inner, NO_ORDINAL)) return;
+    std::ranges::fill(set.starts, 0);
+    auto row = label.row();
+    auto kind = *label.kinds(begun).exact;
+    int32_t width = row.width();
+    auto words = rowWords;
+    auto position = [&](int64_t i) { return words[(size_t)i].first; };
+    ReadRequestPoll check;
+    for (const auto& word : words) {
+      check();
+      if (word.ordinal != set.exact || word.first < width) continue;
+      int32_t first = word.first - width;
+      bool matches = true;
+      for (size_t i = 0; i < set.starts.size(); ++i) {
+        check();
+        auto& start = set.starts[i];
+        int32_t wanted = first + row.position(i);
+        uint32_t ord = i == 0 ? set.left : set.inner[i - 1];
+        start = (size_t)screaming::gallopLowerBound((int64_t)start, (int64_t)words.size(), wanted, position);
+        if (start == words.size()) return;
+        size_t at = start;
+        while (at < words.size() && words[at].first == wanted && words[at].ordinal != ord) {
+          check();
+          ++at;
+        }
+        if (at == words.size() || words[at].first != wanted) {
+          matches = false;
+          break;
+        }
+        start = at;
+      }
+      if (matches) emit(Extent{first, word.last, kind});
+    }
+  }
+
   void readFromRows(const Label& label, auto&& emit) {
     const auto& set = ordinals(label);
     const auto kinds = label.kinds(begun);
     const auto words = rowWords;
     bool pair = label.shape == Shape::SPLIT || label.shape == Shape::BEGUN_SPLIT;
-    const int32_t width = label.middle.empty() ? 1 : 2;
+    if (!set.starts.empty()) return readPhraseFromRows(label, set, emit);
+    const int32_t width = label.inner.empty() ? 1 : 2;
     auto wants = [&](uint32_t ord) {
       return ord == set.exact || (set.first <= ord && ord < set.past)
           || std::ranges::binary_search(set.terms, ord);
@@ -389,7 +443,7 @@ class PostingClosenessSource final : public ClosenessSource {
       Kind how = *kinds.at(word.ordinal == set.exact);
       if (!pair) {
         emit(Extent{word.first, word.last, how});
-      } else if (word.first >= width && (width == 1 || isAt(word.first - 1, set.middle))) {
+      } else if (word.first >= width && (width == 1 || isAt(word.first - 1, set.shortInner))) {
         auto previous = std::ranges::lower_bound(words, word.first - width, {}, &WordOccurrence::first);
         ReadRequestPoll check;
         for (; previous != words.end() && previous->first == word.first - width; ++previous) {
@@ -465,6 +519,49 @@ class PostingClosenessSource final : public ClosenessSource {
     }
   }
 
+  void readPhrase(const Label& label, auto& out) {
+    auto row = label.row();
+    if (phraseScratch.size() < row.size()) {
+      phraseScratch = pool.make_span<PositionSeek>(std::max(row.size(), 2 * phraseScratch.size()));
+    }
+    auto lists = phraseScratch.first(row.size());
+    size_t anchor = 0;
+    ReadRequestPoll check;
+    for (size_t i = 0; i < lists.size(); ++i) {
+      check();
+      auto* term = literal(row.term(i), i == 0 ? label.firstTerm : i + 1 == lists.size() ? label.secondTerm : nullptr);
+      if (!term) return;
+      auto hits = term->at(doc);
+      if (hits.empty()) return;
+      lists[i] = {hits, hits.data()};
+      if (hits.size() < lists[anchor].positions.size()) anchor = i;
+    }
+    auto kind = *label.kinds(begun).exact;
+    auto offset = row.position(anchor);
+    auto width = row.width();
+    for (int32_t position : lists[anchor].positions) {
+      check();
+      if (position < offset) continue;
+      int32_t first = position - offset;
+      if (first >= END - width) break;
+      bool matches = true;
+      for (size_t i = 0; i < lists.size(); ++i) {
+        if (i == anchor) continue;
+        check();
+        auto& list = lists[i];
+        int32_t wanted = first + row.position(i);
+        const auto* end = list.positions.data() + list.positions.size();
+        list.next = screaming::gallopLowerBound(list.next, end, wanted);
+        if (list.next == end) return;
+        if (*list.next != wanted) {
+          matches = false;
+          break;
+        }
+      }
+      if (matches) out.push_back({first, first + width, kind});
+    }
+  }
+
   std::span<const Extent> readLabel(const Label& label) {
     ReadRequestPoll check;
     for (const auto& slot : std::span(read).first(readCount)) {
@@ -497,13 +594,15 @@ class PostingClosenessSource final : public ClosenessSource {
         if ((visited++ & 255) == 0) pollReadRequest();
         append(member.cursor, member.kind);
       }
+    } else if (label.shape == Shape::SPLIT && !label.row().shortConsecutive()) {
+      readPhrase(label, out);
     } else if (auto* left = literal(label.term, label.firstTerm)) {
       auto from = left->at(doc);
       if (from.empty()) return out;
-      const int32_t width = label.middle.empty() ? 1 : 2;
+      const int32_t width = label.inner.empty() ? 1 : 2;
       std::span<const int32_t> middle;
       if (width == 2) {
-        auto* cursor = literal(label.middle, nullptr);
+        auto* cursor = literal(label.inner.front(), nullptr);
         if (cursor) middle = cursor->at(doc);
         if (middle.empty()) return out;
       }
@@ -546,7 +645,7 @@ public:
                          const DecodedFieldRecord& field, bool ends, bool begun, bool hasBegun,
                          const IndexReader::FrequentWords* frequent, int64_t candidates, WordRowsSearch& rows,
                          double savedPostings, RequestMemTracker& memory)
-      : pool(pool), reader(reader), segment(segment), field(field), frequent(frequent), begun(begun), route(routeForTests),
+      : pool(pool), reader(reader), segment(segment), field(field), frequent(frequent), ends(ends), begun(begun), route(routeForTests),
         rowSearch(rows), savedPostings(savedPostings),
         positionMemory(memory, "closeness positions", "closeness"),
         tryRows(route == Route::ROWS || (route == Route::AUTO && begun && hasBegun)),
@@ -590,20 +689,37 @@ public:
 
   std::span<const ClosenessValue> intervals() override { return ranges; }
 
-  void slot(std::span<const PricedClosenessLabel> labels, Places& out) override {
+  int32_t slot(std::span<const PricedClosenessLabel> labels, Places& out) override {
     out.clear();
+    int32_t widest = 0;
     ReadRequestPoll check;
     for (const auto& label : labels) {
       check();
-      for (const auto extent : readLabel(*label.label)) {
+      auto extents = readLabel(*label.label);
+      // All occurrences of a label have the same extent width.
+      if (extents.empty()) continue;
+      int32_t width = extents.front().last - extents.front().first;
+      // A wide row in a multi-valued field needs bounds to earn credit.
+      if (width > TextPosition::GAP && !ends && (field.flags & FieldType::MULTI_VALUED)) continue;
+      bool checkValues = width > TextPosition::GAP && ranges.size() > 1;
+      int64_t value = 0;
+      size_t before = out.size();
+      for (const auto extent : extents) {
         check();
+        if (checkValues) {
+          value = screaming::gallopLowerBound(value, (int64_t)ranges.size(), (int64_t)extent.last + 1,
+              [&](int64_t i) { return ranges[(size_t)i].end; });
+          if ((size_t)value == ranges.size() || extent.first < ranges[(size_t)value].start) continue;
+        }
         out.push_back({extent.first, extent.last, label.price, extent.kind});
       }
+      if (out.size() != before) widest = std::max(widest, width);
     }
     std::ranges::sort(out, [&](const auto& a, const auto& b) {
       check();
       return std::pair(a.first, a.last) < std::pair(b.first, b.last);
     });
+    return widest;
   }
 
   std::optional<Route> tryDocumentPrefix(const Label& label, Places& out) override {

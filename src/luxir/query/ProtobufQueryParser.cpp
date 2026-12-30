@@ -729,6 +729,27 @@ static void setInstantFactors(SimpleQueryOptions& options, const api::InstantFac
     }
     factors.wholeWord = (float)whole;
   }
+  if (settings.synonyms) factors.synonyms = discount(*settings.synonyms, "synonyms", "\"synonyms\": []");
+}
+
+static const Synonyms* parseSynonyms(google::protobuf::Arena& arena, const api::Synonyms& wire) {
+  if (wire.entries.empty()) return nullptr;
+  std::vector<SynonymEntry> entries;
+  entries.reserve(wire.entries.size());
+  auto sides = [](std::span<const std::string_view> input) {
+    return std::vector<std::string>(input.begin(), input.end());
+  };
+  for (const auto& entry : wire.entries) {
+    if (const auto* name = std::get_if<std::string_view>(&entry.kind)) {
+      throw RequestError(std::format("unknown synonym set {}", *name));
+    }
+    if (const auto* equal = std::get_if<api::ArrStr>(&entry.kind)) {
+      entries.push_back({sides(equal->v)});
+    } else if (const auto* rule = std::get_if<api::SynonymRule>(&entry.kind); rule && !rule->to.empty()) {
+      entries.push_back({sides(rule->from), sides(rule->to), rule->weight.value_or(1.0)});
+    } else throw RequestError(std::format("Synonym entry {} needs a target", entries.size() + 1));
+  }
+  return arenaCreate<Synonyms>(arena, std::move(entries));
 }
 
 luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQuery& iq, StepSlot steps) {
@@ -739,6 +760,7 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
   options.searchBox = true;
   options.weighByOrder = true;
   options.hasPopularity = !iq.popularity.empty();
+  if (iq.synonyms) options.synonyms = parseSynonyms(context.arena, *iq.synonyms);
   if (iq.prefix && iq.prefix->length_weight) {
     throw RequestError("Set 'prefix.length_weight' on an instant_query field entry.");
   }

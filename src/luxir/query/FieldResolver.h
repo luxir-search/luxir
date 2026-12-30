@@ -194,8 +194,12 @@ struct ResolvedWeightedField {
   const api::Typos* typos = nullptr;
   std::optional<bool> spacing = {};
   std::optional<api::PrefixLengthWeight> prefixLengthWeight = {};
+  std::optional<bool> synonyms = {};
 
   FieldType& type() const { return *target->fieldType; }
+
+  bool valueWord() const { return type().type() == FieldType::STRING || type().type() == FieldType::ID; }
+  bool synonymValue() const { return valueWord() && synonyms.value_or(true); }
 
   std::optional<float> fixedPrefixLengthWeight() const {
     if (prefixLengthWeight) {
@@ -316,6 +320,15 @@ std::vector<ResolvedWeightedField> resolveWeightedFields(
             throw RequestError(std::format("{}: use one 'spacing' setting for field '{}'", query, target.physicalName));
           }
           first.spacing = field.spacing;
+        }
+      }
+      if constexpr (requires { field.synonyms; }) {
+        if (field.synonyms) {
+          auto& first = resolved[entry->second];
+          if (first.synonyms && first.synonyms != field.synonyms) {
+            throw RequestError(std::format("{}: use one 'synonyms' setting for field '{}'", query, target.physicalName));
+          }
+          first.synonyms = field.synonyms;
         }
       }
       return resolved.size();

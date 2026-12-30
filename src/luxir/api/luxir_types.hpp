@@ -1863,6 +1863,7 @@ struct InstantField {
   std::optional<FieldProximity> proximity = {};
   std::optional<Typos> typos = {};
   std::optional<bool> spacing = {};
+  std::optional<bool> synonyms = {};
 };
 struct RelaxThreshold {
   std::variant<std::monostate, int64_t, bool> kind;
@@ -1880,6 +1881,18 @@ struct InstantFactors {
   std::optional<double> spacing;
   std::optional<double> missing;
   std::optional<double> whole_word;
+  std::optional<double> synonyms = {};
+};
+struct SynonymRule {
+  std::span<const std::string_view> from;
+  std::span<const std::string_view> to;
+  std::optional<double> weight = {};
+};
+struct SynonymEntry {
+  std::variant<std::monostate, std::string_view, ArrStr, SynonymRule> kind;
+};
+struct Synonyms {
+  std::span<const SynonymEntry> entries;
 };
 struct InstantQuery {                                          // needs Qualifier,Typos,Relax,InstantPrefix
   using Operator = luxir::api::Match_::Operator;
@@ -1899,6 +1912,7 @@ struct InstantQuery {                                          // needs Qualifie
   std::optional<bool> spacing = {};
   std::optional<InstantFactors> factors = {};
   std::optional<ArrStr> optional_between = {};
+  std::optional<Synonyms> synonyms = {};
 };
 struct RangeQuery {                                            // needs Val
   using Relation = luxir::api::RangeQuery_::Relation;

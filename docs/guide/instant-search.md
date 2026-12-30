@@ -529,6 +529,7 @@ trying another value needs no change to the index.
 | `disableTypoToleranceOnWords` | none | `disableOnWords` | `no_edit_words` in `typos` |
 | `allowTyposOnNumericTokens` | `enable_typos_for_numerical_tokens`, `enable_typos_for_alpha_numerical_tokens` | `disableOnNumbers` | `no_edits` in `typos` |
 | `queryType` | `prefix` | `prefixSearch` | `prefix` |
+| synonym records | `synonym_sets` | `synonyms` | [`synonyms`](typo-tolerance.md#synonyms) |
 | `minProximity`, the `proximity` criterion | part of `_text_match`, `prioritize_token_position` | the `proximity` rule, `proximityPrecision` | [`proximity`](query-reference.md#words-close-together) |
 | `removeWordsIfNoResults` | `drop_tokens_threshold` | `matchingStrategy` | `relax` |
 | `promote` in a rule | `pinned_hits` | a rule that pins | [`pins`](searching.md#pinned-results) |
