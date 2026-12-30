@@ -5,6 +5,7 @@
 #include "luxir/store/StorageReadError.h"
 #include "luxir/reader/SegmentCore.h"
 #include "IndexWriter.h"
+#include "luxir/schema/GeneratedFieldName.h"
 #include "MergeStage.h"
 #include "luxir/store/ReadRound.h"
 #include "luxir/store/Manifest.h"
@@ -2251,7 +2252,7 @@ std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
         for (int32_t ordinal = 0; ordinal < reader.numFields(); ++ordinal) {
           auto header = reader.fieldHeader(ordinal);
           std::string_view name(header.name);
-          if (auto split = name.rfind("__"); !refusedPlugins.empty() && split != std::string_view::npos) {
+          if (auto split = labelSplit(name); !refusedPlugins.empty() && split != std::string_view::npos) {
             const auto* owner = previous->logicalOwner(name.substr(0, split));
             auto refused = owner && owner->plugin ? refusedPlugins.find(owner->name) : refusedPlugins.end();
             if (refused != refusedPlugins.end()) {

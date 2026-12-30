@@ -4,6 +4,7 @@
 #include "Inverter.h"
 #include "StoredValues.h"
 #include "NestedInversion.h"
+#include "luxir/schema/GeneratedFieldName.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -185,7 +186,7 @@ Inverter::InputHandler& Inverter::createInputHandler(std::string_view name) {
   if (!plugin || plugin->builtinPrimary) addBranch("self", resolved.physicalName, fieldType);
   if (resolved.owner) {
     for (const auto& [label, type] : resolved.owner->variants) {
-      if (!type->isPluginOutput() && !dynamic_cast<ValueEndsFieldType*>(type.get()))
+      if (!type->isPluginOutput() && !isGeneratedLabel(label))
         addBranch(label, resolved.logicalName + "__" + label, type);
     }
   }

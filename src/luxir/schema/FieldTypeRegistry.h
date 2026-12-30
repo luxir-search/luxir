@@ -52,8 +52,8 @@ enum class OutputAccess : uint8_t {
 
 // One output a type declares when the schema compiles.
 struct PluginOutput {
-  // [A-Za-z0-9_]+, as a variant label; shares the field's label space with
-  // its authored variants, so a collision is a schema error.
+  // A declared variant label with no trailing underscore. It shares the label
+  // space of the field's authored variants.
   std::string label;
   // The output's FieldDef as JSON, e.g. {"type": "string", "index": "none",
   // "multi": true}: any built-in leaf type with its physical settings

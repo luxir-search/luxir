@@ -138,6 +138,18 @@ TEST_F(FieldTypePluginTest, registration) {
   EXPECT_THROW(local.add("Bad-Name", maker), std::invalid_argument);
   local.add("mine", maker);
   EXPECT_THROW(local.add("mine", maker), std::invalid_argument);
+  class IntegerOutput final : public PluginFieldType {
+  public:
+    IntegerOutput() { outputs.push_back({"cgram_", R"({"type":"int"})"}); }
+    void index(const api::Val& value, OutputSink& sink) const override { sink.add(0, value); }
+  };
+  local.add("integer_output", [](const FieldTypeContext&) { return std::make_unique<IntegerOutput>(); });
+  try {
+    local.make(api::AnalyzerComponent{.name = "integer_output", .params = {}});
+    FAIL() << "declared a reserved output label";
+  } catch (const std::invalid_argument& e) {
+    EXPECT_TRUE(std::string_view(e.what()).contains("reserved for generated fields")) << e.what();
+  }
   local.freeze();
   EXPECT_THROW(local.add("later", maker), std::logic_error);
 }

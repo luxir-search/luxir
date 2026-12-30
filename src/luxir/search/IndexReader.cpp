@@ -10,7 +10,7 @@
 #include "luxir/reader/FieldMetadataMemory.h"
 #include "luxir/reader/FrequentTerms.h"
 #include "luxir/index/IndexSortEligibility.h"
-#include "luxir/schema/ValueEndsName.h"
+#include "luxir/schema/GeneratedFieldName.h"
 #include "luxir/reader/Postings.h"
 #include "luxir/reader/OwnershipMapper.h"
 #include "luxir/reader/ReaderErrors.h"
@@ -999,9 +999,7 @@ IndexReader::FieldSegments IndexReader::projectValueEnds(std::string_view name, 
     auto cached = valueEndsCoverage.projections.find(name);
     if (cached != valueEndsCoverage.projections.end()) return {cached->second.get(), space->segs.data()};
   }
-  std::string physical(name.substr(0, name.rfind("__")));
-  if (type.sourceLabel != "self") physical.append("__").append(type.sourceLabel);
-  auto source = requireValueEnds(physical);
+  auto source = requireValueEnds(generatedFieldParent(name));
   if (!source.exists()) return {};
 
   auto result = std::make_unique<EndProjection>(name, source.size(), type.flags_);
@@ -1030,11 +1028,9 @@ IndexReader::FieldSegments IndexReader::projectValueEnds(std::string_view name, 
 }
 
 IndexReader::FieldLookup IndexReader::lookupField(std::string_view name) const {
-  if (snapshot->schema && name.find("__endpos") != std::string_view::npos) {
+  if (snapshot->schema && isGeneratedField(name)) {
     auto* type = snapshot->schema->getFieldTypePtr(name);
     if (auto* ends = dynamic_cast<const ValueEndsFieldType*>(type)) return {projectValueEnds(name, *ends)};
-    auto label = name.substr(name.rfind("__") + 2);
-    if (!type && (label == "endpos" || label.starts_with("endpos_"))) return {};
   }
   auto result = physicalField(name);
   if (!result.exists()) return {};
@@ -1582,12 +1578,12 @@ std::span<const IndexReader::RetrievableField> IndexReader::retrievableFields() 
   callOnce(retrievableOnce, [this] {
     std::vector<RetrievableField> fields;
     for (const auto& source : projectableFields()) {
-      auto split = source.name.rfind("__");
+      auto split = labelSplit(source.name);
       bool derived = split != std::string_view::npos;
       auto root = derived ? source.name.substr(0, split) : source.name;
       if (root.empty() || root[0] == '_') continue;
       auto* type = snapshot->schema->getFieldTypePtr(source.name);
-      if (!type || dynamic_cast<ValueEndsFieldType*>(type)) continue;
+      if (!type) continue;
       // A plugin type's output is listed only when public and retrievable.
       if (derived && type->isPluginOutput()
           && (type->hiddenOutput() || (type->flags_ & FieldType::NOT_RETRIEVABLE))) {
