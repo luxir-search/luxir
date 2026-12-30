@@ -23,6 +23,9 @@ answers it with `UNIMPLEMENTED`. Override the ports with `--server.grpc.port`
 and `--server.admin.grpc.port`. With `--tls.cert` both listeners require TLS;
 see [Security](security.md).
 
+The data listener can also listen on a Unix domain socket;
+see [Unix domain socket](operations.md#unix-domain-socket).
+
 ## Services
 
 | Service and method | Shape | Purpose |
