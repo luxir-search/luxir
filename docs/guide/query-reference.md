@@ -355,15 +355,15 @@ no indexed expansion, matches nothing. The expression form is
 {"prefix":{"field":"title_t","prefix":"mess"}}
 ```
 
-`prefix` is an indexed-term prefix, not a wildcard expression. Text fields
-apply their multi-term normalization/folding but do not tokenize it; STRING
-uses its normalizer if present, and ID uses the bytes verbatim. An empty prefix
-matches documents with at least one indexed term for the field.
+`prefix` matches a literal beginning on indexed terms or numeric columns.
+TEXT fields apply multi-term normalization without tokenizing. STRING uses
+its normalizer if present, and ID uses the bytes verbatim. An empty term
+prefix matches documents with at least one indexed term for the field.
 
 | Field | Meaning |
 |---|---|
-| `field` | Indexed term field. Required. |
-| `prefix` | Literal prefix, including any `*`, `?`, or backslashes. Required. |
+| `field` | Indexed TEXT, STRING, or ID field, or an INT, FLOAT, DOUBLE, or DECIMAL column. Required. |
+| `prefix` | Literal prefix. On term fields, `*`, `?`, and backslashes are literal characters. Required. |
 | `case_insensitive` | After normalization, also match other simple Unicode case forms. Default `false`. |
 | `max_expansions` | Unset or `0`: every term with the prefix. Any positive `N` (no upper bound): in each segment, only the `N` terms with the highest document frequency (ties keep the lower term). |
 
@@ -381,6 +381,25 @@ through a case-alternating automaton. TEXT, STRING, and ID are supported, and
 queries are constant-scoring. `max_expansions` selects by document frequency
 across the accepted case variants. The expression form is
 `prefix(err, field=body_w, case_insensitive=true)`.
+
+On a numeric column, `{"prefix":{"field":"year_i","prefix":"19"}}` finds
+19, 190 through 199, 1900 through 1999, and so on. Any value in a
+multi-valued field can match. An empty prefix matches documents with a value.
+
+Type decimal digits with an optional sign. A decimal point fixes the size
+of the number, so `19.` finds values from 19 up to but excluding 20.
+`.5` is shorthand for `0.5`. INT accepts whole digits only. No number is
+written with extra zeros in front, so `019` finds nothing.
+
+FLOAT and DOUBLE use the shortest decimal that reads back as the stored
+value, written without an exponent and padded with zeros as needed after
+the point. For example, `19.50` finds 19.5 and 19.503. Negative zero
+matches `-0`. Nonempty prefixes skip NaN and infinities. DECIMAL uses
+the field's scale. Extra fractional digits can match only when they are zeros.
+
+Numeric prefixes accept any `max_expansions` value and ignore it and
+`case_insensitive`. Term expansion limits, including the minimum prefix
+length, do not apply to numeric columns.
 
 ## Wildcard
 
@@ -519,7 +538,7 @@ can also change when a table is built.
 | `too_many_expansion_postings` | The summed docFreq of selected terms exceeds the configured request-wide estimate limit. This counts estimated postings, not postings decoded; fuzzy's scored rewrite does not count toward it. |
 | `pattern_prefix_too_short` | An unbounded prefix, wildcard, or regex query has fewer literal leading bytes than the configured minimum. This rule looks only at the normalized pattern, never the index or cache. `simple_query` searches a shorter prefix as a word instead. |
 
-A prefix query with `max_expansions` keeps at most that many terms per segment.
+A term prefix query with `max_expansions` keeps at most that many terms per segment.
 The selected count is subject to any configured `too_many_expansions` cap, and
 its scan counts toward any configured terms-examined budget. The sampling pass
 behind an estimated `found` reuses the search's expansions, so it adds nothing

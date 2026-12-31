@@ -717,7 +717,8 @@ public:
     return text;
   }
 
-  // Build a prefix query over term-backed fields. The prefix is normalized
+  // Numeric columns match the beginning of a value's decimal text.
+  // For term-backed fields the prefix is normalized
   // (not tokenized) for analyzed TEXT fields and normalized for STRING; ID is verbatim;
   // the field and prefix views must outlive the returned query.
   // maxExpansions 0 expands every matching term; a positive value keeps the
@@ -730,27 +731,7 @@ public:
   }
 
   Query* createPrefixQuery(const ResolvedFieldHandle& target, std::string_view prefix,
-                           int32_t maxExpansions = 0, bool caseInsensitive = false) {
-    if (maxExpansions < 0) {
-      throw std::runtime_error(std::format(
-          "Prefix query max_expansions must not be negative (got {})", maxExpansions));
-    }
-    auto field = poolCopy(target.physicalName);
-    FieldType& fieldType = *target.fieldType;
-    fieldType.requireCapability(FieldType::PREFIX | (caseInsensitive ? FieldType::PATTERN : 0u),
-                                "Prefix query", field);
-    if (!fieldType.indexed()) {
-      throw std::runtime_error(std::format(
-          "Prefix query requires an indexed field: {}", field));
-    }
-    prefix = normalizeLiteral(target, prefix, false);
-    checkLiteralPrefix("Prefix", field, prefix, prefix.size() - target.flatPrefix.size());
-    if (caseInsensitive) {
-      return makeCaseInsensitiveTerm(AutomatonQuery::Kind::PREFIX, target, field,
-                                     prefix, 1.0f, maxExpansions);
-    }
-    return pool.make<PrefixQuery>(field, PackedTerm::fitPrefix(fieldType.longTerms, prefix), maxExpansions);
-  }
+                           int32_t maxExpansions = 0, bool caseInsensitive = false);
 
   // With `caseInsensitive`, literals (after field folding) and, for regex,
   // character classes also accept their simple Unicode case alternates.

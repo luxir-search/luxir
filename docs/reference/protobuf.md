@@ -2488,7 +2488,7 @@ Scales BM25 b for completions. In JSON a number in \[0, 1\] or "adaptive".
 
 ### luxir.PrefixQuery
 
-Matches documents where \`field\` has a term starting with \`prefix\`. TEXT fields apply multi-term normalization without tokenization; STRING fields apply their normalizer and ID fields use the bytes exactly. An empty prefix matches documents that have at least one indexed term for the field.
+Matches a term or a numeric column value starting with \`prefix\`. TEXT fields apply multi-term normalization without tokenization. STRING applies its normalizer and ID uses the bytes exactly. An empty prefix matches any indexed term or any numeric column value, respectively. INT, FLOAT, DOUBLE, and DECIMAL accept signed decimal digits. INT only accepts whole digits. A decimal point fixes the size of the number. FLOAT and DOUBLE use the shortest decimal that reads back as the stored value, written without an exponent and padded after the point as needed. DECIMAL uses the field's scale, with extra fractional zeros allowed.
 
 [Source](../../protos/luxir_types.proto)
 
@@ -2496,8 +2496,8 @@ Matches documents where \`field\` has a term starting with \`prefix\`. TEXT fiel
 |---|---|---|---|---|
 | <a id="field-luxir.prefixquery.field"></a>[`field`](#field-luxir.prefixquery.field) | 1 | `string` | singular |  |
 | <a id="field-luxir.prefixquery.prefix"></a>[`prefix`](#field-luxir.prefixquery.prefix) | 2 | `string` | singular |  |
-| <a id="field-luxir.prefixquery.case_insensitive"></a>[`case_insensitive`](#field-luxir.prefixquery.case_insensitive) | 3 | `bool` | singular | After whole-prefix normalization, also match simple Unicode case alternates. TEXT fields are supported. Uses a constant-score automaton. |
-| <a id="field-luxir.prefixquery.max_expansions"></a>[`max_expansions`](#field-luxir.prefixquery.max_expansions) | 4 | `int32` | singular | Max term expansions per segment. Unset/0 = every term with the prefix. A positive value keeps only the terms with the highest document frequency in each segment (ties go to the lower term), so a short prefix over a large dictionary costs at most this many postings lists per segment. Any positive value is valid; negative values are rejected. Selection also supports case\_insensitive. Operator expansion and request memory limits still apply. |
+| <a id="field-luxir.prefixquery.case_insensitive"></a>[`case_insensitive`](#field-luxir.prefixquery.case_insensitive) | 3 | `bool` | singular | After whole-prefix normalization, also match simple Unicode case alternates. TEXT fields are supported. Uses a constant-score automaton. Ignored for numeric columns. |
+| <a id="field-luxir.prefixquery.max_expansions"></a>[`max_expansions`](#field-luxir.prefixquery.max_expansions) | 4 | `int32` | singular | Max term expansions per segment. Unset/0 = every term with the prefix. A positive value keeps only the terms with the highest document frequency in each segment (ties go to the lower term), so a short prefix over a large dictionary costs at most this many postings lists per segment. Any positive value is valid; negative values are rejected. Selection also supports case\_insensitive. Operator expansion and request memory limits still apply to terms. Numeric columns accept any value and ignore it. |
 
 <a id="message-luxir.pressurestats"></a>
 
@@ -2606,7 +2606,7 @@ An unset kind selects all documents, same as \`all\`.
 | <a id="field-luxir.query.phrase"></a>[`phrase`](#field-luxir.query.phrase) | 5 | [`PhraseQuery`](#message-luxir.phrasequery) | oneof [`kind`](#oneof-luxir.query.kind) | selects all documents with a phrase |
 | <a id="field-luxir.query.knn"></a>[`knn`](#field-luxir.query.knn) | 6 | [`KnnQuery`](#message-luxir.knnquery) | oneof [`kind`](#oneof-luxir.query.kind) | nearest-neighbor search over a vector field |
 | <a id="field-luxir.query.constant_score"></a>[`constant_score`](#field-luxir.query.constant_score) | 7 | [`ConstantScoreQuery`](#message-luxir.constantscorequery) | oneof [`kind`](#oneof-luxir.query.kind) | wraps a query and replaces each hit's score |
-| <a id="field-luxir.query.prefix"></a>[`prefix`](#field-luxir.query.prefix) | 8 | [`PrefixQuery`](#message-luxir.prefixquery) | oneof [`kind`](#oneof-luxir.query.kind) | selects documents by term prefix |
+| <a id="field-luxir.query.prefix"></a>[`prefix`](#field-luxir.query.prefix) | 8 | [`PrefixQuery`](#message-luxir.prefixquery) | oneof [`kind`](#oneof-luxir.query.kind) | selects documents by term or numeric prefix |
 | <a id="field-luxir.query.fuzzy"></a>[`fuzzy`](#field-luxir.query.fuzzy) | 9 | [`FuzzyQuery`](#message-luxir.fuzzyquery) | oneof [`kind`](#oneof-luxir.query.kind) | selects documents by fuzzy (edit-distance) term match |
 | <a id="field-luxir.query.simple_query"></a>[`simple_query`](#field-luxir.query.simple_query) | 10 | [`SimpleQuery`](#message-luxir.simplequery) | oneof [`kind`](#oneof-luxir.query.kind) | forgiving end-user query string (search-box input) |
 | <a id="field-luxir.query.range"></a>[`range`](#field-luxir.query.range) | 11 | [`RangeQuery`](#message-luxir.rangequery) | oneof [`kind`](#oneof-luxir.query.kind) | selects documents with a field value in a range |

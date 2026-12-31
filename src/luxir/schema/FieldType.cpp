@@ -99,7 +99,8 @@ uint32_t FieldType::capabilities() const {
     case Storage::TEXT:
       return MATCH | ANY_OF | PREFIX | PATTERN | FUZZY | FREE_TEXT | RANGE | FIELD_FACET;
     case Storage::INT64:
-      return MATCH | ANY_OF | RANGE | SORT | FIELD_FACET | RANGE_FACET | COLLAPSE | VALUE_EXPR;
+      return MATCH | ANY_OF | RANGE | SORT | FIELD_FACET | RANGE_FACET | COLLAPSE | VALUE_EXPR
+          | (type_ == INT || type_ == FLOAT || type_ == DOUBLE || type_ == DECIMAL ? PREFIX : 0u);
     default: return 0;
   }
 }

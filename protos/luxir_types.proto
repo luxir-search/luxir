@@ -553,7 +553,7 @@ message Query {
     PhraseQuery phrase = 5;         // selects all documents with a phrase
     KnnQuery knn = 6;               // nearest-neighbor search over a vector field
     ConstantScoreQuery constant_score = 7; // wraps a query and replaces each hit's score
-    PrefixQuery prefix = 8;         // selects documents by term prefix
+    PrefixQuery prefix = 8;         // selects documents by term or numeric prefix
     FuzzyQuery fuzzy = 9;           // selects documents by fuzzy (edit-distance) term match
     SimpleQuery simple_query = 10;  // forgiving end-user query string (search-box input)
     RangeQuery range = 11;          // selects documents with a field value in a range
@@ -1004,16 +1004,22 @@ message BooleanQuery {
   int32 min_match = 5;
 }
 
-// Matches documents where `field` has a term starting with `prefix`. TEXT
-// fields apply multi-term normalization without tokenization; STRING fields
-// apply their normalizer and ID fields use the bytes exactly. An empty prefix
-// matches documents that have at least one indexed term for the field.
+// Matches a term or a numeric column value starting with `prefix`. TEXT
+// fields apply multi-term normalization without tokenization. STRING applies
+// its normalizer and ID uses the bytes exactly. An empty prefix matches any
+// indexed term or any numeric column value, respectively.
+// INT, FLOAT, DOUBLE, and DECIMAL accept signed decimal digits. INT only
+// accepts whole digits. A decimal point fixes the size of the number.
+// FLOAT and DOUBLE use the shortest decimal that reads back as the stored
+// value, written without an exponent and padded after the point as needed.
+// DECIMAL uses the field's scale, with extra fractional zeros allowed.
 message PrefixQuery {
   string field = 1;
   string prefix = 2;
 
   // After whole-prefix normalization, also match simple Unicode case
   // alternates. TEXT fields are supported. Uses a constant-score automaton.
+  // Ignored for numeric columns.
   bool case_insensitive = 3;
 
   // Max term expansions per segment. Unset/0 = every term with the prefix.
@@ -1022,7 +1028,7 @@ message PrefixQuery {
   // large dictionary costs at most this many postings lists per segment.
   // Any positive value is valid; negative values are rejected. Selection also
   // supports case_insensitive. Operator expansion and request memory limits
-  // still apply.
+  // still apply to terms. Numeric columns accept any value and ignore it.
   int32 max_expansions = 4;
 }
 

@@ -254,7 +254,8 @@ Anywhere a query goes, it can be a structured object or an expression string.
   never outranks the exact term, with `top_terms`, `top_terms_boost`, and
   `constant_score` rewrites; fuzzy clauses take part in block-max pruning
   like any other clause). `match` takes `fuzziness` too, making each analyzed
-  term fuzzy. Prefix, wildcard, regex, and TEXT/STRING/ID `match`
+  term fuzzy. Prefix also matches the decimal beginning of INT, FLOAT,
+  DOUBLE, and DECIMAL column values. Term prefix, wildcard, regex, and TEXT/STRING/ID `match`
   take an opt-in `case_insensitive` flag. Match scores case variants as one word,
   with the exact case of the query preferred slightly, weighted term frequency
   summed before BM25 saturation, and shared statistics. The others keep constant
