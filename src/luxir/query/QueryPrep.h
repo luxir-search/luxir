@@ -1583,6 +1583,13 @@ inline DomainHandle materializeEffectiveFilter(
   auto& weight = *source.weight;
   auto* prepared = source.prepared.get();
   auto* use = source.cacheUse;
+  // The live documents as they are, instead of a copy.
+  if (weight.matchesAllDocs() && !prepared && executionMode == Query::SupplierExecutionMode::ORDINARY) {
+    if (domain == nullptr) return DomainHandle().scoped(segment);
+    if (auto live = segment.liveDocsShared(); live && domain == &live->docset()) {
+      return DomainHandle::pinned(domain, live).scoped(segment);
+    }
+  }
   if (auto docs = borrowedReaderStableMembership(source, segment, executionMode); docs.get()) {
     assert(domain == nullptr || domain == segment.liveDocSet());
     return docs;
