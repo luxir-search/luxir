@@ -1118,6 +1118,38 @@ TEST_F(InstantQueryTest, rareWordSkipsAVeryCommonSplitInEveryStep) {
   EXPECT_EQ(1600u, asan("false").size());
 }
 
+TEST_F(InstantQueryTest, veryCommonHalvesRefuseASplitInTheirFieldOnly) {
+  helper.clear();
+  std::vector<Doc> docs{flatdoc("id", "title", "title_un", "the old man and the sea", "body_un", "a boat"),
+                        flatdoc("id", "known1", "title_un", "oldman", "body_un", "oldman"),
+                        flatdoc("id", "known2", "title_un", "other", "body_un", "oldman")};
+  for (int i = 0; i < 1600; ++i) {
+    docs.push_back(flatdoc("id", std::to_string(i), "title_un", "other",
+                           "body_un", i < 400 ? "an old man" : "a man who owned some of the houses here and was old"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto oldman = [&](std::string_view fields) {
+    return scores(run(std::format(R"({{"instant_query":{{"fields":[{}],"relax":false}}}})", fields), "oldman ", false, 4000));
+  };
+  // One title has the pair and two bodies the word: the other bodies show that a space is missing.
+  auto found = oldman(R"("title_un","body_un")");
+  EXPECT_EQ(3u, found.size());
+  EXPECT_TRUE(found.contains("title"));
+  EXPECT_EQ(2u, oldman(R"("body_un")").size());
+
+  // Now they are very common in titles too. By themselves these have the pair too rarely, but
+  // the bodies prove it for both.
+  docs.clear();
+  for (int i = 0; i < 2100; ++i) {
+    docs.push_back(flatdoc("id", std::format("more{}", i), "title_un", i < 600 ? "old man" : "man of old", "body_un", "an old man"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  EXPECT_EQ(1u, oldman(R"("title_un")").size());
+  found = oldman(R"("title_un","body_un")");
+  EXPECT_EQ(2503u, found.size());
+  EXPECT_TRUE(found.contains("title"));
+}
+
 TEST_F(InstantQueryTest, explainReportsWhenCorrectionsAreCut) {
   std::vector<Doc> docs;
   for (int at = 0; at < 5; ++at) {

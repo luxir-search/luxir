@@ -404,7 +404,8 @@ protected:
       }
       words = {places, fields, written, {.corrections = {.lengths = q.lengths}, .common = rules.common, .splitCount = rules.splitCount,
                                          .splitShare = rules.splitShare, .commonSplitShare = rules.commonSplitShare,
-                                         .commonSplitRatio = rules.commonSplitRatio, .begunSplitCount = rules.begunSplitCount,
+                                         .commonSplitRatio = rules.commonSplitRatio,
+                                         .commonSplitLetters = rules.commonSplitLetters, .begunSplitCount = rules.begunSplitCount,
                                          .begunSplitShare = rules.begunSplitShare, .everydayCount = rules.everydayCount,
                                          .everydayShare = rules.everydayShare, .loosest = (Reading)q.loosest,
                                          .replaceMissing = q.replaceMissing, .likelyFree = q.foundNone,
@@ -481,9 +482,9 @@ protected:
   }
 
   // The two words that stand for one. Empty for none.
-  std::string splitOf(std::string_view word, int64_t sample = 32768, int64_t splitCount = 5000) {
+  std::string splitOf(std::string_view word, int64_t sample = 32768, int64_t splitCount = 5000,
+                      std::vector<TypedWords::Field> fields = {{"body_w"}}, std::vector<int64_t>* docFreq = nullptr) {
     std::vector<TypedWords::Place> places(1);
-    std::vector<TypedWords::Field> fields{{"body_w"}};
     std::vector<TypedWords::Word> words{{word}};
     MemPool pool;
     Query::Context context(pool, *reader);
@@ -491,6 +492,7 @@ protected:
     auto spellings = Spellings::choose(context, typed).edges[0].spellings;
     auto split = std::ranges::find(spellings, Spelling::Kind::SPLIT, &Spelling::kind);
     if (split == spellings.end()) return {};
+    if (docFreq) docFreq->assign(split->docFreq.begin(), split->docFreq.end());
     return std::string(split->term) + " " + std::string(split->second);
   }
 
@@ -514,6 +516,7 @@ protected:
     if (random) {
       rules.commonSplitShare = 2 + (*random)() % 3;
       rules.commonSplitRatio = 1 + (*random)() % 3;
+      rules.commonSplitLetters = 2 + (*random)() % 2;
     }
     return rules;
   }
@@ -773,10 +776,11 @@ TEST_F(TypoToleranceTest, commonSplitsAgainstTheOracle) {
     body.push_back({i < 9 ? "to" : "be", 5});
     body.push_back({i < 9 ? "be" : "to", 6});
     if (i == 0) body.push_back({"tobe", 7});
+    if (i >= 12 && i < 14) doc.fields["title_w"] = {asAn};
     doc.deleted = i == 4 || i % 11 == 10;
   }
   indexDocs(12);
-  int kept = 0, refused = 0;
+  int kept = 0, refused = 0, titles = 0;
   for (int i = 0; i < 12; ++i) {
     auto policy = rules(&rng);
     for (auto [word, apart] : {std::pair<std::string, bool>{"asan", false}, {"asan", true}, {"tobe", false}, {"tobe", true}}) {
@@ -789,15 +793,29 @@ TEST_F(TypoToleranceTest, commonSplitsAgainstTheOracle) {
       Query::Context context(pool, *reader);
       const auto& result = Spellings::choose(context, typed.words);
       if (!apart) expectSame(expected, 1, result, typed.words.rules.loosest);
-      auto split = std::ranges::find(expected.word(0).spellings, Oracle::Kind::SPLIT, &Oracle::Spelling::kind);
-      bool accepted = split != expected.word(0).spellings.end();
-      EXPECT_EQ(word == "tobe" || policy.commonSplitRatio == 1, accepted);
-      EXPECT_EQ(accepted, std::ranges::contains(result.edges[0].spellings, Spelling::Kind::SPLIT, &Spelling::kind));
-      if (accepted) { EXPECT_EQ(word == "tobe" ? "to" : "as", split->word); }
-      kept += accepted;
-      refused += !accepted;
+      auto splits = [](const auto& spellings, auto kind, auto word) {
+        std::map<std::string, std::vector<int64_t>> out;
+        for (const auto& s : spellings) {
+          if (s.kind != kind) continue;
+          auto& docs = out[std::string(s.*word)];
+          docs.resize(s.docFreq.size());
+          std::ranges::transform(docs, s.docFreq, docs.begin(), std::ranges::max);
+        }
+        return out;
+      };
+      auto found = splits(expected.word(0).spellings, Oracle::Kind::SPLIT, &Oracle::Spelling::word);
+      EXPECT_EQ(found, splits(result.edges[0].spellings, Spelling::Kind::SPLIT, &Spelling::term));
+      auto split = found.find(word == "tobe" ? "to" : "as");
+      bool inBody = split != found.end() && split->second[1] > 0;
+      EXPECT_EQ(word == "tobe" || policy.commonSplitRatio == 1, inBody);
+      kept += inBody;
+      refused += !inBody;
+      bool inTitle = split != found.end() && split->second[2] > 0;
+      EXPECT_EQ(word == "asan" && (policy.commonSplitRatio == 1 || policy.commonSplitLetters == 2), inTitle);
+      titles += !inBody && inTitle;
     }
   }
+  EXPECT_GT(titles, 0);
   EXPECT_GT(kept, 0);
   EXPECT_GT(refused, 0);
 }
@@ -1509,6 +1527,45 @@ TEST_F(TypoToleranceTest, commonSplitStopsAtTheFirstSampleWithMatches) {
       EXPECT_GT(SkipStats::typoPairSampleDocs, block);
     }
   }
+}
+
+// Both halves are common in the bodies only. The title keeps the split if the bodies have it as often as
+// the word, and not less often than by chance, which the first sample is too small to say.
+TEST_F(TypoToleranceTest, commonSplitFromSamplesInAnotherField) {
+  constexpr int32_t block = Postings::DOCS_BLOCK_SIZE;
+  const Oracle::Value oldMan{{"old", 0}, {"man", 1}}, manOld{{"man", 0}, {"old", 1}}, old{{"old", 0}}, man{{"man", 0}};
+  for (auto [every, isSplit] : {std::pair{16, false}, {4, true}}) {
+    docs.assign(64 * block, {});
+    for (int i = 0; i < 64 * block; ++i) {
+      auto& doc = docs[(size_t)i];
+      auto& body = doc.fields["body_w"].emplace_back(i % every ? manOld : oldMan);
+      if (i < 6) body.push_back({"oldman", 2});
+      // Its one pair is in the second of 32 blocks, which no sample reads.
+      doc.fields["title_w"] = {i == 3 * block ? oldMan : i % 2 ? man : old};
+    }
+    indexUncached(docs.size());
+    EXPECT_EQ(isSplit ? "old man" : "", splitOf("oldman", 16 * block, 5000, {{"body_w"}, {"title_w"}}));
+    EXPECT_EQ("", splitOf("oldman", 16 * block, 5000));
+  }
+}
+
+// The first sample of the titles is the one block without the pair. The larger ones prove the split for all
+// fields, but not that the bodies have it more often than by chance.
+TEST_F(TypoToleranceTest, commonSplitProvenAfterTheFirstSample) {
+  constexpr int32_t block = Postings::DOCS_BLOCK_SIZE;
+  docs.assign(64 * block, {});
+  for (int i = 0; i < 64 * block; ++i) {
+    auto& doc = docs[(size_t)i];
+    auto& body = doc.fields["body_w"].emplace_back(i % 16 ? anAs : asAn);
+    if (i < 3) body.push_back({"asan", 2});
+    if (i < 32 * block) doc.fields["title_w"] = {i / block == 10 ? anAs : asAn};
+  }
+  indexUncached(docs.size());
+  std::vector<int64_t> docFreq;
+  EXPECT_EQ("as an", splitOf("asan", 16 * block, 5000, {{"body_w"}, {"title_w"}}, &docFreq));
+  ASSERT_EQ(2u, docFreq.size());
+  EXPECT_EQ(0, docFreq[0]);
+  EXPECT_GT(docFreq[1], 3000);
 }
 
 TEST_F(TypoToleranceTest, repartitioningCanChangeASplitSample) {

@@ -1671,6 +1671,7 @@ FilterKeyScope TypoQuery::appendFilterKey(FilterKeyBuilder& out, const FilterKey
   out.appendInt64(typed.rules.splitShare);
   out.appendInt64(typed.rules.commonSplitShare);
   out.appendInt64(typed.rules.commonSplitRatio);
+  out.appendInt64(typed.rules.commonSplitLetters);
   out.appendInt64(typed.rules.begunSplitCount);
   out.appendInt64(typed.rules.begunSplitShare);
   out.appendInt64(typed.rules.splitSample);

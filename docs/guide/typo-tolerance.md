@@ -94,12 +94,17 @@ marks the words that were found, so users see why a result is there.
 - **Words nobody uses** get help earlier, from 4 and 7 letters on: `dnue` is in no
   document, so it finds *Dune*. The same goes for a word that is rare beside a
   similar one.
-- **Split and joined words:** `bladerunner` finds *Blade Runner*, and `wifi`,
-  `wi-fi` and `wi fi` find each other. A word in more than 1,000 documents that
-  are also more than 1 in 800 is not split. When both halves are very common
-  in the same field, a word already in the index is split only if the pair
-  appears in at least 1,000 times as many documents. That applies once the word
-  is finished: while it is typed, `thema` also finds *The Matrix*.
+- **Split and joined words:** `bladerunner` finds *Blade Runner*, and `wifi`, `wi-fi` and
+  `wi fi` find each other. A word in more than 1,000 documents that are also more than 1
+  in 800 is not split. A word already in the index is not split in a field where both
+  halves are very common (each in more than 1,000 documents and more than 1 in 20): `asan`
+  does not find every text with "as an". Other fields still split it: `the oldman and the
+  sea` finds *The Old Man and the Sea* by its title, even if many descriptions have "old"
+  and "man". If both halves have only one or two letters, as in `isa`, one such field is
+  enough, and no field splits the word. All fields split it, however common the halves, if
+  one of them has the pair in at least 1,000 times as many documents as the word, as is
+  likely for `tobe`. That applies once the word is finished: while it is typed, `thema`
+  also finds *The Matrix*.
 - **Numbers in text** are words like any others. `fahrenheit 452` does not find
   *Fahrenheit 451*, as three digits are too short, but `1948` finds a title with
   *1984* if no document has 1948. `"no_edits": "digits"` keeps every digit as it was
