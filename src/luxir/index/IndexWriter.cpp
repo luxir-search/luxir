@@ -2170,7 +2170,7 @@ bool sameStoredType(const FieldSignature& a, const FieldSignature& b) {
     return it == signature.properties.end() ? std::string_view() : std::string_view(it->second);
   };
   return a.vectorEncoding == b.vectorEncoding
-      && std::ranges::all_of(std::initializer_list<std::string_view>{"type", "unit", "scale", "multi", "dims", "truncate_dims"},
+      && std::ranges::all_of(std::initializer_list<std::string_view>{"type", "unit", "scale", "dims", "truncate_dims", "value_ends_source"},
                              [&](auto key) { return property(a, key) == property(b, key); });
 }
 
@@ -2178,16 +2178,6 @@ bool sameStoredType(const FieldSignature& a, const FieldSignature& b) {
   throw SchemaError(std::format(
       "Cannot change existing field '{}' from {} to {}: segments hold its values; reindex into a new field",
       name, from, to));
-}
-
-// The type a segment's field name resolves to, or null. The lookup throws when
-// a template gained a variant that leaves no room for an existing name.
-FieldType* resolvedType(const Schema& schema, std::string_view name) {
-  try {
-    return schema.getFieldTypePtr(name);
-  } catch (const RequestError&) {
-    return nullptr;
-  }
 }
 
 std::string describeDefinition(FieldType& type) {
@@ -2198,8 +2188,8 @@ std::string describeDefinition(FieldType& type) {
 
 // Throws if a path whose rows a segment holds becomes a plain field.
 void checkSegmentPath(std::string_view path, const Schema& previous, const Schema& schema) {
-  auto* type = resolvedType(schema, path);
-  auto* old = resolvedType(previous, path);
+  auto* type = schema.getFieldTypePtr(path);
+  auto* old = previous.getFieldTypePtr(path);
   if (!type || type->type() == FieldType::NESTED || (old && old->type() != FieldType::NESTED)) return;
   refuseTypeChange(path, "type 'nested'", describeDefinition(*type));
 }
@@ -2211,9 +2201,11 @@ void checkSegmentField(PostingsReader& reader, int32_t ordinal, const FieldRecor
                        const Schema& previous, const Schema& schema) {
   if (header.type == FieldType::BIN) return;  // Stored resources record their own format.
   std::string_view name(header.name);
-  auto* type = resolvedType(schema, name);
-  if (!type) return;
-  auto* old = resolvedType(previous, name);
+  auto* type = schema.getFieldTypePtr(name);
+  // Value ends are read from the source field, never from a record of this name.
+  if (!type || dynamic_cast<ValueEndsFieldType*>(type)) return;
+  auto* old = previous.getFieldTypePtr(name);
+  if (dynamic_cast<ValueEndsFieldType*>(old)) old = nullptr;
   if (type->type() != header.type || type->segmentTypeParameters() != header.typeParameters) {
     if (old && old->type() == type->type() && old->segmentTypeParameters() == type->segmentTypeParameters()) return;
     refuseTypeChange(name, FieldType::describeType(header.type, header.typeParameters), describeDefinition(*type));
@@ -2223,14 +2215,6 @@ void checkSegmentField(PostingsReader& reader, int32_t ordinal, const FieldRecor
   if (old && old->type() == FieldType::STRING && header.type == FieldType::STRING
       && !flattenedType(old) != !flattenedType(type)) {
     refuseTypeChange(name, describeDefinition(*old), describeDefinition(*type));
-  }
-  // Readers of a single-valued field expect one value per document. Without a
-  // column to count, any field written as multi-valued may hold several.
-  auto multi = [](const FieldType& t) { return (t.segmentFlags() & FieldType::MULTI_VALUED) != 0; };
-  bool several = header.parts.has(FieldPart::COLUMN) ? header.numValues > header.docsWithField
-                                                     : (header.flags & FieldType::MULTI_VALUED) != 0;
-  if (!multi(*type) && several && !(old && !multi(*old))) {
-    refuseTypeChange(name, "multi-valued", "single-valued");
   }
   auto* vector = dynamic_cast<const VectorFieldType*>(type);
   if (!vector || header.numValues == 0) return;
@@ -2298,7 +2282,7 @@ std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
   }
   // Dropping a declaration can expose a template of another type.
   for (const auto& [name, signature] : before) {
-    checkAll |= !after.contains(name) && resolvedType(*schema, name);
+    checkAll |= !after.contains(name) && schema->getFieldTypePtr(name);
   }
   // A plugin field whose new definition does not read what an earlier one
   // wrote changes only while no published segment holds its outputs.

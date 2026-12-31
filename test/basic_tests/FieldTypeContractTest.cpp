@@ -6,6 +6,7 @@
 
 #include "luxir/query/QueryBuilder.h"
 #include "luxir/server/JsonRequest.h"
+#include "luxir/server/JsonResponse.h"
 #include "luxir/search/SortField.h"
 #include "luxir/value/ValueExprParser.h"
 #include "luxir/index/PostingsWriter.h"
@@ -354,10 +355,6 @@ TEST_F(FieldTypeContractTest, typeChangesOfPublishedDataAreRefused) {
       {R"("ip")", R"("string")", R"("10.0.0.1")", "type 'ip'", "type 'string'"},
       {R"({"type":"decimal","scale":2})", R"({"type":"decimal","scale":3})", "1.5", "scale 2", "scale 3"},
       {R"("long_range")", R"("double_range")", R"({"gte":1,"lt":5})", "'long_range'", "'double_range'"},
-      {R"({"type":"int","multi":"array"})", R"("int")", "[7,1]", "multi-valued", "single-valued"},
-      {R"({"type":"string","multi":"set"})", R"("string")", R"(["b","a"])", "multi-valued", "single-valued"},
-      {R"({"type":"text","multi":true})", R"("text")", R"(["b","a"])", "multi-valued", "single-valued"},
-      {R"({"type":"string","column":false,"multi":true})", R"({"type":"string","column":false})", R"(["b","a"])", "multi-valued", "single-valued"},
       {R"({"type":"vector","dims":2})", R"({"type":"vector","dims":3})", "[1,2]", "2 stored dimensions", "to 3"}}) {
     SCOPED_TRACE(c.from);
     CollectionHelper helper;
@@ -375,30 +372,56 @@ TEST_F(FieldTypeContractTest, typeChangesOfPublishedDataAreRefused) {
   }
 }
 
-TEST_F(FieldTypeContractTest, uncommittedMultiValuesFailSingleValuedRetrieval) {
-  struct Case { std::string_view type, multi, value; };
-  for (const auto& c : {Case{"int", R"("array")", "[7,1]"}, {"string", R"("set")", R"(["b","a"])"},
-                        {"float", "true", "[7,1]"}, {"geo_point", "true", "[[1,2],[3,4]]"}}) {
-    SCOPED_TRACE(c.type);
+TEST_F(FieldTypeContractTest, singleValuedSchemaRetrievesTheFirstValue) {
+  struct Case { std::string_view type, multi, one, two, first; };
+  for (const auto& c : {
+      Case{R"("type":"int")", R"("array")", "[7,1]", "[5]", "7"},
+      {R"("type":"text")", "true", R"(["b","a"])", R"(["c"])", R"("b")"},
+      {R"("type":"string","stored":false)", R"("array")", R"(["b","a"])", R"(["c"])", R"("b")"},
+      {R"("type":"string","stored":false,"index":"none","column":true)", R"("array")", R"(["b","a"])", R"(["c"])", R"("b")"},
+      {R"("type":"string","stored":false,"index":"none","column":true)", R"("set")", R"(["b","a"])", R"(["c"])", R"("a")"},
+      {R"("type":"vector","dims":2)", "true", "[[1.0,2.0],[3.0,4.0]]", "[[5.0,6.0]]", "[1.0,2.0]"},
+      {R"("type":"vector","dims":2)", "true", "[[1.0,2.0]]", "[[5.0,6.0]]", "[1.0,2.0]"}}) {
+    SCOPED_TRACE(std::format("{} {} {}", c.type, c.multi, c.one));
     CollectionHelper helper;
     helper.clear();
-    auto multi = std::format(R"({{"fields":{{"value":{{"type":"{}","multi":{}}}}}}})", c.type, c.multi);
-    changeSchema(helper, multi);
-    // Rows not yet published are not checked by the schema change.
-    ASSERT_TRUE(indexJson(helper, std::format(R"({{"id":"one","value":{}}})", c.value), 0).success);
-    changeSchema(helper, std::format(R"({{"fields":{{"value":"{}"}}}})", c.type));
-    ASSERT_TRUE(helper.index(flatdoc("id", "two"), UpdateMessage::COMMIT).success);
-    auto retrieve = [&] {
-      auto request = localReq(helper.getSearchEngine());
-      request->collection("main").topDocs("q").allQuery().fields({"value"});
-      request->execute(false);
-      return request->errorCode();
+    auto define = [&](std::string_view multi) {
+      changeSchema(helper, std::format(R"({{"fields":{{"value":{{{},"multi":{}}}}}}})", c.type, multi));
     };
-    EXPECT_EQ("field_type_mismatch", retrieve());
-    EXPECT_EQ(vecs("one", "two"), allIds(helper));
-    changeSchema(helper, multi);
-    EXPECT_EQ("", retrieve());
+    auto expect = [&](std::string_view one, std::string_view two) {
+      auto request = localReq(helper.getSearchEngine());
+      parseQueryRequest(R"({"sort":"id","fields":["value"]})", request->rawRequest(), request->mr);
+      request->collection("main").execute(1);
+      ASSERT_OK(request);
+      std::string body;
+      for (auto* response : request->responses) body += renderSearchResponseBody(response->proto);
+      EXPECT_TRUE(body.contains(std::format(R"({{"value":{}}},{{"value":{}}})", one, two))) << body;
+    };
+    define(c.multi);
+    ASSERT_TRUE(indexJson(helper, std::format(R"({{"id":"1","value":{}}})", c.one), 0).success);
+    ASSERT_TRUE(indexJson(helper, std::format(R"({{"id":"2","value":{}}})", c.two)).success);
+    ASSERT_TRUE(forceMerge(helper).success);
+    define("false");
+    auto second = c.two.substr(1, c.two.size() - 2);
+    expect(c.first, second);
+    // No value is lost: a merge under the new definition keeps them all.
+    ASSERT_TRUE(indexJson(helper, R"({"id":"3"})").success);
+    ASSERT_TRUE(forceMerge(helper).success);
+    expect(c.first, second);
+    define(c.multi);
+    expect(c.multi == R"("set")" ? R"(["a","b"])" : c.one, c.two);
   }
+}
+
+TEST_F(FieldTypeContractTest, valueEndsReplaceAVariantOfAnyType) {
+  CollectionHelper helper;
+  helper.clear();
+  changeSchema(helper, R"({"fields":{"title":{"type":"text","variants":{"endpos":"string"}}}})");
+  ASSERT_TRUE(indexJson(helper, R"({"id":"one","title":"a b"})").success);
+  changeSchema(helper, R"({"fields":{"title":{"type":"text","variants":{},"endpos":true}}})");
+  // The old variant's values are still there.
+  expectRefused(helper, R"({"fields":{"title":{"type":"text","variants":{"endpos":"int"},"endpos":false}}})",
+                {"'title__endpos'", "'string'", "'int'"});
 }
 
 TEST_F(FieldTypeContractTest, typeChangesReachTemplatesVariantsAndNestedPaths) {
@@ -440,7 +463,7 @@ TEST_F(FieldTypeContractTest, tooLongTemplateInstanceDoesNotBlockSchemaChanges) 
   changeSchema(helper, R"({"templates":{"_x":"int"}})");
   std::string name = std::string(123, 'a') + "_x";
   ASSERT_TRUE(indexJson(helper, std::format(R"({{"id":"one","{}":1}})", name)).success);
-  // The variant leaves no room for the existing name, which stops resolving.
+  // The variant leaves no room for the existing name.
   EXPECT_NO_THROW(changeSchema(helper, R"({"templates":{"_x":{"type":"int","variants":{"raw":"string"}}}})"));
   EXPECT_NO_THROW(changeSchema(helper, R"({"fields":{"other":"int"},"templates":{"_y":"int"}})"));
   EXPECT_NO_THROW(changeSchema(helper, R"({"templates":{"_x":"int"}})"));

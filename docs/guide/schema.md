@@ -1809,11 +1809,6 @@ segments hold values the new type cannot read. The error names the field, the
 old type and the new one. The check covers:
 
 - `type`, `scale`, `unit`, and the element type of a range field;
-- `multi` to `false`, when a segment holds a document with several values. A
-  field without a column (`text`, or a `string` with `column: false`) keeps no
-  count of them, so this is refused whenever a segment holds the field as
-  multi-valued, even with one value per document. A field that is only stored
-  is not checked;
 - a vector field's `dims` and `truncate_dims`, when the new stored dimension
   differs from the one in a segment, and encoding changes to or from `bit`;
 - fields created from a template, variants, and fields inside nested paths;
@@ -1829,13 +1824,16 @@ To change a type, use a new field or variant label and reindex. Deleted
 documents count until a merge drops their values. Once no committed segment
 holds the field, any type is accepted.
 
-The check does not see documents that are not committed yet, so commit before
-changing a type. If segments of another type do result, queries that use the
+Changing `multi` to `false` is accepted. Existing segments keep all the values
+of a document, and queries can still match each of them, but retrieval returns
+only the first. Changing `multi` back makes all of them visible again; reindex
+to drop them.
+
+The check does not see documents that are not committed yet, including those of
+a commit in progress. Before changing a type, stop writes to the field and
+commit. If segments of another type do result, queries that use the
 field fail: with `field_type_mismatch` when the segments agree on a type that
 is not the schema's, and with `invalid_request` when they hold different types.
-If a field became single-valued and a segment holds several values for a
-document, retrieving the field fails with `field_type_mismatch`. Changing it
-back to multi-valued is allowed.
 
 Segments record a `string` field and a `flattened` one alike, so only the
 previous schema tells them apart. Dropping the field and declaring it again as
