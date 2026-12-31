@@ -68,7 +68,7 @@ TEST_F(ScalarFieldTypesTest, booleanQueries) {
   EXPECT_EQ(vecs("b"), hits(R"({"match":{"flag":"false"}})"));
   EXPECT_EQ(vecs("a", "c"), hits(R"("flag:true")"));
   EXPECT_EQ(vecs("b"), hits(R"({"expr":"flag:false"})"));
-  EXPECT_EQ(vecs("a", "c"), hits(R"({"simple_query":{"q":"flag:true","fields":["id"]}})"));
+  EXPECT_EQ(vecs("a", "c"), hits(R"({"simple_query":{"q":"flag:true","fields":["id"],"qualifiers":["flag"]}})"));
   EXPECT_EQ(vecs("a", "b", "c"), hits(R"({"any_of":{"field":"flag","values":[true,"false"]}})"));
   EXPECT_EQ(vecs("a", "b", "c"), hits(R"({"range":{"field":"flag","gte":false,"lte":true}})"));
   EXPECT_EQ(vecs("a", "c"), hits(R"({"range":{"field":"flag","gt":false}})"));
@@ -100,7 +100,7 @@ TEST_F(ScalarFieldTypesTest, booleanInvalidValues) {
   EXPECT_FALSE(indexJson(R"({"id":"bad","tags_bs":[true,"yes"]})").success);
   EXPECT_TRUE(helper.index(flatdoc("id", "good", "tags_bs", false), UpdateMessage::COMMIT).success);
   EXPECT_EQ(vecs("a"), hits(R"({"match":{"tags_bs":true}})"));
-  EXPECT_TRUE(run(R"({"query":{"simple_query":{"q":"flag:dune","fields":["id"]}}})")->ok());
+  EXPECT_TRUE(run(R"({"query":{"simple_query":{"q":"flag:dune","fields":["id"],"qualifiers":["flag"]}}})")->ok());
 }
 
 TEST_F(ScalarFieldTypesTest, booleanOutputAndFacets) {
@@ -349,7 +349,7 @@ TEST_F(DecimalFieldTypesTest, literalsAndIntegerBounds) {
   EXPECT_EQ(vecs("c"), hits(R"({"range":{"field":"price","gte":10.005}})"));
   EXPECT_EQ(vecs("a", "b", "d"), hits(R"({"range":{"field":"price","lt":10.005}})"));
   EXPECT_EQ(vecs("c"), hits(R"({"expr":"price:>10"})"));
-  EXPECT_EQ(vecs("a"), hits(R"({"simple_query":{"q":"price:1.005","fields":["id"]}})"));
+  EXPECT_EQ(vecs("a"), hits(R"({"simple_query":{"q":"price:1.005","fields":["id"],"qualifiers":["price"]}})"));
   EXPECT_EQ(vecs("d"), hits(R"({"range":{"field":"price","lt":-10.004}})"));
   EXPECT_TRUE(helper.index(flatdoc("id", "int", "n_i", 10, "wide_i", INT64_C(9007199254740993)), UpdateMessage::COMMIT).success);
   EXPECT_EQ(vecs("int"), hits(R"({"range":{"field":"n_i","gte":9.5,"lt":10.5}})"));
@@ -810,8 +810,8 @@ TEST_F(IpFieldTypesTest, literalsAndCidr) {
   EXPECT_EQ(vecs("a", "c"), hits(R"({"any_of":{"field":"addr","values":["10.0.0.2","2001:db8::1"]}})"));
   EXPECT_EQ(vecs("a"), hits(R"({"multi_match":{"text":"hello","fields":["*"]}})"));
   EXPECT_EQ(vecs("b"), hits(R"({"multi_match":{"text":"10.0.0.10","fields":["*"]}})"));
-  EXPECT_EQ(vecs("a"), hits(R"({"simple_query":{"q":"addr:10.0.0.2","fields":["label_s"]}})"));
-  EXPECT_TRUE(run(R"({"query":{"simple_query":{"q":"addr:dune","fields":["label_s"]}}})")->ok());
+  EXPECT_EQ(vecs("a"), hits(R"({"simple_query":{"q":"addr:10.0.0.2","fields":["label_s"],"qualifiers":["addr"]}})"));
+  EXPECT_TRUE(run(R"({"query":{"simple_query":{"q":"addr:dune","fields":["label_s"],"qualifiers":["addr"]}}})")->ok());
   EXPECT_EQ(vecs("c"), hits(R"({"expr":"addr:'2001:db8::1'"})"));
   auto typed = localReq(helper.getSearchEngine());
   auto& top = typed->collection("main").topDocs("q").fields({"id"});

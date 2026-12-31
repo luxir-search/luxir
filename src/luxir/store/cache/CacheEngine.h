@@ -45,6 +45,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -60,6 +61,7 @@
 #include "PinPath.h"
 #include "Headroom.h"
 #include "luxir/store/FetchOutcome.h"
+#include "luxir/store/ReadServiceQueue.h"
 
 namespace luxir::cache {
 
@@ -100,7 +102,7 @@ inline constexpr uint32_t kPooledLedgers = 64;
 
 // One source read at a time for a run of chunks this fetch moved to LOADING: it publishes them
 // resident, or gives them back.
-struct Fetch {
+struct Fetch : ReadQueueLink {  // Queued with an op to issue: the file's queue, under loadMu.
   Engine& engine;                    // Kept alive by the handle.
   std::shared_ptr<FileState> handle;  // Keeps the file's cache state alive until the fetch is gone.
   uint32_t first;
@@ -111,10 +113,12 @@ struct Fetch {
   uint64_t issued = 0;     // Bytes of the op in flight.
   bool wrote = false;      // An op was issued, or a stale chunk taken over: the chunks' memory may hold pages.
   bool advisory = true;    // No required slot waits on it yet; the next op it issues says so. Under loadMu.
+  bool adviceOp = false;   // Its op in flight was issued as advice. Under loadMu.
   bool metadata = false;   // Some ask it serves reads metadata. Under loadMu.
   ReadContextPtr context;  // Its starter's, or the first demand's to join it as unissued advice. Under loadMu.
   uint64_t metaBytes = 0;  // Reserved for the fetch and one source work item.
-  Fetch* next = nullptr;          // The file's queue of fetches with an op to issue.
+  bool onePass = false;    // Every ask so far was CacheRead::onePass. Under loadMu.
+  Fetch* planNext = nullptr;      // The plan that made it, until the plan joins the file's queue.
   std::shared_ptr<FetchOutcome> outcome;  // Shared with demands that joined this fill.
   Fetch(Engine& engine, std::shared_ptr<FileState> handle, uint32_t first) noexcept
       : engine(engine), handle(std::move(handle)), first(first) {}
@@ -135,15 +139,16 @@ public:
   // Loading. All under loadMu.
   std::mutex loadMu;
   std::map<uint32_t, Fetch*> active;  // Fetches queued or in flight, by first chunk.
-  Fetch* queueHead = nullptr;
-  Fetch* queueTail = nullptr;
+  ReadServiceQueue queue;      // Fetches with an op to issue, by class and context.
   uint32_t inflight = 0;       // Ops issued and not completed.
+  uint32_t adviceInflight = 0; // Of those, ops issued as advice.
   bool hold = false;           // A queue-full retry waits for the next completion of this file.
   std::exception_ptr expired;  // Set once the source proves the file gone: missing chunks stay missing.
 
   // Fixed at open.
   uint32_t concurrency = 1;
   uint32_t readChunks = 1;     // Chunks one fetch may span.
+  uint32_t gapChunks = 0;      // Missing chunks a fetch reads through to reach the next run.
   uint64_t maxOpBytes = 0;     // The source's limit for one op when it is under a chunk; else zero.
   uint64_t mapBytes = 0;
   void* meta = nullptr;        // One allocation behind states, ages, summary and blockPopulated.
@@ -178,6 +183,26 @@ public:
 
 struct LoadSubmission;
 
+// What refused a reservation: the core's cap, an allocation account, or the caller cannot tell.
+enum class Refusal : uint8_t { CAP, ACCOUNT, UNKNOWN };
+
+// The reclaim attempts of an asker's required reservations. Each reservation's first attempt runs at
+// once. Later ones wait first, for fills to finish, pins to go and other asks to take what they
+// reserved, and stop at the engine's admission wait (counted from the asker's first attempt), at the
+// request's deadline, or as soon as waiting cannot help. Engine::admitted ends one reservation.
+struct Admission {
+  uint32_t attempts = 0;        // Of every reservation.
+  bool waiting = false;         // The current reservation already had its immediate attempt.
+  bool drainBlocked = false;    // The last attempt could not scan, even if the drain has since completed.
+  bool retriedRoom = false;     // The current reservation retried once without a pass because room was there.
+  uint64_t observedPinned = 0;  // What the last attempt's scan found pinned.
+  uint64_t freed = 0;           // What the last attempt's pass gave back.
+  // Charge a pass handed to this asker instead of to the budget, which no other ask can take. Its next
+  // reservation draws on it first; what is left goes back to the budget with Engine::dropCredit.
+  uint64_t credit = 0;
+  std::chrono::steady_clock::time_point started;
+};
+
 // One required slot of a submit() call, touched only by its owner.
 struct Demand {
   static constexpr size_t inlineCapacity = 2;
@@ -195,10 +220,9 @@ struct Demand {
   Node* node = nullptr;    // Where the slot's pending record sits; null when it needs none.
   uint32_t rec = 0;
   bool promised = false;   // The record holds a promise of room in the parent's index.
-  bool attempted = false;  // One reclaim attempt shared by fetch planning and settlement.
-  bool drainBlocked = false; // The attempt could not scan, even if the drain has since completed.
   uint8_t inlineSize = 0;  // Number of live inline entries, or spilled when overflow is active.
-  uint64_t observedPinned = 0;  // What that attempt's scan found pinned.
+  Group* group = nullptr;  // The ledger's pin group, whose charge is what the request itself holds.
+  Admission admission;     // Shared by fetch planning and settlement.
   std::exception_ptr error;  // The first failure.
   union {  // Distinct fetch outcomes in extent order.
     Inline local = {};
@@ -255,7 +279,9 @@ struct PassResult {
   uint64_t retiredBytes = 0;
   uint64_t restoredBytes = 0;  // Found pinned, or taken back by an asker.
   uint64_t freedBytes = 0;
+  uint64_t claimedBytes = 0;  // Of freedBytes: kept charged for the asker that ran the pass.
   bool drainBlocked = false;
+  bool finishedOnly = false; // What one-pass readers finished with covered the need: the clock stood still.
 };
 
 // Where the independently created root ledgers of one pin account find the account's group. A bucket
@@ -344,12 +370,16 @@ class Engine {
     uint32_t pooledLedgers = 0;                // How many: at most kPooledLedgers. Under mu.
     std::atomic<uint64_t> ledgerCreations = 0; // Creation attempts, updated under mu without a shared RMW.
     int64_t liveLedgers = 0;                   // Ledgers created here and not yet destroyed. Under mu.
+    // Item loans by the shard of the thread that took them, which also returns them. Relaxed
+    // atomics on the shard's own line: no RMW shared between threads that keep to their shards.
+    std::atomic<uint64_t> itemCheckouts = 0, itemDeclines = 0;
+    std::atomic<int64_t> itemLoans = 0, itemLoanPeak = 0;
   };
   struct alignas(16) Stripe : SpinLock {};
   // Counters. Relaxed atomics: written on slow paths, read by stats().
   struct Counters {
     std::atomic<uint64_t> fetches = 0, fetchBytes = 0, fetchFailures = 0, fetchRetries = 0, joins = 0, gapBytes = 0;
-    std::atomic<uint64_t> advisoryDropped = 0, admissionAttempts = 0, admissionFailures = 0, rescues = 0;
+    std::atomic<uint64_t> advisoryDropped = 0, admissionAttempts = 0, admissionWaits = 0, admissionFailures = 0, rescues = 0;
     std::atomic<uint64_t> passes = 0, passNs = 0, scanNs = 0, discardNs = 0, retiredChunks = 0, restoredChunks = 0;
     std::atomic<uint64_t> discardedChunks = 0, discardFailures = 0, scannedNodes = 0, scannedRecords = 0;
     std::atomic<uint64_t> files = 0, ledgerNodes = 0, ledgerGroups = 0, residentBytes = 0, staleChunks = 0;
@@ -403,6 +433,7 @@ class Engine {
   std::atomic<HeadroomSwitch> switchedWhy = HeadroomSwitch::NONE; // Written only by the successful switcher.
   std::atomic<uint64_t> drainFailures = 0; // Refusals whose reclaim attempt was prevented by the drain.
   uint64_t headroomGap = 0; // Immutable effective switch threshold, including the background reserve.
+  uint64_t advisoryFloor = 0; // Immutable: headroom advice leaves to required asks.
   uint64_t gracePending = 0; // Generation plus one of the one sealed close batch. Under reclaimMu.
   uint64_t graceDone = 0; // Highest completed close generation plus one. Under reclaimMu.
   std::atomic<uint64_t> closedGraceBytes = 0; // Last coordinator observation of closed files awaiting grace.
@@ -426,9 +457,23 @@ class Engine {
   uint64_t passBufferBytes = 0;          // Reserved for the two arrays: what they hold now.
   uint32_t handSlot = 0;                 // The clock hand.
   uint32_t handChunk = 0;
+  uint64_t claimWant = 0;                // What the running pass keeps charged for its asker.
+  uint64_t claimed = 0;                  // Of that, what it has kept so far.
   std::mutex closingMu;
   FileImpl* closedHead = nullptr;        // Files without handles, not yet destroyed. Under closingMu.
   std::atomic<uint32_t> closedFiles = 0;
+  // What one-pass readers finished with, oldest first. A full ring forgets its oldest range, whose
+  // chunks then age like any other, so readers of a cache without pressure cost no more than this.
+  static constexpr uint32_t kFinishedRanges = 1024;
+  struct FinishedRange { uint32_t file, first, last; };
+  std::mutex finishedMu;
+  std::array<FinishedRange, kFinishedRanges> finished;  // Ring. Under finishedMu, as the next two.
+  uint32_t finishedHead = 0;
+  uint32_t finishedCount = 0;
+  std::atomic<uint64_t> finishedEvictions = 0;
+  void selectFinished(uint64_t targetBytes, uint64_t& bytes) noexcept;
+  void forgetFinished(uint32_t file) noexcept;  // Before the file's id can be another's.
+  bool retire(FileImpl& file, uint32_t chunk, uint64_t& bytes) noexcept;
   std::atomic<uint32_t> stateWaiters = 0;  // Threads waiting for a FREEING chunk's outcome.
   std::atomic<uint32_t> freeSeq = 0;       // Bumped when FREEING chunks change state while someone waits.
   bool background = false; // A coordinator handles the reserve or headroom close grace.
@@ -440,16 +485,34 @@ class Engine {
   Counters counters;
 
   // Budget and admission.
-  bool reserve(FileImpl& file, uint64_t bytes) noexcept;
+  // Takes from `credit` first, when given: charge a pass handed to the asker. Says what refused.
+  bool reserve(FileImpl& file, uint64_t bytes, uint64_t* credit = nullptr, Refusal* refusal = nullptr) noexcept;
   void unreserve(FileImpl& file, uint64_t bytes) noexcept;
-  void reserveMeta(uint64_t bytes);  // With the one reclaim attempt; throws CacheFullError.
+  void reserveMeta(uint64_t bytes);  // With bounded reclaim attempts; throws CacheFullError.
+  // A reclaim attempt for a reservation of `needed` bytes that `refusal` refused, after waiting when it
+  // is not the reservation's first: false when no attempt should be made and the reservation fails.
+  // The pass frees up to `target` and, with `handOff`, keeps what the credit lacks of `needed` charged
+  // as the admission's credit. Waiting cannot free what the asker's own request holds: `ownPinned`, and
+  // `ownLoading`, fills it claimed that are not issued until it is done planning. No lock may be held.
+  bool admit(Admission& admission, uint64_t needed, uint64_t target, bool handOff, Refusal refusal,
+             uint64_t ownPinned, uint64_t ownLoading, RequestControl* caller) noexcept;
+  void dropCredit(Admission& admission) noexcept {
+    budget.release(admission.credit);
+    admission.credit = 0;
+  }
+  // The reservation fit: the next one starts with an immediate attempt; the wait bound carries on.
+  void admitted(Admission& admission) noexcept {
+    dropCredit(admission);
+    admission.waiting = false;
+    admission.retriedRoom = false;
+  }
+  [[noreturn]] void throwFull(uint64_t needed, const Admission& admission);
   bool reserveLow() const noexcept {
     return opts.evict && opts.capacityBytes && opts.reclaimReserveBytes &&
         budget.headroom() < (int64_t)opts.reclaimReserveBytes;
   }
   void maybeKick() noexcept;
-  PassResult reclaimFor(uint64_t needed) noexcept;
-  [[noreturn]] void throwFull(uint64_t needed, uint64_t observedPinned, bool attempted, bool drainBlocked = false);
+  PassResult reclaimFor(uint64_t needed, uint64_t claim = 0) noexcept;
 
   // Files.
   FileImpl* fileAt(uint32_t id) const noexcept;
@@ -458,7 +521,7 @@ class Engine {
     return stripes[(file.pin.id * 0x9E3779B1u + group) & (kStripes - 1)];
   }
   void setSummaryLocked(FileImpl& file, uint32_t group) noexcept;
-  void publish(FileImpl& file, uint32_t first, uint32_t end) noexcept;
+  void publish(FileImpl& file, uint32_t first, uint32_t end, bool onePass) noexcept;
   bool discard(FileImpl& file, uint32_t first, uint32_t count) noexcept;
   void depopulate(FileImpl& file, uint32_t first, uint32_t count) noexcept;
   void destroyFile(FileImpl* file) noexcept;
@@ -480,9 +543,11 @@ class Engine {
 
   // Loading.
   struct Plan;
-  template <class Lock> bool reclaimDemand(Demand& demand, uint64_t needed, Lock& lock) noexcept;
+  template <class Lock> bool reclaimDemand(Demand& demand, uint64_t needed, uint64_t target, bool handOff,
+                                           Refusal refusal, uint64_t ownLoading, Lock& lock,
+                                           RequestControl* caller) noexcept;
   void planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& plan, uint32_t first, uint32_t last,
-               Demand* demand, bool metadata, const ReadContextPtr& context,
+               Demand* demand, bool metadata, bool onePass, const ReadContextPtr& context,
                const std::shared_ptr<FileState>& handle, RequestControl* caller);
   void pump(FileImpl& file) noexcept;
   void onRead(Fetch* fetch, std::exception_ptr error) noexcept;
@@ -493,7 +558,8 @@ class Engine {
   void wakeFreeing() noexcept;
 
   // Reclaim.
-  PassResult pass(uint64_t targetBytes, bool force) noexcept;
+  PassResult pass(uint64_t neededBytes, uint64_t targetBytes, bool force, bool clockOnly = false) noexcept;
+  void releaseFreed(FileImpl& file, uint64_t bytes) noexcept;  // Under reclaimMu: what a pass frees.
   void selectVictims(uint64_t targetBytes, bool respectAge, uint64_t& bytes, uint64_t& freed) noexcept;
   template <bool Hooks, class Visit> void scanNode(Node* node, Visit&& visit) noexcept;
   template <class Visit> void scanNodes(bool hooks, Visit&& visit) noexcept;
@@ -543,6 +609,7 @@ public:
   AccountBucket& bucketOf(const PinAccount* account) noexcept { return accounts[bucketIndex(account)]; }
 
   CacheStats stats() const;
+  void finishedReading(FileImpl& file, uint32_t first, uint32_t last) noexcept;
   uint64_t reclaimNow(uint64_t targetBytes, bool force);
   void settleClosed();
   static size_t bucketIndex(const PinAccount* account) noexcept {

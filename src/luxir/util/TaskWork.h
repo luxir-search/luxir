@@ -36,7 +36,7 @@ enum class FanoutOutcome {
 // Process counters for fan-out measurements. Production counters come first.
 inline std::atomic<uint64_t> fanoutOutcomes[(size_t)FanoutOutcome::COUNT]{};
 inline std::atomic<uint64_t> fanoutPublishedShares{0};  // Submitted by adaptive evaluations.
-inline std::atomic<uint64_t> fanoutParallelSearches{0};  // Adaptive searches that published.
+inline std::atomic<uint64_t> fanoutParallelSearches{0};  // Adaptive searches that published, by round.
 inline std::atomic<uint64_t> fanoutShareStartDelayNsSum{0};
 inline std::atomic<uint64_t> fanoutShareStartDelayCount{0};
 inline std::atomic<uint64_t> fanoutShareStartDelayNsMax{0};

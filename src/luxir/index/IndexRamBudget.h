@@ -231,7 +231,7 @@ public:
 
   class Guard {
   public:
-    enum class Kind { Work, Draining, RetainedDeletes, RetirableDeletes };
+    enum class Kind { Work, Draining, Transient, RetainedDeletes, RetirableDeletes };
 
   private:
     IndexRamBudget* budget = nullptr;
@@ -414,7 +414,13 @@ private:
   mutable std::mutex registryMutex;
   std::vector<std::shared_ptr<MergeDemandEntry>> mergeDemands;
   std::vector<std::shared_ptr<PressureEntry>> pressureListeners;
+  // Pinged on every capacity release, like merge demand: writers holding
+  // update batches back (admissionHeld) retry them.
+  std::vector<std::shared_ptr<PressureEntry>> capacityListeners;
   int64_t drainingBytes = 0;
+  // The part of drainingBytes charged by forceAcquireTransient.  It leaves
+  // when its owner completes, not when a flush does.
+  int64_t transientBytes = 0;
   uint64_t nextWaiter = 0;
 
   using CallbackList = boost::container::small_vector<std::shared_ptr<CallbackSlot>, 8>;
@@ -471,12 +477,15 @@ private:
   }
 
   void collectAdmissionCallbacksLocked(CallbackList& callbacks) const {
-    callbacks.reserve(callbacks.size() + mergeDemands.size());
+    callbacks.reserve(callbacks.size() + mergeDemands.size() + capacityListeners.size());
     auto* first = firstFeasibleCompletionLocked();
     for (const auto& entry : mergeDemands) {
       if (entry->registered && entry->bytes != 0 && (!entry->minimumFree || entry.get() == first)) {
         callbacks.push_back(entry->callback);
       }
+    }
+    for (const auto& entry : capacityListeners) {
+      if (entry->registered) callbacks.push_back(entry->callback);
     }
   }
 
@@ -565,6 +574,10 @@ private:
         assert(prev >= bytes);
         assert(draining >= 0 && draining <= bytes && drainingBytes >= draining);
         drainingBytes -= draining;
+        if (kind == Guard::Kind::Transient) {
+          assert(draining == bytes && transientBytes >= bytes);
+          transientBytes -= bytes;
+        }
         if (deletes != 0) {
           [[maybe_unused]] int64_t live = liveDeleteBytes.fetch_sub(deletes, std::memory_order_relaxed);
           assert(live >= deletes);
@@ -616,6 +629,7 @@ private:
   }
 
   void clearDraining(int64_t bytes, int64_t deletes) noexcept {
+    CallbackList admissions;
     CallbackList pressure;
     try {
       {
@@ -623,8 +637,11 @@ private:
         assert(drainingBytes >= bytes);
         drainingBytes -= bytes;
         liveDeleteBytes.fetch_add(deletes, std::memory_order_relaxed);
+        // Less draining can lift admissionHeld().
+        collectAdmissionCallbacksLocked(admissions);
         if (pressureNeededLocked()) collectPressureCallbacksLocked(pressure);
       }
+      notifyCallbacks(admissions);
       notifyCallbacks(pressure);
     } catch (...) {
     }
@@ -675,6 +692,7 @@ private:
       const std::lock_guard<std::mutex> lock(registryMutex);
       entry->registered = false;
       std::erase(pressureListeners, entry);
+      std::erase(capacityListeners, entry);
     } catch (...) {
     }
   }
@@ -730,20 +748,23 @@ public:
 
   // Charges bytes that leave on their own, such as admitted update requests
   // waiting for or in the update graph (UpdateAdmission).  Like a draining
-  // inverter they count for admission, so merges wait while ingest has RAM
-  // queued, but not for pressure: flushing inverters would not free them,
-  // only cut small segments.  Never refuses and never blocks; the caller
-  // bounds what it charges.
+  // inverter they count for merge admission, so merges wait while ingest has
+  // RAM queued, but not for pressure: flushing inverters would not free them,
+  // only cut small segments.  They are not flush bytes, though: they leave
+  // when their update completes, which a held batch never reaches, so
+  // admissionHeld() leaves them out.  Never refuses and never blocks; the
+  // caller bounds what it charges.
   Guard forceAcquireTransient(int64_t bytes) {
     assert(bytes >= 0);
     {
       const std::lock_guard<std::mutex> lock(registryMutex);
       reserved.fetch_add(bytes, std::memory_order_relaxed);
       drainingBytes += bytes;
+      transientBytes += bytes;
     }
     Guard guard(*this, bytes);
     guard.drainingBytes = bytes;
-    guard.kind = Guard::Kind::Draining;
+    guard.kind = Guard::Kind::Transient;
     return guard;
   }
 
@@ -771,6 +792,41 @@ public:
     PressureRegistration registration(*this, std::move(entry));
     if (notify) registration.entry->callback->notify();
     return registration;
+  }
+
+  // Called (outside the budget's locks) whenever capacity may have been
+  // released, including a drop in draining bytes.  The callback must not block
+  // or take a lock that is held while releasing a reservation; it only
+  // schedules a retry.  Unregistered by resetting the returned registration.
+  PressureRegistration registerCapacityListener(std::function<void()>&& callback) {
+    auto slot = std::make_shared<CallbackSlot>(std::move(callback));
+    auto entry = std::make_shared<PressureEntry>();
+    entry->callback = std::move(slot);
+    {
+      const std::lock_guard<std::mutex> lock(registryMutex);
+      capacityListeners.push_back(entry);
+    }
+    return PressureRegistration(*this, std::move(entry));
+  }
+
+  // Whether new document batches should wait before taking an inverter.
+  // Pressure discounts draining inverters (they are on their way out), so on
+  // its own it bounds only the live inverters: when flushes fall behind
+  // ingest, each generation of inverters fills to the cap and is shed while
+  // the previous ones still drain, and the reservations, all of them real
+  // memory, grow without bound.  Holding new batches while reservations
+  // exceed the cap AND some flush is draining bounds them at the cap plus
+  // the batches already running.  A draining flush always drains (it never
+  // waits on a held batch), so a held batch is always released; with nothing
+  // draining the cap stays soft as before, and pressure sheds an idle
+  // inverter, which then drains.  Transient bytes (forceAcquireTransient)
+  // count on neither side: a held batch keeps its own request bytes charged,
+  // so holding for them would never end.
+  bool admissionHeld() const {
+    const std::lock_guard<std::mutex> lock(registryMutex);
+    int64_t cap = total.load(std::memory_order_relaxed);
+    return cap != 0 && drainingBytes > transientBytes
+        && reserved.load(std::memory_order_relaxed) - transientBytes > cap;
   }
 
   // True when reservations exceed the cap (never when uncapped).  This does

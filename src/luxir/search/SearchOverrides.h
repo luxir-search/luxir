@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdlib>
@@ -32,6 +33,16 @@ struct DomainSourceStats {
 // Independent operations and segments can update these observations in parallel.
 inline DomainSourceStats* domainSourceStatsForTests = nullptr;
 
+// Toggle and observations for replaying highlighting over the same inputs.
+inline bool disableHighlightPostings = false;
+enum class HighlightPath { POSTINGS, INELIGIBLE, UNBOUND, NO_POSITIONS, NO_ENTRY, GAP, MISMATCH, COUNT };
+struct HighlightPathStats {
+  std::array<std::atomic<size_t>, (size_t)HighlightPath::COUNT> rows = {};
+  std::atomic<size_t> buckets = 0;
+  size_t count(HighlightPath path) const { return rows[(size_t)path].load(std::memory_order_relaxed); }
+};
+inline HighlightPathStats* highlightPathStats = nullptr;
+
 // Page-member traversal overrides affect work, never membership.
 enum class CollapseMemberStrategy { AUTO, KEYS, DOMAIN_WALK };
 inline CollapseMemberStrategy collapseMemberStrategy = CollapseMemberStrategy::AUTO;
@@ -46,6 +57,13 @@ inline bool disableTopDocsFilterFold = false;
 
 // A/B baseline for unscored field-sort match-window collection.
 inline bool disableFieldSortBulk = false;
+
+// A/B baseline for run-encoded ord columns: walk them value by value, as any
+// other ord column, instead of a run at a time (forEachOrdRun). Responses are
+// the same either way.
+inline bool disableOrdRunWalksForTests = false;
+// Counts the segment walks forEachOrdRun takes, when set.
+inline std::atomic<int64_t>* ordRunWalksForTests = nullptr;
 
 // Test override for one segment's range-facet bucket-domain builder budget.
 // Zero selects the production constant; tests set a tiny nonzero value to
@@ -207,6 +225,15 @@ inline bool forceFieldSortBestFirst = false;
 // a progress checkpoint) after this many leaf gathers (0 = production
 // progress checkpoints only), so the hand-off is reachable on small corpora.
 inline int64_t forceFieldSortWorkCapForTests = 0;
+
+// A/B baseline for sorting a range on the sort field straight off its column.
+// Default false means a field sort whose whole constraint is such a range
+// gathers the best leaves inside it, where that is cheaper than producing the
+// range's matches first.
+inline bool disableFieldSortRangeDomain =
+    std::getenv("LUXIR_DISABLE_FIELD_SORT_RANGE_DOMAIN") != nullptr;
+// Test-only: bypass the price of that route, never its capability.
+inline bool forceFieldSortRangeDomain = false;
 
 // A/B baseline for the seeded two-pass query-driven field-sort driver.
 // Default false means eligible query-driven field sorts fill the heap from

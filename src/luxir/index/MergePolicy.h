@@ -55,7 +55,8 @@ struct MergeSegment {
 };
 
 // The size limits a collection's merges respect (MergePolicyDef's
-// max_merged_segment_bytes, max_merged_segment_docs, deletes_pct_allowed).
+// max_merged_segment_bytes, max_merged_segment_docs, deletes_pct_allowed),
+// and when it counts as quiet for idle merges (idle_merge_after_ms).
 // The writer enforces the caps when it admits a merge's sources, for every
 // policy; a policy may read them to plan merges that fill a segment.
 struct MergeLimits {
@@ -73,14 +74,21 @@ struct MergeLimits {
   static constexpr uint64_t REMOTE_MAX_BYTES = 1 * GiB;
   static constexpr int64_t REMOTE_MAX_DOCS = 10'000'000;
   static constexpr int32_t DEFAULT_DELETES_PCT_ALLOWED = 20;
+  static constexpr int64_t DEFAULT_IDLE_MERGE_AFTER_MS = 60'000;
+  static constexpr int64_t MAX_IDLE_MERGE_AFTER_MS = 30LL * 24 * 3600 * 1000;
 
   uint64_t maxMergedSegmentBytes = DEFAULT_MAX_BYTES;  // 0 = unlimited
   int64_t maxMergedSegmentDocs = DEFAULT_MAX_DOCS;     // 0 = unlimited
   // A segment the policy no longer merges is rewritten once more than this
   // percent of its documents are deleted; 100 never rewrites.
   int32_t deletesPctAllowed = DEFAULT_DELETES_PCT_ALLOWED;
+  // How long after the last flush the writer asks the policy for idle merges
+  // (MergePolicy::findIdleMerges); 0 = never.
+  int64_t idleMergeAfterMs = DEFAULT_IDLE_MERGE_AFTER_MS;
 
-  static MergeLimits unlimited() { return {0, 0, 100}; }
+  bool operator==(const MergeLimits&) const = default;
+
+  static MergeLimits unlimited() { return {0, 0, 100, 0}; }
 
   // Whether a merge output of `liveBytes` and `liveDocs` stays within both caps.
   bool fits(uint64_t liveBytes, int64_t liveDocs) const {
@@ -101,20 +109,37 @@ struct MergeLimits {
   }
 };
 
-// Ids of the segments to merge into one.
+// Node-level defaults for the caps above, by collection kind (0 = unlimited).
+// Set from --indexing.merge-max-* at launch; an explicit MergePolicyDef field
+// still wins. The initial values are the MergeLimits constants.
+struct MergeLimitDefaults {
+  uint64_t maxBytes = MergeLimits::DEFAULT_MAX_BYTES;
+  int64_t maxDocs = MergeLimits::DEFAULT_MAX_DOCS;
+  uint64_t vectorMaxBytes = MergeLimits::VECTOR_MAX_BYTES;
+  int64_t vectorMaxDocs = MergeLimits::VECTOR_MAX_DOCS;
+  uint64_t remoteMaxBytes = MergeLimits::REMOTE_MAX_BYTES;
+  int64_t remoteMaxDocs = MergeLimits::REMOTE_MAX_DOCS;
+
+  bool operator==(const MergeLimitDefaults&) const = default;
+};
+
+// Ids of candidate segments in admission order.
 using MergeSpec = std::vector<uint64_t>;
 
 // Decides which segments of a collection merge. The writer asks after a
 // flush, a merge, force-merge resume, or a change to the published policy
-// selection or node merge factor. It evaluates the policy on the serial merge worker
+// selection or node merge factor. When findMerges has nothing to run and no
+// segment has been flushed for MergeLimits::idleMergeAfterMs, it asks
+// findIdleMerges, at most one admitted idle merge per quiet period. It evaluates the policy on the serial merge worker
 // using the segments present at selection. It runs the first runnable spec after trimming
 // unknown, empty, merging and duplicate sources and skipping sets left with
-// fewer than two sources. If admission or execution stalls a set, the
-// writer skips it until a source leaves the live set or its deletes change.
-// Scheduling, the RAM budget and merge admission stay with the writer.
-// Admission takes a spec's segments in order and stops at the first that
-// would carry the output past the collection's MergeLimits, so a spec is best
-// given in segId order.
+// fewer than two sources. Admission tries starting points in spec order when
+// fields disagree or resource limits leave fewer than two sources. An attempt
+// stops at the first compatible source that would exceed the collection's
+// MergeLimits, so a spec is best given in segId order. An execution failure
+// stalls the admitted set. Retry timers, budget changes, or sort changes can
+// make it eligible again. Scheduling, the RAM budget and merge admission stay
+// with the writer.
 //
 // Calls are serialized per collection and made under the writer's index
 // lock: keep them to in-memory work beyond the summary reads. A policy is
@@ -125,9 +150,19 @@ public:
   virtual ~MergePolicy() = default;
 
   // Merges to run now, most urgent first; empty when none is due.
-  // `segments` are all of the collection's live segments in segId order,
-  // terminal ones included (MergeSegment::terminal).
+  // `segments` are in segId order, including terminal segments. The writer
+  // may ask again with members of a stalled set removed.
   virtual std::vector<MergeSpec> findMerges(std::span<const MergeSegment> segments) const = 0;
+
+  // Merges to run once the collection has gone quiet and findMerges has none:
+  // typically the small segments ordinary merges leave waiting for peers that
+  // never come. Same input and contract as findMerges. Empty by default. A
+  // policy that returns a set here should not return it again once merged,
+  // or quiet collections keep rewriting the same data.
+  virtual std::vector<MergeSpec> findIdleMerges(std::span<const MergeSegment> segments) const {
+    (void)segments;
+    return {};
+  }
 
   // The tier of a segment, reported in segment stats (merge_level); 0 for a
   // policy without tiers.

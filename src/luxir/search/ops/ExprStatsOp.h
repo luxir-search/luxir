@@ -27,6 +27,7 @@
 #include "luxir/util/SegmentMergeDriver.h"
 #include "luxir/value/AggregateExpr.h"
 #include "luxir/value/AggregateFunctionRegistry.h"
+#include "luxir/value/AggregateSketchState.h"
 
 namespace luxir {
 
@@ -52,6 +53,9 @@ class ExprStatsOp : public SearchOp {
   // Followers use the producer set and bound fields of this leader.
   ExprStatsOp* producerLeader = nullptr;
   std::vector<ExprStatsOp*> members;
+  // Term hashes shared by this op's string sketch states. Destroyed with the
+  // op, before the request and its memory tracker.
+  std::optional<AggregateTermHashCache> termHashes;
 
   // Producers that read one bare numeric column, fed from a single walk of it
   // per segment instead of one walk (or one count() per document) each.
@@ -91,7 +95,7 @@ class ExprStatsOp : public SearchOp {
       auto* field = infos.at((size_t)segment.ord);
       if (!field) return nullptr;
       const auto& info = *field;
-      if (info.docsWithField != segment.maxDoc()) return nullptr;
+      if (info.docsWithField != segment.maxDoc() || info.endValueRanks()) return nullptr;
     }
     return producer.resolved.denseFacetState;
   }
@@ -108,8 +112,11 @@ class ExprStatsOp : public SearchOp {
   }
 
   template <typename Output>
-  static void writeOutputValue(api::Val& target, const BucketScalar& value, const Output& output) {
-    if constexpr (std::is_same_v<Output, NativeValueOutput>) {
+  static void writeOutputValue(api::Val& target, const BucketScalar& value, const Output& output,
+                               std::pmr::memory_resource& mr) {
+    if (value.type == BucketValueType::BYTES) {
+      writeAggregateValue(target, value, mr);
+    } else if constexpr (std::is_same_v<Output, NativeValueOutput>) {
       writeAggregateValue(target, integerAggregateOutput(value));
     } else if (!value.valid) {
       if constexpr (std::is_same_v<Output, IsoValueOutput>) {
@@ -131,7 +138,7 @@ class ExprStatsOp : public SearchOp {
   void warnFailure(BucketScalar result, uint64_t outputFlags) const {
     if (nativeOutput(outputFlags)) result = integerAggregateOutput(result);
     if (result.failure == AggregateFailure::NONE) return;
-    req.warnOnce("aggregate_eval_failed", fmt::format(
+    record.warnOnce("aggregate_eval_failed", fmt::format(
         "aggregate op '{}' emitted null: {}", name,
         aggregateFailureReason(result.failure)));
   }
@@ -150,6 +157,15 @@ public:
     // The first recorded step in the group may belong to a follower.
     bindAggregateOrdinals(leader.aggregate, *leader.view, leader.fields);
     leader.fieldsBound = true;
+    for (AggregateProducer& producer : leader.aggregate.producers) {
+      if (producer.ordinalSource.ords == nullptr || producer.resolved.state.initProducer == nullptr) {
+        continue;
+      }
+      if (!leader.termHashes) {
+        leader.termHashes.emplace(req.memoryTracker, fmt::format("metric '{}' term hashes", leader.name));
+      }
+      producer.ordinalSource.hashes = &*leader.termHashes;
+    }
     for (auto* member : leader.members) {
       member->fields = leader.fields;
       member->fieldsBound = true;
@@ -183,6 +199,20 @@ public:
 
   enum class ColumnRead : uint8_t { NONE, VALUES, COUNT };
 
+  static bool numericColumn(const ValueNode& column) {
+    if (column.kind != ValueNodeKind::COLUMN || column.type == ValueType::COLUMN_ONLY
+        || column.source != nullptr) {
+      return false;
+    }
+    switch (column.columnType) {
+      case FieldType::INT: case FieldType::FLOAT: case FieldType::DOUBLE:
+      case FieldType::DATE: case FieldType::BOOLEAN: case FieldType::DECIMAL:
+        return true;
+      default:
+        return false;
+    }
+  }
+
   // How a producer reads a bare numeric column of the request's row space:
   // its raw values (a bare column input), or, for a value count
   // (countsColumnValues: value_count, and sum(count(column)) as the parser
@@ -190,19 +220,6 @@ public:
   // the column node.
   static ColumnRead columnRead(const AggregateProducer& producer, uint32_t& node) {
     const ValueProgram& input = *producer.input;
-    auto numericColumn = [](const ValueNode& column) {
-      if (column.kind != ValueNodeKind::COLUMN || column.type == ValueType::COLUMN_ONLY
-          || column.source != nullptr) {
-        return false;
-      }
-      switch (column.columnType) {
-        case FieldType::INT: case FieldType::FLOAT: case FieldType::DOUBLE:
-        case FieldType::DATE: case FieldType::BOOLEAN: case FieldType::DECIMAL:
-          return true;
-        default:
-          return false;
-      }
-    };
     if (!numericColumn(input.root())) return ColumnRead::NONE;
     node = input.rootNode;
     return producer.countsColumnValues() ? ColumnRead::COUNT : ColumnRead::VALUES;
@@ -226,6 +243,30 @@ public:
       uint32_t node;
       return columnRead(producer, node) != ColumnRead::NONE;
     });
+  }
+
+  // A one-argument sum, min or max over a multi-valued numeric column of the
+  // request's row space, into a raw-capable state: in a segment where the
+  // column holds one value per document, the producer binds to the raw
+  // column (bindAggregateInput). Sets node to the column node.
+  static bool singleValueReducerRead(const AggregateProducer& producer, uint32_t& node) {
+    const AggregateStateOps& state = producer.resolved.state;
+    if (state.countsValues || state.accumulateRawPoint == nullptr
+        || state.accumulateRawBatch == nullptr) {
+      return false;
+    }
+    const ValueProgram& input = *producer.input;
+    const ValueNode& root = input.root();
+    if (root.kind != ValueNodeKind::FUNCTION || root.childCount != 1 || valueArray(root.type)) {
+      return false;
+    }
+    bool sum = root.opcode == ValueOpcode::NONE && root.function != nullptr
+        && root.function->name == "sum";
+    if (!sum && root.opcode != ValueOpcode::MIN && root.opcode != ValueOpcode::MAX) return false;
+    const ValueNode& column = input.nodes[root.children[0]];
+    if (!numericColumn(column) || !valueArray(column.type)) return false;
+    node = root.children[0];
+    return true;
   }
 
   bool readsColumnOf(const ExprStatsOp& other) const {
@@ -279,6 +320,7 @@ public:
   // any order: extremes, cardinality, and integer (or decimal)
   // sums and averages. A floating sum rounds by the order of its merges.
   static bool mergesExactly(const AggregateProducer& producer) {
+    if (producer.countsColumnValues()) return true;
     if (producer.function == nullptr) return false;
     std::string_view name = producer.function->name;
     if (name == "min" || name == "max" || name == "cardinality") return true;
@@ -360,6 +402,58 @@ public:
         ? FacetBucketConcurrency::ANY : FacetBucketConcurrency::SERIAL;
   }
 
+  // Whether folding the column's values answers a producer whose input is a
+  // one-argument reducer over that column (singleValueReducerRead) in this
+  // segment. With one value per document the reducer is that value, except
+  // that a floating sum drops non-finite values and -0.0 (rawSingleValue).
+  // With several, only the least of the documents' least values, or the
+  // greatest of the greatest, is the column's own extreme, and only over every
+  // document. A floating array reduces equal zeros in array order, which the
+  // column's bounds do not record.
+  static bool foldsColumnValues(const AggregateProducer& producer, const ValueNode& column,
+                                const DecodedFieldRecord& info, DocSet* domain) {
+    const ValueNode& root = producer.input->root();
+    bool floating = column.columnType == FieldType::FLOAT || column.columnType == FieldType::DOUBLE;
+    bool extreme = root.opcode == ValueOpcode::MIN || root.opcode == ValueOpcode::MAX;
+    if (!info.endValueRanks()) return extreme || !floating;
+    if (domain || !extreme || producer.function == nullptr
+        || (floating && (info.flags & FieldType::MULTI_ARRAY))) return false;
+    return producer.function->name == (root.opcode == ValueOpcode::MIN ? "min" : "max");
+  }
+
+  // The numeric column whose min or max a producer is, bare or through a
+  // one-argument reducer (singleValueReducerRead), or null. Floating columns
+  // are left out: their least value is not always their first point (-0.0).
+  const ValueNode* extremeColumn(uint32_t index) const {
+    const AggregateProducer& producer = aggregate.producers[index];
+    if (producer.function == nullptr || producer.countsColumnValues()
+        || (producer.function->name != "min" && producer.function->name != "max")) return nullptr;
+    const ValueNode& root = producer.input->root();
+    uint32_t node = producer.input->rootNode;
+    if (root.kind != ValueNodeKind::COLUMN) {
+      if (!singleValueReducerRead(producer, node)) return nullptr;
+    } else if (root.source || root.columnMultiValued) return nullptr;
+    const ValueNode& column = producer.input->nodes[node];
+    if (!numericColumn(column) || column.columnType == FieldType::FLOAT
+        || column.columnType == FieldType::DOUBLE) return nullptr;
+    return &column;
+  }
+
+  // The record of `field` in a segment when every producer is the min or max
+  // of that column and its points answer for a range of it: one value per
+  // document that has the field. Null otherwise.
+  const DecodedFieldRecord* rangeExtremesInfo(size_t segment, std::string_view field) const {
+    if (inputDomain != nullptr || aggregate.producers.empty() || disableColumnSummaryAggregatesForTests) return nullptr;
+    const DecodedFieldRecord* found = nullptr;
+    for (uint32_t i = 0; i < aggregate.producers.size(); i++) {
+      const ValueNode* column = extremeColumn(i);
+      if (column == nullptr || column->text != field) return nullptr;
+      found = fields[i].values[(size_t)(column - aggregate.producers[i].input->nodes.data())].at(segment);
+      if (found == nullptr || !found->points() || found->numValues != found->docsWithField) return nullptr;
+    }
+    return found;
+  }
+
   // Try the field record first, then the column index. Only a contributing
   // partial leaf or inconclusive bound needs the value payload. A filtered
   // rank walk requires a dense scalar column, where ranks equal doc ids.
@@ -368,44 +462,67 @@ public:
     const AggregateProducer& producer = aggregate.producers[index];
     const ValueNode& root = producer.input->root();
     // A value count takes the column shape route (accumulateValueCounts).
-    if (root.kind != ValueNodeKind::COLUMN || root.source || root.columnMultiValued
-        || !producer.resolved.state.accumulateColumnRange || producer.countsColumnValues()
+    if (!producer.resolved.state.accumulateColumnRange || producer.countsColumnValues()
         || disableColumnSummaryAggregatesForTests || disableColumnBatchWalkForTests) return false;
-    const auto* info = fields[index].values[producer.input->rootNode].at(segment);
+    uint32_t node = producer.input->rootNode;
+    bool reducer = root.kind != ValueNodeKind::COLUMN;
+    if (reducer) {
+      if (BoundValueProgram::disableSingleValueColumnsForTests
+          || !singleValueReducerRead(producer, node)) return false;
+    } else if (root.source || root.columnMultiValued) return false;
+    const ValueNode& column = producer.input->nodes[node];
+    const auto* info = fields[index].values[node].at(segment);
     const auto* number = info ? info->numberColumn() : nullptr;
     if (!number || !info->numValues) return true;
-    if (domain && (info->docsWithField != segment.maxDoc() || info->endValueRanks())) return false;
+    if (reducer && !foldsColumnValues(producer, column, *info, domain)) return false;
+    if (info->endValueRanks() && (domain || !reducer)) return false;
+    if (domain && info->docsWithField != segment.maxDoc()) return false;
     if (sparseIntColWalk(domain) && !arrayCoversLeaf(domain, segment.maxDoc())) return false;
 
     size_t summarized = 0;
     const auto* bounds = info->scalarBounds();
     if (!domain && bounds && accumulator.addColumnRange(
-            index, {bounds->min, bounds->max}, info->numValues, std::nullopt)) {
+            index, column.columnType, {bounds->min, bounds->max}, info->numValues, std::nullopt)) {
       summarized = NumColumnFormat::LeafMeta::leafCount(info->numValues);
     } else {
-      IntColReader::Index column(segment.postingsReader(), *info);
-      const auto& leaves = column.leafMeta();
+      IntColReader::Index reader(segment.postingsReader(), *info);
+      const auto& leaves = reader.leafMeta();
       auto consume = [&](std::span<const int64_t> batch) {
-        accumulator.addRawBatch(index, batch, root.columnType);
+        accumulator.addRawBatch(index, batch, column.columnType);
       };
       using Batch = IntColBatchVisitor<decltype(consume)>;
       struct Visitor : Batch {
         AggregateAccumulator& accumulator;
         uint32_t index;
+        FieldType::Type columnType;
         const NumColumnFormat::LeafMeta& leaves;
         size_t& summarized;
 
         bool coveredLeaf(int64_t begin, int64_t end) {
           if (this->count) this->flush();
           int64_t leaf = begin / NumColumnFormat::LEAF_ZONE_SIZE;
-          bool used = accumulator.addColumnRange(index, leaves.leafZone(leaf), end - begin, leaves.leafSum(leaf));
+          bool used = accumulator.addColumnRange(index, columnType, leaves.leafZone(leaf), end - begin,
+                                                 leaves.leafSum(leaf));
           summarized += used;
           return used;
         }
+
+        // A run of one value (NumColumn::forEachRun: a RUNS block's runs, a
+        // constant block) and a DICT code's values fold like a range whose
+        // bounds are that value, without decoding.
+        void valueRun(const IntZoneRun& run, int64_t value) {
+          if (!accumulator.addColumnRange(index, columnType, {value, value}, (uint64_t)run.count,
+                                          (__int128)value * run.count)) {
+            Batch::valueRun(run, value);
+          }
+        }
+        void valueCount(int64_t value, int64_t count) {
+          valueRun(IntZoneRun{0, count, count, IntZoneRun::Kind::ALL, nullptr, {}}, value);
+        }
       };
       int64_t buffer[Batch::BATCH];
-      Visitor visitor{{buffer, consume}, accumulator, index, leaves, summarized};
-      walkIntColZones(domain, leaves, [&]() -> const NumColumn& { return column.openValues(); }, visitor);
+      Visitor visitor{{buffer, consume}, accumulator, index, column.columnType, leaves, summarized};
+      walkIntColZones(domain, leaves, [&]() -> const NumColumn& { return reader.openValues(); }, visitor);
       if (visitor.count) visitor.flush();
     }
     if (aggregateExecutionStatsForTests) {
@@ -434,7 +551,7 @@ public:
         member.withOutput(member.flags, mr, [&](auto output) {
           getTarget(nullptr, member, [&](api::Val& val) {
             routeTarget<api::ArrVal>(val, mr, [&](api::Val& target) {
-              writeOutputValue(target, result, output);
+              writeOutputValue(target, result, output, mr);
             });
           });
         });
@@ -469,6 +586,14 @@ public:
       if (bound.stringColumn == nullptr || bound.stringColumn->ords == nullptr) return;
       int64_t numOrds = thisOp().fields[binding.producerIndex].ords->numOrds();
       size_t maxSetBytes = disableCardinalityOrdSetsForTests ? 0 : MAX_ORD_SET_BYTES;
+      // A distinct count sees each value once per run: every doc of a run
+      // holds the same ord.
+      if (binding.producer->resolved.state.accumulateOrdBatch != nullptr
+          && ordRunWalk(*bound.stringColumn->ords)) {
+        accumulateOrdRuns(accumulator, binding, *bound.stringColumn->ords, domain, maxDoc, numOrds,
+                          maxSetBytes);
+        return;
+      }
       std::array<int64_t, BATCH_SIZE> values;
       size_t count = 0;
       auto flush = [&] {
@@ -545,7 +670,12 @@ public:
         if (bound.mapping != nullptr) return;
         if (node == nullptr) node = &bound;
       }
-      if (!values.empty()) node = &bind(values.front());
+      if (!values.empty()) {
+        const auto& first = values.front();
+        node = &bind(first);
+        if (node->column && node->column->multiValued()
+            && !op.aggregate.producers[first.producer].input->nodes[first.node].columnMultiValued) return;
+      }
       for (const ColumnWalk::Reader& reader : values) done[reader.producer] = 1;
       for (const ColumnWalk::Reader& reader : counts) done[reader.producer] = 1;
 
@@ -585,7 +715,7 @@ public:
             rest.clear();
             for (const ColumnWalk::Reader& reader : values) {
               if (program.producers[reader.producer].resolved.state.accumulateColumnRange
-                  && accumulator.addColumnRange(reader.producer, leaves.leafZone(leaf),
+                  && accumulator.addColumnRange(reader.producer, columnType, leaves.leafZone(leaf),
                                                 end - begin, leaves.leafSum(leaf))) {
                 summarized++;
               } else {
@@ -646,6 +776,34 @@ public:
         for (int64_t value : raw) present += !std::isnan(sortableInt32ToFloat((int32_t)value));
       }
       return present;
+    }
+
+    // accumulateColumn's distinct ord batches, one ord per run of a
+    // run-encoded column.
+    LUXIR_NOINLINE void accumulateOrdRuns(AggregateAccumulator& accumulator,
+                                          BoundAggregateInput& binding, OrdColReader& column,
+                                          DocSet* domain, int32_t maxDoc, int64_t numOrds,
+                                          size_t maxSetBytes) {
+      std::array<int64_t, BATCH_SIZE> values;
+      size_t count = 0;
+      int64_t missing = 0;
+      auto push = [&](int64_t value) LUXIR_INLINE {
+        values[count++] = value;
+        if (count == values.size()) {
+          accumulator.addOrdBatch(binding.producerIndex, {values.data(), count}, numOrds,
+                                  maxSetBytes);
+          count = 0;
+        }
+      };
+      if (!forEachOrdRun(domain, column, binding.ordMapping, maxDoc, missing,
+                         [&](int64_t value, const OrdRun&) { push(value); })) {
+        // A sparse array domain is walked by value (forEachOrdRun).
+        forEachOrdValue(domain, column, binding.ordMapping, maxDoc, missing,
+                        [&](int32_t, int64_t value) LUXIR_INLINE { push(value); });
+      }
+      if (count != 0) {
+        accumulator.addOrdBatch(binding.producerIndex, {values.data(), count}, numOrds, maxSetBytes);
+      }
     }
 
     void accumulateExpression(AggregateAccumulator& accumulator,
@@ -759,6 +917,30 @@ public:
           }
         } catch (const ValueEvaluationError&) {
           accumulator.fail(AggregateFailure::VALUE_EVALUATION);
+        }
+      };
+      if constexpr (Ordered) driver.contribute((size_t)segnum, accumulate);
+      else driver.contribute(accumulate);
+    }
+
+    // min and max of the column a range filters: the range's first and last
+    // points in a segment where each document holds one value.
+    bool takesColumnRange(int32_t segnum, const ColumnRange& range) override {
+      return thisOp().rangeExtremesInfo((size_t)segnum, range.field) != nullptr;
+    }
+
+    void calcColumnRange(int32_t segnum, const ColumnRange& range) override {
+      auto accumulate = [&](AggregateAccumulator& accumulator) {
+        auto& segment = thisOp().view->segments()[(size_t)segnum];
+        auto pool = MemPool::threadLocalPoolGuard();
+        PointsReader points(segment.postingsReader(), *thisOp().rangeExtremesInfo((size_t)segnum, range.field));
+        auto found = points.extremesIn(range.values, pool.pool().make_span<uint32_t>(points.maxPointsPerLeaf()),
+                                       pool.pool().make_span<int64_t>(points.maxPointsPerLeaf()));
+        skipCount(SkipStats::rangeExtremePointsArms);
+        if (!found) return;
+        std::array values{found->lo, found->hi};
+        for (uint32_t i = 0; i < thisOp().aggregate.producers.size(); i++) {
+          accumulator.addRawBatch(i, values, thisOp().extremeColumn(i)->columnType);
         }
       };
       if constexpr (Ordered) driver.contribute((size_t)segnum, accumulate);
@@ -1122,8 +1304,28 @@ public:
       trackFinalizedCapacity();
     }
 
+    // The value of a bucket no document reached: an initialized state
+    // finished, as an empty domain outside the count pass gives (value_count
+    // gives 0). A dense average state only exists for non-empty buckets.
+    BucketScalar emptyValue() {
+      if (denseFacetState != nullptr) {
+        return BucketScalar::missing(resultType, thisOp().aggregate.root().nature);
+      }
+      std::vector<std::max_align_t> emptyState(
+          (entryBytes + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t));
+      initEntry(emptyState.data());
+      return finishState(emptyState.data(), 0);
+    }
+
     void finalize(void* entry, int64_t count) override {
-      BucketScalar result = finishState(entry, count);
+      pushFinalized(finishState(entry, count));
+    }
+
+    void finalizeEmpty() override {
+      pushFinalized(emptyValue());
+    }
+
+    void pushFinalized(const BucketScalar& result) {
       size_t slot = resultType == BucketValueType::DOUBLE ? finalizedDoubles.size() : finalizedValues.size();
       if (result.valid) {
         finalizedValid[slot / 64] |= uint64_t{1} << (slot % 64);
@@ -1218,23 +1420,13 @@ public:
         if (arr.v.empty()) build::allocArray(arr.v, entries.size(), mr);
       });
       auto& arr = oneofMut<api::ArrVal>(*value);
-      std::vector<std::max_align_t> emptyState;
+      std::optional<BucketScalar> empty;
       thisOp().withOutput(thisOp().flags, mr, [&](auto output) {
         for (size_t i = 0; i < entries.size(); i++) {
-          // A bucket no document reached finishes an initialized state, as an
-          // empty domain does outside the count pass (value_count gives 0).
-          // A dense average state only exists for non-empty buckets.
-          if (entries[i] == nullptr && denseFacetState == nullptr && emptyState.empty()) {
-            emptyState.resize((entryBytes + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t));
-            initEntry(emptyState.data());
-          }
-          BucketScalar result = entries[i] == nullptr
-              ? (denseFacetState != nullptr
-                     ? BucketScalar::missing(resultType, thisOp().aggregate.root().nature)
-                     : finishState(emptyState.data(), 0))
-              : finishState(entries[i], counts[i]);
+          if (entries[i] == nullptr && !empty) empty = emptyValue();
+          BucketScalar result = entries[i] == nullptr ? *empty : finishState(entries[i], counts[i]);
           thisOp().warnFailure(result);
-          writeOutputValue(const_cast<api::Val&>(arr.v[i]), result, output);
+          writeOutputValue(const_cast<api::Val&>(arr.v[i]), result, output, mr);
           if (entries[i] != nullptr) entries[i] += entryBytes;
         }
       });
@@ -1448,7 +1640,7 @@ public:
             assert(bucket.owner.value >= 0);
             assert(bucket.output.value >= 0);
             writeOutputValue(const_cast<api::Val&>(arr.v[(size_t)bucket.output.value]),
-                             results[(size_t)bucket.owner.value], output);
+                             results[(size_t)bucket.owner.value], output, mr);
           }
         });
       }
@@ -1558,6 +1750,9 @@ public:
     api::Val* getTargetForSub(SearchResponse* resp, SearchOp& sub) override { return nullptr; }
     void calc(FanoutScope* tg, int32_t segnum, DomainHandle domain) override {}
     void calcAll(FanoutScope* tg, std::span<const DomainHandle> domains) override {}
+    // Reads nothing, so it leaves the choice to its leader, a sibling.
+    bool takesColumnRange(int32_t segnum, const ColumnRange& range) override { return true; }
+    void calcColumnRange(int32_t segnum, const ColumnRange& range) override {}
     size_t facetBucketObservedBytes() const override { return 0; }
   };
 
@@ -1577,8 +1772,11 @@ public:
   }
 
   bool canInline() override {
-    // An inline leader would not write its followers' results.
+    // An inline leader would not write its followers' results. A serialized
+    // state (a merge of $var states) is never inline: it is neither a sort key
+    // nor a fixed-size entry.
     return !producerLeader && members.empty() && !aggregate.hasIndirectStates
+        && aggregate.root().type != BucketValueType::BYTES
         && std::ranges::all_of(aggregate.producers, [](const AggregateProducer& producer) {
       return producer.resolved.state.inlineCapable
           && (producer.countsColumnValues()
@@ -1599,6 +1797,32 @@ public:
           || producer.resolved.state.accumulateKeyedRawBatch == nullptr
           || producer.resolved.state.accumulateRawPoint == nullptr) return false;
       return producer.countsColumnValues() || sharedRead(producer) != ColumnRead::NONE;
+    });
+  }
+
+  // Every producer reads a numeric column that may hold one value per
+  // document in a segment though the field is multi-valued: a reducer over
+  // it (singleValueReducerRead), its value count, or a single-valued column.
+  // The inline calculator takes keyed batches in the segments where that
+  // holds and folds per document in the others (InlineCalc::startSeg), so a
+  // count pass may fold the op whatever the segments hold. Only states that
+  // merge exactly qualify: the count pass merges segments in schedule order,
+  // while a result-stage binding folds them in segment order.
+  bool inlinesAsSegmentColumnBatch() const override {
+    return !producerLeader && members.empty() && !aggregate.hasIndirectStates
+        && std::ranges::all_of(aggregate.producers, [](const AggregateProducer& producer) {
+      const AggregateStateOps& state = producer.resolved.state;
+      if (!state.inlineCapable || state.accumulateKeyedRawBatch == nullptr
+          || state.accumulateRawPoint == nullptr || !mergesExactly(producer)) {
+        return false;
+      }
+      uint32_t node = 0;
+      switch (columnRead(producer, node)) {
+        case ColumnRead::VALUES: return !producer.input->nodes[node].columnMultiValued;
+        case ColumnRead::COUNT: return true;
+        case ColumnRead::NONE: return singleValueReducerRead(producer, node);
+      }
+      return false;
     });
   }
 

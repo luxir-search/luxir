@@ -79,8 +79,9 @@ public:
   }
 };
 
-// Which global ords of a string facet may become ordinary buckets. Counting is
-// unaffected; only selection consults it. Two tiers:
+// Which global ords of a string facet may become ordinary buckets. Counting
+// covers the span of the intervals and stays exact there; selection applies the
+// rest. Two tiers:
 // - The ord tier: sorted, disjoint ord intervals, resolved once per request
 //   from the prefix, the include and exclude lists, and the literal shapes of
 //   both regexes (global ords follow term order, so a prefix is one interval).

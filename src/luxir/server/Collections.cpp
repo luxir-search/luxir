@@ -3,12 +3,21 @@
 
 #include "Collections.h"
 #include "BucketSyncer.h"
+#include "luxir/index/MergeStage.h"
 #include "luxir/reader/Postings.h"
 #include <format>
 #include <thread>
 #include "Promotion.h"
 #include "ControlExecutor.h"
+#include <xxhash.h>
 #include "luxir/api/index_files.h"
+#include "luxir/index/LiveDocsWriter.h"
+#include "luxir/reader/DocsEnum.h"
+#include "luxir/reader/TermsEnum.h"
+#include "luxir/search/IndexReader.h"
+#include "luxir/search/TermHeadsCache.h"
+#include "luxir/search/WordRows.h"
+#include "luxir/search/ColumnCodes.h"
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/reader/IdFilter.h"
 #include "luxir/schema/Schema.h"
@@ -23,11 +32,19 @@
 #include "luxir/util/Signal.h"
 #include "luxir/util/Uuid.h"
 
+#include <chrono>
+#include <condition_variable>
 #include <exception>
 #include <mutex>
+#include <stop_token>
 #include <thread>
 
 namespace luxir {
+
+std::optional<api::ObjectMergeStageStats> Collections::objectMergeStageStats() const {
+  if (!mergeStagePool) return {};
+  return mergeStagePool->stats();
+}
 
 static constexpr std::string_view DELETING_REASON = "being deleted";
 
@@ -81,14 +98,14 @@ std::shared_ptr<Collection> Collection::placeholder(CollectionId id, std::string
   return collection;
 }
 
-void Collection::fail(const std::string& reason) {
+void Collection::fail(const std::string& reason, bool superseded) {
   {
     std::lock_guard lock(failureMutex);
     if (shard && failed.load(std::memory_order_relaxed)) return;
     failure = reason;
     failed.store(true, std::memory_order_release);
   }
-  if (shard && shard->iw) shard->iw->fail(reason);
+  if (shard && shard->iw) shard->iw->fail(reason, superseded);
 }
 
 std::string Collection::getUnavailableReason() const {
@@ -102,39 +119,47 @@ std::string Collection::getUnavailableReason() const {
   return {};
 }
 
-std::shared_ptr<const CommitSnapshot> Collection::updateSchema(const luxir::api::SchemaDef& def,
-                                                 luxir::api::SchemaRequest_::Mode mode) {
-  if (!shard->iw) throw ReadOnlyError("collection has no writer");
-  return shard->iw->updateSchema([&](const Schema* current) {
-    bool replace = mode != api::SchemaRequest_::Mode::SET;
-    std::pmr::monotonic_buffer_resource arena;
-    api::SchemaDef replacement = def;
-    std::vector<std::pair<std::string_view, api::StoredResourceDef>> resources;
+static std::shared_ptr<Schema> compileSchemaChange(const api::SchemaDef& def, api::SchemaRequest_::Mode mode,
+    const Schema* current, const api::StoredResourceDef* sourceFallback = nullptr) {
+  bool replace = mode != api::SchemaRequest_::Mode::SET;
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef existing;
+  api::SchemaDef replacement = def;
+  std::vector<std::pair<std::string_view, api::StoredResourceDef>> resources;
+  if (!def.stored_resources.contains(Postings::SOURCE_RESOURCE)) {
     // A replacement must explicitly disable the source store before merges may drop it.
-    if (replace && current && !def.stored_resources.contains(Postings::SOURCE_RESOURCE)) {
-      api::SchemaDef existing;
+    if (replace && current) {
       current->toProto(&existing, arena);
-      if (auto* kept = existing.stored_resources.find(Postings::SOURCE_RESOURCE)) {
-        resources.assign(def.stored_resources.begin(), def.stored_resources.end());
-        resources.emplace_back(Postings::SOURCE_RESOURCE, *kept);
-        replacement.stored_resources = api::map_view<std::string_view, api::StoredResourceDef>(
-            std::span<const std::pair<std::string_view, api::StoredResourceDef>>(resources));
-      }
+      sourceFallback = existing.stored_resources.find(Postings::SOURCE_RESOURCE);
     }
-    auto schema = Schema::fromProto(replacement, replace ? nullptr : current);
-    // REPLACE_ALL rebuilds the schema from the request alone, so leaving out
-    // index_sort clears it: say so rather than silently changing merge order.
-    if (replace && current != nullptr && current->indexSort && !def.index_sort) {
-      schema->updateWarnings.emplace_back("index_sort_cleared",
-          "REPLACE_ALL without index_sort cleared the index sort; future merges keep arrival order");
+    if (sourceFallback) {
+      resources.assign(def.stored_resources.begin(), def.stored_resources.end());
+      resources.emplace_back(Postings::SOURCE_RESOURCE, *sourceFallback);
+      replacement.stored_resources = api::map_view<std::string_view, api::StoredResourceDef>(
+          std::span<const std::pair<std::string_view, api::StoredResourceDef>>(resources));
     }
-    return schema;
-  });
+  }
+  auto schema = Schema::fromProto(replacement, replace ? nullptr : current);
+  if (replace && current && current->indexSort && !def.index_sort) {
+    schema->updateWarnings.emplace_back("index_sort_cleared",
+        "REPLACE_ALL without index_sort cleared the index sort; future merges keep arrival order");
+  }
+  return schema;
+}
+
+std::shared_ptr<const CommitSnapshot> Collection::updateSchema(const api::SchemaDef& def, api::SchemaRequest_::Mode mode,
+                                                               std::optional<uint64_t> expectedGeneration) {
+  return shard->requireIndexWriter()->updateSchema([&](const Schema* current) {
+    if (expectedGeneration && current->gen_ != *expectedGeneration) {
+      throw ApiError(ErrorKind::FAILED_PRECONDITION, kSchemaGenerationConflict,
+                     std::format("Expected schema generation {}, current generation is {}", *expectedGeneration, current->gen_));
+    }
+    return compileSchemaChange(def, mode, current);
+  }, /*request=*/true);
 }
 
 void Collection::setSchema(std::shared_ptr<Schema> newSchema) {
-  if (!shard->iw) throw ReadOnlyError("collection has no writer");
-  shard->iw->setSchema(std::move(newSchema));
+  shard->requireIndexWriter()->setSchema(std::move(newSchema));
 }
 
 void Collections::validateName(std::string_view name, std::string_view kind) {
@@ -168,9 +193,13 @@ void Collections::validate(const CollectionId& id) {
 }
 
 Collections::Collections(const LuxirConfig& config, std::string lifetime, CollectionEvents& events, IndexRamBudget& indexRamBudget,
-                         oneapi::tbb::task_arena& arena, std::shared_ptr<Metrics> metrics, CommitSnapshotRegistry::Now now)
-    : now(std::move(now)), metrics(std::move(metrics)), config(config), lifetime(std::move(lifetime)), events(events), indexRamBudget(indexRamBudget), arena(arena),
-      verifyOnOpen(config.store.verify_on_open == "full"), cacheDefaultBytes(config.queryCacheBytes) {
+                         oneapi::tbb::task_arena& arena, std::shared_ptr<TermHeadsCache> termHeads,
+                         std::shared_ptr<WordRowsCache> wordRows, std::shared_ptr<ColumnCodesCache> columnCodes,
+                         std::shared_ptr<Metrics> metrics, CommitSnapshotRegistry::Now now)
+    : now(std::move(now)), metrics(std::move(metrics)), termHeads(std::move(termHeads)), wordRows(std::move(wordRows)),
+      columnCodes(std::move(columnCodes)),
+      config(config), lifetime(std::move(lifetime)), events(events), indexRamBudget(indexRamBudget), arena(arena),
+      verifyOnOpen(config.store.verify_on_open == "full"), cacheDefaultBytes((size_t)config.queryCacheBytes) {
   if (!verifyOnOpen && config.store.verify_on_open != "none") throw std::invalid_argument("store.verify-on-open must be none or full");
   // Backend, then plugin layers (innermost first), then the core wrappers below.
   const auto& storage = StorageRegistry::global();
@@ -191,12 +220,18 @@ Collections::Collections(const LuxirConfig& config, std::string lifetime, Collec
     factory = storage.makeLayer(layer, std::move(factory), {config, readers.back(), [this] { return reclaimStorage(); }});
   }
   for (const auto& reader : readers) reader.rejectUnknown();
-  if (factory->find<ObjectDirFactory>()) {
-    if (!config.read_only || !factory->find<CacheDirFactory>()) {
-      throw std::invalid_argument("object storage requires read-only mode and the cache storage layer");
+  auto* objectStore = factory->find<ObjectDirFactory>();
+  if (objectStore) {
+    auto* cache = factory->find<CacheDirFactory>();
+    if ((!config.read_only && !objectStore->writesIndex()) || !cache) {
+      throw std::invalid_argument("object storage requires the cache layer and read-only mode or s3.write=true");
     }
     if (verifyOnOpen || config.store.scrub_interval_s) {
       throw std::invalid_argument("full verification and scrub are unavailable on object storage");
+    }
+    if (objectStore->writesIndex()) {
+      auto scratch = factory->directory(StorageRoot::NODE_PRIVATE, "")->privateTemps;
+      mergeStagePool = std::make_shared<MergeStagePool>(objectStore->mergeStageBytes(), cache->capacityBytes(), scratch);
     }
   }
   if (config.store.checked_dir.sync != "off") {
@@ -225,6 +260,10 @@ Collections::Collections(const LuxirConfig& config, std::string lifetime, Collec
       if (i == 0) TenantCatalog::initialize(*factory, false);
       else initialTenants = TenantCatalog::tenants(*factory);
     });
+  } else if (objectStore && objectStore->writesIndex()) {
+    objectStore->reservePrefix("direct:" + config.node.id);
+    TenantCatalog::initialize(*factory, true, ObjectDirFactory::writerReservation);
+    objectStore->proveWriterConditions();
   } else TenantCatalog::initialize(*factory, !config.read_only);
   LOG_INFO("storage: {}", factory->describe());
 }
@@ -298,25 +337,46 @@ void Collections::refreshShared(bool startup) {
       auto& storage = catalog(name.tenant);
       auto transition = storage.transition();
       current = map.get(name);
-      auto selection = storage.find(name.name);
       auto shard = current ? current->getShard() : nullptr;
-      if (!selection || selection->state != "active" || selection->node != config.node.id) {
-        if (shard) shard->getReaderManager().close();
-        continue;
-      }
-      auto previous = shard ? shard->getSnapshots().snapshot() : nullptr;
-      if (!previous || previous->id.incarnation != selection->id) {
-        if (shard) shard->getReaderManager().close();
+      if (!shard) continue;
+      // A view (a read-only attach, or a demoted writer) on a writer node
+      // follows the commits of its own incarnation as a read-only node does,
+      // without the assignment: it is never refreshed as a local writer, and
+      // another node taking the assignment does not fail it. Once its
+      // incarnation is no longer the selected one its readers close; serving
+      // the new one is left to the caller (close, then attach again).
+      if (shard->isReadOnly() && config.replication.source.empty()) {
+        if (current->isFailed() || shard->getReaderManager().isClosed()) continue;
+        auto& registry = shard->getSnapshots();
+        auto previous = registry.snapshot();
+        auto isSelected = [&] {
+          auto selection = storage.find(name.name);
+          return previous && selection && selection->state == "active" && selection->id == previous->id.incarnation;
+        };
+        if (!isSelected()) {
+          registry.readers.close();
+          continue;
+        }
+        auto selected = [&] { return isSelected() && map.get(name) == current; };
+        if (!registry.refreshShared(started, selected, false)) registry.readers.observationFailed();
         continue;
       }
       if (current->isFailed()) continue;
       auto& registry = shard->getSnapshots();
+      auto previous = registry.snapshot();
       auto selected = [&] {
-        auto confirmed = storage.find(name.name);
-        return confirmed && confirmed->state == "active" && confirmed->id == selection->id
-            && confirmed->node == config.node.id && map.get(name) == current;
+        auto confirmed = storage.findForWriter(name.name);
+        if (map.get(name) != current) return false;
+        if (previous && confirmed && confirmed->state == "active" && confirmed->id == previous->id.incarnation
+            && confirmed->node == config.node.id) return true;
+        current->fail("collection binding no longer belongs to this writer", true);
+        registry.readers.close();
+        return false;
       };
+      if (!selected()) continue;
       if (!registry.refreshShared(started, selected, true)) registry.readers.observationFailed();
+    } catch (const NodeSupersededError& e) {
+      if (current) current->fail(e.what(), true);
     } catch (const std::exception& e) {
       if (current && current->getShard()) current->getReaderManager().observationFailed();
       LOG_WARN("Shared-store observation of '{}' failed: {}", name.label(), e.what());
@@ -698,9 +758,11 @@ std::shared_ptr<Collection> Collections::makeCollection(const CollectionId& name
     bytes = cacheBytes(name);
   }
   col->shard->snapshots = std::make_unique<CommitSnapshotRegistry>(*col->shard->dir,
-      FilterCacheConfig{.maxBytes = bytes}, CommitSnapshotRegistry::Clock::now, schemas, name.tenant,
-      factory->retention);
+      FilterCacheConfig{.maxBytes = bytes}, now, schemas, name.tenant, factory->retention);
   col->shard->getReaderManager().metrics = metrics;
+  col->shard->getReaderManager().termHeads = std::make_shared<TermHeadsFields>(termHeads);
+  col->shard->getReaderManager().wordRows = std::make_shared<WordRowsFields>(wordRows);
+  col->shard->getReaderManager().columnCodes = std::make_shared<ColumnCodesFields>(columnCodes);
   col->shard->getReaderManager().logName = name.label();
   if (factory->freshness.enabled()) col->shard->getReaderManager().enableFreshness(factory->freshness, now);
   const auto& policy = config.replication;
@@ -722,12 +784,17 @@ void Collections::observe(const CollectionId& name, Collection& collection) {
     auto started = now();
     auto& registry = collection.getShard()->getSnapshots();
     auto snapshot = registry.snapshot();
+    bool writer = collection.getShard()->getIndexWriter() != nullptr;
     auto selected = [&] {
-      auto entry = catalog(name.tenant).find(name.name);
-      return entry && entry->state == "active" && entry->id == snapshot->id.incarnation
-          && (config.read_only || entry->node == config.node.id);
+      auto& storage = catalog(name.tenant);
+      auto entry = writer ? storage.findForWriter(name.name) : storage.find(name.name);
+      bool match = entry && entry->state == "active" && entry->id == snapshot->id.incarnation
+          && (!writer || entry->node == config.node.id);
+      if (writer && !match) throw WriterSupersededError();
+      return match;
     };
-    if (!registry.refreshShared(started, selected, collection.getShard()->getIndexWriter() != nullptr)) {
+    if (writer) selected();
+    if (!registry.refreshShared(started, selected, writer)) {
       registry.readers.observationFailed();
     }
   }
@@ -775,65 +842,73 @@ static void clearMarkers(const CollectionId& name, Directory& dir, std::span<con
   catch (const std::exception& e) { LOG_WARN("Cannot clear corruption markers of '{}': {}", name.label(), e.what()); }
 }
 
-// The schema a new collection starts with: the default schema plus the request's
-// definition. The node's source default adds a "_source_" entry only when the
-// request has none, and it lands in the schema, so later changes to the node
-// setting never reach an existing collection.
-std::shared_ptr<Schema> Collections::newCollectionSchema(const api::SchemaDef* requested) const {
-  auto base = Schema::createDefaultSchema();
-  api::SchemaDef def = requested ? *requested : api::SchemaDef{};
-  std::vector<std::pair<std::string_view, api::StoredResourceDef>> resources;
-  if (config.index.source_default && !def.stored_resources.contains(Postings::SOURCE_RESOURCE)) {
-    resources.assign(def.stored_resources.begin(), def.stored_resources.end());
-    resources.push_back({Postings::SOURCE_RESOURCE, api::StoredResourceDef{}});
-    def.stored_resources = api::map_view<std::string_view, api::StoredResourceDef>(
-        std::span<const std::pair<std::string_view, api::StoredResourceDef>>(resources.data(), resources.size()));
-  }
-  if (!requested && resources.empty()) return base;
-  return Schema::fromProto(def, base.get());
+// SET starts with the built-in fields and templates. The source default also
+// applies to REPLACE_ALL, just as if the default schema had already been saved.
+std::shared_ptr<Schema> Collections::newCollectionSchema(InitialSchema requested) const {
+  auto base = requested.mode == api::SchemaRequest_::Mode::SET ? Schema::createDefaultSchema(true) : nullptr;
+  if (!requested.def && !config.index.source_default) return base;
+  api::StoredResourceDef defaultSource;
+  return compileSchemaChange(requested.def ? *requested.def : api::SchemaDef{}, requested.mode, base.get(),
+      config.index.source_default ? &defaultSource : nullptr);
 }
 
-
-std::shared_ptr<Collection> Collections::initWriter(const CollectionId& name, std::shared_ptr<Schema> initialSchema, bool startup,
-                                                   std::optional<TenantCatalog::Entry> entry) {
+Collections::WriterInitialization Collections::openOrCreateWriter(const CollectionId& name,
+    InitialSchema requested, bool startup) {
   auto& storage = catalog(name.tenant);
-  bool reserved = entry && entry->state == "reserved";
-  if (!entry) entry = storage.find(name.name);
-  while (!entry) {
+  std::shared_ptr<Schema> schema;
+  for (;;) {
+    if (auto entry = storage.findForWriter(name.name)) return initWriter(name, *entry, {}, startup);
+    if (!schema) {
+      if (requested.def) Signal::emit("initialSchemaPreparing", this);
+      schema = newCollectionSchema(requested);
+    }
+    if (requested.def) {
+      if (auto gate = updateGate->get()) (*gate)(name);
+    }
+    std::string reserved;
     try {
-      auto id = storage.reserve(name.name, {}, true);
-      entry = storage.owned(id);
-      reserved = true;
+      reserved = storage.reserve(name.name, {}, true);
     } catch (const CollectionExistsError&) {
-      // Another node can win the default collection or first-use create.
-      entry = storage.find(name.name);
+      // Open the winner without an initial schema so the change applies to
+      // its current schema. If it has already gone, retry the reservation.
       continue;
     }
+    return initWriter(name, storage.owned(reserved), std::move(schema), startup);
   }
-  if (entry->node != config.node.id) throw CollectionServedByError(entry->node);
-  bool creating = entry->state == "reserved";
-  if (creating && !reserved) throw CollectionUnavailableError("collection is being created");
-  if (creating && !initialSchema) initialSchema = newCollectionSchema(nullptr);
-  auto selected = entry->id;
+}
+
+Collections::WriterInitialization Collections::initWriter(const CollectionId& name, const TenantCatalog::Entry& entry,
+    std::shared_ptr<Schema> initialSchema, bool startup) {
+  auto& storage = catalog(name.tenant);
+  if (entry.node != config.node.id) throw CollectionServedByError(entry.node);
+  bool creating = entry.state == "reserved";
+  if (creating && !initialSchema) throw CollectionUnavailableError("collection is being created");
+  auto selected = entry.id;
   // A healthy reopen shares one root read and one listing. Copying a fallback
   // snapshot requires additional listings of the source and destination.
   WriterOpen opened(*storage.directory(selected), storage.claim(name.name, selected, creating ? "reserved" : "active"));
   if (!creating) selected = recoverWriter(name, storage, selected, opened);
-  auto col = makeCollection(name, storage.directory(selected));
+  auto col = makeCollection(name, storage.directory(selected, factory->find<ObjectDirFactory>() != nullptr));
   CorruptionMarker::Observation observed;
   if (!creating) {
     auto& manifest = opened.manifest;
     if (!manifest.bytes) throw std::runtime_error("catalog selects an empty index directory");
     if (startup) {
-      const auto& listing = manifest.listingOf(*col->shard->dir);
-      observed = CorruptionMarker::read(*col->shard->dir, listing);
+      auto& dir = *col->shard->dir;
+      observed = manifest.avoidListing(dir) ? CorruptionMarker::read(dir) : CorruptionMarker::read(dir, manifest.listingOf(dir));
       arena.execute([&] { verifyFiles(*col->shard->dir, Manifest::files(manifest.bytes), verifyOnOpen, observed.suspects); });
     }
   }
   col->shard->iw = std::make_shared<IndexWriter>(*col->shard->snapshots,
     std::move(initialSchema), &indexRamBudget,
-    config.index.merge_factor, creating ? selected : std::string{}, &arena, std::move(opened));
+    config.index.merge_factor, creating ? selected : std::string{}, &arena, std::move(opened), mergeStagePool);
   col->shard->iw->onSuperseded = storage.supersededLogger(selected);
+  // Renames change the collection's name: the gate is asked with the current one.
+  col->shard->iw->admissionCheck = [slot = updateGate, collection = std::weak_ptr<Collection>(col)] {
+    auto gate = slot->get();
+    if (!gate) return;
+    if (auto current = collection.lock()) (*gate)(current->getId());
+  };
   col->shard->iw->metrics = metrics;
   col->shard->iw->collectionMetrics = col->metrics;
   col->shard->iw->logName = name.label();
@@ -842,16 +917,20 @@ std::shared_ptr<Collection> Collections::initWriter(const CollectionId& name, st
   col->shard->iw->parallelUpdateChunkDocs = (size_t)config.index.parallel_update_chunk_docs;
   col->shard->iw->parallelUpdateMaxChunks = config.index.parallel_update_max_chunks;
   col->shard->iw->idFilterOptions = idFilterOptions(config.index);
+  if (config.index.rabitq_blocks != "auto") col->shard->iw->rabitqBlocks = config.index.rabitq_blocks == "always";
   col->shard->iw->maxMergeWorkingSetBytes = config.index.max_merge_working_set_mb * 1024 * 1024;
-  if (col->shard->snapshots->snapshot()->id.incarnation != selected) throw std::runtime_error("Snapshot incarnation does not match catalog selection");
+  col->shard->iw->minFreeDiskBytes = (uint64_t)config.index.min_free_disk_mb * 1024 * 1024;
+  col->shard->iw->setMergeLimitDefaults(config.index.mergeLimitDefaults());
+  auto openedSnapshot = col->shard->snapshots->snapshot();
+  if (openedSnapshot->id.incarnation != selected) throw std::runtime_error("Snapshot incarnation does not match catalog selection");
   if (creating) storage.activate(name.name, selected);
   retire(name, selected);
   observe(name, *col);
   // Marked files still referenced by the selected snapshot passed verification.
   clearMarkers(name, *col->shard->dir, observed.markers);
-  col->shard->iw->activateIndexSort();
+  col->shard->iw->activateQuietMerges();
   Signal::emit("collectionInitialized", col.get());
-  return col;
+  return {std::move(col), creating ? std::move(openedSnapshot) : nullptr};
 }
 
 // Read-only and follower collections serve their selected local snapshot.
@@ -860,7 +939,8 @@ std::shared_ptr<Collection> Collections::openCollection(const CollectionId& name
   std::shared_ptr<Collection> col;
   if (role == Role::WRITER) {
     if (selected && selected->state != "active") throw CollectionUnavailableError("collection is being created");
-    col = initWriter(name, {}, true, selected);
+    col = selected ? initWriter(name, *selected, {}, true).collection
+                   : openOrCreateWriter(name, {}, true).collection;
   } else {
     if (!selected || selected->state != "active") throw ReadOnlyError("Collection has no catalog selection");
     col = makeCollection(name, catalog(name.tenant).directory(selected->id));
@@ -872,11 +952,15 @@ std::shared_ptr<Collection> Collections::openCollection(const CollectionId& name
   return col;
 }
 
+// The open itself needs no tenant lock. Registering does: a rename, swap or
+// restore replaces the tenant's whole listing with one it built earlier under
+// that lock, and would drop a collection registered in between.
 void Collections::openOne(Opened& row, Role role, const std::shared_ptr<Collection>& expected) {
   // Keep the name and its data on failure. Attach updates the existing
   // placeholder in place; only a successful open replaces its map binding.
   auto failed = [&](std::string reason) {
     row.error = std::move(reason);
+    auto registering = catalog(row.id.tenant).transition();
     if (expected) {
       expected->fail(row.error);
       row.collection = expected;
@@ -897,6 +981,7 @@ void Collections::openOne(Opened& row, Role role, const std::shared_ptr<Collecti
     if (row.incarnation && !CommitId::validIncarnation(*row.incarnation)) throw std::runtime_error("catalog selects an invalid incarnation");
     if (!row.incarnation && role == Role::FOLLOWER) return; // Preserve a restarted download's reservation.
     auto collection = openCollection(row.id, role, selected);
+    auto registering = storage.transition();
     {
       std::lock_guard lock(cachePolicyMutex);
       applyCachePolicy(row.id, collection);
@@ -906,6 +991,7 @@ void Collections::openOne(Opened& row, Role role, const std::shared_ptr<Collecti
     }
     row.collection = std::move(collection);
     events.registered(row.id, row.collection, revision(row.id.tenant));
+    registering.unlock();
     if (expected) {
       {
         std::lock_guard lock(slotsMutex);
@@ -985,26 +1071,51 @@ void Collections::unload(const Transition& transition, const std::shared_ptr<Col
   if (shard) shard->snapshots->detach();
 }
 
-std::shared_ptr<Collection> Collections::getOrCreate(const CollectionId& key, bool autoCreate) {
+std::shared_ptr<Collection> Collections::inCreationSlot(const CollectionId& key,
+    const std::function<std::shared_ptr<Collection>()>& build) {
+  for (;;) {
+    bool builder = false;
+    try {
+      return map.getOrCreate(key, [&] {
+        builder = true;
+        return build();
+      });
+    } catch (const ApiError& e) {
+      // Invalid request data belongs to the builder. Waiters retry with their
+      // own request once the failed attempt releases the slot.
+      if (builder || e.kind != ErrorKind::INVALID_REQUEST) throw;
+    }
+  }
+}
+
+Collections::WriterInitialization Collections::getOrCreateWriter(const CollectionId& key, bool autoCreate,
+    InitialSchema requested) {
   validate(key);
-  if (auto existing = map.get(key)) return existing;
+  if (auto existing = map.get(key)) return {std::move(existing), nullptr};
   if (!autoCreate) throw CollectionNotFoundError("collection '" + key.label() + "' does not exist");
   // Concurrent first writers wait on the map's creation slot, which lets them
   // help run work rather than block. The builder owns the name's transition and
   // announces the collection before the map publishes it.
-  auto collection = map.getOrCreate(key, [&] {
+  WriterInitialization opened;
+  auto collection = inCreationSlot(key, [&] {
     Transition transition(*this, key);
-    std::shared_ptr<Collection> col;
     try {
-      col = initWriter(key);
-      LOG_INFO("Created collection: {}", key.label());
-    } catch (const CollectionServedByError& e) { col = Collection::placeholder(key, e.what()); }
-    registered(key, col);
-    return col;
+      opened = openOrCreateWriter(key, requested);
+      LOG_INFO("{} collection: {}", opened.initialSnapshot ? "Created" : "Opened", key.label());
+    } catch (const CollectionServedByError& e) { opened.collection = Collection::placeholder(key, e.what()); }
+    registered(key, opened.collection);
+    return opened.collection;
   });
+  // A schema write that created the collection already published its change.
+  // Return that exact snapshot even if a waiter has since changed the schema.
+  if (requested.def && opened.initialSnapshot) return opened;
   // A removal can follow the creation before this caller re-reads the entry.
   if (!collection) throw CollectionUnavailableError("collection '" + key.label() + "' changed during creation");
-  return collection;
+  return {std::move(collection), nullptr};
+}
+
+std::shared_ptr<Collection> Collections::getOrCreate(const CollectionId& key, bool autoCreate) {
+  return getOrCreateWriter(key, autoCreate, {}).collection;
 }
 
 std::shared_ptr<Collection> Collections::create(const CollectionId& key, const api::SchemaDef* schema) {
@@ -1012,14 +1123,14 @@ std::shared_ptr<Collection> Collections::create(const CollectionId& key, const a
   bool createdHere = false;
   std::shared_ptr<Collection> created;
   std::exception_ptr createFailure;
-  map.getOrCreate(key, [&]() {
+  inCreationSlot(key, [&] {
     createdHere = true;
     Transition transition(*this, key);
+    auto initialSchema = newCollectionSchema({schema});
     std::string reserved;
     try {
-      auto initialSchema = newCollectionSchema(schema);
       reserved = catalog(key.tenant).reserve(key.name, {}, true);
-      created = initWriter(key, std::move(initialSchema), false, catalog(key.tenant).owned(reserved));
+      created = initWriter(key, catalog(key.tenant).owned(reserved), std::move(initialSchema)).collection;
       LOG_INFO("Created collection: {}", key.label());
       registered(key, created);
       return created;
@@ -1051,8 +1162,20 @@ std::shared_ptr<Collection> Collections::create(const CollectionId& key, const a
 }
 
 namespace {
-// The segments each part of a split keeps, by segment id.
-using SplitPlan = std::vector<std::set<uint64_t>>;
+// What each part of a split keeps: whole segments, and segments shared by
+// several parts, of which it keeps the documents it owns.
+struct SplitPlan {
+  static constexpr uint16_t NONE = UINT16_MAX;
+  struct Shared {
+    std::vector<uint16_t> owner;  // per document: its part, NONE when deleted
+    std::vector<int32_t> live;    // per part: documents owned
+  };
+  std::vector<std::set<uint64_t>> whole;
+  std::map<uint64_t, Shared> shared;
+  std::vector<uint64_t> docs;
+  std::vector<uint32_t> segments;
+  explicit SplitPlan(size_t parts) : whole(parts), docs(parts), segments(parts) {}
+};
 
 // Whole segments, largest first, each to the part with the fewest documents.
 SplitPlan planBySegments(const api::IndexInfo& info, size_t parts) {
@@ -1066,32 +1189,127 @@ SplitPlan planBySegments(const api::IndexInfo& info, size_t parts) {
     return a->live_docs != b->live_docs ? a->live_docs > b->live_docs : a->seg_id < b->seg_id;
   });
   SplitPlan plan(parts);
-  std::vector<uint64_t> docs(parts);
   for (const auto* seg : segments) {
-    auto part = (size_t)(std::ranges::min_element(docs) - docs.begin());
-    plan[part].insert(seg->seg_id);
-    docs[part] += (uint64_t)seg->live_docs;
+    auto part = (size_t)(std::ranges::min_element(plan.docs) - plan.docs.begin());
+    plan.whole[part].insert(seg->seg_id);
+    plan.docs[part] += (uint64_t)seg->live_docs;
+    plan.segments[part]++;
   }
   return plan;
 }
 
-// Keeps the planned segments. The composition changed, so index-scope aux
-// indexes, which cover the whole source, are dropped.
-SnapshotEdit keepSegments(const std::set<uint64_t>& keep) {
-  return [&keep](api::IndexInfo& info, Directory&, uint64_t, std::pmr::memory_resource& mr) {
+// Each document goes to the part xxh3-64 (seed 1) of its key value selects,
+// modulo the number of parts, so a client can route later updates the same way.
+// The seed keeps routing apart from the seed-0 hashes of a part's own terms
+// (the dictionary's check byte, the id filter), which would otherwise hold few
+// distinct values among the keys of one part.
+// Terms ascend, so a document with several values goes with its least one;
+// a document without the key goes to the first part.
+SplitPlan planByKey(IndexReader& reader, std::string_view key, size_t parts, const std::function<void()>& progress) {
+  SplitPlan plan(parts);
+  for (auto& seg : reader.segments()) {
+    progress();
+    if (seg.numLive() == 0) continue;
+    int32_t maxDoc = seg.maxDoc();
+    std::vector<uint16_t> owner((size_t)maxDoc, SplitPlan::NONE);
+    auto& postings = seg.postingsReader();
+    if (const auto* info = postings.fieldInfo(key); info && (info->terms() || info->docsWithField > 0)) {
+      // A segment written before the field's current definition. Without
+      // postings its documents would all go to the first part, whatever
+      // their values, and later routed updates would miss them.
+      if ((info->type != FieldType::ID && info->type != FieldType::STRING) || !(info->flags & FieldType::INDEX_DOCS)
+          || !info->terms()) {
+        throw RequestError("split key '" + std::string(key) + "' is not an indexed string field in every segment");
+      }
+      auto guard = MemPool::threadLocalPoolGuard();
+      TermsEnum terms(guard.pool(), postings, *info);
+      while (terms.nextTerm()) {
+        auto term = (std::string_view)terms.term();
+        auto part = (uint16_t)(XXH3_64bits_withSeed(term.data(), term.size(), 1) % parts);
+        DocsOnlyEnum docs(terms);
+        for (int32_t doc = docs.next(); doc != DocsEnumMeta::END; doc = docs.next()) {
+          if (owner[(size_t)doc] == SplitPlan::NONE) owner[(size_t)doc] = part;
+        }
+      }
+    }
+    const auto* live = seg.liveDocs();
+    std::vector<int32_t> counts(parts);
+    for (int32_t doc = 0; doc < maxDoc; doc++) {
+      auto& part = owner[(size_t)doc];
+      if (live && !live->bitset().get(doc)) part = SplitPlan::NONE;
+      else counts[part == SplitPlan::NONE ? (part = 0) : part]++;
+    }
+    size_t holders = 0, holder = 0;
+    for (size_t part = 0; part < parts; part++) {
+      if (counts[part] == 0) continue;
+      plan.docs[part] += (uint64_t)counts[part];
+      plan.segments[part]++;
+      holders++;
+      holder = part;
+    }
+    if (holders == 1) plan.whole[holder].insert(seg.segInfo.seg_id);
+    else plan.shared.emplace(seg.segInfo.seg_id, SplitPlan::Shared{std::move(owner), std::move(counts)});
+  }
+  return plan;
+}
+
+// Keeps a part's segments, writing a live docs generation of the new lifetime
+// for each shared one. The composition changed, so index-scope aux indexes,
+// which cover the whole source, are dropped.
+SnapshotEdit keepSegments(const SplitPlan& plan, size_t part) {
+  return [&plan, part](api::IndexInfo& info, Directory& dir, uint64_t writerEpoch, std::pmr::memory_resource& mr) {
     std::span<const api::SegmentInfo> kept;
-    auto* out = api::build::allocArray(kept, keep.size(), mr);
+    auto* out = api::build::allocArray(kept, plan.segments[part], mr);
     size_t n = 0;
-    for (const auto& seg : info.segments) if (keep.contains(seg.seg_id)) out[n++] = seg;
-    assert(n == keep.size());
+    for (const auto& seg : info.segments) {
+      if (plan.whole[part].contains(seg.seg_id)) { out[n++] = seg; continue; }
+      auto shared = plan.shared.find(seg.seg_id);
+      if (shared == plan.shared.end() || shared->second.live[part] == 0) continue;
+      auto& copy = out[n++] = seg;
+      int32_t live = shared->second.live[part];
+      screaming::RAMFixedBitSet bits(seg.max_doc);
+      for (int32_t doc = 0; doc < seg.max_doc; doc++) if (shared->second.owner[(size_t)doc] == part) bits.set(doc);
+      std::vector<FileDescriptor> written;
+      LiveDocsWriter::writeLiveDocs(dir, seg.seg_id, seg.creator_epoch, seg.live_gen + 1, writerEpoch, bits,
+                                    seg.max_doc, live, &written);
+      auto previous = seg.live_gen == 0 ? std::string{}
+          : Postings::getLiveDocsFileName(Postings::segmentKey(seg.seg_id, seg.creator_epoch), seg.live_gen, seg.live_epoch);
+      std::span<const api::FileDescriptor> files;
+      auto* file = api::build::allocArray(files, seg.files.size() + 1, mr);
+      size_t f = 0;
+      for (const auto& existing : seg.files) if (existing.name != previous) file[f++] = existing;
+      file[f++] = {api::build::arenaStr(mr, written[0].name), written[0].size, written[0].xxh3};
+      copy.files = files.first(f);
+      copy.live_gen = seg.live_gen + 1;
+      copy.live_epoch = writerEpoch;
+      copy.live_docs = live;
+    }
+    assert(n == plan.segments[part]);
     info.segments = kept;
     info.aux_indexes = {};
     info.core_gen++;
   };
 }
+
+// A routing key must be a root-level id or indexed string field: a key under
+// a nested path holds the values of child rows, not of the document, and a
+// flattened field indexes key paths with its leaves, not values a client can
+// hash.
+void requireSplitKey(const Schema* schema, std::string_view key) {
+  auto* type = schema ? schema->getFieldTypePtr(key) : nullptr;
+  bool nested = false;
+  for (auto dot = key.find('.'); schema && dot != std::string_view::npos; dot = key.find('.', dot + 1)) {
+    nested = nested || schema->isNestedPath(key.substr(0, dot));
+  }
+  if (!type || nested || (type->type() != FieldType::ID && type->type() != FieldType::STRING) || !type->indexed()
+      || flattenedType(type)) {
+    throw RequestError("split key '" + std::string(key) + "' must be the id or an indexed string field of the document");
+  }
+}
 }
 
-std::vector<Collections::SplitPart> Collections::split(const CollectionId& from, std::span<const CollectionId> to) {
+std::vector<Collections::SplitPart> Collections::split(const CollectionId& from, std::span<const CollectionId> to,
+                                                       std::string_view key) {
   validate(from);
   if (to.size() < 2 || to.size() > kMaxSplitParts) {
     throw RequestError(std::format("a split needs 2 to {} target collections", kMaxSplitParts));
@@ -1108,13 +1326,27 @@ std::vector<Collections::SplitPart> Collections::split(const CollectionId& from,
   if (!source) throw CollectionNotFoundError("collection '" + from.label() + "' does not exist");
   auto shard = source->getShard();
   if (!shard || source->isFailed()) throw CollectionUnavailableError("collection '" + from.label() + "' is unavailable");
-  if (!shard->iw) throw ReadOnlyError("collection '" + from.label() + "' is not written by this node");
+  if (shard->isReadOnly()) throw ReadOnlyError("collection '" + from.label() + "' is not written by this node");
 
   // Every acknowledged update is in the snapshot. Its pin keeps the files
-  // linkable while the parts are made; each step refreshes it.
+  // linkable while the parts are made. One step (copying a part's files from a
+  // backend without hard links, or scanning a large segment's key terms) can
+  // outlast the pin idle timeout, so a keepalive touches the pin until the
+  // split returns; each step checks it is still held.
   shard->iw->commit();
   auto snapshot = shard->snapshots->acquire();
   if (!snapshot) throw CollectionUnavailableError("collection '" + from.label() + "' has no snapshot");
+  std::jthread keepAlive([&registry = *shard->snapshots, id = snapshot->id](std::stop_token finished) {
+    std::mutex mutex;
+    std::condition_variable_any timer;
+    std::unique_lock lock(mutex);
+    auto tick = std::max(std::chrono::milliseconds(1), registry.pinIdleTimeout() / 3);
+    while (!finished.stop_requested()) {
+      timer.wait_for(lock, finished, tick, [] { return false; });
+      // A revoked pin stays revoked: the next step reports it.
+      if (!finished.stop_requested() && !registry.touch(id)) return;
+    }
+  });
   auto refreshPin = [&] {
     if (!shard->snapshots->touch(snapshot->id, 1)) {
       throw CollectionUnavailableError("the snapshot of '" + from.label() + "' being split expired; retry the split");
@@ -1122,7 +1354,9 @@ std::vector<Collections::SplitPart> Collections::split(const CollectionId& from,
   };
   std::pmr::monotonic_buffer_resource arena;
   auto info = Manifest::decode(snapshot->bytes, arena);
-  auto plan = planBySegments(info, to.size());
+  if (!key.empty()) requireSplitKey(snapshot->schema.get(), key);
+  auto plan = key.empty() ? planBySegments(info, to.size())
+                          : planByKey(*std::make_shared<IndexReader>(shard->snapshots->dir, *snapshot), key, to.size(), refreshPin);
   Manifest manifest;
   manifest.bytes = snapshot->bytes;
   manifest.generation = manifest.highestGeneration = snapshot->id.index_gen;
@@ -1151,7 +1385,7 @@ std::vector<Collections::SplitPart> Collections::split(const CollectionId& from,
   try {
     for (size_t i = 0; i < to.size(); i++) {
       refreshPin();
-      reserved.emplace_back(to[i].name, copySnapshotAs(storage, to[i].name, snapshot->id.incarnation, manifest, keepSegments(plan[i])));
+      reserved.emplace_back(to[i].name, copySnapshotAs(storage, to[i].name, snapshot->id.incarnation, manifest, keepSegments(plan, i)));
     }
     refreshPin();
   } catch (...) {
@@ -1169,7 +1403,9 @@ std::vector<Collections::SplitPart> Collections::split(const CollectionId& from,
       if (map.get(target)) throw CollectionExistsError("collection '" + target.label() + "' already exists");
     }
     storage.activate(reserved);
-    for (size_t i = 0; i < to.size(); i++) created.push_back(initWriter(to[i], {}, false, storage.owned(reserved[i].second)));
+    for (size_t i = 0; i < to.size(); i++) {
+      created.push_back(initWriter(to[i], storage.owned(reserved[i].second)).collection);
+    }
   } catch (...) {
     for (const auto& collection : created) {
       try { collection->shard->iw->close(); }
@@ -1188,12 +1424,8 @@ std::vector<Collections::SplitPart> Collections::split(const CollectionId& from,
       std::this_thread::yield();
     }
     registered(to[i], created[i]);
-    SplitPart part{to[i], created[i]};
-    for (const auto& seg : info.segments) {
-      if (plan[i].contains(seg.seg_id)) { part.docs += (uint64_t)seg.live_docs; part.segments++; }
-    }
-    LOG_INFO("Created collection {} from {} segments of {}", to[i].label(), part.segments, from.label());
-    parts.push_back(std::move(part));
+    LOG_INFO("Created collection {} from {} segments of {}", to[i].label(), plan.segments[i], from.label());
+    parts.push_back({to[i], created[i], plan.docs[i], plan.segments[i]});
   }
   return parts;
 }
@@ -1259,8 +1491,9 @@ void Collections::remove(const CollectionId& key, bool mustExist) {
            (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
 }
 
-void Collections::detach(const CollectionId& key, std::string_view target) {
+void Collections::detach(const CollectionId& key, std::string_view target, bool discard) {
   if (config.bucket_sync.enabled()) throw ReadOnlyError("collection detach is unavailable while bucket sync is configured");
+  if (factory->find<ObjectDirFactory>()) throw ReadOnlyError("collection detach is unavailable on a direct bucket writer");
   if (config.read_only || !config.replication.source.empty()) throw ReadOnlyError("cannot detach collections on a read-only node or follower");
   validate(key);
   NodeConfig{std::string(target)}.validate();
@@ -1280,11 +1513,30 @@ void Collections::detach(const CollectionId& key, std::string_view target) {
   auto snapshot = shard->snapshots->snapshot();
   if (!snapshot || snapshot->id.incarnation != entry->id) throw CollectionUnavailableError("loaded incarnation is no longer selected");
   std::exception_ptr commitFailure;
-  if (auto failure = shard->iw->getFailureReason()) {
-    LOG_WARN("Detaching '{}' to '{}' without a final commit after writer failure: {}", key.label(), target, *failure);
-  } else {
-    try { shard->iw->commit(); }
-    catch (...) { commitFailure = std::current_exception(); }
+  // A demoted writer committed and closed already. Otherwise refuse new
+  // updates before the final commit (as demote does), so each is in it or
+  // refused whole, never admitted after it and then dropped by the close.
+  bool demoted = shard->readOnly.exchange(true, std::memory_order_acq_rel);
+  shard->iw->stopAdmission();
+  if (!demoted) {
+    if (auto failure = shard->iw->getFailureReason()) {
+      LOG_WARN("Detaching '{}' to '{}' without a final commit after writer failure: {}", key.label(), target, *failure);
+    } else {
+      try { shard->iw->commit(); }
+      catch (const std::exception& e) {
+        if (!discard) {
+          // Keep a writer that can still commit, with its unpublished updates.
+          // One the failure left unable to has nothing to keep it for.
+          if (!shard->iw->getFailureReason()) {
+            shard->iw->resumeAdmission();
+            shard->readOnly.store(false, std::memory_order_release);
+            throw;
+          }
+          commitFailure = std::current_exception();
+        }
+        LOG_WARN("Detaching '{}' to '{}', discarding unpublished updates, the final commit failed: {}", key.label(), target, e.what());
+      }
+    }
   }
   try { shard->iw->close(); }
   catch (...) { if (!commitFailure) commitFailure = std::current_exception(); }
@@ -1309,9 +1561,97 @@ void Collections::detach(const CollectionId& key, std::string_view target) {
   if (commitFailure) std::rethrow_exception(commitFailure);
 }
 
-std::shared_ptr<Collection> Collections::attach(const CollectionId& key, bool force) {
+void Collections::close(const CollectionId& key, bool discard) {
+  if (config.bucket_sync.enabled()) throw ReadOnlyError("collection close is unavailable while bucket sync is configured");
+  if (!config.replication.source.empty()) throw ReadOnlyError("cannot close collections on a follower");
+  validate(key);
+  Transition transition(*this, key);
+  auto collection = map.get(key);
+  auto shard = collection ? collection->getShard() : nullptr;
+  if (!shard) throw CollectionNotFoundError("collection '" + key.label() + "' is not loaded here");
+  {
+    std::lock_guard lock(slotsMutex);
+    if (!slots[key].leased.empty()) throw CollectionUnavailableError("collection '" + key.label() + "' has a staged replacement");
+  }
+  std::exception_ptr commitFailure;
+  // A demoted writer committed and closed already. Otherwise refuse new
+  // updates before the final commit, as demote does: the flag refuses
+  // requests that start from now, stopAdmission those that passed it
+  // already, so each is in the final commit or refused whole. A writer that
+  // has already failed cannot publish: its unpublished updates are dropped,
+  // as on any writer failure, and close succeeds.
+  if (shard->iw && !shard->readOnly.exchange(true, std::memory_order_acq_rel)) {
+    shard->iw->stopAdmission();
+    if (!shard->iw->getFailureReason()) {
+      try { shard->iw->commit(); }
+      catch (const std::exception& e) {
+        if (!discard) {
+          // Keep a writer that can still commit, with its unpublished updates.
+          // One the failure left unable to has nothing to keep it for.
+          if (!shard->iw->getFailureReason()) {
+            shard->iw->resumeAdmission();
+            shard->readOnly.store(false, std::memory_order_release);
+            throw;
+          }
+          commitFailure = std::current_exception();
+        }
+        LOG_WARN("Closing '{}', discarding unpublished updates, the final commit failed: {}", key.label(), e.what());
+      }
+    }
+    try { shard->iw->close(); }
+    catch (...) { if (!commitFailure) commitFailure = std::current_exception(); }
+  }
+  unload(transition, collection, "collection '" + key.label() + "' was closed on this node");
+  LOG_INFO("Closed collection: {}", key.label());
+  if (commitFailure) std::rethrow_exception(commitFailure);
+}
+
+void Collections::setUpdateGate(UpdateGate gate) {
+  // Cleared before the slot when removing, set after it when installing: a
+  // writer that sees the flag loads either a gate it then holds or nothing.
+  const bool installing = static_cast<bool>(gate);
+  if (!installing) updateGate->installed.store(false, std::memory_order_release);
+  auto previous = updateGate->gate.exchange(installing ? std::make_shared<const UpdateGate>(std::move(gate)) : nullptr,
+                                            std::memory_order_acq_rel);
+  if (installing) updateGate->installed.store(true, std::memory_order_release);
+  // Every call holds a copy loaded from the slot, and none can load this one
+  // any more: it is idle once this is the last reference.
+  while (previous && previous.use_count() > 1) std::this_thread::yield();
+  std::atomic_thread_fence(std::memory_order_acquire);
+}
+
+void Collections::demote(const CollectionId& key) {
+  if (config.bucket_sync.enabled()) throw ReadOnlyError("collection demote is unavailable while bucket sync is configured");
+  validate(key);
+  Transition transition(*this, key);
+  auto collection = map.get(key);
+  if (!collection) throw CollectionNotFoundError("collection '" + key.label() + "' does not exist");
+  auto shard = collection->getShard();
+  if (!shard || !shard->iw || shard->readOnly.load(std::memory_order_acquire)) return;
+  // Refuse new updates first, then make what was accepted durable, then
+  // let the writer go. The registry and its readers stay: searches go on.
+  // The flag refuses requests that start from now; stopAdmission refuses, at
+  // the writer's admission, those that passed it already: an update is
+  // sequenced before the final commit (and is in it) or refused whole.
+  shard->readOnly.store(true, std::memory_order_release);
+  shard->iw->stopAdmission();
+  try { shard->iw->commit(); }
+  catch (...) {
+    shard->iw->resumeAdmission();
+    shard->readOnly.store(false, std::memory_order_release);
+    throw;
+  }
+  // Once the close has begun the writer is unusable, so the flag stays set.
+  shard->iw->close();
+  LOG_INFO("Demoted collection to read-only: {}", key.label());
+}
+
+std::shared_ptr<Collection> Collections::attach(const CollectionId& key, Role role, bool force) {
   if (config.bucket_sync.enabled()) throw ReadOnlyError("collection attach is unavailable while bucket sync is configured");
-  if (config.read_only || !config.replication.source.empty()) throw ReadOnlyError("cannot attach collections on a read-only node or follower");
+  if (role == Role::FOLLOWER) throw std::invalid_argument("attach opens a writer or a read-only collection");
+  if (!config.replication.source.empty() || (config.read_only && role == Role::WRITER)) {
+    throw ReadOnlyError("cannot attach collections on a read-only node or follower");
+  }
   validate(key);
   Transition transition(*this, key);
   auto& storage = catalog(key.tenant);
@@ -1319,12 +1659,83 @@ std::shared_ptr<Collection> Collections::attach(const CollectionId& key, bool fo
   if (!entry || entry->state != "active") throw CollectionNotFoundError("collection '" + key.label() + "' does not exist");
   auto expected = map.get(key);
   if (expected && expected->getShard()) throw CollectionExistsError("collection '" + key.label() + "' is already loaded");
-  if (entry->node != config.node.id) {
+  if (role == Role::WRITER && entry->node != config.node.id) {
     if (!force) throw CollectionServedByError(entry->node);
     if (!storage.assign(entry->id, entry->node, config.node.id)) throw CollectionUnavailableError("collection assignment changed before attach");
   }
-  Opened row{key, nullptr, entry->id, {}};
-  openOne(row, Role::WRITER, expected);
+  // The transition keeps the name for this attach. Opening is a series of round
+  // trips on a remote store, so the tenant's other collections change meanwhile.
+  transition.catalogLock.unlock();
+  // A read-only view follows the catalog selection; owned() would refuse another node's incarnation.
+  Opened row{key, nullptr, role == Role::WRITER ? std::optional(entry->id) : std::nullopt, {}};
+  openOne(row, role, expected);
+  return row.collection;
+}
+
+void Collections::dropWriter(const CollectionId& id, Shard& shard) noexcept {
+  if (!shard.iw) return;
+  shard.readOnly.store(true, std::memory_order_release);
+  shard.iw->stopAdmission();
+  try { shard.iw->close(); }
+  catch (const std::exception& e) { LOG_WARN("Closing the writer of '{}' without a commit: {}", id.label(), e.what()); }
+  catch (...) { LOG_WARN("Closing the writer of '{}' without a commit failed", id.label()); }
+}
+
+std::shared_ptr<Collection> Collections::reopen(const CollectionId& key) {
+  if (config.bucket_sync.enabled()) throw ReadOnlyError("collection reopen is unavailable while bucket sync is configured");
+  if (!config.replication.source.empty()) throw ReadOnlyError("cannot reopen collections on a follower");
+  validate(key);
+  Transition transition(*this, key);
+  {
+    std::lock_guard lock(slotsMutex);
+    if (!slots[key].leased.empty()) throw CollectionUnavailableError("collection '" + key.label() + "' has a staged replacement");
+  }
+  auto collection = map.get(key);
+  if (!collection) throw CollectionNotFoundError("collection '" + key.label() + "' does not exist");
+  auto shard = collection->getShard();
+  bool writerFailed = shard && shard->iw && shard->iw->getFailureReason();
+  if (!collection->isFailed() && !writerFailed) {
+    throw CollectionExistsError("collection '" + key.label() + "' is loaded and has not failed");
+  }
+  auto role = config.read_only || (shard && shard->isReadOnly()) ? Role::READ_ONLY : Role::WRITER;
+  auto& storage = catalog(key.tenant);
+  auto entry = storage.find(key.name);
+  if (!entry || entry->state != "active") throw CollectionNotFoundError("collection '" + key.label() + "' does not exist");
+  if (role == Role::WRITER && entry->node != config.node.id) throw CollectionServedByError(entry->node);
+  if (shard) {
+    // The close step: a failed writer cannot publish, so nothing is committed.
+    auto reason = collection->getUnavailableReason();
+    LOG_WARN("Reopening collection '{}' after failure; updates it accepted but did not publish are dropped: {}",
+             key.label(), reason);
+    dropWriter(key, *shard);
+    unload(transition, collection, std::move(reason));
+    collection = map.get(key);
+  }
+  Opened row{key, nullptr, role == Role::WRITER ? std::optional(entry->id) : std::nullopt, {}};
+  openOne(row, role, collection);
+  if (role == Role::WRITER) {
+    // A controller can move the assignment while the open runs; the new
+    // writer is fenced then and must not stay registered here.
+    auto opened = row.collection;
+    auto incarnation = opened->getShard()->getSnapshots().snapshot()->id.incarnation;
+    std::optional<TenantCatalog::Entry> current;
+    try { current = storage.find(key.name); }
+    catch (const std::exception& e) {
+      LOG_WARN("Cannot confirm the assignment of reopened collection '{}': {}", key.label(), e.what());
+      return opened; // Fencing still refuses a moved writer's commits.
+    }
+    if (!current || current->id != incarnation || current->node != config.node.id) {
+      std::string node = current ? current->node : std::string();
+      dropWriter(key, *opened->getShard());
+      if (current && current->id == incarnation) {
+        unload(transition, opened, CollectionServedByError(node).what());
+        throw CollectionServedByError(node);
+      }
+      unload(transition, opened, "collection changed while reopening");
+      throw CollectionUnavailableError("collection '" + key.label() + "' changed while reopening");
+    }
+  }
+  LOG_INFO("Reopened collection: {}", key.label());
   return row.collection;
 }
 

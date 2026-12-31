@@ -168,6 +168,7 @@ std::string NodeSummary::report() {
       "node summary {:.0f}s: "
       "search n={} rate={:.1f}/s mean={:.1f}ms p50{} p99{} errors={} exhausted={}; "
       "ingest batches={} docs={} rate={:.0f}/s rejected={} batch_mean={:.1f}ms batch_p99{}; "
+      "held n={} wait={:.1f}s; "
       "flush n={} mean={:.0f}ms; commit n={} mean={:.0f}ms p99{}; delete_pass n={} mean={:.0f}ms; "
       "merge n={} mean={:.0f}ms errors={}; vector_build n={} mean={:.0f}ms; reader_refresh n={} mean={:.1f}ms; "
       "request_errors={} stream_pauses={} http_connections={}; "
@@ -178,6 +179,8 @@ std::string NodeSummary::report() {
       counter(now, before, MetricCounter::SEARCH_RESOURCE_EXHAUSTED),
       batches.completed, accepted, (double)accepted / seconds, rejected, meanMs(batches),
       quantile(batches, MetricStage::INDEX_BATCH, 0.99),
+      counter(now, before, MetricCounter::UPDATE_BATCHES_HELD),
+      (double)counter(now, before, MetricCounter::UPDATE_HELD_MICROS) / 1e6,
       flush.completed, meanMs(flush), commit.completed, meanMs(commit), quantile(commit, MetricStage::COMMIT, 0.99),
       deletes.completed, meanMs(deletes),
       merge.completed, meanMs(merge), merge.errors, vectors.completed, meanMs(vectors), refresh.completed, meanMs(refresh),

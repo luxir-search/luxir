@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "luxir/analysis/AnalysisRegistry.h"
+#include "luxir/util/StrRef.h"
 #include "luxir/api/luxir_index.hpp"
 #include "luxir/plugin/Registries.h"
 #include "luxir/server/Collection.h"
@@ -34,6 +35,17 @@ api::AnalyzerComponent component(std::string_view name) {
   api::AnalyzerComponent c;
   c.name = name;
   return c;
+}
+
+void addVersionedTokenizer(AnalysisRegistry& registry, std::string_view version) {
+  struct Factory final : TokenizerFactory {
+    std::unique_ptr<Tokenizer> create() const override { return std::make_unique<WhitespaceTokenizer>(); }
+  };
+  registry.addTokenizer("versioned", [version = std::string(version)](const api::AnalyzerComponent&) {
+    auto factory = std::make_unique<Factory>();
+    factory->version = version;
+    return factory;
+  });
 }
 
 std::string compileError(const AnalysisRegistry& registry, std::string_view json) {
@@ -199,6 +211,102 @@ TEST_F(AnalysisRegistryTest, namedAnalyzerExpandsToTheAuthoredCanonicalForm) {
             example->canonical);
   EXPECT_EQ(example->canonical, compileWith(globalAnalysisRegistry(),
       R"({"char_filters":["strip_x"],"tokenizer":"whitespace","filters":["lowercase","example_reverse"]})")->canonical);
+}
+
+TEST_F(AnalysisRegistryTest, builtinTermsAndPositionsMatchTheirVersions) {
+  struct Case {
+    std::string_view definition;
+    std::string_view input;
+    std::string_view version;
+    uint64_t output;
+  };
+  const Case cases[] = {
+      {R"("whitespace")", "A\tB \u00a0 C", "1", 0x1070252a0d57af9c},
+      {R"("keyword")", " A\tB ", "1", 0xbc6d8e9b1781d87e},
+      {R"({"tokenizer":"unicode_word"})", "Can\u2019t 3.14 \u6771,\u4eac!", "1/15001000", 0x1a7791d68ff685c5},
+      {R"({"filters":["lowercase"]})", "ABC \u00c9 \u03a3", "1/15001000", 0x0ea36e551b2cb6f8},
+      {R"({"filters":["nfkc_cf"]})", "\uff21 Stra\u00dfe co\u00adop", "1/15001000", 0x1d5bf2eed7ea07e7},
+      {R"({"filters":["fold"]})", "CAF\u00c9 re\u0301sume\u0301", "1/15001000", 0xefe34c1658bdfd74},
+      {R"({"filters":["english_possessive"]})", "cat's Dog\u2019S birds", "1", 0x888848336195aaa2},
+      {R"({"filters":["kstem"]})", "american's ponies", "1", 0xac66a6aa8be05262},
+      {R"({"filters":[{"name":"stop","params":{"words":["the"]}}]})", "the a the b the", "1", 0xee179d926e3ac16c},
+      {R"({"tokenizer":"keyword","char_filters":["nfkc_cf"]})", "\uff21 Stra\u00dfe co\u00adop",
+       "1/15001000", 0x5080474c379b7dde},
+      {R"({"tokenizer":"keyword","char_filters":[{"name":"mapping","params":{"mappings":["& => and"]}}]})",
+       "a & b", "1", 0x155e1d834102affb},
+      {R"({"tokenizer":"keyword","char_filters":["html_strip"]})", "<b>A</b>&amp;&#x42;", "1", 0xa717418151eec949},
+  };
+  AnalysisRegistry registry;
+  EXPECT_EQ(std::size(cases), registry.tokenizerNames().size() + registry.filterNames().size() +
+                             registry.charFilterNames().size());
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.definition);
+    auto analyzer = compileWith(registry, c.definition);
+    const auto& version = !analyzer->filters.empty() ? analyzer->filters.front()->version
+        : !analyzer->charFilters.empty() ? analyzer->charFilters.front()->version : analyzer->tokenizer->version;
+    EXPECT_EQ(c.version, version);
+    auto chain = analyzer->createChain();
+    chain->setValue(c.input);
+    chain->reset();
+    std::string output;
+    const auto& token = chain->getToken();
+    while (chain->tail->incrementToken())
+      fmt::format_to(std::back_inserter(output), "{}:{}:{}", token.positionIncrement, token.text.size(), token.text);
+    fmt::format_to(std::back_inserter(output), "/{}", chain->end());
+    EXPECT_EQ(c.output, XXH3_64bits(output.data(), output.size()))
+        << "If the change is intended, bump the component version and update this fixture. Output: " << output;
+  }
+}
+
+TEST_F(AnalysisRegistryTest, fingerprintUsesExpandedAnalysisAndLongTermPolicy) {
+  AnalysisRegistry registry;
+  auto named = compileWith(registry, R"("english")");
+  auto inlineDef = compileWith(registry, R"({"tokenizer":"unicode_word","filters":["nfkc_cf","fold","kstem"]})");
+  auto other = compileWith(registry, R"("standard")");
+  auto fingerprint = named->fingerprint(TermPolicy::HASH128);
+  EXPECT_NE(0u, fingerprint);
+  EXPECT_EQ(fingerprint, inlineDef->fingerprint(TermPolicy::HASH128));
+  EXPECT_NE(fingerprint, other->fingerprint(TermPolicy::HASH128));
+  EXPECT_NE(fingerprint, named->fingerprint(TermPolicy::TRUNCATE));
+}
+
+TEST_F(AnalysisRegistryTest, fingerprintUsesComponentVersions) {
+  AnalysisRegistry first, second;
+  addVersionedTokenizer(first, "1");
+  addVersionedTokenizer(second, "2");
+  constexpr auto definition = R"({"tokenizer":"versioned"})";
+  auto a = compileWith(first, definition);
+  auto b = compileWith(second, definition);
+  EXPECT_EQ(a->canonical, b->canonical);
+  ASSERT_NE(0u, a->fingerprint(TermPolicy::HASH128));
+  ASSERT_NE(0u, b->fingerprint(TermPolicy::HASH128));
+  EXPECT_NE(a->fingerprint(TermPolicy::HASH128), b->fingerprint(TermPolicy::HASH128));
+}
+
+TEST_F(AnalysisRegistryTest, fingerprintPreservesParameterTypesAndSortsKeys) {
+  AnalysisRegistry registry;
+  addVersionedTokenizer(registry, "1");
+  const std::byte raw[] = {std::byte{'a'}};
+  api::Val binary{hpp_proto::bytes_view{raw}}, string{std::string_view("YQ==")}, number{int64_t{1}};
+  using Entry = std::pair<std::string_view, hpp_proto::indirect_view<api::Val>>;
+  Entry fields[] = {{"b", &number}, {"a", &binary}};
+  api::Val nested{api::Map{fields}};
+  const Entry params[] = {{"nested", &nested}};
+  api::AnalyzerDef def;
+  def.tokenizer = component("versioned");
+  def.tokenizer->params = params;
+  auto analyzer = Analyzer::compile(def, registry);
+  auto fingerprint = analyzer->fingerprint(TermPolicy::HASH128);
+  ASSERT_NE(0u, fingerprint);
+  registry.addAnalyzer("typed", def);
+  EXPECT_EQ(fingerprint, compileWith(registry, R"("typed")")->fingerprint(TermPolicy::HASH128));
+  std::swap(fields[0], fields[1]);
+  EXPECT_EQ(fingerprint, Analyzer::compile(def, registry)->fingerprint(TermPolicy::HASH128));
+  fields[0].second.reset(&string);
+  auto withString = Analyzer::compile(def, registry);
+  EXPECT_EQ(analyzer->canonical, withString->canonical);
+  EXPECT_NE(fingerprint, withString->fingerprint(TermPolicy::HASH128));
+  EXPECT_FALSE(analyzer->sameDefinitionAs(*withString));
 }
 
 TEST_F(AnalysisRegistryTest, frozenPresetsShareCompiledPlans) {

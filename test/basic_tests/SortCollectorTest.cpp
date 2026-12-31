@@ -19,6 +19,7 @@
 #include "luxir/reader/SkipStats.h"
 #include "luxir/reader/TestOverlayAuxReader.h"
 #include "luxir/schema/FieldType.h"
+#include "luxir/server/JsonRequest.h"
 #include "luxir/util/NumericUtils.h"
 #include "luxir/util/random.h"
 #include <algorithm>
@@ -30,6 +31,9 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <random>
+#include <ranges>
+#include <set>
 #include <tuple>
 #include <utility>
 
@@ -658,6 +662,23 @@ TEST_F(SortCollectorTest, numericMissingPlacementIsDirectionIndependent) {
         *reader, "value_i", 4, testCase.order, testCase.missing, false);
     EXPECT_EQ(gathered, fallback);
     EXPECT_EQ(gathered.docs, testCase.expected);
+  }
+}
+
+TEST_F(SortCollectorTest, scoresAtLeast) {
+  constexpr float lowest = std::numeric_limits<float>::lowest();
+  std::mt19937 random(0x52);
+  for (int32_t trial = 0; trial < 2000; trial++) {
+    int32_t count = 1 + (int32_t) (random() % 16);
+    // Exactly as long as the scores, so that a read past them is seen.
+    auto scores = std::make_unique<float[]>((size_t) count);
+    for (int32_t i = 0; i < count; i++) {
+      scores[(size_t) i] = random() % 8 == 0 ? std::numeric_limits<float>::quiet_NaN() : (float) (random() % 4);
+    }
+    float floor = trial % 5 == 0 ? lowest : (float) (random() % 5);
+    uint32_t mask = 0;
+    for (int32_t i = 0; i < count; i++) mask |= (uint32_t) (scores[(size_t) i] >= floor) << i;
+    EXPECT_EQ(mask, scoresAtLeast(scores.get(), count, floor));
   }
 }
 
@@ -2552,6 +2573,190 @@ TEST_F(SortCollectorTest, fieldSortConstantCountWithoutCacheIsPerSegment) {
   EXPECT_EQ(run(true), run(false));
 }
 
+// A sparse numeric column's zones cover value ranks. Pruning by them must give
+// the order computed here from the values, wherever the docs without a value
+// lie and wherever they sort: at the start, middle and end of a segment, in
+// all of one, in none, and in half of one. A sparse segment holds the best
+// times of either direction.
+TEST_F(SortCollectorTest, sparseNumericPruningMatchesTheValues) {
+  CollectionHelper helper;
+  helper.getIndexWriter()->setMergeFactor(100);
+  constexpr int32_t kDocsPerSeg = 9000;
+  constexpr int32_t kSegments = 4;
+  struct Row {
+    bool alpha = false, live = true, present = false;
+    int64_t time = 0, random = 0, ties = 0;
+  };
+  std::vector<Row> rows;
+  std::vector<std::string> deleted;
+  SplitMix64 r(11);
+  for (int32_t seg = 0; seg < kSegments; seg++) {
+    CollectionHelper::UpdateBuilder batch;
+    for (int32_t i = 0; i < kDocsPerSeg; i++) {
+      Row row;
+      int32_t id = (int32_t)rows.size();
+      row.alpha = r.rint(10) == 0;
+      row.present = seg == 0 ? i >= 700 && i < 8800 && r.rint(100) != 0
+          : seg == 3 ? r.rint(2) == 0 : seg == 2;
+      row.time = 10 * (int64_t)id + (int64_t)r.rint(500);
+      row.random = (int64_t)r.rint(1'000'000);
+      row.ties = (int64_t)r.rint(3);
+      std::string name = std::to_string(id);
+      Doc doc = flatdoc("id", name, "id_s", name, "body_w", row.alpha ? "alpha" : "other",
+                        "group_s", std::to_string(id % 40));
+      if (row.present) {
+        doc.push_back(NameVal{"time_i", row.time});
+        doc.push_back(NameVal{"rand_i", row.random});
+        doc.push_back(NameVal{"ties_i", row.ties});
+      }
+      batch.add(doc);
+      if (seg != 1 && r.rint(50) == 0) {
+        row.live = false;
+        deleted.push_back(name);
+      }
+      rows.push_back(row);
+    }
+    ASSERT_TRUE(helper.submit(batch.commit()).success);
+  }
+  ASSERT_TRUE(helper.deleteByIds(deleted, UpdateMessage::COMMIT).success);
+  ASSERT_EQ((size_t)kSegments, helper.getIndexWriter()->snapshots.readers.getReader()->segments().size());
+
+  struct Shape {
+    std::string_view field;
+    qb::SortDir dir;
+    std::string_view missing;  // "", "_first" or a literal
+    int64_t literal = 0;
+    bool secondary = false;
+    bool collapsed = false;                               // by group_s
+    std::optional<std::pair<int64_t, int64_t>> times{};  // a filter: [first, second)
+  };
+  auto valueOf = [](const Row& row, std::string_view field) {
+    return field == "time_i" ? row.time : field == "rand_i" ? row.random : row.ties;
+  };
+  auto want = [&](const Shape& shape, bool alpha, int32_t limit) {
+    using Key = std::tuple<int, int64_t, int64_t, int32_t>;
+    std::vector<Key> keys;
+    int64_t sign = shape.dir == qb::DESC ? -1 : 1;
+    for (int32_t id = 0; id < (int32_t)rows.size(); id++) {
+      const Row& row = rows[(size_t)id];
+      if (!row.live || (alpha && !row.alpha)) continue;
+      if (shape.times && !(row.present && row.time >= shape.times->first
+                           && row.time < shape.times->second)) continue;
+      int edge = row.present || shape.missing == "literal" ? 0 : shape.missing == "_first" ? -1 : 1;
+      int64_t value = row.present ? valueOf(row, shape.field) : edge == 0 ? shape.literal : 0;
+      // The second clause sorts descending with its missing values last.
+      int64_t second = !shape.secondary ? 0
+          : row.present ? -row.random : std::numeric_limits<int64_t>::max();
+      keys.emplace_back(edge, sign * value, second, id);
+    }
+    if (shape.collapsed) {
+      std::sort(keys.begin(), keys.end());
+      std::set<int32_t> seen;
+      std::erase_if(keys, [&](const Key& key) { return !seen.insert(std::get<3>(key) % 40).second; });
+    }
+    size_t top = std::min((size_t)limit, keys.size());
+    std::partial_sort(keys.begin(), keys.begin() + (ptrdiff_t)top, keys.end());
+    std::vector<std::string> ids;
+    for (size_t i = 0; i < top; i++) ids.push_back(std::to_string(std::get<3>(keys[i])));
+    return ids;
+  };
+  int64_t skipped = 0, seeded = 0;
+  auto run = [&](const Shape& shape, bool alpha, int32_t limit, bool pull) {
+    FieldSortBulkGuard bulkGuard(pull);
+    SortSkipStatsGuard stats;
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("main").topDocs("q").limit(limit).fields({"id_s"});
+    if (alpha) top.matchQuery("body_w", "alpha");
+    else top.allQuery();
+    qb::sort(top, shape.field, shape.dir);
+    if (!shape.missing.empty()) {
+      auto& sorts = std::get<api::TopDocs>(top.rawOp().kind).sort;
+      auto* missing = shape.missing == "literal" ? qb::valI64(top.mr(), shape.literal)
+                                                 : qb::valStr(top.mr(), shape.missing);
+      const_cast<api::SortSpec&>(sorts.back()).missing = missing;
+    }
+    if (shape.secondary) qb::sort(top, "rand_i", qb::DESC);
+    if (shape.times) {
+      top.filter(qb::range(top.mr(), "time_i", qb::valI64(top.mr(), shape.times->first), nullptr,
+                           nullptr, qb::valI64(top.mr(), shape.times->second)));
+    }
+    if (shape.collapsed) {
+      auto* collapse = api::build::allocMessage<api::Collapse>(top.mr());
+      api::build::allocArray(collapse->field, 1, top.mr())[0] = "group_s";
+      std::get<api::TopDocs>(top.rawOp().kind).collapse = collapse;
+    }
+    req->execute(false);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    skipped = SkipStats::fieldSortBlocksSkipped + SkipStats::fieldSortLeavesSkipped;
+    seeded = SkipStats::fieldSortSeedWindowActivations;
+    std::vector<std::string> ids;  // of every batch of a long list
+    for (const auto* response : req->responses) {
+      const auto* list = response->proto.ops.at("q")->docList();
+      const auto* column = list == nullptr ? nullptr : list->columns.find("id_s");
+      if (column == nullptr) continue;
+      for (auto id : std::get<api::ColStr>(column->kind).v) ids.emplace_back(id);
+    }
+    return ids;
+  };
+
+  for (std::string_view field : {"time_i", "rand_i", "ties_i"}) {
+    int64_t middle = field == "time_i" ? 45'000 : field == "rand_i" ? 500'000 : 1;
+    for (qb::SortDir dir : {qb::ASC, qb::DESC}) {
+      for (std::string_view missing : {"", "_first", "literal"}) {
+        for (bool secondary : {false, true}) {
+          Shape shape{field, dir, missing, middle, secondary};
+          for (bool alpha : {false, true}) {
+            for (int32_t limit : {1, 10, 700, 5000}) {
+              for (bool pull : {false, true}) {
+                SCOPED_TRACE(std::format("{} dir={} missing={} secondary={} alpha={} limit={} pull={}",
+                                         field, (int)dir, missing, secondary, alpha, limit, pull));
+                ASSERT_EQ(want(shape, alpha, limit), run(shape, alpha, limit, pull));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Groups, and a range on the sort field (its every match has a value), which
+  // leaves the best leaves of the column outside.
+  for (std::string_view field : {"time_i", "rand_i"}) {
+    for (qb::SortDir dir : {qb::ASC, qb::DESC}) {
+      for (bool collapsed : {false, true}) {
+        for (bool ranged : {false, true}) {
+          for (bool alpha : {false, true}) {
+            for (int32_t limit : {1, 10, 700}) {
+              for (bool pull : {false, true}) {
+                SCOPED_TRACE(std::format("{} dir={} collapsed={} ranged={} alpha={} limit={} pull={}",
+                                         field, (int)dir, collapsed, ranged, alpha, limit, pull));
+                Shape shape{field, dir, "", 0, false, collapsed};
+                if (ranged) shape.times.emplace(20'000, 320'000);
+                ASSERT_EQ(want(shape, alpha, limit), run(shape, alpha, limit, pull));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Either direction of a doc-ordered column skips, and so do ties and values in
+  // random order. The best leaves seed the heap where they are few.
+  for (qb::SortDir dir : {qb::ASC, qb::DESC}) {
+    for (std::string_view field : {"time_i", "rand_i", "ties_i"}) {
+      SCOPED_TRACE(std::format("{} dir={}", field, (int)dir));
+      run({field, dir, ""}, true, 1, false);
+      EXPECT_GT(skipped, 0);
+      for (bool pull : {false, true}) {
+        run({field, dir, ""}, false, 1, pull);
+        EXPECT_GT(skipped, 0);
+        if (field == "time_i") { EXPECT_GT(seeded, 0); }
+      }
+    }
+  }
+}
+
 // Zone-based competitive pruning must return exactly what exhaustive
 // collection returns. The corpus spans multiple 4096-value zone blocks per
 // segment, includes deletes, ties, and a segment with missing values, and is
@@ -3494,6 +3699,87 @@ TEST_F(SortCollectorTest, multiClauseSortMatchesExhaustiveAcrossRoutes) {
   }
 }
 
+// Documents that tie in the first clause, against sorting all of them by hand: a second
+// clause that is multi-valued, floating point with NaN, one with a value for documents
+// that have none, or a match key.
+TEST_F(SortCollectorTest, tiedDocumentsMatchSortingByHand) {
+  struct Row {
+    int32_t id;
+    int64_t ties, typos;
+    std::vector<int64_t> many = {};
+    std::optional<int64_t> few = {};
+    std::optional<size_t> number = {};  // in `numbers`
+  };
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  constexpr double numbers[] = {-inf, -1.5, 0, 2.5, inf, std::numeric_limits<double>::quiet_NaN()};
+  const std::string titles[] = {"chronicles", "chronicls", "chroncls"};  // by typos
+  constexpr int64_t LAST = std::numeric_limits<int64_t>::max(), FIRST = std::numeric_limits<int64_t>::min();
+  auto seed = rng();
+  Rng r(seed);
+  CollectionHelper helper("tied");
+  std::vector<Row> rows;
+  for (int segment = 0; segment < 3; segment++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 1500; i++) {
+      Row row{.id = (int32_t)rows.size(), .ties = r.rint(0, 3), .typos = r.rint(0, 2)};
+      Doc doc = flatdoc("id_s", std::format("{:04}", row.id), "ties_i", row.ties, "title_un", titles[row.typos]);
+      if (r.rint(0, 3) > 0) {
+        row.many = {r.rint(0, 9), r.rint(10, 19)};
+        doc.push_back(NameVal{"many_is", vec_i(row.many[0], row.many[1])});
+      }
+      if (r.rint(0, 3) > 0) doc.push_back(NameVal{"few_i", *(row.few = r.rint(0, 9))});
+      if (r.rint(0, 3) > 0) doc.push_back(NameVal{"number_d", numbers[*(row.number = (size_t)r.rint(0, 5))]});
+      docs.push_back(std::move(doc));
+      rows.push_back(row);
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+
+  using Key = std::function<int64_t(const Row&)>;
+  struct Clause { std::string_view json; Key key; };
+  const Clause ties[] = {{R"("ties_i")", [](const Row& row) { return row.ties; }},
+                         {R"("ties_i desc")", [](const Row& row) { return -row.ties; }},
+                         {R"("_typos_")", [](const Row& row) { return row.typos; }}};
+  const Clause seconds[] = {
+      {R"("many_is")", [&](const Row& row) { return row.many.empty() ? LAST : row.many[0]; }},
+      {R"("many_is desc")", [&](const Row& row) { return row.many.empty() ? LAST : -row.many[1]; }},
+      {R"("number_d")", [&](const Row& row) { return row.number ? (int64_t)*row.number : LAST; }},
+      {R"("number_d desc")", [&](const Row& row) { return row.number ? -(int64_t)*row.number : LAST; }},
+      {R"({"field":"few_i","missing":4})", [](const Row& row) { return row.few.value_or(4); }},
+      {R"({"field":"few_i","dir":"desc","missing":4})", [](const Row& row) { return -row.few.value_or(4); }},
+      {R"({"field":"few_i","dir":"desc","missing":"_first"})", [&](const Row& row) { return row.few ? -*row.few : FIRST; }},
+      {R"("_typos_")", [](const Row& row) { return row.typos; }},
+      {R"("_typos_ desc")", [](const Row& row) { return -row.typos; }}};
+  for (const auto& first : ties) {
+    for (const auto& second : seconds) {
+      bool typed = first.json.contains("_typos_"), alsoTyped = second.json.contains("_typos_");
+      if (typed && alsoTyped) continue;
+      std::vector<std::tuple<int64_t, int64_t, int32_t>> all;
+      for (const Row& row : rows) all.emplace_back(first.key(row), second.key(row), -row.id);
+      std::ranges::sort(all);
+      std::string_view query = typed || alsoTyped
+          ? R"({"instant_query":{"q":"chronicles","fields":["title_un"],"prefix":false,"relax":{"typos_below":"always"}}})" : R"({"all":true})";
+      for (size_t limit : {1, 10, 700, 5000}) {
+        SCOPED_TRACE(std::format("seed={} {} {} limit={}", seed, first.json, second.json, limit));
+        auto req = localReq(helper.getSearchEngine());
+        parseQueryRequest(std::format(R"({{"query":{},"sort":[{},{},"id_s desc"],"fields":["id_s"],"limit":{}}})",
+                                      query, first.json, second.json, limit), req->rawRequest(), req->mr);
+        req->collection("tied").execute(false);
+        ASSERT_OK(req);
+        std::vector<std::string> expected, got;
+        for (const auto& key : all | std::views::take(limit)) expected.push_back(std::format("{:04}", -std::get<2>(key)));
+        for (const auto* response : req->responses) {
+          const auto* list = response->proto.ops.at("q")->docList();
+          const auto* column = list == nullptr ? nullptr : list->columns.find("id_s");
+          if (column == nullptr) continue;
+          for (auto id : std::get<api::ColStr>(column->kind).v) got.emplace_back(id);
+        }
+        EXPECT_EQ(expected, got);
+      }
+    }
+  }
+}
+
 TEST_F(SortCollectorTest, exactDomainSortCostsDecide) {
   using Costs = ExactDomainSortCosts;
   using Phase = ExactDomainSortPhase;
@@ -4241,6 +4527,278 @@ void SortCollectorTest::rangeOnSortFieldClipsBoundOrder() {
   }
 }
 
+// A range on the sort field, alone, is served off the column: the best leaves
+// inside it, with no set or scorer built. Against brute force over segments
+// whose values ascend, descend, are shuffled, and ascend with stray values
+// that leave wide leaves on both sides of any range; with deletes, ties, a
+// second clause, two ranges on the field, exact counts and paging.
+TEST_F(SortCollectorTest, rangeOnSortFieldReadsItsBestLeaves) {
+  CollectionHelper helper;
+  SchemaBuilder schema;
+  auto& points = schema.field("time_pt");
+  points.type = luxir::api::FieldDef::FieldClass::INT;
+  points.index = luxir::api::FieldDef::IndexMode::RANGE;
+  schema.set(helper.collection());
+  helper.getIndexWriter()->setAutomaticMerges(false);
+  constexpr int32_t kDocs = 40 * 512 - 100;
+  struct Row {
+    bool live = true;
+    int64_t time = 0, ties = 0;
+  };
+  std::vector<Row> rows;
+  std::vector<std::string> deleted;
+  SplitMix64 r(7);
+  for (int32_t seg = 0; seg < 4; seg++) {
+    std::vector<int64_t> times((size_t)kDocs);
+    std::iota(times.begin(), times.end(), (int64_t)(seg / 2) * kDocs / 2);
+    if (seg == 1) std::reverse(times.begin(), times.end());
+    if (seg == 2) {
+      for (size_t i = times.size() - 1; i > 0; i--) std::swap(times[i], times[r.rint(i + 1)]);
+    }
+    if (seg == 3) {
+      for (size_t i = 100; i < times.size(); i += 3000) std::swap(times[i], times[times.size() - 1 - i]);
+    }
+    CollectionHelper::UpdateBuilder batch;
+    for (int64_t time : times) {
+      Row row{true, 2 * time, time / 700};
+      std::string name = std::to_string(rows.size());
+      Doc doc = flatdoc("id", name, "id_s", name, "time_i", row.time, "time_pt", row.time,
+                        "ties_i", row.ties);
+      std::vector<int64_t> many{row.time};
+      if (seg != 0) many.push_back(row.time + 1000);
+      doc.push_back(NameVal{"many_is", std::move(many)});
+      if (time % 5 != 0) doc.push_back(NameVal{"sparse_i", row.time});
+      batch.add(doc);
+      if (seg % 2 == 1 && r.rint(20) == 0) {
+        row.live = false;
+        deleted.push_back(name);
+      }
+      rows.push_back(row);
+    }
+    ASSERT_TRUE(helper.submit(batch.commit()).success);
+  }
+  ASSERT_TRUE(helper.deleteByIds(deleted, UpdateMessage::COMMIT).success);
+  ASSERT_EQ(4u, helper.getIndexWriter()->snapshots.readers.getReader()->segments().size());
+
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  struct Shape {
+    std::string_view field;
+    qb::SortDir dir;
+    int64_t lo, hi;  // inclusive; kMin and kMax leave a side open
+    int32_t limit = 10;
+    bool secondary = false;  // by time_i ascending
+    bool split = false;      // each edge its own filter
+    bool count = false;
+  };
+  struct Result {
+    std::vector<std::string> ids;
+    int64_t count = 0, domains = 0, leaves = 0;
+  };
+  // The live rows with a value in the sort's order, kept for every range: sort
+  // value, secondary value, row, and the lowest and highest value of the row.
+  using Ordered = std::vector<std::tuple<int64_t, int64_t, int32_t, int64_t, int64_t>>;
+  std::map<std::tuple<std::string_view, qb::SortDir, bool>, Ordered> orders;
+  auto want = [&](const Shape& shape) {
+    auto [it, added] = orders.try_emplace({shape.field, shape.dir, shape.secondary});
+    auto& order = it->second;
+    if (added) {
+      for (int32_t id = 0; id < (int32_t)rows.size(); id++) {
+        const Row& row = rows[(size_t)id];
+        if (!row.live || (shape.field == "sparse_i" && row.time / 2 % 5 == 0)) continue;
+        int64_t low = shape.field == "ties_i" ? row.ties : row.time;
+        int64_t high = shape.field == "many_is" && id >= kDocs ? low + 1000 : low;
+        order.emplace_back(shape.dir == qb::DESC ? -high : low, shape.secondary ? row.time : 0, id, low, high);
+      }
+      std::sort(order.begin(), order.end());
+    }
+    Result result;
+    for (const auto& [key, second, id, low, high] : order) {
+      if ((low < shape.lo || low > shape.hi) && (high < shape.lo || high > shape.hi)) continue;
+      if (result.count++ < shape.limit) result.ids.push_back(std::to_string(id));
+    }
+    return result;
+  };
+  auto run = [&](const Shape& shape) {
+    SortSkipStatsGuard stats;
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("main").topDocs("q").limit(shape.limit).fields({"id_s"}).allQuery();
+    if (shape.count) top.countLimit();
+    auto& mr = top.mr();
+    auto* lo = shape.lo == kMin ? nullptr : qb::valI64(mr, shape.lo);
+    auto* hi = shape.hi == kMax ? nullptr : qb::valI64(mr, shape.hi);
+    if (shape.split) {
+      top.filter(qb::range(mr, shape.field, lo, nullptr, nullptr, nullptr));
+      top.filter(qb::range(mr, shape.field, nullptr, nullptr, hi, nullptr));
+    } else {
+      top.filter(qb::range(mr, shape.field, lo, nullptr, hi, nullptr));
+    }
+    qb::sort(top, shape.field, shape.dir);
+    if (shape.secondary) qb::sort(top, "time_i", qb::ASC);
+    req->execute(false);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    std::vector<std::string> ids;  // of every streamed batch
+    for (auto& doc : req->getAllDocs()) ids.push_back(std::get<std::string>(doc.at(0).val));
+    return Result{std::move(ids), shape.count ? req->getMatchCount() : 0,
+                  SkipStats::fieldSortRangeDomains, SkipStats::fieldSortBestFirstLeaves};
+  };
+
+  int64_t top = 3 * kDocs;  // the largest time, past every segment's end
+  std::vector<std::pair<int64_t, int64_t>> ranges{
+      {kMin, kDocs}, {kDocs, kMax}, {kDocs / 2, 2 * kDocs}, {kDocs, kDocs}, {kDocs, kDocs + 6},
+      {-10, -1}, {top + 1, kMax}, {kDocs, kDocs - 2}, {0, top}, {kMin, 0}, {kMin, 1022}, {1024, kMax}};
+  for (bool force : {false, true}) {
+    auto savedForce = std::exchange(forceFieldSortRangeDomain, force);
+    auto restore = scope_guard([&]() noexcept { forceFieldSortRangeDomain = savedForce; });
+    for (std::string_view field : {"time_i", "time_pt", "ties_i", "sparse_i", "many_is"}) {
+      for (auto [lo, hi] : ranges) {
+        if (field == "ties_i") {
+          if (lo != kMin) lo /= 1400;
+          if (hi != kMax) hi /= 1400;
+        }
+        for (qb::SortDir dir : {qb::ASC, qb::DESC}) {
+          // Without and with the secondary sort; a smaller limit takes the first of these.
+          const std::array<Result, 2> wanted{want({field, dir, lo, hi, 700}), want({field, dir, lo, hi, 700, true})};
+          for (int32_t limit : {1, 10, 700}) {
+            for (int variant = 0; variant < 4; variant++) {
+              Shape shape{field, dir, lo, hi, limit, variant == 1, variant == 2, variant == 3};
+              // Two ranges on a field of several values may match on different ones.
+              if (shape.split && (field == "many_is" || lo == kMin || hi == kMax)) continue;
+              if (!sampleTest(4)) continue;
+              SCOPED_TRACE(std::format("{} [{}, {}] dir={} limit={} variant={} force={}",
+                                       field, lo, hi, (int)dir, limit, variant, force));
+              const Result& expected = wanted[shape.secondary];
+              auto ids = std::span(expected.ids).first(std::min(expected.ids.size(), (size_t)limit));
+              auto actual = run(shape);
+              auto [e, a] = std::ranges::mismatch(ids, actual.ids);
+              ASSERT_TRUE(e == ids.end() && a == actual.ids.end())
+                  << "first difference at " << e - ids.begin() << " of "
+                  << ids.size() << " and " << actual.ids.size() << ": "
+                  << (e == ids.end() ? "none" : *e) << " vs "
+                  << (a == actual.ids.end() ? "none" : *a);
+              if (shape.count) { ASSERT_EQ(expected.count, actual.count); }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Taken by price where the values follow doc order, and only the leaves by
+  // the edge are read. With no value for some docs, or several for one, never.
+  for (qb::SortDir dir : {qb::ASC, qb::DESC}) {
+    for (bool split : {false, true}) {
+      auto result = run({"time_i", dir, kDocs / 2, 2 * kDocs, 10, false, split});
+      EXPECT_GE(result.domains, 3);
+      EXPECT_LE(result.leaves, 24);  // of 160
+    }
+    EXPECT_EQ(0, run({"sparse_i", dir, kDocs / 2, 2 * kDocs}).domains);
+  }
+
+  // Resuming after the last value of each page visits every doc once.
+  for (qb::SortDir dir : {qb::ASC, qb::DESC}) {
+    int64_t lo = kMin, hi = kMax;
+    std::set<int64_t> seen;
+    size_t distinct = 0;
+    for (const auto& id : want({"time_i", dir, kMin, kMax, (int32_t)rows.size()}).ids) {
+      seen.insert(rows[(size_t)std::stoi(id)].time);
+    }
+    int64_t previous = dir == qb::DESC ? kMax : kMin;
+    for (;;) {
+      auto page = run({"time_i", dir, lo, hi, 997});
+      ASSERT_EQ(want({"time_i", dir, lo, hi, 997}).ids, page.ids);
+      if (page.ids.empty()) break;
+      for (const auto& id : page.ids) {
+        int64_t time = rows[(size_t)std::stoi(id)].time;
+        distinct += time != previous;
+        previous = time;
+      }
+      (dir == qb::DESC ? hi : lo) = dir == qb::DESC ? previous - 1 : previous + 1;
+    }
+    EXPECT_EQ(seen.size(), distinct);
+  }
+}
+
+// Which requests a range on the sort field answers alone, and the edges of
+// the value space: each against the same request with the route disabled.
+TEST_F(SortCollectorTest, rangeOnSortFieldTakesOnlyWholeConstraints) {
+  CollectionHelper helper;
+  constexpr int32_t kDocs = 3000;
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  const std::array<int64_t, 7> edges{kMin, kMin + 1, -1, 0, 1, kMax - 1, kMax};
+  for (int32_t seg = 0; seg < 2; seg++) {
+    CollectionHelper::UpdateBuilder batch;
+    for (int32_t doc = seg * kDocs; doc < (seg + 1) * kDocs; doc++) {
+      std::string name = std::to_string(doc);
+      batch.add(flatdoc("id", name, "id_s", name, "time_i", (int64_t)doc - kDocs,
+                        "edge_i", edges[(size_t)(doc / 512) % edges.size()],
+                        "real_d", (doc - kDocs) / 8.0, "odd_i", (int64_t)doc % 2));
+    }
+    ASSERT_TRUE(helper.submit(batch.commit()).success);
+  }
+  auto savedForce = std::exchange(forceFieldSortRangeDomain, true);
+  auto restore = scope_guard([&]() noexcept { forceFieldSortRangeDomain = savedForce; });
+  auto compare = [&](std::string_view field, qb::SortDir dir, auto&& shape) {
+    std::array<std::vector<std::string>, 2> ids;
+    int64_t domains = 0;
+    for (bool disabled : {true, false}) {
+      auto saved = std::exchange(disableFieldSortRangeDomain, disabled);
+      auto enable = scope_guard([&]() noexcept { disableFieldSortRangeDomain = saved; });
+      SortSkipStatsGuard stats;
+      auto req = localReq(helper.getSearchEngine());
+      auto& top = req->collection("main").topDocs("q").limit(20).fields({"id_s"}).allQuery();
+      shape(top, top.mr());
+      qb::sort(top, field, dir);
+      req->execute(false);
+      EXPECT_TRUE(req->ok()) << req->errorMsg();
+      ids[disabled] = resultIds(*req);
+      domains = SkipStats::fieldSortRangeDomains;
+    }
+    EXPECT_EQ(ids[1], ids[0]);
+    return domains;
+  };
+
+  int64_t fresh = 0;
+  for (qb::SortDir dir : {qb::ASC, qb::DESC}) {
+    // New edges for each shape: a cached set would be the domain instead.
+    auto range = [&](auto& mr) { return qb::range(mr, "time_i", qb::valI64(mr, -700 - fresh), nullptr, qb::valI64(mr, 900), nullptr); };
+    auto odd = [](auto& mr) { return qb::range(mr, "odd_i", qb::valI64(mr, 1), nullptr, nullptr, nullptr); };
+    auto taken = [&](auto&& query) {
+      fresh++;
+      return compare("time_i", dir, [&](auto& top, auto& mr) { qb::setQuery(top, query(mr)); });
+    };
+    EXPECT_EQ(2, taken([&](auto& mr) { return range(mr); }));
+    EXPECT_EQ(2, taken([&](auto& mr) { return qb::constantScore(mr, range(mr)); }));
+    EXPECT_EQ(2, taken([&](auto& mr) { return qb::boost(mr, range(mr), 2.0f); }));
+    EXPECT_EQ(2, taken([&](auto& mr) { return qb::boolean(mr, {}, {range(mr)}); }));
+    EXPECT_EQ(0, taken([&](auto& mr) { return qb::boolean(mr, {range(mr), odd(mr)}); }));
+    EXPECT_EQ(0, taken([&](auto& mr) { return qb::boolean(mr, {range(mr)}, {}, {odd(mr)}); }));
+    EXPECT_EQ(0, taken([&](auto& mr) { return qb::boolean(mr, {}, {range(mr), odd(mr)}); }));
+    EXPECT_EQ(0, taken([&](auto& mr) { return odd(mr); }));
+    EXPECT_EQ(0, compare("time_i", dir, [&](auto& top, auto& mr) {
+      top.filter(range(mr));
+      top.filter(odd(mr));
+    }));
+    EXPECT_EQ(0, compare("time_i", dir, [&](auto& top, auto& mr) {
+      qb::setQuery(top, range(mr));
+      top.getScores();
+    }));
+
+    for (int64_t lo : edges) {
+      for (int64_t hi : edges) {
+        SCOPED_TRACE(std::format("edge_i [{}, {}] dir={}", lo, hi, (int)dir));
+        compare("edge_i", dir, [&](auto& top, auto& mr) {
+          top.filter(qb::range(mr, "edge_i", qb::valI64(mr, lo), nullptr, qb::valI64(mr, hi), nullptr));
+        });
+      }
+    }
+    EXPECT_EQ(2, compare("real_d", dir, [&](auto& top, auto& mr) {
+      top.filter(qb::range(mr, "real_d", nullptr, qb::valF64(mr, -60.5), nullptr, qb::valF64(mr, 70.25)));
+    }));
+  }
+}
+
 // SegmentKeys reads a segment's sort keys off the persisted value sketch:
 // in both directions, with and without a value envelope, keyAt(f) is the key
 // of the in-envelope value ranked f of the way from the best and
@@ -4439,7 +4997,7 @@ TEST_F(SortCollectorTest, visitOrderPlacesSegmentsWithoutKeysAtMissingEdge) {
     sortPlan.clauses = columnPlan(sortField);
     auto keys = TopDocsReq::fieldSortSegmentKeys(*reader, sortPlan, envelope);
     return TopDocsReq::fieldSortVisitOrder(
-        keys, 10, TopDocsReq::fieldSortMissingFirst(sortPlan, envelope));
+        keys, 10, TopDocsReq::fieldSortMissingKey(sortPlan, envelope));
   };
   using Order = std::vector<int32_t>;
   EXPECT_EQ((Order{1, 2, 0}), order(FieldComparator::MISSING_FIRST, {}));
@@ -4983,6 +5541,144 @@ TEST_F(SortCollectorTest, stringCandidatePruningSingleSegment) {
 
 TEST_F(SortCollectorTest, stringCandidatePruningTwoSegments) {
   runStringCandidatePruning(2);
+}
+
+// A string sort whose bottom is a missing value: once the heap is full of
+// missing docs, only docs with a value can still enter, and segments without
+// the field are done at once. Segments 0 and 2 lack the field, segment 1
+// holds it on every 50th doc and only on "alpha" docs, so "other" matches
+// are all missing. Results must match exhaustive collection.
+TEST_F(SortCollectorTest, stringSortPrunesMissingBottom) {
+  WholeMembershipPlanGuard wholeGuard(true);
+  CollectionHelper helper;
+  helper.getIndexWriter()->setMergeFactor(10);
+  constexpr int32_t kDocsPerSeg = 3000;
+  std::vector<std::string> deleted;
+  int32_t docId = 0;
+  for (int32_t seg = 0; seg < 3; seg++) {
+    CollectionHelper::UpdateBuilder batch;
+    for (int32_t i = 0; i < kDocsPerSeg; i++, docId++) {
+      std::string id = std::to_string(docId);
+      bool alpha = (docId & 1) == 0;
+      std::string body = alpha ? "alpha" : "other";
+      if (seg == 1 && alpha && docId % 50 == 0) {
+        batch.add(flatdoc("id_s", id, "body_w", body, "c_s",
+                          "c" + std::to_string(docId % 7)));
+      } else {
+        batch.add(flatdoc("id_s", id, "body_w", body));
+      }
+      if (docId % 97 == 0) deleted.push_back(id);
+    }
+    ASSERT_TRUE(helper.submit(batch.commit()).success);
+  }
+  ASSERT_TRUE(helper.deleteByIds(deleted, UpdateMessage::COMMIT).success);
+  ASSERT_EQ(3u, helper.getIndexWriter()->snapshots.readers.getReader()
+                    ->segments().size());
+
+  struct Result {
+    std::vector<std::string> ids;
+    int64_t terminations = 0;
+  };
+  auto run = [&](bool disablePruning, bool forcePull, const char* query,
+                 qb::SortDir dir, int32_t limit) {
+    SortPruningGuard pruningGuard(disablePruning);
+    FieldSortBulkGuard bulkGuard(forcePull);
+    SortSkipStatsGuard statsGuard;
+    auto req = localReq(luxirNode->getSearchEngine());
+    req->collection("main");
+    auto& cur = req->topDocs("q").limit(limit).fields({"id_s"});
+    if (query == nullptr) {
+      cur.allQuery();
+    } else {
+      cur.rawQuery() = qb::match(cur.mr(), "body_w", query);
+    }
+    qb::sort(cur, "c_s", dir);
+    req->execute(false);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    return Result{resultIds(*req), SkipStats::fieldSortCandidateTerminations};
+  };
+
+  for (const char* query : {(const char*)nullptr, "alpha", "other"}) {
+    for (qb::SortDir dir : {qb::ASC, qb::DESC}) {
+      for (int32_t limit : {1, 10, 100}) {
+        for (bool forcePull : {false, true}) {
+          auto exhaustive = run(true, forcePull, query, dir, limit);
+          auto pruned = run(false, forcePull, query, dir, limit);
+          EXPECT_EQ(exhaustive.ids, pruned.ids)
+              << "query=" << (query ? query : "*") << " dir=" << (int)dir
+              << " limit=" << limit << " forcePull=" << forcePull;
+          ASSERT_EQ((size_t)limit, pruned.ids.size());
+        }
+      }
+    }
+  }
+  // Every "other" match is missing: the segments without the field end once
+  // the heap is full.
+  EXPECT_GE(run(false, true, "other", qb::ASC, 10).terminations, 2);
+  EXPECT_GE(run(false, false, "other", qb::DESC, 10).terminations, 2);
+}
+
+// The ord comparators' intervals for a missing bottom and for a segment
+// without the field, in both missing placements: none is left once the
+// cursor is past the bottom, except that missing-last docs with a value
+// still beat a missing bottom, and missing-first ones beat a real bottom.
+TEST_F(SortCollectorTest, missingBottomCandidateIntervals) {
+  CollectionHelper helper;
+  helper.getIndexWriter()->setMergeFactor(10);
+  helper.index(flatdoc("id_s", "d0"), UpdateMessage::NO_COMMIT);
+  helper.index(flatdoc("id_s", "d1", "s_s", "b"), UpdateMessage::NO_COMMIT);
+  helper.index(flatdoc("id_s", "d2", "s_s", "a"), UpdateMessage::COMMIT);
+  helper.index(flatdoc("id_s", "d3"), UpdateMessage::COMMIT);
+
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(2u, reader->segments().size());
+  auto& valued = reader->segments()[0];
+  auto& valueless = reader->segments()[1];
+  using Status = FieldComparator::OrdIntervalStatus;
+  for (bool reversed : {false, true}) {
+    for (bool missingFirst : {false, true}) {
+      auto missing = missingFirst ? FieldComparator::MISSING_FIRST
+                                  : FieldComparator::MISSING_LAST;
+      std::string context = "reversed=" + std::to_string(reversed)
+          + " missingFirst=" + std::to_string(missingFirst);
+      SegmentOrdComparator seg(reversed, missing, reader->field("s_s"));
+      GlobalOrdComparator glob(nullptr, reversed, missing, reader->field("s_s"));
+      for (FieldComparator* cmp : {(FieldComparator*)&seg, (FieldComparator*)&glob}) {
+        // Slot 0 holds d0 (missing), slot 1 d1 ("b"); the bottom is slot 0,
+        // tied at segdoc (0, 2).
+        cmp->growSlots(2);
+        cmp->setSegment(valued);
+        cmp->copy(0, segdoc(0, 0));
+        cmp->copy(1, segdoc(0, 1));
+        cmp->setBottom(0);
+        FieldComparator::CompetitiveOrdState state;
+        // Before the bottom's doc, missing docs may still win the tie.
+        EXPECT_EQ(Status::PENDING, cmp->competitiveOrdInterval(
+            state, 0, segdoc(0, 2), 0, 1, true)) << context;
+        // A later clause may break the tie: missing docs stay competitive.
+        EXPECT_EQ(Status::PENDING, cmp->competitiveOrdInterval(
+            state, 0, segdoc(0, 2), 0, 2, false)) << context;
+        ASSERT_EQ(Status::READY, cmp->competitiveOrdInterval(
+            state, 0, segdoc(0, 2), 0, 2, true)) << context;
+        EXPECT_EQ(1, state.lo) << context;
+        EXPECT_EQ(missingFirst ? 0 : 2, state.hi) << context;
+      }
+      // A segment without the field: every doc is missing.
+      for (int32_t bottomSlot : {0, 1}) {
+        Status expected = Status::READY;
+        if (bottomSlot == 1 && missingFirst) expected = Status::UNSUPPORTED;
+        seg.setSegment(valueless);
+        seg.setBottom(bottomSlot);
+        FieldComparator::CompetitiveOrdState state;
+        EXPECT_EQ(expected, seg.competitiveOrdInterval(
+            state, bottomSlot, segdoc(0, bottomSlot), 1, 0, true))
+            << context << " bottomSlot=" << bottomSlot;
+        if (expected == Status::READY) {
+          EXPECT_GT(state.lo, state.hi) << context;
+        }
+      }
+    }
+  }
 }
 
 // The candidate gate reads each docFreq at most once per segment, however

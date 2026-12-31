@@ -67,6 +67,21 @@ TEST_F(MultiTermLimitsTest, serverDefaultsMatchBudgetDefaults) {
   EXPECT_EQ(limits.maxPostings, search.multiterm_max_postings);
 }
 
+TEST_F(MultiTermLimitsTest, sharesSeeTheRequestBalance) {
+  MultiTermLimits limits{.maxTermsExamined = 20, .maxPostings = 10};
+  MultiTermBudget request(limits), earlier(limits, &request), later(limits, &request);
+  MultiTermBudget nested(limits, &later);
+  EXPECT_GT(earlier.charge(8), 0);
+  EXPECT_TRUE(earlier.chargePostings(3));
+  EXPECT_EQ(12, nested.remainingTerms());
+  EXPECT_EQ(7, nested.remainingPostings());
+  EXPECT_EQ(0, nested.termsExamined());
+  EXPECT_EQ(0, nested.postingsCharged());
+  earlier.refund();
+  EXPECT_EQ(20, nested.remainingTerms());
+  EXPECT_EQ(10, nested.remainingPostings());
+}
+
 TEST_F(MultiTermLimitsTest, completeExpansionRejectedAtServerCap) {
   LuxirNode node(config(10, 1'000'000));
   CollectionHelper helper(node);
@@ -96,6 +111,27 @@ TEST_F(MultiTermLimitsTest, completeExpansionRejectedAtServerCap) {
   widePattern->collection("main").topDocs("q").regexQuery("tag_s", "t0.*").limit(200);
   widePattern->execute(false);
   EXPECT_EQ("too_many_expansions", widePattern->errorCode());
+}
+
+TEST_F(MultiTermLimitsTest, openQuoteFallsBackToTheExactPhrase) {
+  LuxirNode node(config(1, 1'000'000));
+  CollectionHelper helper(node);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "short", "title_un", "red fo"),
+      flatdoc("id", "long", "title_un", "red fox"),
+      flatdoc("id", "other", "title_un", "blue foo")}, UpdateMessage::COMMIT).success);
+  for (auto input : {"fo", "red fo"}) {
+    for (int pass = 0; pass < 2; pass++) {
+      auto req = localReq(helper.getSearchEngine());
+      auto& top = req->collection("main").topDocs("q").fields({"id"}).limit(-1);
+      auto query = std::format(R"({{"instant_query":{{"q":"\"{}","fields":["title_un"]}}}})", input);
+      ASSERT_TRUE(api::read_json(top.rawQuery(), query, top.mr()));
+      req->execute();
+      ASSERT_TRUE(req->ok()) << req->errorMsg();
+      auto docs = req->getDocs();
+      ASSERT_EQ(1u, docs.size());
+      EXPECT_EQ("short", std::get<std::string>(*find(docs.front(), "id")));
+    }
+  }
 }
 
 TEST_F(MultiTermLimitsTest, truncatingPrefixStaysUnderTheCap) {
@@ -293,6 +329,40 @@ TEST_F(MultiTermLimitsTest, facetTermFilterIsExemptFromMinLiteralPrefix) {
   parseQueryRequest(api::build::arenaStr(req->mr, json), req->rawRequest(), req->mr);
   req->collection("main").execute(false);
   ASSERT_TRUE(req->ok()) << req->errorMsg();
+}
+
+// match_phrase_prefix stops its scan at the operator's expansion cap, and a
+// request that widens max_expansions past the default meets the minimum
+// literal prefix.
+TEST_F(MultiTermLimitsTest, phrasePrefixHonorsOperatorLimits) {
+  LuxirNode node(config(10, 1'000'000, 2));
+  CollectionHelper helper(node);
+  std::vector<Doc> docs;
+  for (int32_t i = 0; i < TERMS; i++) {
+    docs.push_back(flatdoc("id", "d" + std::to_string(i), "body_w", std::format("lead t{:03}", i)));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto run = [&](std::string_view text, int32_t maxExpansions) {
+    auto req = localReq(helper.getSearchEngine());
+    auto& cur = req->collection("main").topDocs("q");
+    cur.rawQuery() = qb::matchPhrasePrefix(cur.mr(), "body_w", text, 0, maxExpansions);
+    cur.limit(200);
+    req->execute(false);
+    return req;
+  };
+  auto narrow = run("lead t00", 1000);
+  ASSERT_TRUE(narrow->ok()) << narrow->errorMsg();
+  EXPECT_EQ(10u, narrow->getDocs().size());
+
+  auto wide = run("lead t0", 1'000'000);
+  EXPECT_EQ("too_many_expansions", wide->errorCode());
+  EXPECT_LE(wide->multiTermBudget.termsExamined(), 11);  // not all 100 terms under "t0"
+
+  auto bounded = run("lead t", 0);  // the default cap of 50
+  EXPECT_EQ("too_many_expansions", bounded->errorCode());
+  auto widened = run("lead t", 1000);
+  EXPECT_EQ("pattern_prefix_too_short", widened->errorCode());
+  EXPECT_EQ(0, widened->multiTermBudget.termsExamined());
 }
 
 TEST_F(MultiTermLimitsTest, fuzzyExpansionSharesTheBudget) {
@@ -509,7 +579,8 @@ TEST_F(MultiTermLimitsTest, enumsContinueAndStopAcrossSlices) {
     return index.pool.make<RangeTermsEnum>(te, "v1000", true, "v1099", true);
   }, 31, noStats);
   verify([&](TermsEnum& te) { return index.pool.make<ExplicitTermsEnum>(te, explicitTerms); }, 31, noStats);
-  verify([&](TermsEnum& te) { return index.pool.make<FuzzySeekEnum>(index.pool, te, "v", "1050", 2); }, 31, noStats);
+  SimilarPattern similar("v1050", 2, false, true, 1);
+  verify([&](TermsEnum& te) { return index.pool.make<FuzzySeekEnum>(index.pool, te, similar); }, 31, noStats);
   // No suffix uses the smart path; a cyclic pattern with a suffix uses linear
   // ranges; all-live transitions have their own fused sequential path.
   struct DfaCase { const char* pattern; size_t acceptedAtStop; bool linear; };

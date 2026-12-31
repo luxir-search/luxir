@@ -55,6 +55,7 @@ public:
   void clearIds() { ids_.clear(); }
 
   const RequestProto* req;  // The request object may become unavailable after the callback is called
+  bool addsDocuments() const override { return req != nullptr && !req->docs.empty(); }
   // The bytes each of req->docs arrived as (JSON), when the transport kept them
   // for a collection that stores its source; empty otherwise, or when the count
   // does not match. They must outlive handle().
@@ -74,9 +75,13 @@ public:
   // with the message, so whichever path ends it - done(), or deleting it
   // after a failed submission - releases the slot exactly once.
   UpdateAdmission::Ticket admission;
+  // The transport has already partitioned a record stream into update messages.
+  bool preBatched : 1 = false;
   explicit ProtoUpdateMessage(const RequestProto* req,
                               std::optional<int64_t> forcedDateMathNowEpochMillis = std::nullopt)
     : req(req), dateMathNowEpochMillis(forcedDateMathNowEpochMillis.value_or(currentEpochMillis())) {
+    fromRequest = true;
+    result.context = {"update", {}, req->collection, req->request_id};
     if (req->commit.has_value()) {
       commit = COMMIT;
       const auto& params = *req->commit;
@@ -89,6 +94,7 @@ public:
       maxSegments = params.max_segments > maxInt32
                       ? std::numeric_limits<int32_t>::max()
                       : (int32_t)params.max_segments;
+      respectMergeCaps = params.respect_merge_caps;
       buildAuxIndexes.reserve(params.build_aux_indexes.size());
       for (const auto& name : params.build_aux_indexes) {
         buildAuxIndexes.emplace_back(name);
@@ -114,6 +120,7 @@ public:
   ResponseProto* finishResponse() {
     auto* rsp = getResponse();
     rsp->update_version = updateVersion;
+    rsp->writer_epoch = writerEpoch;
     if (resultingCommit) rsp->commit = api::build::arenaStr(*mr_, resultingCommit->token());
     if (result.errored()) {
       rsp->status = ResponseStatus::ERROR;

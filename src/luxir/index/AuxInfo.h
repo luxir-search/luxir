@@ -33,6 +33,8 @@ struct AuxInfo {
   std::vector<FileDescriptor> files;
   std::vector<std::byte> opaque_meta;  // raw bytes
   std::uint64_t built_core_gen = 0;
+  // Plugin segment overlays: of the definition they were built from; empty for built-in kinds.
+  std::string definition_hash;
 };
 
 // Copy a decoded (non-owning) AuxIndexInfo into an owning AuxInfo.
@@ -46,6 +48,7 @@ inline AuxInfo fromWire(const luxir::api::AuxIndexInfo& w) {
   a.files = fromWire(w.files);
   a.opaque_meta.assign(w.opaque_meta.data(), w.opaque_meta.data() + w.opaque_meta.size());
   a.built_core_gen = w.built_core_gen;
+  a.definition_hash = std::string(w.definition_hash);
   return a;
 }
 
@@ -62,6 +65,7 @@ inline luxir::api::AuxIndexInfo toWire(const AuxInfo& a, std::pmr::memory_resour
   w.files = toWire(a.files, mr);
   w.opaque_meta = ::hpp_proto::bytes_view(a.opaque_meta.data(), a.opaque_meta.size());
   w.built_core_gen = a.built_core_gen;
+  w.definition_hash = a.definition_hash;
   return w;
 }
 

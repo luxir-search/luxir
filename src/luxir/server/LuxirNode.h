@@ -14,6 +14,7 @@
 #include <string_view>
 #include <vector>
 #include "Collections.h"
+#include "MemoryPressure.h"
 #include "ControlExecutor.h"
 #include "PluginNodeState.h"
 #include "UpdateAdmission.h"
@@ -21,6 +22,7 @@
 #include "oneapi/tbb/task_arena.h"
 #include "oneapi/tbb/task_scheduler_observer.h"
 #include "luxir/search/SearchEngine.h"
+#include "luxir/search/TermHeadsCache.h"
 #include "luxir/LuxirConfig.h"
 #include "luxir/util/InflightRegistry.h"
 #include "luxir/util/Metrics.h"
@@ -67,6 +69,17 @@ public:
   T* pluginState(std::string_view pluginName) const {
     return dynamic_cast<T*>(pluginStates.find(pluginName));
   }
+  // Checks an update request's writer precondition (empty: none) with the
+  // plugins' node states before the request is admitted: a plugin's refusal
+  // propagates, and one no plugin checks is refused
+  // (FAILED_PRECONDITION writer_precondition_unchecked).
+  void checkWriterPrecondition(const CollectionId& id, std::string_view precondition) const;
+  // The update gate: asks every plugin state's PluginNodeState::checkUpdate
+  // about an update request or schema change to `id`; a refusal propagates.
+  void checkUpdate(const CollectionId& id) const { pluginStates.checkUpdate(id); }
+  // Whether any plugin state could refuse an update (checkUpdate): a
+  // transport can skip building the collection's id when none can.
+  bool gatesUpdates() const { return !pluginStates.empty(); }
   Clock::time_point now() const { return clock(); }
   BucketSyncer* getBucketSyncer() const { return bucketSyncer.get(); }
   ReplicationFollower* getFollower() { return follower.get(); }
@@ -85,6 +98,11 @@ public:
   // The transports use it to refuse mutating requests up front; the actual
   // guarantee is enforced by ReadOnlyDirectory, not by this flag.
   bool readOnly() const { return config.read_only; }
+
+  // The process is stopping: GET /ready fails from here on, so load balancers
+  // move traffic away while in-flight requests drain.
+  void beginDrain() { draining.store(true, std::memory_order_relaxed); }
+  bool isDraining() const { return draining.load(std::memory_order_relaxed); }
 
   uint64_t storageBytes() const { return collections_->storage().storageBytes(); }
   uint64_t storageBytes(const CollectionId& id) const { return collections_->storageBytes(id); }
@@ -116,6 +134,15 @@ public:
   std::vector<CollectionEntry> collectionEntries(std::string_view tenant) { return collections_->entries(tenant); }
   std::vector<std::string> tenants() { return collections_->tenants(); }
 
+  struct SchemaPublication {
+    CollectionId id;
+    std::shared_ptr<const CommitSnapshot> snapshot;
+    bool created;
+  };
+  // Publishes the change, using it as the initial schema on an auto-created collection.
+  SchemaPublication updateSchema(const CollectionId& id, const api::SchemaDef& def, api::SchemaRequest_::Mode mode,
+                                 std::optional<uint64_t> expectedGeneration = {});
+
   std::shared_ptr<Collection> createCollection(const CollectionId& id, const api::SchemaDef* schema = nullptr);
   std::shared_ptr<Collection> createCollection(std::string_view name, const api::SchemaDef* schema = nullptr) {
     return createCollection(CollectionId::of(name), schema);
@@ -123,15 +150,36 @@ public:
   void deleteCollection(const CollectionId& id);
   void renameCollection(const CollectionId& from, const CollectionId& to);
   void swapCollections(const CollectionId& a, const CollectionId& b);
-  std::vector<Collections::SplitPart> splitCollection(const CollectionId& from, std::span<const CollectionId> to);
+  std::vector<Collections::SplitPart> splitCollection(const CollectionId& from, std::span<const CollectionId> to,
+                                                      std::string_view key = {});
   // The SplitCollection request: `to`, or `parts` names <from>_<i>. The
   // response's strings live in `mr`.
   api::SplitCollectionResponse splitCollection(const api::SplitCollectionRequest& request, std::pmr::memory_resource& mr);
   void deleteCollection(std::string_view name) { deleteCollection(CollectionId::of(name)); }
-  void detachCollection(const CollectionId& id, std::string_view target);
-  void detachCollection(std::string_view name, std::string_view target) { detachCollection(CollectionId::of(name), target); }
+  void detachCollection(const CollectionId& id, std::string_view target, bool discard = false);
+  void detachCollection(std::string_view name, std::string_view target, bool discard = false) {
+    detachCollection(CollectionId::of(name), target, discard);
+  }
+  // Closes a loaded collection here without a handoff (Collections::close).
+  void closeCollection(const CollectionId& id, bool discard = false);
+  void closeCollection(std::string_view name, bool discard = false) { closeCollection(CollectionId::of(name), discard); }
   std::shared_ptr<Collection> attachCollection(const CollectionId& id, bool force = false);
   std::shared_ptr<Collection> attachCollection(std::string_view name, bool force = false) { return attachCollection(CollectionId::of(name), force); }
+  // READ_ONLY attaches are allowed on a read-only node too; a writer attach
+  // needs a writer node.
+  std::shared_ptr<Collection> attachCollection(const CollectionId& id, Collections::Role role, bool force = false);
+  std::shared_ptr<Collection> attachCollection(std::string_view name, Collections::Role role, bool force = false) {
+    return attachCollection(CollectionId::of(name), role, force);
+  }
+  // Opens a failed collection again in place once its objects are repaired
+  // (Collections::reopen). Drops the updates a failed writer accepted but
+  // did not publish.
+  std::shared_ptr<Collection> reopenCollection(const CollectionId& id);
+  std::shared_ptr<Collection> reopenCollection(std::string_view name) { return reopenCollection(CollectionId::of(name)); }
+  // Commits and closes the collection's writer and keeps serving it
+  // read-only (the first half of a writer handoff).
+  void demoteCollection(const CollectionId& id);
+  void demoteCollection(std::string_view name) { demoteCollection(CollectionId::of(name)); }
 
   oneapi::tbb::task_arena& getTaskArena() {
     return taskArena;
@@ -140,6 +188,9 @@ public:
   // Administration, collection lifecycle, schema changes, replication
   // transfers and timers, and detailed stats run off the search arena.
   ControlExecutor& getControlExecutor() { return *control; }
+  // Plugin HTTP routes registered with HttpRouteExecutor::CONTROL run here
+  // (server.plugin_control_threads), apart from the engine's control work.
+  ControlExecutor& getPluginControlExecutor() { return *pluginControl; }
 
   // The task arena's worker threads (server.workers, resolved).
   int getWorkers() const { return workers; }
@@ -163,6 +214,10 @@ public:
     return indexRamBudget;
   }
 
+  TermHeadsCache& getTermHeads() { return *termHeads; }
+  WordRowsCache& getWordRows() { return *wordRows; }
+  ColumnCodesCache& getColumnCodes() { return *columnCodes; }
+
   // Every transport admits updates through this before submitting them.
   UpdateAdmission& getUpdateAdmission() { return updateAdmission; }
   // For submitUpdate() (UpdateSubmission.h), the in-process update path.
@@ -172,6 +227,10 @@ public:
     return *searchEngine;
   }
 
+  // Node-wide memory pressure; transports and the search engine consult it
+  // before admitting new work.
+  MemoryPressure& getMemoryPressure() { return *memoryPressure; }
+
 private:
   // Returns the collection unchanged, or throws if it is unavailable.
   static std::shared_ptr<Collection> checkLoaded(std::shared_ptr<Collection> collection);
@@ -179,6 +238,7 @@ private:
   LuxirConfig config;
   std::string lifetime;
   const Mode mode;
+  std::atomic<bool> draining{false};
   Now clock;
   // Declared first among the node's state: requests hold entries in it until
   // the very end, and destroying it marks the shutdown clean.
@@ -187,7 +247,8 @@ private:
   // Query work.  Workers: server.workers (resolveWorkers(); at least
   // one, since an arena of only reserved slots never serves enqueued tasks).
   // Plus a reserved slot per thread that enters from outside (each configured
-  // HTTP shard and the embedding thread; gRPC threads only enqueue), so an
+  // HTTP shard, the embedding thread and the search scheduler's light threads;
+  // gRPC threads only enqueue), so an
   // execute() from a transport thread always finds a free slot instead of handing its
   // functor to the arena and blocking behind arena backlog.  Reserved slots
   // are seats, not threads: they add no workers.  Workers that run out of
@@ -197,8 +258,9 @@ private:
   // the search engine so they outlive the work those run in them.
   int workers;
   int controlThreads;
+  int pluginControlThreads;
   int reservedSlots;
-  std::atomic<int> arenaEntrants{1};  // the embedding thread; see ArenaEntrants
+  std::atomic<int> arenaEntrants;  // the embedding thread and the light ones; see ArenaEntrants
   oneapi::tbb::task_arena taskArena;
 
   // Labels arena worker threads for ps/top/gdb. Masters (transport threads
@@ -233,11 +295,14 @@ private:
   // than either arena uses, so a query hop finds a free worker at once even
   // while indexing holds all of its own.  Reserved seats for threads waiting
   // on a graph: one for the embedding thread (tests), one per control thread
-  // (a collection's close).
+  // and plugin control thread (a collection's close).
   oneapi::tbb::task_arena indexArena;
-  ArenaThreadNamer indexThreadNamer{indexArena, "luxir_idx_", 1 + controlThreads, true};
+  ArenaThreadNamer indexThreadNamer{indexArena, "luxir_idx_", 1 + controlThreads + pluginControlThreads, true};
 
   IndexRamBudget indexRamBudget;
+  const std::shared_ptr<TermHeadsCache> termHeads = std::make_shared<TermHeadsCache>(indexArena, metrics);
+  const std::shared_ptr<WordRowsCache> wordRows;
+  const std::shared_ptr<ColumnCodesCache> columnCodes;
   // Limits set from the resolved config in the constructor.  Declared ahead
   // of the collections: tickets of messages a closing writer drains release
   // into it.
@@ -255,7 +320,10 @@ private:
   std::unique_ptr<SearchEngine> searchEngine;
   // Drained before tearing down the node state used by its tasks.
   std::unique_ptr<ControlExecutor> control;
+  std::unique_ptr<ControlExecutor> pluginControl;
   PluginNodeStates pluginStates;
+  // Last: its sampler stops first, while the indexing budget it hints is alive.
+  std::unique_ptr<MemoryPressure> memoryPressure;
 };
 
 }

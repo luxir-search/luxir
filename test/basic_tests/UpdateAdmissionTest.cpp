@@ -59,16 +59,6 @@ public:
   }
 };
 
-// Polls for a condition the server reaches asynchronously.
-template <class Pred>
-bool eventually(Pred pred) {
-  for (int i = 0; i < 1000; i++) {
-    if (pred()) return true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  return pred();
-}
-
 grpc::Status unaryUpdate(grpc::Channel* channel, std::string_view collection, std::string_view id) {
   CollectionHelper::UpdateBuilder b;
   b.collection(collection).add(flatdoc("id", std::string(id), "t_w", std::string("admitted")));
@@ -86,6 +76,9 @@ TEST(UpdateAdmissionUnitTest, limitsWakeAndCharge) {
   ASSERT_TRUE(a);
   EXPECT_EQ(60, ram.reservedBytes());
   EXPECT_EQ(60, ram.drainingBytesCount());  // transient: not inverter pressure
+  ram.setTotalBytes(10);
+  EXPECT_FALSE(ram.admissionHeld());  // nor a reason to hold batches: no flush drains
+  ram.setTotalBytes(1 << 20);
   EXPECT_FALSE(admission.tryAdmit(41));     // over the byte limit
   auto b = admission.tryAdmit(40);
   ASSERT_TRUE(b);
@@ -197,6 +190,27 @@ TEST_F(UpdateAdmissionTest, errorsReleaseAdmission) {
   luxirNode->deleteCollection("adm_failed");
 }
 
+// Admitted request bytes are charged to the indexing budget, but they leave
+// only when their update completes, so the budget never holds a batch back for
+// them (IndexRamBudget::admissionHeld): with a cap below one request's bytes,
+// updates still complete.
+TEST_F(UpdateAdmissionTest, admittedBytesNeverHoldTheirOwnUpdate) {
+  auto& ram = luxirNode->getIndexRamBudget();
+  int64_t cap = ram.totalBytes();
+  ram.setTotalBytes(1);
+  auto restore = scope_guard([&] { ram.setTotalBytes(cap); });
+  for (int i = 0; i < 3; i++) {
+    CollectionHelper::UpdateBuilder b;
+    b.collection("adm_budget").add(flatdoc("id", std::to_string(i), "t_w", std::string("admitted")));
+    grpc::ClientContext context;
+    context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(10));
+    Reply<api::UpdateResponse> response;
+    auto status = hppUnaryCall(channel.get(), rpc::Update, &context, b.finish(), &response);
+    ASSERT_TRUE(status.ok()) << "update " << i << ": " << status.error_message();
+  }
+  EXPECT_TRUE(eventually([&] { return admission.snapshot().updates == 0; }));
+}
+
 // HTTP on its own node: small NDJSON batches, so a stream cuts batches
 // before its EOF barrier.
 class UpdateAdmissionHttpTest : public LuxirTest {
@@ -231,8 +245,9 @@ TEST_F(UpdateAdmissionHttpTest, bufferedUpdateOverLimitIs429) {
 
   held.release();
   EXPECT_EQ(200, first.get().result_int());
+  EXPECT_TRUE(eventually([&] { return node.getUpdateAdmission().snapshot().updates == 0; }));
   EXPECT_EQ(400, post("http_other", "{not json").result_int());
-  EXPECT_EQ(0, node.getUpdateAdmission().snapshot().updates);
+  EXPECT_TRUE(eventually([&] { return node.getUpdateAdmission().snapshot().updates == 0; }));
   EXPECT_EQ(200, post("http_other", R"({"docs":[{"id":"a"}]})").result_int());
 }
 

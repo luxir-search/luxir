@@ -67,6 +67,7 @@ public:
     }
     auto base = Schema::createDefaultSchema();
     schema = b.build(base.get());
+    test::reserveIncarnation(index.dir);
     index.iw = std::make_unique<IndexWriter>(index.snapshots, schema);
 
     // Irregular arrivals: uniform gaps averaging SPAN_MS / numDocs.

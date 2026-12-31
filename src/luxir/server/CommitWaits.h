@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <condition_variable>
+#include <functional>
+#include <mutex>
 #include <stop_token>
 #include "ReplicationSource.h"
 #include "luxir/util/DeadlineScheduler.h"
@@ -128,5 +131,22 @@ public:
   void acknowledged(const CollectionId* name);
   void poll();
   void close();
+  // Runs whenever a request parks waiting for a commit of a collection that
+  // this node has not observed yet (a search's min_commit): a publisher that
+  // pulls commits from elsewhere (a replica refresher) can fetch at once
+  // instead of on its next interval. Waits for replicas or a bucket do not
+  // call it. It runs outside the lock on the thread that parks the wait (a
+  // transport thread or the task arena), possibly on several at once: it
+  // must only dispatch, never block or wait on I/O. An exception from it is
+  // logged. Replacing or clearing the hook (also done by close()) returns
+  // after in-flight calls of the old one finish, so the owner may then
+  // destroy what it captured; do not call it from a hook.
+  using FloorParkedHook = std::function<void(const CollectionId&)>;
+  void setFloorParkedHook(FloorParkedHook hook);
+private:
+  std::mutex hookMutex;
+  std::condition_variable hookIdle;
+  size_t hookCalls = 0;
+  FloorParkedHook floorParkedHook;
 };
 }

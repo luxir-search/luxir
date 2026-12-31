@@ -25,6 +25,7 @@ Choose a type based on how you want to search and use the values:
 | `vector` | Dense vector of floating-point values, such as an embedding. Set a similarity metric to enable nearest-neighbor search. See [Vector search](vector-search.md). |
 | `sparse_vector` | Learned sparse weights with binary16 precision for dot-product `sparse` queries. String keys and uint32 ids share one vocabulary. See [Sparse vector](query-reference.md#sparse-vector). |
 | `geo_point` | Geographic location supplied as `[longitude, latitude]`, an object, a string, or a geohash, for distance and bounding-box queries. See [Geo search](geo-search.md). |
+| `flattened` | A JSON object with open-ended keys, indexed as one field: labels, tags, and log or OpenTelemetry attributes. Query and facet a leaf by its key path. See [Flattened objects](#flattened-objects). |
 | `long_range`, `double_range`, `date_range` | An interval of `int`, `double`, or `date` endpoints, such as a validity window, a price band, or an event's duration. See [Range types](#range-types). |
 | `id` | Unique document identifier, reserved for the built-in `id` field. Used to identify documents for replacement and deletion. |
 
@@ -97,7 +98,8 @@ IPv6 match one address. Range bounds and `any_of` members must be addresses;
 CIDR is rejected there. Numbers, zone ids, and text containing NUL reject.
 Prefix, wildcard/regexp, case-insensitive match, fuzzy matching, and facet
 `term_filter` are unsupported. IP fields cannot be bare-word fields in
-`simple_query`, but `addr:10.0.0.1` is an exact match. Wildcard `multi_match`
+`simple_query`, but as one of its [qualifiers](query-reference.md#qualifiers)
+`addr:10.0.0.1` is an exact match. Wildcard `multi_match`
 field expansion probes each IP field and skips text it cannot parse.
 
 ### Booleans
@@ -112,6 +114,9 @@ Range queries accept boolean bounds, but range facets are not supported.
 The default is `index: "none"`, as for `int`; `index: "range"` and
 `index: "match"` add the corresponding numeric indexes. For filtering on a
 boolean, `range` is the faster of the two, and the `_b`/`_bs` templates use it.
+If every document has the flag, filtering on it alone without an index is about
+as fast, and a few times slower if some have no value; an index still helps when
+few documents match, or when another clause is selective.
 
 Retrieved values are JSON booleans. Document columns have no boolean kind,
 so gRPC returns a `col_val` column holding one boolean value (or array) per
@@ -192,6 +197,71 @@ When one value needs both full-text search and whole-value
 sorting or faceting, use a `text` field with a `string`
 [variant](#field-variants). The built-in `_name` template provides this
 combination for names.
+
+### Flattened objects
+
+A `flattened` field takes a JSON object (or an array of objects) and indexes
+every leaf into one string field, however many distinct keys appear. Use it
+when key sets are open-ended, such as Kubernetes labels or OpenTelemetry
+attributes, so that they do not create one field per key:
+
+```json
+{"fields": {"labels": "flattened"}}
+```
+
+```json
+{"id": "pod-1", "labels": {"app": "web", "env": "prod", "tier": {"zone": "a"}, "port": 8080}}
+```
+
+Name a leaf by its key path: the field name, a `.`, and the object keys
+joined with `.`. Everything after the field name is the key path, so keys may
+hold any character, dots included (`labels.app.kubernetes.io/name`). A
+flattened field inside a [nested path](#nested-paths-and-qualified-field-names)
+works the same way: `items.tags.color`.
+
+| Query | Matches |
+|---|---|
+| `labels.app:web` | the leaf `app` equals `web` |
+| `labels.tier.zone:a` | a nested leaf |
+| `labels.app:=(web, db)` | any of the values (`any_of`) |
+| `labels.app:we*` | prefix |
+| `labels.app:[a TO m]`, `labels.port:>=8000` | ranges compare as strings |
+| `labels.port:*` | the leaf exists |
+| `labels:prod` | any leaf equals `prod` |
+| `labels:*` | the field has any value |
+
+A [field facet](faceting.md) on `labels.app` counts the values of that key,
+with bucket labels that leave out the key path; a facet on `labels` counts
+leaf values across all keys. `selected`, `mincount: 0`, `after` paging and
+`term_filter` `prefix`, `include`, `exclude` and partitions work on both.
+
+Leaves are strings: numbers and booleans index their text, as in a `string`
+field, so `8080` matches `labels.port:8080` and ranges compare text (`"10"`
+sorts before `"9"`). An array contributes each element under the same key
+path. A key path names leaves: `labels.tier:*` does not match `tier.zone`.
+A key that contains `.` is indistinguishable from nesting.
+
+Retrieving the field returns an object: in rows as the field's value, in
+column format as a `col_val` column with one object per document. With
+`"stored": true` it is the object as indexed. Without it, the object is
+rebuilt from the index: leaves come back as strings, keys in sorted order,
+several values under one key path as a sorted, deduplicated array, and a leaf
+whose key path and value exceed the 255-byte term limit in its fitted form
+(see [Long terms](#long-terms)). Key paths cannot be retrieved on their own.
+
+Flattened fields are always multi-valued (`set`), `index: match` and
+`column: true`; they cannot have variants or a normalizer. `depth_limit`
+(default 20) rejects a document whose objects nest deeper. `ignore_above`
+(default 0, no limit) skips leaves longer than that many bytes; a stored copy
+keeps them. Neither changes existing segments.
+
+The supported operations are those of the term dictionary. Sorting,
+collapse, value expressions, range facets, distinct counts, wildcard, regex
+and fuzzy queries, `case_insensitive`, `term_filter` regexes, `missing` on a
+key path facet, and free-text `simple_query` fields are rejected with an
+error. A flattened field is a set of terms, not a nested document, so a
+query cannot require two leaves to come from the same array element; use a
+[nested path](nested.md) for that.
 
 ## Read the schema
 
@@ -352,6 +422,56 @@ POST /collections/catalog/_search
 An explicit definition overrides a template for that field. You can also
 define every field individually if the field names are known in advance.
 
+## Synonym sets
+
+Store named sets in the collection schema to reuse them in
+[instant searches](typo-tolerance.md#synonyms). A set does nothing until a
+search names it. Each set holds the same entries you can write inline.
+
+```http
+POST /collections/furniture/_schema?mode=set
+
+{
+  "synonyms": {
+    "products": [
+      ["couch","sofa"],
+      {"from":"ceiling lamp","to":"ceiling light","weight":0.7}
+    ]
+  }
+}
+```
+
+If you indexed the furniture in the [synonyms example](typo-tolerance.md#synonyms),
+try the stored set alongside an inline entry.
+
+```http
+POST /collections/furniture/_search
+
+{
+  "query": {"instant_query": {
+    "q":"couch",
+    "fields":["title_t"],
+    "synonyms":["products",["desk","writing table"]]
+  }},
+  "fields":["id"]
+}
+```
+
+The search uses the set from its schema snapshot. Use `"synonyms":"products"`
+when the search needs just one set. Unknown names are errors. Write the entries
+of a set directly in its array. A set cannot name another set.
+
+`mode=set` replaces each named set in the body and keeps the others. An empty
+array keeps the name with no entries. To remove a name, fetch the authored
+schema, omit the name, and write it back with `mode=replace_all`. The authored
+and resolved views both show the entries.
+
+Use `expected_generation` on a schema write to protect against concurrent
+changes. Get the `generation` from the last schema write or from
+`GET /collections/furniture/_schema?view=resolved`. If it is `42`, pass
+`?expected_generation=42`. A write against a different generation returns
+HTTP 409. In gRPC, both GetSchema and SetSchema return `generation`.
+
 ## Define fields
 
 Use `POST` to define fields. The default, `mode=set`, sets each named
@@ -421,7 +541,7 @@ publication advances the schema generation.
 
 | Key | Meaning |
 |---|---|
-| `type` | The [field type](#field-types): `text`, `string`, `int`, `float`, `double`, `decimal`, `boolean`, `ip`, `date`, `local_date`, `vector`, `sparse_vector`, `geo_point`, `long_range`, `double_range`, `date_range`, `id` |
+| `type` | The [field type](#field-types): `text`, `string`, `int`, `float`, `double`, `decimal`, `boolean`, `ip`, `date`, `local_date`, `vector`, `sparse_vector`, `geo_point`, `flattened`, `long_range`, `double_range`, `date_range`, `id` |
 | `scale` | `decimal` only, required from 0 to 18; inherited from `parent`. |
 | `index` | `match`, `range`, or `none`; absent = the type's default (`text`/`string`/`sparse_vector` index for match, numerics don't) |
 | `column` | store values in a per-field column (sorting, faceting, analytics); supported and default-on for types other than `text` and `sparse_vector` |
@@ -434,16 +554,20 @@ publication advances the schema generation.
 | `long_terms` | `string`, `text` (per token), and `id`: `hash128` (default), `truncate`, or `reject` for terms over 255 bytes after normalization/analysis; see [Long terms](#long-terms) |
 | `index_options` | `text` only: `positions` (default), `freqs`, or `docs`, what the postings record per term; see [Postings detail and norms](#postings-detail-and-norms) |
 | `norms` | `text` only: keep per-document length norms for scoring; default `true`, always off at `docs`; see [Postings detail and norms](#postings-detail-and-norms) |
+| `offsets` | `text` only: store a sample of source offsets, one per 128 positions, beside long stored text; default `true`; see [Offsets for highlighting](#offsets-for-highlighting) |
 | `k1` | `text`, `string`, and `id`: BM25 term frequency saturation, finite and at least `0`, default `1.2`; see [BM25 parameters](#bm25-parameters) |
 | `b` | `text` only: BM25 length normalization, `0` to `1`, default `0.75`; see [BM25 parameters](#bm25-parameters) |
 | `stored_phrases` | `text` only: verify phrases against the logical field's stored source in segments without positions. Inherits from the parent, defaulting to `false` |
 | `unit` | `date` only: `ms` (default) or `ns`. Inherits from the parent and is part of the field signature. An existing date definition cannot change its resolved unit. |
 | `variants` | Map from label to another field definition receiving the same input value; bare type strings work here too; see [Field variants](#field-variants) |
-| `defaults` | For fields with variants, choose `self` or a variant label to override the inferred `search` and `value` bindings; see [Default bindings for variants](#default-bindings-for-variants) |
+| `defaults` | For fields with variants, choose `self` or a variant label to override the inferred `search` and `value` bindings, and `sort` for sorts (default: the value binding); see [Default bindings for variants](#default-bindings-for-variants) |
+| `plugin_type` | A field type a plugin registers (`{"name": ..., "params": {...}}`); its values split into outputs, which are variants of the field. See [Plugins: field types](../dev/plugins.md#field-types) |
 | `parent` | inherit any unset properties from a field or template |
 | `dims`, `truncate_dims`, `metric`, `normalized`, `normalize_on_write`, `encoding` | `vector` only; `metric`: `l2`, `ip`, `cosine`, `hamming`, `none`; `encoding`: `f32`, `f16`, `bf16`, `sq8`, `bit` (`hamming` defaults to and requires `bit`); see [Vector search](vector-search.md) |
 | `ignore_malformed`, `ignore_z_value` | `geo_point` only; skip malformed points instead of failing the document, and accept and drop a third (altitude) coordinate. `ignore_malformed` defaults to `false`; `ignore_z_value` defaults to `true`. See [Malformed points and altitude](geo-search.md#malformed-points-and-altitude). |
+| `depth_limit`, `ignore_above` | `flattened` only: the deepest object nesting accepted (default 20), and the longest leaf indexed, in bytes (default 0, no limit). See [Flattened objects](#flattened-objects). |
 | `reverse_map` | `nested` only; defaults to `true`. Store each child row's owner in segments written from now on; see [Declaring nested paths](nested.md#declaring-nested-paths). |
+| `coerce` | `int`, `float`, `double`, `decimal` only; default `true`. A zero-length string is treated as no value, like a null or an absent field, and an empty array element is dropped. A whitespace-only or otherwise unparsable string still fails the document. Set `false` to reject empty strings too. Applies to ingest; a query value must still parse. A numeric variant of a field follows the option of the field it indexes, not its own. |
 | `ann` | `vector` only; approximate index codec and parameters. RaBitQ is the default; PQ requires explicit `codec:"pq"`. See [Index settings](vector-search.md#index-settings). |
 
 Every property is optional. Absent means "inherit from `parent`, else the
@@ -593,7 +717,7 @@ release. Every key is optional.
 | `enabled` | `false` keeps the entry but stops storing sources for new documents. **It also deletes existing sources: the next merge of a segment drops that segment's sources and their files for good, and switching the store on again does not bring them back.** Absent means `true` |
 | `layout` | `separated`, the only layout `_source_` takes (absent selects it) |
 | `codec` | `zstd` (default) or `lz4` |
-| `zstd_level` | `zstd` only: 1 to 22; default 3 |
+| `zstd_level` | `zstd` only: 1 to 22, for flushes and merges alike; by default flushes compress at 3 and a merge that rewrites a flushed block at 7 |
 | `chunk_size_bytes` | target uncompressed bytes per block, 1024 to 4194304; default 16384. One document larger than this gets a block of its own |
 | `max_docs_per_chunk` | most documents per block, 1 to 65536; absent lets the bytes alone close a block |
 | `min_live_ratio` | a merge keeps referencing a source file while at least this fraction of its documents is live, and rewrites the live ones otherwise; above 0 up to 1, default 0.5 |
@@ -601,7 +725,7 @@ release. Every key is optional.
 | `max_files` | a merged segment references at most this many source files plus the one it writes (more only when a file it would rewrite cannot be read and is kept as it is); files holding less than `1/max_files` of its live source bytes are rewritten together; default 32 |
 | `includes` | keep only these paths of each document's source; see [Documents](documents.md#keeping-only-part-of-the-source) |
 | `excludes` | keep all but these paths; at most one of `includes` and `excludes` |
-| `zstd_dictionary` | `zstd` only: one dictionary for the store, trained by the first merge holding enough source and used by every file written after it; default `true` |
+| `zstd_dictionary` | `zstd` only: one dictionary for the store, trained by the first merge holding 512 KiB of source, trained again as the store grows, and used by files large enough to gain from it; default `true` |
 | `zstd_dictionary_bytes` | dictionary capacity upper bound, 1024 to 262144; default 65536 |
 
 Inline stored resources keep physical copies by default. Set `"stored_copy": false`
@@ -627,23 +751,47 @@ Segments written by flushes are merged in the background. The top-level
 absent selects `log`) and `params` configures it. Without one, the
 collection uses `log` with the node's `--indexing.merge-factor`
 (default 10). Three more fields bound the segments any policy's background
-merges build:
+merges build, and a fourth sets when a quiet collection merges what is left:
 
 | Field | Default | Meaning |
 |---|---|---|
 | `max_merged_segment_bytes` | 5 GiB; 32 GiB with a vector field; 1 GiB on remote storage | Live bytes a merge may produce. `0` is unlimited |
 | `max_merged_segment_docs` | 50,000,000; 8,000,000 with a vector field; 10,000,000 on remote storage | Live docs a merge may produce, at most 2147483647. `0` is unlimited |
 | `deletes_pct_allowed` | 20 | Deleted share (percent, 1 to 100) past which a segment that no longer merges is rewritten; `100` never rewrites |
+| `idle_merge_after_ms` | 60000 | Time without a flush after which the policy merges the small segments it left behind; `0` never does, at most 2592000000 (30 days) |
+
+The two size defaults can be changed per node with the
+[`--indexing.merge-max-*` flags](operations.md).
 
 A segment's bytes are its data files without its live docs file, prorated by
-its live docs. A merge takes its sources in segment order and stops before the
-first that would carry it past a cap. A segment over half of either cap is
-terminal: `log` no longer selects it, and stats report it as `terminal`.
+its live docs. A merge takes compatible sources in segment order and stops
+before the first that would carry it past a cap. A segment over half of either
+cap is terminal: `log` no longer selects it, and stats report it as `terminal`.
 Once more than `deletes_pct_allowed` of a terminal segment is deleted, the
-writer rewrites it, joined by adjacent such segments while the result fits,
-when no other merge can run. Other segments drop their deletes as they merge. These
-rewrites are not done on remote storage yet. A force merge (`max_segments`)
-ignores the caps and logs a warning when it passes one.
+writer rewrites it when no other merge can run. It picks adjacent candidates
+that fit the caps before checking compatibility, so an incompatible neighbor
+can use room a compatible one could have had. Other segments drop their
+deletes as they merge. These rewrites are not done on remote storage yet. A
+force merge (`max_segments`) ignores the caps and logs a warning when it passes one.
+With `respect_merge_caps` it instead runs a sequence of merges that pack
+adjacent non-terminal segments first-fit within the caps and the merge
+working-set limit, leaving terminal segments as they are, until it reaches
+`max_segments` or no further merge fits. Use it with `"max_segments": 1` to
+compact a collection on a small node without building one oversized segment.
+
+`log` merges a level only once it has `merge_factor` segments, so a
+collection that stops being written keeps the segments its last flushes left
+on each level. Once no segment has been flushed for `idle_merge_after_ms`,
+`log` packs its non-terminal segments, in segment order, into merges that fit
+the caps, and the writer runs the first that is admitted. An idle merge at
+least doubles its largest source: a segment holding over half of a merge's
+live rows is left out of it, so a collection written a little at a time does
+not rewrite its large segments in every quiet period. Each later idle
+merge waits for another quiet period, so a quiet collection rewrites at most
+one cap's worth of bytes per period. A failed idle merge is
+not retried until one of its segments changes. The wait also starts when a
+collection opens, so a collection that opens with such a tail merges it
+without new writes.
 
 The defaults suit collections up to a few hundred GB. A multi-TB collection
 would otherwise hold thousands of 5 GiB segments, and every segment adds
@@ -663,7 +811,7 @@ POST /collections/logs/_schema
 
 | Policy | Params | Behavior |
 |---|---|---|
-| `log` | `merge_factor` (integer, at least 2; default the node's `--indexing.merge-factor`) | A segment's level is how many times `merge_factor` divides into its live row count (its documents, or a nested field's child rows when there are more, prorated by its live documents). Once `merge_factor` segments share a level, that level's segments merge into one, lowest level first. A level also merges with fewer segments once their live size reaches a cap, building a terminal segment. Terminal segments take no part |
+| `log` | `merge_factor` (integer, at least 2; default the node's `--indexing.merge-factor`) | A segment's level is how many times `merge_factor` divides into its live row count (its documents, or a nested field's child rows when there are more, prorated by its live documents). Once `merge_factor` segments share a level, the policy proposes that level for merging, lowest level first. It also proposes a level with fewer segments once their live size reaches a cap. Compatibility can split a proposal, so a level can produce several merges and a cap-triggered merge can produce a nonterminal segment. Terminal segments take no part. |
 
 Plugins can register other policies, for example one that merges only
 segments with overlapping ranges on a timestamp or tenant field, so each
@@ -673,6 +821,85 @@ invalid param fails and lists what is valid, as does a limit out of range. A
 without re-checking it. Changes apply to subsequent merge decisions. If the
 binary no longer has a policy named in the stored schema, the collection loads
 with a warning and merges with the default policy.
+
+### Segment overlays
+
+Plugins can attach extra per-segment structures to a collection, for example
+filters that let a search skip segments. The top-level `segment_overlays`
+lists them: `name` is unique in the schema, `kind` is registered by a plugin,
+`fields` names the physical fields covered (exact names or globs with one
+`*`), `params` configures the kind, and segments with fewer than `min_docs`
+documents get no overlay.
+
+```json
+{
+  "segment_overlays": [{"name": "ids", "kind": "my_kind", "fields": ["trace_id"],
+                        "min_docs": 10000}]
+}
+```
+
+Overlays are built at merge time only, for the segments a merge writes. A
+freshly flushed segment, and a segment written before the overlay was defined,
+has none until a merge rewrites it, so a plugin that reads an overlay treats a
+missing one as "no help here", never as "no match". Nothing rebuilds the
+overlays of existing segments in the background: a force merge is the only
+way to give them a new or changed overlay today.
+
+A failed build never affects indexing: the segment goes without the overlay,
+and the next merge of that segment tries again. What a failed read does
+depends on the kind's policy. For an advisory kind, an overlay whose bytes are
+invalid reads as absent; for a required kind, it fails every search that uses
+it. A read that fails for another reason (a storage error) is not treated as
+invalid bytes under either policy: the search that hit it fails, and the next
+use tries again.
+
+The overlay's content depends on its kind, the kind's version, `fields` and
+`params`. Changing any of them makes the existing overlays stale, and so does
+removing the overlay: the next commit drops stale overlays from their
+segments, and later merges build the new definition. Reordering `fields` or
+`params` and changing `min_docs` drop nothing. Renaming defines a new overlay
+and drops the old one.
+
+Overlays are keyed by `name`. `mode=set` sets the named overlays and keeps the
+others; an entry with only a `name` (no `kind`) removes that overlay.
+`mode=replace_all` replaces the whole list. A request with an unknown kind or
+an invalid param fails and lists what is valid. If the binary no longer has
+the kind of a stored overlay, the collection loads with a warning: nothing
+builds that overlay, and the overlays already built are kept.
+
+### Append-only collections
+
+The top-level `append_only` makes a collection take only new documents:
+documents bring no `id`, and update requests carry no `delete_ids` (the
+request fails). Nothing is ever overwritten, so a write never looks up older
+documents. A document that has an `id` is rejected with a document error,
+or, with `"ids": "drop_ids"`, indexed without it. With `"id_mode": "generate"`
+the engine still assigns ids; `"id_mode": "require"` cannot be combined with
+`append_only`.
+
+```http
+POST /collections/logs/_schema
+
+{
+  "append_only": {"enabled": true, "ids": "drop_ids"}
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `enabled` | `true` makes the collection append-only; `false` clears the setting |
+| `ids` | `reject_ids` (default): a document with an id is rejected. `drop_ids`: its id is dropped |
+
+`mode=set` replaces `append_only` only when the request names it. Documents
+indexed before it was enabled keep their ids. Documents indexed without an
+id cannot be fetched, overwritten or deleted by id later, also after the
+setting is cleared.
+
+Without the setting, a request whose documents all lack an id and that has
+no `delete_ids` looks nothing up either; the option enforces that shape.
+A source stored with `_source_` keeps the document as sent, including a
+dropped `id`.
+
 
 ## Text analysis
 
@@ -778,6 +1005,11 @@ A tokenizer is followed by the configured token filters:
 | `english_possessive` | Filter: remove a trailing `'s`. |
 | `kstem` | Filter: KStem English stemming; optional `possessive` parameter. |
 | `stop` | Filter: remove tokens in the required non-empty `params.words` list. |
+
+`unicode_word` writes U+2018 and U+2019 as ASCII apostrophes (U+0027) in
+the words that retain them under UAX#29. Word boundaries, offsets, and positions
+follow the original text. Bare query literals, such as prefixes, get the same
+character mapping without word segmentation.
 
 A field's analyzer runs at both index and query time. A query can analyze its
 text with a [named analyzer](#named-analyzers) instead through the
@@ -903,8 +1135,9 @@ without usable stored values for the field contribute no verified matches.
 If the current definition has no positions and `stored_phrases` is off, a
 phrase with two or more analyzed slots returns a capability error. A phrase
 that analyzes to zero slots matches nothing, and one slot becomes a term
-query. These rules apply to `phrase` queries and phrases in `expr` and
-`simple_query` strings.
+query. These rules apply to `phrase` queries and phrases in `expr`. In
+`simple_query` a phrase does not fail: on such a field it finds the documents
+with all of its words.
 
 Documents containing every phrase term are candidates for stored verification.
 The verifier uses the field's current analyzer and applies the same slop
@@ -912,6 +1145,32 @@ and multi-valued position rules as the indexed matcher. Verified hits score as
 the conjunction of their distinct terms. Indexed hits use phrase frequency,
 so scores can differ across segments. Verification reads and re-analyzes
 candidates, so selective filters can reduce its cost.
+
+### Value ends
+
+Set `"endpos": true` on a text field with indexed positions to search from the
+[start or end of a value](query-language.md#phrases-at-value-boundaries). Each text
+variant can record the ends of its own analysis. New collections enable this
+for `_name` and `_names`; set it explicitly for a field based on `_t`.
+Set `"endpos": false` to turn it off. Omitting it keeps the inherited setting.
+
+The read-only integer field `title__endpos` exposes the ends recorded for
+`title`. For a single value it gives the number of analyzed positions,
+including holes left by removed words. Retrieve it with
+`"fields":["id","title__endpos"]`, or filter with `title__endpos:[0 TO 3]`
+for titles with at most three positions. The end for variant `title__en` is
+`title__endpos_en`.
+
+For several values, the ends are absolute positions. For `["a b","c d"]` the
+ends are `[2,104]`. Subtract the preceding end and 100 to get each later
+value's width. A range on the integer view matches any of its ends.
+
+After enabling the switch on a populated field, rewrite every live document
+that supplies it, or delete the documents you no longer need. Queries using
+marks or the end field (including `"fields":["title__*"]`) fail with `value_ends_incomplete`, naming the segment
+and asking you to reindex, until every live value is covered. If old segments
+lack indexed positions, build a new collection with positions and reindex
+into it.
 
 ### BM25 parameters
 
@@ -921,11 +1180,23 @@ A larger `k1` lets repeated terms keep adding score; `0` scores presence only.
 where there are no length norms (`norms: false` or `index_options: "docs"`).
 
 ```json
-{"fields": {"title": {"type": "text", "k1": 0.9, "b": 0.3}}}
+{"fields": {"body": {"type": "text", "k1": 0.9, "b": 0.4}}}
 ```
 
 Both are inherited like other properties and are read at query time, so a
 change applies to existing segments without reindexing.
+
+### Offsets for highlighting
+
+A stored `text` field indexed with positions also keeps the byte offset of
+about every 128th position when a document has at least 16 KiB of text in it.
+Highlighting then analyzes only the parts of the text it returns. The offsets
+take about 0.2% of the size of the text.
+
+`offsets: false` leaves them out. [Highlighting](searching.md#highlighting-matches)
+returns the same fragments and analyzes the whole text to find them. Each variant
+has its own offsets, so they can be kept only for the variant that is searched.
+A change applies to newly indexed documents, and merges keep what each document has.
 
 ### Choosing a level
 
@@ -1035,7 +1306,8 @@ an alternative if those checks fail.
 | Operation | Bare field name uses |
 |---|---|
 | Match, phrase, simple query, expression terms and phrases, prefix, fuzzy, wildcard, regex | `defaults.search`, including a match inside a filter. |
-| `any_of` / `:=`, ranges, field and range facets, sort, column expressions, metrics | `defaults.value`, then the operation's normal type and capability checks. |
+| `any_of` / `:=`, ranges, field and range facets, column expressions, metrics | `defaults.value`, then the operation's normal type and capability checks. |
+| Sort expressions | `defaults.sort` when set, else `defaults.value`. |
 | Exists (`f:*`), kNN, geo | The primary physical field. |
 | Retrieval | The primary's source store, else its own typed column; never the value default. |
 
@@ -1044,7 +1316,11 @@ variant and `author_name__self` selects the primary. Exists on a bare name
 tests primary presence; an explicit selector tests that representation, which
 can differ for documents indexed before it was added.
 
-A binding names `self` or a label in the field's effective variant map. See
+A binding names `self` or a label in the field's effective variant map. A
+field type from a plugin (`"type": "<plugin type>"` or `plugin_type`) adds
+its outputs to that map as variants; outputs the type keeps private cannot be
+named or bound, and some it exposes are reachable by exact name only. See
+[Plugins: field types](../dev/plugins.md#field-types). See
 [Searching](searching.md#field-bindings) for query and projection examples,
 and use [`?explain=resolved`](http-api.md#explain-modes) to see which physical
 field a request used.
@@ -1060,6 +1336,7 @@ Templates can carry variants and defaults. The default schema includes
     "_name": {
       "type": "text",
       "analyzer": {"tokenizer": "unicode_word", "filters": ["nfkc_cf", "fold"]},
+      "endpos": true,
       "variants": {"s": {"parent": "_s"}},
       "defaults": {"value": "s"}
     },
@@ -1362,6 +1639,12 @@ Changing the mode affects only later writes. See
 The same operations are available over gRPC as `luxir.Admin/GetSchema`,
 `SetSchema`, and `CreateCollection`; see the [gRPC API](grpc.md).
 
+With auto-create enabled (the default), a schema write to a missing collection
+validates the schema before creating the collection. A validation error leaves
+the name free. On success the first commit already contains the requested
+schema. `set` keeps the built-in templates and `replace_all` omits them unless
+you supply them. Both honor `--indexing.source-default` when you omit `_source_`.
+
 ### Resolved view
 
 The default `GET`, also available as `?view=authored`, stays sparse: explicit
@@ -1400,6 +1683,12 @@ GET /collections/authors/_schema?view=resolved
           "type": "string"
         },
         "self": {
+          "analysis_coverage": {
+            "other": {"segments": 0, "documents": 0},
+            "same": {"segments": 1, "documents": 2},
+            "status": "same",
+            "unknown": {"segments": 0, "documents": 0}
+          },
           "analyzer": {
             "filters": ["nfkc_cf", "fold"],
             "tokenizer": "unicode_word"
@@ -1441,11 +1730,21 @@ field.) The resolved view is diagnostic, not a schema write body. It contains:
 | `introduced_generation` | Start of this representation's current continuous availability. Redefining a representation or removing and re-adding its label starts a new introduction. |
 | `oldest_generation` | Minimum schema generation across all committed live segments, even those lacking this field; `null` for an empty index. |
 | `coverage_complete` | True for an empty index or when that minimum reaches the introduction generation. |
+| `analysis_coverage` (indexed TEXT) | Compares each segment's analysis fingerprint with the current representation. Each of `same`, `other`, and `unknown` gives a count of contributing `segments` and live `documents` with the field. `status` is the nonempty bucket's name, `mixed` when more than one bucket is populated, or `empty` when none is populated. |
 
 Coverage is derived from segment schema generations, not from counting
 documents that contain the field. Merges keep the minimum input generation and cannot establish
 backfill. Deleting some documents from an old segment does not refine its
 generation.
+
+Analysis coverage includes the effective analyzer, component versions, and
+`long_terms`. It ignores segments with no live documents for this indexed
+representation. A different fingerprint goes in `other`. A merge of different
+fingerprints or an analyzer component without a version goes in `unknown`.
+The documents counted for a merged unknown segment share that classification
+because the segment has one fingerprint for the entire field. Reindexing
+re-establishes analysis coverage. For nested fields, the document counts are
+live rows in the field's nested space.
 
 ### Changes to a live collection
 
@@ -1474,14 +1773,43 @@ documents too. An in-place reindex can therefore need repeating until all
 segments have positions. With `stored_phrases: true` and stored source
 values, phrases keep matching throughout an upgrade or downgrade.
 
-A merge refuses to combine segments that index a `string` field with segments
-that hold it column-only (`index: "none"`), since it would lose the older
-values. The segments stay searchable and other merges proceed. Reindex the
-older documents after changing `index` on such a field.
+Changing `index` between `none`, `match` and `range` on a field stored as a
+numeric or geographic column (numbers, dates, booleans, `geo_point` and the
+range types) needs no reindex. Each segment keeps the index it was written
+with, and queries read whichever is there or scan the column, so results do not
+change. A merge builds the index the current definition asks for from the
+column, or drops it. A segment that does not merge keeps its old index.
+Building a missing index sorts its live values in memory: about 16 bytes each
+for numbers, somewhat more for geographic and range types. When that does not
+fit the merge's memory limits (see
+[`indexing.max-merge-working-set-mb`](operations.md)), the merge runs without
+the new index and logs it. It then keeps `match` postings only if every source
+has them, and keeps a `range` index if any source has one, which still means
+building the missing part. A later merge that can afford the new index builds
+it.
 
-Schema edits are not checked for compatibility with existing data. To change
-a field's type or analysis, use a new field or variant label and reindex.
-Removing and reusing a name does not erase its old indexed values.
+Changing a `string` field between indexed and column-only (`index: "none"`)
+storage leaves existing segments in their original layout. Background
+merges combine compatible segments of either layout. Segments with no live
+values for the field can join either group.
+
+Sorting reads each segment in its own layout, so documents in both layouts
+sort by their values. An indexed segment sorts by the term, which
+[`long_terms`](#long-terms) fits to 255 bytes, and a column-only segment by
+the whole value. Values up to 255 bytes therefore order exactly across the two
+layouts; longer values order by the bytes each layout keeps.
+
+A force merge refuses selected sources with live values that disagree on a
+field's persisted type or type parameters. This check takes precedence over
+`mixed_string_storage`, which is the error for selected live values in both
+string layouts. The data commit still succeeds.
+
+Schema edits can leave segments with different persisted types or analysis.
+Some vector encoding changes are checked against existing segment data. Date
+unit changes are checked against the previous schema. Removing a field and
+then declaring it again bypasses the date unit check and leaves old indexed
+values in place. To change a field's type or analysis, use a new field or
+variant label and reindex.
 
 ## Limits
 

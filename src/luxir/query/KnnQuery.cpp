@@ -17,6 +17,10 @@ void setKnnRescoreRoundBytes(int64_t bytes) {
   KnnQuery::tuning.rescoreRoundBytes = bytes;
 }
 
+void setKnnListRoundBytes(int64_t bytes) {
+  KnnQuery::tuning.listRoundBytes = bytes;
+}
+
 Query::Weight* KnnQuery::createWeight(Query::Context& context, int32_t flags,
                                       float multiplier) {
   return context.pool.make<KnnQuery::Weight>(context, *this, flags, multiplier);

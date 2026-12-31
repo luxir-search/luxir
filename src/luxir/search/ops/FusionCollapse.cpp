@@ -127,10 +127,10 @@ public:
     bool enrich = op.fusionProto.collapse->get_count || op.headSort || !op.groupOps.empty();
     CollapsedPageSettings settings{op, *op.collapse, *op.fusionProto.collapse, rankSort,
         op.headSort, op.groupOps, op.fusionProto.fields, op.fusionProto.batch_size,
-        op.fusionProto.offset, op.needsCount(), op.fusionProto.get_scores,
+        op.fusionProto.offset, op.topCount, op.needsCount(), op.fusionProto.get_scores,
         op.fusionProto.document_format, enrich ? members.get() : nullptr,
         fusedDomains, pageGroups, true};
-    auto rows = op.rowColumns();
+    auto rows = rowColumns();
     settings.rowColumns = rows;
     emitCollapsedPage(settings, *this, *groups);
   }

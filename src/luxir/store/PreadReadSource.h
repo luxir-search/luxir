@@ -34,6 +34,7 @@ public:
   const ReadIdentity& identity() const override;
   void read(std::span<const ReadOp> ops, ReadDone done) noexcept override;
   Shape shape() const override;
+  void promote(const ReadOp& op) noexcept override;
 };
 
 } // namespace luxir

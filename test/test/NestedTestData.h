@@ -87,7 +87,7 @@ inline Counts local(LuxirNode& node, std::shared_ptr<IndexReader> reader = {}) {
 
 inline constexpr std::string_view ROW_QUERY = R"JSON({"ops":{"q":{"top_docs":{
   "query":{"name":"m","expr":"items:(color:red)"},"fields":["id"],"sort":[{"field":"id"}],
-  "row_ops":{"matched":{"domain":{"from_match":"m"},"top_docs":{"fields":["color","size"],"count_limit":-1}},
+  "row_ops":{"matched":{"domain":{"replay":"m"},"top_docs":{"fields":["color","size"],"count_limit":-1}},
     "deep":{"domain":{"to":"items.parts","filter":["material:steel"]},"top_docs":{"fields":["material"]}}}
 }}}})JSON";
 

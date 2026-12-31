@@ -18,6 +18,7 @@
 #include "luxir/util/HyperLogLog.h"
 #include "luxir/util/TDigest.h"
 #include "luxir/value/AggregateRawKernels.h"
+#include "luxir/value/AggregateSketchState.h"
 
 namespace luxir {
 namespace {
@@ -1177,19 +1178,7 @@ BucketScalar finishOrdinalCardinality(const void* source,
 
 ResolvedAggregate resolveCardinality(
     const ValueNode* input, std::span<AggregateConstant> arguments) {
-  if (input->type == ValueType::COLUMN_ONLY && !input->columnIndexed) {
-    throw std::runtime_error("cardinality() requires an indexed STRING or ID column");
-  }
-  if (!arguments.empty()) {
-    const auto& value = arguments[0];
-    double threshold = value.type == ValueType::INT64
-        ? (double)value.intValue : value.doubleValue;
-    if (!std::isfinite(threshold) || threshold < 0
-        || threshold > HyperLogLog::MAX_PRECISION_THRESHOLD
-        || threshold != std::floor(threshold)) {
-      throw std::runtime_error("cardinality() threshold must be an integer in [0, 40000]");
-    }
-  }
+  validateCardinality(input, arguments, "cardinality");
   AggregateStateOps ops{sizeof(SketchState<HyperLogLog>), initSketch<HyperLogLog>,
       addSketch<HyperLogLog, cardinalityThreshold>,
       valueDouble(input->type) ? addSketchBatch<HyperLogLog, cardinalityThreshold, true>
@@ -1326,6 +1315,7 @@ BucketScalar finishRank(const void* source,
 
 ResolvedAggregate resolveRank(
     const ValueNode* input, std::span<AggregateConstant> arguments) {
+  requireNumericInput(input, "percentile_rank");
   if (arguments[0].type == ValueType::DOUBLE && !std::isfinite(arguments[0].doubleValue)) {
     throw std::runtime_error("percentile_rank() value must be finite");
   }
@@ -1370,6 +1360,7 @@ BucketScalar finishPercentile(const void* source,
 
 ResolvedAggregate resolvePercentile(
     const ValueNode* input, std::span<AggregateConstant> arguments) {
+  requireNumericInput(input, "percentile");
   double percent = constantDouble(arguments[0]);
   if (!std::isfinite(percent) || percent < 0 || percent > 100) {
     throw std::runtime_error("percentile() percent must be finite and in [0, 100]");
@@ -1393,13 +1384,12 @@ ResolvedAggregate resolvePercentile(
 
 // value_count: the number of values, an uint64_t that cannot overflow (a
 // request sees fewer than 2^63 values). A bare column binds with countsValues,
-// so its raw inputs are per-document value counts (BoundValueCounts): read
-// from the column shape, except that value_count counts each document's
-// distinct values of an ARRAY terms column (STRING, ID, IP), as Elasticsearch
-// does. A document without values still adds a count of 0 and an empty domain
-// counts 0. Any other input counts each value it yields. The parser lowers
-// sum(count(f)) over a bare column f to the same state keeping every repeat
-// (SUM_OF_COUNTS), which likewise counts 0 over an empty domain.
+// so its raw inputs are per-document value counts (BoundValueCounts) read from
+// the column shape: every stored value counts, a repeat in an ARRAY included,
+// for every type. A document without values still adds a count of 0 and an
+// empty domain counts 0. Any other input counts each value it yields. The
+// parser lowers sum(count(f)) over a bare column f to value_count(f), so both
+// share one state.
 LUXIR_UNALIGNED_START
 struct ValueCountState {
   uint64_t values = 0;
@@ -1453,40 +1443,22 @@ void mergeValueCount(void* target, const void* source,
   if (state.seen) addValueCountBy(target, state.values);
 }
 
+// No value to count is 0, not missing.
 BucketScalar finishValueCount(const void* source,
                               std::span<const AggregateConstant> arguments) {
   unused(arguments);
   return BucketScalar::integer((__int128)loadState<ValueCountState>(source).values);
 }
 
-BucketScalar finishSumOfCounts(const void* source,
-                               std::span<const AggregateConstant> arguments) {
-  unused(arguments);
-  // Like value_count: no value to count is 0, not missing.
-  return BucketScalar::integer((__int128)loadState<ValueCountState>(source).values);
-}
-
-ResolvedAggregate resolveCounts(bool distinctTerms) {
-  AggregateStateOps ops{sizeof(ValueCountState), initState<ValueCountState>, addValueCount,
-      addValueCountBatch, addValueCountRaw, addValueCountRawBatch, mergeValueCount,
-      distinctTerms ? finishValueCount : finishSumOfCounts, addKeyedRaw<addValueCountRaw>};
-  ops.countsValues = true;
-  ops.distinctTerms = distinctTerms;
-  return {BucketValueType::INT128, ValueNature::NUMBER, ops};
-}
-
 ResolvedAggregate resolveValueCount(
     const ValueNode* input, std::span<AggregateConstant> arguments) {
   unused(input);
   assert(arguments.empty());
-  return resolveCounts(true);
-}
-
-ResolvedAggregate resolveSumOfCounts(
-    const ValueNode* input, std::span<AggregateConstant> arguments) {
-  unused(input);
-  assert(arguments.empty());
-  return resolveCounts(false);
+  AggregateStateOps ops{sizeof(ValueCountState), initState<ValueCountState>, addValueCount,
+      addValueCountBatch, addValueCountRaw, addValueCountRawBatch, mergeValueCount,
+      finishValueCount, addKeyedRaw<addValueCountRaw>};
+  ops.countsValues = true;
+  return {BucketValueType::INT128, ValueNature::NUMBER, ops};
 }
 
 AggregateConstant canonicalCardinalityArgument(
@@ -1508,20 +1480,18 @@ constexpr AggregateFunction FUNCTIONS[] = {
     {"max", 1, 1, resolveMax, false, 0, nullptr, NaturePolicy::SAME},
     {"cardinality", 1, 2, resolveCardinality, true, 0, canonicalCardinalityArgument, NaturePolicy::RAW},
     {"value_count", 1, 1, resolveValueCount, true, 0, nullptr, NaturePolicy::RAW, true},
-    {"percentile_rank", 2, 2, resolveRank},
-    {"percentile", 2, 3, resolvePercentile, false, 1, canonicalPercentileArgument, NaturePolicy::DECIMAL},
+    {"percentile_rank", 2, 2, resolveRank, true},
+    {"percentile", 2, 3, resolvePercentile, true, 1, canonicalPercentileArgument, NaturePolicy::DECIMAL},
+    {"cardinality_state", 1, 2, resolveCardinalityState, true, 0, canonicalCardinalityArgument,
+     NaturePolicy::RAW},
+    {"percentile_state", 1, 2, resolvePercentileState, true, 0, canonicalPercentileStateArgument},
 };
-
-// sum(count(f)) over a bare column f, as the parser lowers it: the value count
-// of every stored value, repeats included. It is no entry of FUNCTIONS, so no
-// request names it and it never shares a state with sum or value_count.
-constexpr AggregateFunction SUM_OF_COUNTS{
-    "sum", 1, 1, resolveSumOfCounts, true, 0, nullptr, NaturePolicy::RAW, true};
 
 } // namespace
 
-const AggregateFunction& AggregateFunctionRegistry::sumOfCounts() {
-  return SUM_OF_COUNTS;
+const AggregateFunction& AggregateFunctionRegistry::valueCount() {
+  static const AggregateFunction& function = *find("value_count");
+  return function;
 }
 
 bool AggregateFunction::sameStateArguments(

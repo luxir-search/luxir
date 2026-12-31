@@ -11,6 +11,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <boost/unordered/unordered_node_map.hpp>
 #include <boost/unordered/unordered_flat_map.hpp>
@@ -47,12 +48,26 @@ private:
                                                PackedTermHash, PackedTermEqual>;
   std::map<const IndexReader*, FieldMemo> fields;
 
+  // Membership overlay answers by field and term, so a term is probed once
+  // however many clauses ask about it. One byte per segment: 0 not asked,
+  // 1 proven absent, 2 no proof.
+  boost::unordered_flat_map<std::string, std::vector<uint8_t>> membershipProofs;
+  FailedOverlays failedOverlays;
+
 public:
   // Disables every proof, including the skipped statistics seeks, so pruned
   // and unpruned execution can be compared.
   static inline bool disableForTests = false;
   // Tests seek each term whose statistics lookup the catalog would skip and fail on a hit.
   static inline bool verifyTermAbsenceForTests = false;
+
+  // How a root's membership starts. A term root on cached images skips the catalog walk: its read
+  // resolver applies the same field record and term bounds to each segment, with no read, and the
+  // weight's proof takes the absences from it.
+  static InitialProof rootProof(const Query& query, const Query::PlanningContext& planning) noexcept {
+    return query.getKind() == QueryKind::TERM && planning.topReader.hasCachedBaseImages()
+        ? InitialProof::EXACT_TERMS : InitialProof::CATALOG;
+  }
 
   // The segments where `query`'s header proofs allow a match, deletes
   // ignored, by ordinal, memoized for the request. A segment outside it holds

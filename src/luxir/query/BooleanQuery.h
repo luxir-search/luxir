@@ -54,6 +54,7 @@ public:
     R3_REQUIRED_DISJUNCTION_HOIST = 1u << 2,
     R4_SINGLE_CLAUSE_UNWRAP = 1u << 3,
     R5_MATCH_ALL_ELIMINATE = 1u << 4,
+    R6_FILTERS_BELOW = 1u << 5,
   };
 
   // Snapshot of the normalized query-pointer plan before scoring duplicate
@@ -422,6 +423,16 @@ private:
       plan.mandatory.push_back(seed);
     }
 
+    if (plan.minShouldMatch == 0 && plan.mandatory.size() == 1 && plan.optional.empty()
+        && !(plan.filter.empty() && plan.prohibited.empty())) {
+      if (Query* filtered = plan.mandatory[0]->takeFilters(pool, plan.filter, plan.prohibited)) {
+        plan.mandatory[0] = filtered;
+        plan.filter.clear();
+        plan.prohibited.clear();
+        plan.ruleMask |= R6_FILTERS_BELOW;
+      }
+    }
+
     if (plan.prohibited.empty() && plan.filter.empty()) {
       if (plan.minShouldMatch == 0 && plan.mandatory.size() == 1
           && plan.optional.empty()
@@ -511,11 +522,8 @@ private:
       }
       result.byClause[i] = slot;
       duplicate.count++;
-      duplicate.boost += peeled.boost;
-      if (!std::isfinite(duplicate.boost)) {
-        throw std::runtime_error(
-            "summed duplicate-clause boost must be finite");
-      }
+      // Equal clauses are one, also where only an infinite float has their sum.
+      duplicate.boost = std::min(duplicate.boost + peeled.boost, std::numeric_limits<float>::max());
     }
     return result;
   }
@@ -650,6 +658,22 @@ public:
     };
     return std::ranges::all_of(plan->mandatory, exact) && std::ranges::all_of(plan->filter, exact)
         ? plan->mandatory.size() + plan->filter.size() : 0;
+  }
+
+  // Exact terms whose matches can be intersected from their postings group
+  // windows: two or more required terms and nothing else when unscored, or
+  // one scored mandatory term with term filters. Returns the term count, or 0.
+  size_t windowedTermCount(const PlanningContext& context, bool scored) const {
+    const auto* plan = context.findLogicalPlan<CompiledBoolean>(*this);
+    size_t terms = requiredExactTermCount(context);
+    if (!plan || terms < 2) return 0;
+    return !scored || (plan->mandatory.size() == 1 && !plan->filter.empty()) ? terms : 0;
+  }
+
+  // The scored mandatory term of a windowed term conjunction.
+  const Query* windowedScoredLead(const PlanningContext& context) const {
+    const auto* plan = context.findLogicalPlan<CompiledBoolean>(*this);
+    return windowedTermCount(context, true) ? plan->mandatory.front() : nullptr;
   }
 
   static inline bool disableBulkDomainDriveForTests = false;
@@ -936,15 +960,32 @@ public:
   // Results hold across TOP_10/100/1000/TOP_100_COUNT and cached/uncached
   // filters. /16 places every non-marginal point on its winning side.
   static constexpr int64_t kMandOptScalarFillDensityInverse = 16;
-
-  static bool filterDensityBelow(int64_t cost, int32_t maxDoc,
-                                 int64_t densityInverse) noexcept {
-    assert(cost >= 0);
-    assert(maxDoc >= 0);
-    assert(densityInverse > 0);
-    return maxDoc > 0
-        && cost <= ((int64_t) maxDoc - 1) / densityInverse;
-  }
+  // Least matches (maxDoc/this) for a lone clause or the best of several to be
+  // counted for a facet apart from ranking. Two passes over one, 3M docs:
+  //
+  //   matches    lone word    one word, best of two fields
+  //   0.11%      1.25         1.12
+  //   0.35%      1.07         1.17
+  //   0.95%      0.95         1.10
+  //   1.7%       0.92         0.61
+  //   4.4%       0.69         0.52
+  //
+  // The best of two words in one field crosses over at 0.15%. Under a filter
+  // (matches: lists x filter / maxDoc) two passes take 0.7 to 2.2 below 0.6%,
+  // 0.5 to 1.3 from there to 1.5%, and 0.2 to 1.05 above.
+  static constexpr int32_t kCountApartMinDensityInverse = 64;
+  // Least matches in an average window for a clause that turns out to be the
+  // only live one to be read by windows. Instructions of that over reading the
+  // matches one at a time, a word in 3M docs:
+  //
+  //   matches per window   count   top 10 and count   top 10
+  //   0.07                 4.3     1.26               1.12
+  //   0.7                  2.7     1.63               1.09
+  //   1                    2.3     1.53               1.05
+  //   2.3                  1.5     1.22               0.87
+  //   6                    0.84    0.80               0.67
+  static constexpr int64_t kLoneMinWindowMatches = 4;
+  static constexpr int64_t kLoneMinPrunedWindowMatches = 2;
 
   BooleanQuery(std::span<Query*> mandatory, std::span<Query*> optional, std::span<Query*> prohibited,
                std::span<Query*> filter, int minShouldMatch = 0)
@@ -952,6 +993,12 @@ public:
             prohibited(prohibited), filter(filter),
             minShouldMatch(minShouldMatch) {
   }
+
+  std::span<Query* const> getMandatory() const { return mandatory; }
+  std::span<Query* const> getOptional() const { return optional; }
+  std::span<Query* const> getProhibited() const { return prohibited; }
+  std::span<Query* const> getFilter() const { return filter; }
+  int getMinShouldMatch() const { return minShouldMatch; }
 
   bool recoverableAsPredicate() const noexcept override {
     for (auto clauses : {mandatory, optional, prohibited, filter}) {
@@ -1122,6 +1169,9 @@ public:
     validate(optional, multiplier);
     validate(prohibited, 1.0f);
     validate(filter, 1.0f);
+    // The tree that takes the filters below has a plan of its own, which rules
+    // out segments and says what needs preparation only once it is validated.
+    if (plan.ruleMask & R6_FILTERS_BELOW) plan.singleChild->validateLogical(context, multiplier);
     plan.validated = true;
   }
 
@@ -1160,6 +1210,33 @@ public:
   bool shapeConsumesDomain(DomainConsumer match) const {
     return anyLogicalConsumer(mandatory, match) || anyLogicalConsumer(optional, match)
         || anyLogicalConsumer(filter, match) || (match == DomainConsumer::ANY && anyLogicalConsumer(prohibited));
+  }
+
+  size_t shapeScoresAdded() const {
+    size_t scores = 0;
+    for (Query* clause : mandatory) {
+      if (luxir::scoreProfile(*clause).kind != ScoreProfile::Kind::AUTO_UNIFORM) scores += luxir::scoresAdded(*clause);
+    }
+    for (Query* clause : optional) scores += luxir::scoresAdded(*clause);
+    return scores;
+  }
+
+  // Visits the clauses a match must satisfy; false when it stops early or
+  // when the query is not exactly their conjunction.
+  template <typename Visit>
+  bool shapeEveryRequiredClause(Visit&& visit) const {
+    if (!prohibited.empty() || minShouldMatch > (int)optional.size()) return false;
+    if (mandatory.empty() && filter.empty()) {
+      return optional.size() == 1 && visit(*optional.front());
+    }
+    if (!optional.empty()) return false;
+    auto required = [&](Query* clause) { return visit(*clause); };
+    return std::ranges::all_of(mandatory, required) && std::ranges::all_of(filter, required);
+  }
+
+  bool hasPositionalPrices() const noexcept override {
+    auto positional = [](const Query* child) { return child->hasPositionalPrices(); };
+    return std::ranges::any_of(mandatory, positional) || std::ranges::any_of(optional, positional);
   }
 
   bool shapeExactDomainIdentity() const {
@@ -1296,6 +1373,7 @@ public:
   class OptionalScoreBulkScorer;
   class MandNotScorer;
   class ConjunctionScorer;
+  class CandidateConjunctionScorer;
   struct PostingsCandidateBatch;
   class ExactDocsOnlyTermConjunctionBulkScorer;
   class ConjunctionBulkScorer;
@@ -1317,12 +1395,6 @@ public:
   static PostingsCandidateBatch copyPostingsCandidates(
       DocsOnlyEnum& docsEnum, std::span<int32_t> outDocs,
       int32_t nextDoc, int32_t min, int32_t upTo);
-  static void applyDomainBitsToWindow(std::span<uint64_t> windowBits,
-                                      int32_t windowStart, int32_t windowEnd,
-                                      const FixedBitSet* domainBits);
-  static void applyDocSetToWindow(std::span<uint64_t> windowBits,
-                                  int32_t windowStart, int32_t windowEnd,
-                                  DocSet* filter);
 };
 
 } // namespace luxir

@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# Copyright 2020-2026 Yonik Seeley and Luxir contributors
+# SPDX-License-Identifier: Apache-2.0
+# Nightly fuzz leg: build every libFuzzer target (clang-fuzz preset) and run
+# each one for a bounded time. Outputs stay under build/nightly/fuzz/:
+#   corpus/<target>/   the minimized corpus, previous seeds plus new inputs
+#   crashes/<target>/  crash-, leak-, timeout- and oom- inputs
+#   logs/              image, configure, build and per-target fuzzer logs
+#   fuzz.md            the summary table
+# The clang-fuzz preset needs clang-18 and the clang-asan dependencies, which
+# the dependency image does not carry. This builds them into a local image on
+# top of the keyed amd64 dependency image, then builds and fuzzes in it.
+#
+# Usage: tools/nightly-fuzz [SECONDS_PER_TARGET [SEED_DIRECTORY]]
+# SEED_DIRECTORY holds <target>/ corpora from an earlier run (the fuzz-corpus
+# artifact); missing targets start from fuzz/corpus/<target>/ alone.
+# Needs LUXIR_DEV_IMAGE (the amd64 dependency image) and Docker.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+output=build/nightly/fuzz
+
+# Inside the container: fuzz one target, then minimize its corpus.
+if [[ ${1:-} == --run ]]; then
+  target=${2:?target required} seconds=${3:?seconds required} seed=${4:-}
+  corpus=$output/corpus/$target crashes=$output/crashes/$target
+  log=$output/logs/$target.log
+  mkdir -p "$corpus" "$crashes"
+  if [[ -n $seed && -d $seed/$target ]]; then
+    cp -R "$seed/$target/." "$corpus/"
+  fi
+  status=0
+  # The first directory receives new inputs; the checked-in seeds are read only.
+  "build/clang-fuzz/bin/fuzz_$target" "$corpus" "fuzz/corpus/$target" \
+    -max_total_time="$seconds" -timeout=30 -rss_limit_mb=2560 \
+    -artifact_prefix="$crashes/" -print_final_stats=1 > "$log" 2>&1 || status=$?
+  # Keep only inputs that add coverage, so the carried corpus stays small.
+  merged=$output/merge/$target
+  mkdir -p "$merged"
+  if "build/clang-fuzz/bin/fuzz_$target" -merge=1 -timeout=30 -rss_limit_mb=2560 \
+      -artifact_prefix="$crashes/" "$merged" "$corpus" >> "$log" 2>&1; then
+    rm -rf "$corpus" && mv "$merged" "$corpus"
+  fi
+  echo "$status" > "$output/logs/$target.status"
+  exit 0
+fi
+
+seconds=${1:-600}
+seed=${2:-}
+[[ $(uname -s)/$(uname -m) == Linux/x86_64 ]] || { echo "The fuzz leg runs on x86-64 Linux only" >&2; exit 2; }
+[[ $seconds =~ ^[1-9][0-9]*$ ]] || { echo "SECONDS_PER_TARGET must be a positive integer" >&2; exit 2; }
+[[ ! -e $output ]] || { echo "Use a fresh output directory: $output" >&2; exit 2; }
+if [[ -n $seed ]]; then
+  # The container sees only the checkout; stage the seeds inside it.
+  mkdir -p build/nightly
+  rm -rf build/nightly/fuzz-seed
+  [[ ! -d $seed ]] || cp -R "$seed" build/nightly/fuzz-seed
+  seed=build/nightly/fuzz-seed
+fi
+mkdir -p "$output/logs"
+targets=()
+for dir in fuzz/corpus/*/; do
+  dir=${dir%/}
+  targets+=("${dir##*/}")
+done
+
+docker pull "${LUXIR_DEV_IMAGE:?keyed amd64 dependency image required}"
+image=luxir-fuzz:nightly
+context=$(mktemp -d)
+trap 'rm -rf "$context"' EXIT
+mkdir -p "$context/deps" "$context/tools"
+cp -R deps/make_deps.sh deps/fetch_sources.sh deps/vcpkg.json deps/vcpkg-configuration.json \
+  deps/ports deps/triplets deps/uni-algo "$context/deps/"
+cp tools/build-jobs "$context/tools/"
+# The wrappers point clang at the image's GCC, so it compiles against the
+# same libstdc++ as every other build.
+if ! docker build --build-arg BASE="$LUXIR_DEV_IMAGE" --build-arg BUILD_JOBS="${BUILD_JOBS:-}" \
+    -t "$image" -f - "$context" > "$output/logs/image.log" 2>&1 <<'DOCKERFILE'
+ARG BASE
+FROM ${BASE}
+ARG DEBIAN_FRONTEND=noninteractive
+RUN curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/trusted.gpg.d/apt.llvm.org.asc \
+    && echo 'deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main' > /etc/apt/sources.list.d/llvm-18.list \
+    && apt-get update && apt-get install -y --no-install-recommends clang-18 libclang-rt-18-dev \
+    && rm -rf /var/lib/apt/lists/*
+RUN for tool in clang clang++; do \
+      printf '#!/bin/sh\nexec /usr/lib/llvm-18/bin/%s --gcc-toolchain=/opt/gcc "$@"\n' "$tool" > "/usr/local/bin/$tool-18" \
+      && chmod +x "/usr/local/bin/$tool-18"; \
+    done
+# Fail here, not after the dependency build, when this clang cannot compile the
+# tree's C++ against the image's libstdc++.
+RUN printf '%s\n' '#include <optional>' '#include <stdfloat>' '#include <vector>' 'std::float16_t probe;' \
+      'int main() { return (int)std::vector<std::optional<int>>().size(); }' > /tmp/probe.cpp \
+    && clang++-18 -std=c++26 -fsyntax-only /tmp/probe.cpp && rm /tmp/probe.cpp
+COPY deps /opt/luxir-fuzz/deps
+COPY tools /opt/luxir-fuzz/tools
+ARG BUILD_JOBS
+RUN VCPKG_MAX_CONCURRENCY=${BUILD_JOBS} LUXIR_DEPS_VARIANTS=clang-asan /opt/luxir-fuzz/deps/make_deps.sh /opt/vcpkg \
+    && rm -rf /opt/luxir-fuzz
+DOCKERFILE
+then
+  tail -100 "$output/logs/image.log"
+  exit 1
+fi
+export LUXIR_DEV_IMAGE=$image
+
+./deps/fetch_sources.sh
+jobs=()
+[[ -z ${BUILD_JOBS:-} ]] || jobs=(-DLUXIR_COMPILE_JOBS="$BUILD_JOBS")
+if ! tools/dev-container cmake --preset clang-fuzz ${jobs[@]+"${jobs[@]}"} \
+    > "$output/logs/configure.log" 2>&1; then
+  tail -100 "$output/logs/configure.log"
+  exit 1
+fi
+if ! tools/dev-container cmake --build --preset clang-fuzz --target "${targets[@]/#/fuzz_}" \
+    > "$output/logs/build.log" 2>&1; then
+  tail -100 "$output/logs/build.log"
+  exit 1
+fi
+grep -n 'warning:' "$output/logs/configure.log" "$output/logs/build.log" || true
+
+# libFuzzer is single threaded: run one target per CPU.
+printf '%s\n' "${targets[@]}" | xargs -P "$(nproc)" -I{} \
+  tools/dev-container env UBSAN_OPTIONS=print_stacktrace=1 tools/nightly-fuzz --run {} "$seconds" "$seed" || true
+
+failed=0
+{
+  echo "### Fuzzing (${seconds}s per target)"
+  echo
+  echo "| Target | Status | Executions | Corpus |"
+  echo "| --- | --- | --- | --- |"
+  for target in "${targets[@]}"; do
+    status=$(cat "$output/logs/$target.status" 2>/dev/null || echo missing)
+    runs=$(sed -n 's/^stat::number_of_executed_units: *//p' "$output/logs/$target.log" 2>/dev/null | tail -1)
+    # A target that never started has neither directory; pipefail must not end the summary.
+    inputs=$({ find "$output/corpus/$target" -type f 2>/dev/null || true; } | wc -l)
+    findings=$({ find "$output/crashes/$target" -type f 2>/dev/null || true; } | wc -l)
+    if [[ $status == 0 && $findings == 0 ]]; then
+      result=pass
+    else
+      result="fail (exit $status, $findings inputs in crashes/$target)"
+      failed=1
+    fi
+    echo "| \`$target\` | $result | ${runs:-?} | $inputs |"
+  done
+} > "$output/fuzz.md"
+cat "$output/fuzz.md"
+if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+  cat "$output/fuzz.md" >> "$GITHUB_STEP_SUMMARY"
+fi
+rm -rf "$output/merge"
+exit "$failed"

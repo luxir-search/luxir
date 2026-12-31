@@ -20,6 +20,9 @@ struct SourceSettings {
   bool enabled = false;
   source::Codec codec = source::Codec::ZSTD;
   int zstdLevel = 3;
+  // The level a merge compresses at, once per block: a higher one than a flush
+  // unless the schema sets zstd_level, which then applies to both.
+  int mergeZstdLevel = 7;
   uint32_t blockBytes = 16384;
   uint32_t maxDocsPerBlock = 0;  // 0 = bytes alone seal a block
   // zstd only: dictionary training capacity; 0 disables the dictionary.
@@ -37,6 +40,13 @@ struct SourceSettings {
   StoredChunkFormat dictionaryFormat() const {
     return {codec == source::Codec::ZSTD ? StoredChunkFormat::ZSTD : StoredChunkFormat::LZ4, zstdLevel, blockBytes,
             maxDocsPerBlock, codec == source::Codec::ZSTD ? dictionaryBytes : 0};
+  }
+
+  // The dictionary policy of the files merges write.
+  StoredChunkFormat mergeDictionaryFormat() const {
+    auto format = dictionaryFormat();
+    format.zstdLevel = mergeZstdLevel;
+    return format;
   }
 
   source::WriterOptions writerOptions() const {

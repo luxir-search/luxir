@@ -22,6 +22,8 @@
 #include <boost/unordered/unordered_flat_map.hpp>
 
 #include "luxir/reader/IntColReader.h"
+#include "luxir/reader/PointsReader.h"
+#include "luxir/reader/SharedPartRound.h"
 #include "luxir/search/DocSet.h"
 #include "luxir/search/DomainVariantPlan.h"
 #include "luxir/search/RowRelation.h"
@@ -97,16 +99,19 @@ private:
     uint16_t positions[MAX_DOCS];
     int64_t raw[MAX_DOCS];
     uint32_t size = 0;
-    if (iterator != nullptr) {
-      IntColReader::BulkIterator& values = *iterator;
+    auto stage = [&]<bool Ranked>(IntColReader::BulkIterator& values) {
       for (size_t i = 0; i < n; i++) {
         int32_t doc = docs[i];
         if (values.docId() < doc) values.advance(doc);
         if (values.docId() == doc) {
           positions[size] = (uint16_t)i;
-          raw[size++] = values.value();
+          raw[size++] = values.value<Ranked>();
         }
       }
+    };
+    if (iterator != nullptr) {
+      if (reader->multiValued()) stage.template operator()<true>(*iterator);
+      else stage.template operator()<false>(*iterator);
     }
     column.size = size;
     column.dense = size == n;
@@ -182,6 +187,40 @@ inline uint64_t fanoutDomainUnits(IndexReader::Segment& segment, const DomainHan
   DocSet* docs = domain.get();
   int32_t card = docs ? docs->cachedCard() : segment.maxDoc();
   return (uint64_t)(card >= 0 ? card : segment.numLive());
+}
+
+// Reads the numeric columns that execution reads whole in each segment (a
+// field sort's keys, a numeric facet's values) in one round over the segments
+// with a domain, so that the per-segment readers find them held instead of
+// waiting on them one after another. Skipped under a request pin limit, where
+// holding every segment's columns at once could refuse a read that would fit
+// on its own. Best effort: a reader still reads and reports on demand.
+inline void readColumnsAhead(SearchRequest& req, IndexReader& reader,
+    std::span<const IndexReader::FieldSegments> fields, std::span<const DomainHandle> domains) {
+  if (fields.empty() || !reader.hasCachedBaseImages() || req.hasReadPinLimit()) return;
+  auto* scope = currentReadScope();
+  if (!scope) return;
+  try {
+    SharedPartRound round(*scope);
+    for (size_t i = 0; i < domains.size(); i++) {
+      auto& segment = reader.segments()[i];
+      if (fanoutDomainUnits(segment, domains[i]) == 0) continue;
+      auto& core = segment.postingsReader().core();
+      for (const auto& field : fields) {
+        const auto* info = field.at(i);
+        const auto* column = info ? info->numberColumn() : nullptr;
+        if (!column) continue;
+        if (info->docsWithField != segment.maxDoc()) round.add(core, info->docsBitmap(), PartKind::DOCS_BITMAP);
+        round.add(core, column->blocks(), PartKind::COLUMN);
+        round.add(core, column->index(), PartKind::COLUMN_INDEX);
+        if (auto ranks = info->endValueRanks()) round.add(core, ranks, PartKind::COLUMN_INDEX);
+      }
+    }
+    round.finish();
+  } catch (const RequestInterrupted&) {
+    throw;
+  } catch (...) {
+  }
 }
 
 struct CollectionRequirements {
@@ -326,11 +365,12 @@ class SearchOp {
   std::vector<uint32_t> segmentStateRetentions;
 
 public:
-  std::vector<std::shared_ptr<HitDecorator>> decorators;
+  std::vector<HitDecoratorPlan> decorators;
   // Operations run per emitted row (row_ops), and their result columns.
   std::vector<TopDocsReq*> rowOps;
   std::vector<ExtraColumn> rowColumns();
   SearchRequest& req;
+  OpRecord& record;  // of the operation at the root that this one belongs to
   const std::shared_ptr<IndexReader>& view;
   std::string_view name;
   uint64_t flags = 0; // effective packed options, set by the parser
@@ -345,7 +385,7 @@ public:
   // one has to come before the other.  The parser currently sets subOps and parent
   // after construction, so do not inspect these fields in the constructor.
   SearchOp(SearchRequest& req, const std::shared_ptr<IndexReader>& view, std::string_view name)
-    : segmentStateRetentions(view->segments().size()), req(req), view(view), name(name) {
+    : segmentStateRetentions(view->segments().size()), req(req), record(*req.record), view(view), name(name) {
   }
 
   // Runs once, serially, after construction from parsed, validated inputs and
@@ -410,6 +450,13 @@ public:
     }
   };
 
+  // A segment domain that is exactly the documents with a value of a numeric
+  // column in [values.lo, values.hi], known without materializing them.
+  struct ColumnRange {
+    std::string_view field;
+    PointsReader::ValueRange values;
+  };
+
   class Calculator;
   class InlineCalculator;
   virtual Calculator* createCalculator(
@@ -429,6 +476,12 @@ public:
   // low-cardinality facet can fold it into its single ord pass.
   virtual bool inlinesAsColumnBatch() const { return false; }
 
+  // Whether this op's inline calculator takes keyed batches in the segments
+  // whose columns hold one value per document, and folds per document in the
+  // others, with a result that does not depend on the order segments merge
+  // in: a count pass may fold the op without knowing what the segments hold.
+  virtual bool inlinesAsSegmentColumnBatch() const { return false; }
+
   // Packed state size belongs to the resolved plan, so scheduling can budget
   // inline buckets without constructing their runtime calculators.
   virtual uint32_t inlineEntryBytes() const { return 0; }
@@ -436,6 +489,10 @@ public:
   virtual bool canEmitAsBucketChild() const {
     return false;
   }
+
+  // Whether a further round of the request may replace what this operation
+  // and those beneath it found.
+  virtual bool mayRunAgain() const { return false; }
 
   // Resident state retained by one ordinary per-bucket calculator while its
   // segments are fed. Stateless operations keep the default zero estimate.
@@ -499,11 +556,11 @@ public:
   // Opt an operation into request profiling. Other operations can adopt this
   // hook independently without changing request dispatch or response assembly.
   void enableExecutionProfile() {
-    executionProfile = req.addExecutionProfileOp(name);
+    executionProfile = record.addExecutionProfileOp(name);
   }
 
   ExecutionProfileRun* addExecutionProfileRun() {
-    return req.addExecutionProfileRun(executionProfile);
+    return record.addExecutionProfileRun(executionProfile);
   }
 
   class Calculator {
@@ -629,13 +686,15 @@ public:
       visitor(slotTarget<ArrayArm>(val, mr));
     }
 
-    // True when this calculator or any ancestor fills a facet bucket slot.
-    // Results beneath a bucket assemble into the final response only: an
-    // intermediate response would carry a skeletal path, and bucket bindings
-    // do not outlive their bucket.
-    bool underBucketSlot() const {
-      for (const Calculator* c = this; c != nullptr; c = c->parent) {
-        if (c->slot != -1) return true;
+    // Whether this calculator's documents assemble into the final response
+    // only. That holds in a facet bucket slot and beneath one: an intermediate
+    // response would carry a skeletal path, and bucket bindings do not outlive
+    // their bucket. It also holds beneath a list that may run again, even
+    // when this step turns out to be enough: only the end of the list tells.
+    bool onlyInFinalResponse() const {
+      if (slot != -1) return true;
+      for (const Calculator* c = parent; c != nullptr; c = c->parent) {
+        if (c->slot != -1 || c->op.mayRunAgain()) return true;
       }
       return false;
     }
@@ -723,6 +782,22 @@ public:
     virtual void calc(FanoutScope* tg, int32_t segnum,
                       DomainHandle domain) = 0;
 
+    // Whether calcColumnRange may deliver this segment in place of calc: the
+    // calculator answers from the column's index what the domain's documents
+    // would give, and each of them holds one value of the column. Asked only
+    // when the segment has no deleted documents.
+    virtual bool takesColumnRange(int32_t segnum, const ColumnRange& range) {
+      unused(segnum);
+      unused(range);
+      return false;
+    }
+    virtual void calcColumnRange(int32_t segnum, const ColumnRange& range) {
+      unused(segnum);
+      unused(range);
+      assert(false);
+      std::unreachable();
+    }
+
     // Extra cost, in documents, for a share's private accumulator and merge.
     virtual uint64_t fanoutStealUnits(int32_t segnum, uint64_t docs) { return 0; }
 
@@ -733,6 +808,10 @@ public:
     //
     // The span storage is borrowed only for this call. Async work copies the
     // individual handles, never the span.
+    // The numeric column this calculator reads whole in each segment with a
+    // domain (readColumnsAhead), or an empty field.
+    virtual IndexReader::FieldSegments wholeColumn() { return {}; }
+
     virtual void calcAll(FanoutScope* tg,
                          std::span<const DomainHandle> domains) {
       assert(structural == nullptr || !structural->hasBucket() || tg == nullptr);
@@ -740,6 +819,9 @@ public:
       if (domains.empty()) {
         calc(tg, -1, {});
         return;
+      }
+      if (auto column = wholeColumn(); column.exists()) {
+        readColumnsAhead(op.req, *op.view, {&column, 1}, domains);
       }
       // Index-order children let the caller probe the last, typically smaller
       // segment first, leaving larger segments available for front shares.
@@ -812,6 +894,9 @@ public:
     virtual void mergeNew(void* target, void* from) = 0;
     virtual void beginFinalize(size_t entries) = 0;
     virtual void finalize(void* entry, int64_t count) = 0;
+    // Finalizes the next slot as a bucket no document reached: the value
+    // fillResult writes for a null entry.
+    virtual void finalizeEmpty() = 0;
     virtual int compare(size_t a, size_t b) = 0;
     virtual bool isMissing(size_t entry) {
       unused(entry);
@@ -961,8 +1046,7 @@ class KeyedAggregateTable {
     if constexpr (std::is_same_v<Key, int64_t>) if (rep == Rep::DENSE) {
       assert(key >= 0 && key < keySpaceSize);
       char* entry = denseEntryForIndex((size_t)key);
-      // Zero count is the absence sentinel. Inline mincount=0 deliberately
-      // remains touched-only; untouched keys are not synthesized.
+      // Zero count is the absence sentinel: untouched keys have no entry.
       return loadUnaligned<int64_t>(entry) == 0 ? nullptr : entry;
     }
     auto iter = sparseEntries.find(key);
@@ -1198,9 +1282,10 @@ public:
   // add(keys[i], docs[i]) for every i, in doc order (at most
   // InlineColumnBatch::MAX_DOCS): entry counts first, then one batch per
   // calculator instead of a call per document, every column it reads decoded
-  // once for all of them.
-  void addKeyedBatch(std::span<const int64_t> keys,
-                     std::span<const int32_t> docs) {
+  // once for all of them. A caller that knows where the runs of equal keys
+  // end passes `runEnds`, the last of them keys.size().
+  void addKeyedBatch(std::span<const int64_t> keys, std::span<const int32_t> docs,
+                     std::span<const uint16_t> runEnds = {}) {
     assert(acceptsKeyedBatches());
     assert(keys.size() == docs.size());
     columns.start(keys, docs);
@@ -1215,19 +1300,29 @@ public:
       // document (a run-detection branch mispredicts on interleaved keys).
       size_t n = keys.size();
       size_t changes = 0;
-      for (size_t i = 1; i < n; i++) changes += keys[i] != keys[i - 1];
+      if (runEnds.empty()) {
+        for (size_t i = 1; i < n; i++) changes += keys[i] != keys[i - 1];
+      }
       bool runs = 4 * changes < n;
-      for (size_t i = 0; i < n;) {
-        int64_t key = keys[i];
+      auto countDocs = [&](int64_t key, size_t added) LUXIR_INLINE {
         assert(key >= 0 && key < keySpaceSize);
+        char* entry = base + (size_t)key * entryStride;
+        int64_t count = loadUnaligned<int64_t>(entry);
+        if (count == 0) [[unlikely]] firstKeyedTouch(key, entry);
+        storeUnaligned<int64_t>(entry, count + (int64_t)added);
+      };
+      size_t i = 0;
+      for (uint16_t end : runEnds) {
+        countDocs(keys[i], end - i);
+        i = end;
+      }
+      while (i < n) {
+        int64_t key = keys[i];
         size_t j = i + 1;
         if (runs) {
           while (j < n && keys[j] == key) j++;
         }
-        char* entry = base + (size_t)key * entryStride;
-        int64_t count = loadUnaligned<int64_t>(entry);
-        if (count == 0) [[unlikely]] firstKeyedTouch(key, entry);
-        storeUnaligned<int64_t>(entry, count + (int64_t)(j - i));
+        countDocs(key, j - i);
         i = j;
       }
       char* states = denseEntries.data() + HEADER_BYTES;
@@ -1289,6 +1384,10 @@ public:
         stats->mixedMerges.fetch_add(1, std::memory_order_relaxed);
       }
     }
+    // Reserve for the union first: other's sparse iteration order is this
+    // table's probe order, and inserting it into a table that grows during
+    // the loop builds long overflow runs (IntFacetReq::MergeableIntFacet).
+    if (rep == Rep::SPARSE) sparseEntries.reserve(sparseEntries.size() + other.size());
     other.forEachEntry([&](KeyArg key, char* from) {
       decltype(auto) targetKey = remapKey(key);
       char* target = findEntry(targetKey);
@@ -1305,8 +1404,11 @@ public:
     merge(other, [](KeyArg key) -> KeyArg { return key; });
   }
 
-  void finalize() {
-    for (auto* calc : calcs) calc->beginFinalize(size());
+  // Finalizes every entry in forEachEntry order. With `emptySlot`, one more
+  // slot, size(), holds the values of a bucket no document reached, which
+  // every zero-count bucket shares.
+  void finalize(bool emptySlot = false) {
+    for (auto* calc : calcs) calc->beginFinalize(size() + (emptySlot ? 1 : 0));
     forEachEntry([&](KeyArg key, char* entry) {
       unused(key);
       int64_t count = loadUnaligned<int64_t>(entry);
@@ -1316,6 +1418,13 @@ public:
         ptr += calcEntryBytes[i];
       }
     });
+    if (emptySlot) {
+      for (auto* calc : calcs) calc->finalizeEmpty();
+    }
+  }
+
+  bool contains(KeyArg key) {
+    return rep != Rep::UNINITIALIZED && findEntry(key) != nullptr;
   }
 
   template<typename Accept>

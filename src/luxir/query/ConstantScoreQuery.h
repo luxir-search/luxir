@@ -188,15 +188,26 @@ class ConstantScoreQuery final : public luxir::Query {
       return childSupplier->makePlanContext(demand);
     }
 
+    // The child scores nothing, so its windows serve whoever asks only for matches.
+    bool childPlansBulk(BulkUse use, const BulkScorerContext& bulkContext) const {
+      return bulkContext.requireConstantCount || (!needsScores && isMembershipWindowUse(use));
+    }
+
     BulkPlan planBulk(
         BulkUse use, const BulkScorerContext& bulkContext) override {
-      if (!bulkContext.requireConstantCount) {
-        return {
-          BulkAnswer::NO, BulkAnswer::NO, BulkAnswer::NO,
-          BulkAnswer::NO,
-        };
-      }
-      return childSupplier->planBulk(use, bulkContext);
+      return childPlansBulk(use, bulkContext) ? childSupplier->planBulk(use, bulkContext)
+                                              : Query::ScorerSupplier::planBulk(use, bulkContext);
+    }
+
+    void recordBulkPlanCommitment(
+        BulkUse use, const BulkScorerContext& bulkContext,
+        const BulkPlan& plan) override {
+      if (childPlansBulk(use, bulkContext)) childSupplier->recordBulkPlanCommitment(use, bulkContext, plan);
+    }
+
+    BulkScorer* buildBulk(
+        MemPool& targetPool, const BulkPlan& plan) override {
+      return childSupplier->buildBulk(targetPool, plan);
     }
   };
 

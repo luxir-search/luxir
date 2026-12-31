@@ -150,6 +150,20 @@ TEST(JsonDialect, ValNumberArrays) {
   }
 }
 
+// Composite cursor components have independent types, even for an all-number array.
+TEST(JsonDialect, CompositeCursor) {
+  std::pmr::monotonic_buffer_resource mr;
+  P::SearchOp op, decoded;
+  ASSERT_TRUE(P::read_json(op, R"({"composite_facet":{"after":[9007199254740993,0.5]}})", mr));
+  std::vector<std::byte> wire;
+  ASSERT_TRUE(P::encode(op, wire));
+  ASSERT_TRUE(P::decode(decoded, P::copyToPaddedInput(wire, mr), mr));
+  auto keys = std::get<P::CompositeFacet>(decoded.kind).after;
+  ASSERT_EQ(2u, keys.size());
+  EXPECT_EQ(std::get<int64_t>(keys[0].kind), 9007199254740993);
+  EXPECT_EQ(std::get<double>(keys[1].kind), 0.5);
+}
+
 // Malformed numbers stay JSON errors, as scalars and in any array position.
 TEST(JsonDialect, ValNumberRejects) {
   std::pmr::monotonic_buffer_resource mr;
@@ -586,6 +600,22 @@ TEST(JsonDialect, OpDomainUsesStrictKeysAndBareFilterQueries) {
   EXPECT_NE(std::string::npos, error.find("unknown")) << error;
 }
 
+TEST(JsonDialect, OptionalStringsOutliveJsonInput) {
+  std::pmr::monotonic_buffer_resource mr;
+  P::Query q;
+  std::string json = R"({"name":"red","fuzzy":{"field":"color","term":"red","fuzziness":"\u0041UTO"}})";
+  ASSERT_TRUE(P::read_json(q, json, mr));
+  // The HTTP body can be reused before the search runs. Cover both the
+  // hand-written Query reader and the generated FuzzyQuery reader.
+  std::memset(json.data(), 'Z', json.size());
+  EXPECT_EQ("red", q.name);
+  EXPECT_EQ("AUTO", std::get<P::FuzzyQuery>(q.kind).fuzziness);
+
+  P::Query unnamed;
+  ASSERT_TRUE(P::read_json(unnamed, R"({"all":true,"name":null})", mr));
+  EXPECT_FALSE(unnamed.name);
+}
+
 TEST(JsonDialect, QueryBoostSiblingSugarAndArm) {
   std::pmr::monotonic_buffer_resource mr;
   P::Query flat;
@@ -929,6 +959,155 @@ TEST(JsonDialect, UnknownKeyIsNamed) {
 
 }  // namespace
 
+TEST(JsonDialect, TyposForms) {
+  std::pmr::monotonic_buffer_resource mr;
+  auto query = [](std::string_view typos) { return std::format(R"({{"simple_query":{{"typos":{}}}}})", typos); };
+  for (auto [typos, written] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+           {"true", "true"}, {"false", "false"}, {"[4,8]", "[4,8]"}, {R"("4, 8")", "[4,8]"}, {R"("4")", "[4]"},
+           {"[4,8,15]", "[4,8,15]"}, {"{}", "true"}, {R"({"off":true})", "false"}, {R"({"lengths":[4,8]})", "[4,8]"},
+           {R"( { "off" : false , "lengths" : [ 4 ] } )", "[4]"}}) {
+    P::Query q;
+    std::string out;
+    ASSERT_TRUE(P::read_json(q, query(typos), mr)) << typos;
+    ASSERT_TRUE(P::write_json(q, out));
+    EXPECT_EQ(query(written), out);
+  }
+  for (auto typos : {"[]", R"("")", R"("4,")", R"("4 8")", R"("true")", "4", "[4.5]", "[4", R"({"lengths":4})",
+                     R"({"length":[4]})", R"({"lengths":[4])", R"({"no_edits":true})", R"({"no_edit_words":true})"}) {
+    P::Query q;
+    EXPECT_FALSE(P::read_json(q, query(typos), mr)) << typos;
+  }
+  for (auto typos : {R"({"lengths":[4],"no_edits":"digits","no_edit_words":["Nike"]})",
+                     R"({"no_edit_words":["Nike"]})", R"({"no_edits":"digit_words"})",
+                     R"({"lengths":[],"no_edits":[],"no_edit_words":[]})",
+                     R"({"no_edits":["first_letter","digits"]})"}) {
+    P::Query q, roundTrip;
+    std::string out;
+    ASSERT_TRUE(P::read_json(q, query(typos), mr));
+    ASSERT_TRUE(P::write_json(q, out));
+    ASSERT_TRUE(P::read_json(roundTrip, out, mr)) << out;
+    const auto& want = *std::get<P::SimpleQuery>(q.kind).typos;
+    const auto& got = *std::get<P::SimpleQuery>(roundTrip.kind).typos;
+    ASSERT_EQ(want.no_edits.has_value(), got.no_edits.has_value());
+    if (want.no_edits) {
+      EXPECT_TRUE(std::ranges::equal(want.no_edits->v, got.no_edits->v));
+    }
+    ASSERT_EQ(want.no_edit_words.has_value(), got.no_edit_words.has_value());
+    if (want.no_edit_words) {
+      EXPECT_TRUE(std::ranges::equal(want.no_edit_words->v, got.no_edit_words->v));
+    }
+    ASSERT_EQ(want.lengths.has_value(), got.lengths.has_value());
+    if (want.lengths) {
+      EXPECT_TRUE(std::ranges::equal(want.lengths->v, got.lengths->v));
+    }
+
+    std::vector<std::byte> wire;
+    P::Query decoded;
+    ASSERT_TRUE(P::encode(q, wire));
+    ASSERT_TRUE(P::decode(decoded, P::copyToPaddedInput(wire, mr), mr));
+    std::string binary;
+    ASSERT_TRUE(P::write_json(decoded, binary));
+    EXPECT_EQ(out, binary);
+  }
+}
+
+TEST(JsonDialect, InstantQueryForms) {
+  std::pmr::monotonic_buffer_resource mr;
+  auto written = [&](std::string_view json) {
+    P::Query q;
+    std::string out;
+    EXPECT_TRUE(P::read_json(q, std::format(R"({{"instant_query":{}}})", json), mr)) << json;
+    EXPECT_TRUE(P::write_json(q, out));
+    return out;
+  };
+  EXPECT_EQ(R"({"instant_query":{"fields":[{"field":"title_t"},{"field":"body_t","weight":0.5}],"popularity":[{"field":"views_i","reference":9}]}})",
+            written(R"({"fields":["title_t","body_t^0.5"],"popularity":{"field":"views_i","reference":9}})"));
+  EXPECT_EQ(R"({"instant_query":{"recency":[{"field":"released_dt","half_life":"365d"}]}})",
+            written(R"({"recency":{"field":"released_dt","half_life":"365d"}})"));
+  for (auto json : {R"({"fields":[{"field":"title_t","weight":2}],"popularity":[{"field":"a_i","reference":9},{"field":"b_i","reference":5}]})",
+                    R"({"recency":[{"field":"released_dt","half_life":"365d"},{"field":"released_dt","half_life":"7d","strength":1}]})",
+                    R"({"q":"dune","typos":[4,8]})", R"({"optional_between":["and","und"]})", R"({"optional_between":[]})"}) {
+    EXPECT_EQ(std::format(R"({{"instant_query":{}}})", json), written(json));
+  }
+  EXPECT_EQ(R"({"instant_query":{"q":"dune"}})", written(R"({"q":"dune","popularity":[],"recency":[]})"));
+  for (auto [relax, as] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+           {"true", "true"}, {"false", "false"}, {"{}", "true"}, {R"({"off":true})", "false"}, {R"({"typos_below":5})", R"({"typos_below":5})"},
+           {R"({"max_missing":0})", R"({"max_missing":0})"},
+           {R"({"max_missing":1,"missing_below":"always","typos_below":0,"drop":"last"})",
+            R"({"typos_below":0,"missing_below":"always","max_missing":1,"drop":"last"})"}}) {
+    EXPECT_EQ(std::format(R"({{"instant_query":{{"relax":{}}}}})", as), written(std::format(R"({{"relax":{}}})", relax)));
+  }
+  P::Query q;
+  for (auto relax : {"20", R"("true")", "[]", R"({"above":2})", R"({"typos_below":2.5})", R"({"drop":"middle"})"}) {
+    EXPECT_FALSE(P::read_json(q, std::format(R"({{"instant_query":{{"relax":{}}}}})", relax), mr)) << relax;
+  }
+  EXPECT_EQ(R"({"instant_query":{"fields":[{"field":"sku_t","prefix":false}],"prefix":true,"caret":4}})",
+            written(R"({"fields":[{"field":"sku_t","prefix":{"off":true}}],"prefix":{},"caret":4})"));
+  EXPECT_EQ(R"({"instant_query":{"fields":[{"field":"title_t","typos":false}]}})",
+            written(R"({"fields":[{"field":"title_t","typos":false}]})"));
+  EXPECT_EQ(R"({"instant_query":{"fields":[{"field":"title_t","typos":[4,8]}]}})",
+            written(R"({"fields":[{"field":"title_t","typos":"4,8"}]})"));
+  for (auto prefix : {R"({"typos":true})", R"({"typos":"whole"})", R"({"typos":false})"}) {
+    auto json = std::format(R"({{"prefix":{}}})", prefix);
+    EXPECT_EQ(std::format(R"({{"instant_query":{}}})", json), written(json));
+  }
+  for (auto weight : {R"("adaptive")", "0", "0.3", "1"}) {
+    auto json = std::format(R"({{"fields":[{{"field":"title_t","prefix":{{"length_weight":{}}}}}]}})", weight);
+    auto full = std::format(R"({{"instant_query":{}}})", json);
+    EXPECT_EQ(full, written(json));
+    ASSERT_TRUE(P::read_json(q, full, mr));
+    const auto& prefix = std::get<P::InstantQuery>(q.kind).fields.front().prefix;
+    ASSERT_TRUE(prefix && prefix->length_weight);
+    const auto& kind = prefix->length_weight->kind;
+    if (weight[0] == '"') {
+      EXPECT_TRUE(std::get<bool>(kind));
+    } else {
+      EXPECT_EQ(std::stod(weight), std::get<double>(kind));
+    }
+  }
+  std::string error;
+  EXPECT_FALSE(P::read_json(q, R"({"instant_query":{"prefix":{"typos":"some"}}})", mr, &error));
+  EXPECT_TRUE(error.contains("Write prefix.typos"));
+  EXPECT_FALSE(P::read_json(q, R"({"instant_query":{"fields":[{"field":"title_t","prefix":{"length_weight":"full"}}]}})", mr, &error));
+  EXPECT_TRUE(error.contains("Write prefix.length_weight"));
+  EXPECT_EQ(R"({"instant_query":{"factors":{"typos":0.1,"spacing":0.25,"missing":0.2,"whole_word":32}}})",
+            written(R"({"factors":{"typos":0.1,"spacing":0.25,"missing":0.2,"whole_word":32}})"));
+  EXPECT_FALSE(P::read_json(q, R"({"instant_query":{"factors":{"typo":0.4}}})", mr, &error));
+  EXPECT_TRUE(error.contains("Use typos, spacing, missing, whole_word, or synonyms"));
+  EXPECT_FALSE(P::read_json(q, R"({"simple_query":{"prefix":true}})", mr));
+  EXPECT_FALSE(P::read_json(q, R"({"simple_query":{"caret":4}})", mr));
+}
+
+TEST(JsonDialect, ProximitySwitchAndFields) {
+  std::pmr::monotonic_buffer_resource mr;
+  P::Query query;
+  ASSERT_TRUE(P::read_json(query,
+      R"({"simple_query":{"q":"star wars","fields":["title^3",{"field":"body","proximity":false}],
+                         "proximity":{"weight":2,"start":0,"whole":0.5,"missing":false}}})", mr));
+  auto simple = std::get<P::SimpleQuery>(query.kind);
+  EXPECT_EQ(simple.fields[0].weight, 3.0f);
+  ASSERT_TRUE(simple.fields[1].proximity);
+  EXPECT_TRUE(simple.fields[1].proximity->off);
+  std::string json;
+  ASSERT_TRUE(P::write_json(query, json));
+  P::Query copy;
+  ASSERT_TRUE(P::read_json(copy, json, mr));
+  EXPECT_EQ(std::get<P::SimpleQuery>(copy.kind).proximity->whole, 0.5f);
+  EXPECT_EQ(std::get<P::SimpleQuery>(copy.kind).proximity->missing, false);
+  EXPECT_TRUE(std::get<P::SimpleQuery>(copy.kind).fields[1].proximity->off);
+  ASSERT_TRUE(P::read_json(query,
+      R"({"instant_query":{"proximity":true,"fields":[{"field":"title","prefix":false,
+                             "proximity":{"factor":0.5,"completions":false}}]}})", mr));
+  auto box = std::get<P::InstantQuery>(query.kind);
+  ASSERT_TRUE(box.proximity);
+  EXPECT_FALSE(box.proximity->off);
+  EXPECT_FALSE(box.proximity->missing.has_value());
+  EXPECT_EQ(box.fields[0].proximity->completions, false);
+  EXPECT_FALSE(P::read_json(query, R"({"instant_query":{"proximity":{"factor":0.5}}})", mr));
+  EXPECT_FALSE(P::read_json(query, R"({"simple_query":{"fields":[{"field":"title","proximity":{"weight":0}}]}})", mr));
+  EXPECT_FALSE(P::read_json(query, R"({"simple_query":{"fields":[{"field":"title","proximity":{"missing":false}}]}})", mr));
+}
+
 TEST(JsonDialect, MultiMatchWeightedFields) {
   std::pmr::monotonic_buffer_resource mr;
   P::Query sugar, object;
@@ -947,6 +1126,26 @@ TEST(JsonDialect, MultiMatchWeightedFields) {
   ASSERT_TRUE(match.fields[0].weight);
   EXPECT_FLOAT_EQ(2.0f, *match.fields[0].weight);
   EXPECT_FALSE(match.fields[1].weight);
+
+  P::Query simple;
+  ASSERT_TRUE(P::read_json(simple, R"({"simple_query":{"q":"dune","fields":["title_t^2","body_t"]}})", mr));
+  EXPECT_EQ(2.0f, std::get<P::SimpleQuery>(simple.kind).fields[0].weight);
+  EXPECT_EQ("body_t", std::get<P::SimpleQuery>(simple.kind).fields[1].field);
+  ASSERT_TRUE(P::read_json(simple,
+      R"({"simple_query":{"qualifiers":{"t":{"fields":["title_t^2","body_t"]},"year":{"fields":["year_i"],"filter":true}}}})", mr));
+  std::string simpleJson;
+  ASSERT_TRUE(P::write_json(simple, simpleJson));
+  EXPECT_EQ(R"({"simple_query":{"qualifiers":{"t":{"fields":[{"field":"title_t","weight":2},{"field":"body_t"}]},"year":{"fields":[{"field":"year_i"}],"filter":true}}}})",
+            simpleJson);
+  // A list of names is an entry without settings for each.
+  ASSERT_TRUE(P::read_json(simple, R"({"simple_query":{"qualifiers":[ "title_t", "*_attr" ],"q":"dune"}})", mr));
+  ASSERT_TRUE(P::write_json(simple, simpleJson));
+  EXPECT_EQ(R"({"simple_query":{"q":"dune","qualifiers":{"title_t":{},"*_attr":{}}}})", simpleJson);
+  ASSERT_TRUE(P::read_json(simple, R"({"simple_query":{"qualifiers":[]}})", mr));
+  EXPECT_TRUE(std::get<P::SimpleQuery>(simple.kind).qualifiers.empty());
+  for (auto list : {R"([1])", R"(["a")", R"(["a",])", R"("a")", R"([{"a":{}}])", "[\"\xff\"]"}) {
+    EXPECT_FALSE(P::read_json(simple, std::format(R"({{"simple_query":{{"qualifiers":{}}}}})", list), mr)) << list;
+  }
 
   P::WeightedField root;
   ASSERT_TRUE(P::read_json(root, R"("title_t^2")", mr));

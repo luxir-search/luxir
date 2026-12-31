@@ -10,13 +10,17 @@
 #include <chrono>
 #include <functional>
 #include <future>
+#include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 #include <oneapi/tbb/task_arena.h>
 #include "luxir/index/VectorIndexBuilder.h"
 #include "luxir/util/BackgroundGate.h"
+#include "luxir/util/Signal.h"
+#include "luxir/util/luxir_util.h"
 #include "luxir/util/random.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
@@ -127,7 +131,9 @@ constexpr int32_t DIMS = 32;
 
 // Pins every thread of the process to a few CPUs, so a build that spreads
 // over every worker contends with the searching thread as on a small node.
+// Without Linux CPU affinity it never pins.
 class PinProcess {
+#if defined(__linux__)
   cpu_set_t original;
   static void applyAll(const cpu_set_t& mask) {
     DIR* dir = opendir("/proc/self/task");
@@ -153,6 +159,11 @@ public:
     pinned = true;
   }
   ~PinProcess() { if (pinned) applyAll(original); }
+#else
+public:
+  bool pinned = false;
+  explicit PinProcess(int) {}
+#endif
 };
 
 void indexVectors(CollectionHelper& h, int64_t count) {
@@ -213,6 +224,7 @@ class BackgroundGateBuildTest : public LuxirTest {};
 // (the wide build runs dozens of workers on two CPUs), so the margin holds
 // under CI noise.
 TEST_F(BackgroundGateBuildTest, narrowedBuildKeepsSearchLatency) {
+  if (std::thread::hardware_concurrency() < 24) GTEST_SKIP() << "too few workers to starve a search on two CPUs";
   IvfTestGuard ivf;
   SearchOverridesGuard rows(VectorIndexBuilder::ivfBuildMinRowsPerTask);
   VectorIndexBuilder::ivfBuildMinRowsPerTask = 64;
@@ -223,7 +235,7 @@ TEST_F(BackgroundGateBuildTest, narrowedBuildKeepsSearchLatency) {
   DuringBuild wideRun, narrowRun;
   {
     PinProcess pin(2);
-    if (!pin.pinned) GTEST_SKIP() << "needs at least 4 CPUs";
+    if (!pin.pinned) GTEST_SKIP() << "needs Linux CPU affinity and at least 4 CPUs";
     {
       GateGuard gate(-1);
       wideRun = searchDuringBuild(wide, "bg_wide");
@@ -262,4 +274,61 @@ TEST_F(BackgroundGateBuildTest, mergeCompletesWhileSearching) {
   EXPECT_EQ(reader->segments().size(), 1u);
   EXPECT_EQ(reader->maxDoc(), 800);
   EXPECT_EQ(BackgroundGate::helpersInUse(), 0);
+}
+
+// A merge that splits a text field into term ranges keeps progressing while
+// searching: the coordinator that queued the ranges holds no running thread,
+// so the first range runs without a permit.
+TEST_F(BackgroundGateBuildTest, partitionedMergeCompletesWhileSearching) {
+  GateGuard gate(1);
+  CollectionHelper h("bg_partitioned_merge");
+  auto iw = h.getIndexWriter();
+  iw->termPartitionMinBytes = 1;
+  iw->termPartitionMinRangeBytes = 1;
+  iw->termPartitionMaxRanges = 4;
+  // Each term is in two docs, so its postings are not inlined in the
+  // dictionary and the planner has bytes to cut ranges on.
+  for (int s = 0; s < 4; s++) {
+    std::vector<Doc> docs;
+    for (int pair = 0; pair < 40; pair++) {
+      std::string text = "common common";
+      for (int i = 0; i < 8; i++) {
+        std::string term = "t" + std::to_string(1000 + pair * 8 + i);
+        text += " " + term + " " + term;
+      }
+      for (int copy = 0; copy < 2; copy++) {
+        docs.push_back(flatdoc("id", "m" + std::to_string(s * 80 + pair * 2 + copy), "text_w", text));
+      }
+    }
+    h.indexAll(docs);
+    h.commit();
+  }
+  std::atomic<int> ranges = 0;
+  Signal::listen("termRangeStreamsCheckedOut", [&](void*, void*, void*) -> void* { ranges++; return nullptr; });
+  auto unlisten = scope_guard([] { Signal::unlisten("termRangeStreamsCheckedOut"); });
+
+  std::promise<void> done;
+  auto finished = done.get_future();
+  auto searching = std::make_unique<SearchActivity::Scope>();
+  std::thread merge([&] {
+    try {
+      iw->mergeSegments();
+      done.set_value();
+    } catch (...) {
+      done.set_exception(std::current_exception());
+    }
+  });
+  bool whileSearching = finished.wait_for(std::chrono::seconds(20)) == std::future_status::ready;
+  // Close the search window so a starved merge finishes and the test ends.
+  searching.reset();
+  SearchActivity::resetForTests();
+  merge.join();
+  finished.get();
+
+  ASSERT_GT(ranges.load(), 1) << "the text field did not partition";
+  EXPECT_TRUE(whileSearching) << "the merge made no progress while searching";
+  EXPECT_EQ(BackgroundGate::helpersInUse(), 0);
+  auto reader = iw->snapshots.readers.getReader();
+  EXPECT_EQ(reader->segments().size(), 1u);
+  EXPECT_EQ(reader->maxDoc(), 320);
 }

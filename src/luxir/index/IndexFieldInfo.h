@@ -17,6 +17,7 @@ struct WrittenTerms {
   uint8_t segFlags;  // See FieldSegmentFlags.
   field_parts::Bounds bounds = {};
   field_parts::Slice idFilter = {};  // Root ID dictionaries only.
+  field_parts::Slice frequentTerms = {};
 };
 
 // Presence recorded by a finished bitmap writer.
@@ -53,6 +54,7 @@ struct IndexFieldInfo {
     field_parts::NumberColumn number = {};
     field_parts::OrdColumn ord;
     field_parts::BytesColumn bytes;
+    field_parts::ValueEnds valueEnds;
   };
   field_parts::Points points;
   field_parts::Norms norms;
@@ -61,6 +63,7 @@ struct IndexFieldInfo {
   field_parts::Slice endValueRanks;  // Monotonic end rank per doc with the field.
   field_parts::Slice owners;  // Monotonic owner doc per vector value.
   field_parts::Slice idFilter;  // Membership filter over a root ID dictionary.
+  field_parts::Slice frequentTerms;  // Summary of terms above the local cutoff.
 
   void setBounds(field_parts::Bounds value) {
     if (std::holds_alternative<std::monostate>(value)) return;
@@ -79,6 +82,8 @@ struct IndexFieldInfo {
     header.parts.set(FieldPart::TERMS, !terms.location.isNull());
     idFilter = written.idFilter;
     header.parts.set(FieldPart::FILTER, bool(idFilter));
+    frequentTerms = written.frequentTerms;
+    header.parts.set(FieldPart::FREQUENT_TERMS, bool(frequentTerms));
     setBounds(std::move(written.bounds));
   }
 
@@ -98,6 +103,11 @@ struct IndexFieldInfo {
 
   void setColumn(WrittenColumn<field_parts::BytesColumn> written) {
     installColumn(bytes, written, field_parts::ColumnKind::BYTES);
+  }
+
+  void setValueEnds(WrittenNumberColumn written, WrittenPresence presence, field_parts::Slice ranks) {
+    installColumn(valueEnds, WrittenColumn{field_parts::ValueEnds{written.column, written.bounds},
+                  written.numValues, presence, ranks, {}, {}}, field_parts::ColumnKind::VALUE_ENDS);
   }
 
   void setPoints(field_parts::Points value) {

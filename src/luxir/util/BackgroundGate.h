@@ -14,7 +14,7 @@
 namespace luxir {
 
 // Searches executing in this process, and when the last one ended. A search
-// counts while a thread runs its body (submitBody and a resumed read-ahead);
+// counts while a thread runs its body (SearchEngine::submit and a resumed read-ahead);
 // waits outside the body (a min_commit floor) do not count.
 class SearchActivity {
   static inline std::atomic<int64_t> inFlight{0};

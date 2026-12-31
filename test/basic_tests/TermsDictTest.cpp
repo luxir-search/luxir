@@ -1890,8 +1890,18 @@ TEST_F(TermsDictTest, SeeksAcrossPackedBlockOffsets) {
   }
   EXPECT_FALSE(next.nextTerm());
   int64_t sum = 0;
-  next.forEachDocFreq([&](int64_t, int32_t df) { sum += df; });
+  next.forEachDocFreq(0, next.numTerms(), [&](int64_t, int32_t df) { sum += df; });
   EXPECT_EQ(count, sum);
+  // A bounded walk visits its ords once each, across block and run bounds.
+  std::vector<int64_t> bounds{0, 1, Postings::TERMS_BLOCK_SIZE - 1, Postings::TERMS_BLOCK_SIZE,
+                              Postings::TERMS_BLOCK_SIZE + 1, count / 2, count - 1, count};
+  for (int64_t first : bounds) {
+    for (int64_t end : bounds) {
+      int64_t at = first;
+      next.forEachDocFreq(first, end, [&](int64_t ord, int32_t) { EXPECT_EQ(at++, ord); });
+      EXPECT_EQ(std::max(first, end), at);
+    }
+  }
 }
 
 // An ordinal jump copies only the suffix bytes that survive. Compare every jump within a block to the terms.

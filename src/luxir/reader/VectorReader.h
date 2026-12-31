@@ -12,6 +12,7 @@
 #include <span>
 #include <stdexcept>
 #include "StrColReader.h"
+#include "luxir/store/ReadScopeAccess.h"
 #include "luxir/store/ShortReadScope.h"
 #include "luxir/util/ApiError.h"
 #include "luxir/codec/VectorCodec.h"
@@ -24,7 +25,9 @@ namespace luxir {
 /// byte blobs as vectors in the segment's VectorEncoding (recorded on the
 /// column descriptor, not taken from the schema).  Dimensions are derived from
 /// the column's fixedValueSize and the encoding; the schema does not need to
-/// declare dims.
+/// declare dims.  writtenUnit() is likewise the segment's own record of
+/// whether its values were written as unit vectors: the schema only says what
+/// new segments get.
 ///
 /// rowAtRank(r) returns the r-th stored value in its encoding (score it with a
 /// VectorScorer), decodeAtRank(r) materializes it as floats.  For multi-valued
@@ -32,6 +35,7 @@ namespace luxir {
 class VectorReader {
   StrColReader column;
   VectorEncoding vectorEncoding;
+  bool unitWhenWritten;
   int32_t dimensions;
   // Deferred columns only. `bound` holds rows the caller pinned in its own
   // scope (see bind()), sorted by file offset and disjoint. A read outside them
@@ -43,14 +47,18 @@ class VectorReader {
   mutable uint32_t singlePins = 0;
   static constexpr uint32_t SINGLE_PINS = 256;
 
-  const char* pinnedRow(int64_t valueRank) const {
+  // Deferred columns: the row inside the views bound, or nullptr.
+  const char* boundRow(int64_t valueRank) const {
     uint64_t offset = rowOffset(valueRank), length = (uint64_t)valueBytes();
     auto it = std::upper_bound(bound.begin(), bound.end(), offset,
         [](uint64_t value, const auto& entry) { return value < entry.first; });
-    if (it != bound.begin()) {
-      auto& [start, view] = *std::prev(it);
-      if (offset + length <= start + view.size()) return view.data() + (offset - start);
-    }
+    if (it == bound.begin()) return nullptr;
+    auto& [start, view] = *std::prev(it);
+    return offset + length <= start + view.size() ? view.data() + (offset - start) : nullptr;
+  }
+
+  const char* pinnedRow(int64_t valueRank) const {
+    if (const char* row = boundRow(valueRank)) return row;
     // Not pinned ahead: one blocking range read.
     if (!singles || ++singlePins >= SINGLE_PINS) resetSingles();
     try {
@@ -89,9 +97,19 @@ public:
     return (VectorEncoding)(bytes ? bytes->vectorEncoding : 0);
   }
 
+  /// writtenUnit() and unitLength() from a vector field's column descriptor.
+  static bool writtenUnitOf(const DecodedFieldRecord& fieldInfo) {
+    const auto* bytes = fieldInfo.bytesColumn();
+    return bytes && bytes->vectorWrittenUnit;
+  }
+  static bool unitLengthOf(const DecodedFieldRecord& fieldInfo) {
+    return writtenUnitOf(fieldInfo) && vcodec::keepsUnitLength(encodingOf(fieldInfo));
+  }
+
   VectorReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, Values values = Values::WHOLE)
     : column(reader, fieldInfo, nullptr, values == Values::DEFERRED),
       vectorEncoding(encodingOf(fieldInfo)),
+      unitWhenWritten(writtenUnitOf(fieldInfo)),
       dimensions(0) {
     dimensions = dimensionsOf(fieldInfo, column.fixedValueSize());
   }
@@ -115,6 +133,17 @@ public:
 
   VectorEncoding encoding() const { return vectorEncoding; }
 
+  /// Every value was a unit vector before it was encoded: normalized on write,
+  /// or asserted unit by the caller.  A merge that re-encodes such a value
+  /// restores its length first.  False when not known, as after a merge with
+  /// values that were not.
+  bool writtenUnit() const { return unitWhenWritten; }
+
+  /// Every stored value is unit length, so cosine over this column is a dot
+  /// product and nothing divides by |x|.  Narrower than writtenUnit(): f16 and
+  /// bf16 rounding changes the length (vcodec::keepsUnitLength).
+  bool unitLength() const { return unitWhenWritten && vcodec::keepsUnitLength(vectorEncoding); }
+
   /// Stored bytes per vector.
   int32_t valueBytes() const { return column.fixedValueSize(); }
 
@@ -129,6 +158,20 @@ public:
   ReadRange rowRange(int64_t from, int64_t to) const {
     auto stride = (uint64_t)valueBytes();
     return column.valuesPart().subrange((uint64_t)from * stride, (uint64_t)(to - from) * stride);
+  }
+
+  /// Deferred columns: the vectors [from, to) a pin of valueRank's row holds
+  /// whole in the cache's chunks, slack included: pinning them all fills and
+  /// charges no more. Only valueRank when the chunks are not known.
+  std::pair<int64_t, int64_t> rowsPinnedWith(int64_t valueRank) const {
+    auto held = ReadScopeAccess::protectedRange(rowRange(valueRank, valueRank + 1));
+    if (!held || held->chunks == 0) return {valueRank, valueRank + 1};
+    auto stride = (uint64_t)valueBytes(), start = (uint64_t)column.valuesOffset();
+    uint64_t past = held->past - kReadViewSlack;
+    int64_t from = held->first <= start ? 0 : (int64_t)((held->first - start + stride - 1) / stride);
+    int64_t to = past <= start ? 0 : (int64_t)((past - start) / stride);
+    // The slack ends with the file, so the file's last row can lack it.
+    return {std::min(from, valueRank), std::max(std::min(to, numVectors()), valueRank + 1)};
   }
 
   /// The values part a DEFERRED reader of this field leaves unpinned (its
@@ -156,13 +199,32 @@ public:
 
   int64_t numVectors() const { return column.numValues(); }
 
-  bool multiValued() const { return column.multiValued(); }
+  /// Some document of this segment holds several vectors. A column declared
+  /// multi keeps its end-value ranks and its reverse map even when no document
+  /// does. Every document with the field has at least one vector, so equal
+  /// counts mean exactly one each: value rank equals doc rank, and the segment
+  /// reads as single-valued. Holds per segment, never for the field.
+  bool multiValued() const { return column.multiValued() && numVectors() != docsWithField(); }
 
   /// Stored value (in this segment's encoding) at a global value rank
   /// (0..numVectors()-1).
   std::string_view rowAtRank(int64_t valueRank) const {
     if (deferred()) return {pinnedRow(valueRank), (size_t)valueBytes()};
     return column.valueAt(valueRank);
+  }
+
+  /// Asks the CPU to load the first `maxBytes` of the row at a global value
+  /// rank into cache, ahead of its rowAtRank(). Makes no read and never
+  /// blocks: a deferred column's row outside the views bound is left to the
+  /// read that needs it, and a mapped row that is not resident is not faulted
+  /// in (the OS read-ahead, see RowReadAhead, covers cold rows).
+  LUXIR_INLINE void prefetchRow(int64_t valueRank, int32_t maxBytes) const {
+    const char* row = deferred() ? boundRow(valueRank) : column.valueAt(valueRank).data();
+    int32_t bytes = std::min(valueBytes(), maxBytes);
+    if (!row || bytes <= 0) return;
+    const char* last = row + bytes - 1;
+    for (const char* p = row; p < last; p += 64) __builtin_prefetch(p);
+    __builtin_prefetch(last);
   }
 
   /// Decodes the vector at a global value rank into out[0..dims()).
@@ -207,7 +269,8 @@ public:
   }
 
   /// Whether this segment carries the per-vector-rank -> docId reverse map.
-  /// Single-valued fields use the identity map or the docs bitmap.
+  /// Segments that are not multiValued() use the identity map or the docs
+  /// bitmap, whether or not their column carries one.
   bool hasOwners() { return column.ownerIndex() != nullptr; }
 
   /// Multi-valued: map a global vector rank (0..numVectors()-1) to the segment-local

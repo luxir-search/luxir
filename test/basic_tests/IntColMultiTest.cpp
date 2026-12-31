@@ -114,7 +114,7 @@ TEST_F(IntColMultiTest, mergeSingleAfterMultiWithDeletes) {
     auto& number = schema.field("number");
     number.type = FieldDef::FieldClass::INT;
     number.multi = multi ? FieldDef::MultiMode::ARRAY : FieldDef::MultiMode::SINGLE;
-    number.index = multi ? FieldDef::IndexMode::RANGE : FieldDef::IndexMode::NONE;
+    number.index = multi ? FieldDef::IndexMode::NONE : FieldDef::IndexMode::RANGE;
     schema.set(helper.collection());
     Doc drop = multi ? flatdoc("id", "drop_multi", "number", vec_i(90, 91, 92))
                      : flatdoc("id", "drop_single", "number", 99);

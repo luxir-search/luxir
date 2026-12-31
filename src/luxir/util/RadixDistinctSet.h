@@ -22,7 +22,8 @@ inline size_t radixDistinctSpillForTests = 0;
 // keys move into PARTS append-only buffers chosen by hash bits, and later
 // keys are appended without hashing into a large table. Buffers are
 // deduplicated as they grow; if that shows the stream repeating, they fold
-// back into one set for good. Merging two states appends buffers. The distinct keys are produced at the
+// back into one set for good. Merging two states appends buffers, then
+// checks them as inserts do. The distinct keys are produced at the
 // end, one partition at a time: each partition's set stays cache-sized, and
 // partitions are independent, so a merged state builds them in parallel.
 //
@@ -170,6 +171,11 @@ public:
     if (!other.parts.empty()) for (size_t p = 0; p < PARTS; p++) {
       parts[p].insert(parts[p].end(), other.parts[p].begin(), other.parts[p].end());
       buffered += other.parts[p].size();
+    }
+    // Now run the checks the appends skipped. Workers that saw the same keys
+    // would otherwise leave one copy per worker in the union.
+    for (size_t p = 0; p < PARTS && !parts.empty(); p++) {
+      if (parts[p].size() >= checkAt[p]) compact(p);
     }
   }
 

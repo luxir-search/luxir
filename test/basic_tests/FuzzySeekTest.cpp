@@ -146,11 +146,15 @@ std::vector<Match> collectSeek(TestField& field, std::string_view prefix,
   auto guard = field.testIndex.pool.rewindScopeGuard();
   auto* seg = field.currentSegment();
   TermsEnum te(guard.pool(), seg->postingsReader(), field.fieldInfo());
-  FuzzySeekEnum e(guard.pool(), te, prefix, suffix, k, prefixMode, transpositions);
+  std::string text = std::string(prefix) + std::string(suffix);
+  SimilarPattern pattern(text, k, prefixMode, transpositions, fuzzy_units::count(prefix));
+  EXPECT_EQ(prefix, pattern.exactLead());
+  FuzzySeekEnum e(guard.pool(), te, pattern);
   std::vector<Match> out;
   while (e.next()) {
     std::string_view t = e.termView();
-    out.push_back({std::string(t), e.currentScore()});
+    EXPECT_EQ(e.currentEdits(), pattern.edits(t));
+    out.push_back({std::string(t), pattern.similarity(e.currentEdits(), t)});
   }
   if (termsExamined != nullptr) *termsExamined = e.termsExamined();
   if (jumps != nullptr) *jumps = e.jumps();
@@ -359,10 +363,9 @@ TEST_F(FuzzySeekTest, EdgeAssertions) {
   }
 }
 
-// The seek enum classifies terms in a fused loop and scores only the accepted
-// ones through a separate hook, so scoring is the one part of the scan that no
-// differential-on-membership test would notice going missing: every score would
-// simply stay at its initial 1.0.  These are the exact values.
+// The seek enum classifies terms in a fused loop and reads the distance of the
+// accepted ones through a separate hook, so a differential test on membership
+// alone would not notice it going missing. These are the exact scores.
 TEST_F(FuzzySeekTest, ScoresAcceptedTerms) {
   TestIndex ti;
   TestField field(ti, "foo_s");

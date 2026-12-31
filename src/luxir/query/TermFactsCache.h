@@ -3,10 +3,17 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cassert>
+#include <cstddef>
 #include <cstring>
+#include <map>
+#include <memory>
+#include <new>
 #include <span>
 #include <string_view>
+#include <type_traits>
+#include <vector>
 #ifndef NDEBUG
 #include <thread>
 #endif
@@ -27,19 +34,22 @@
 namespace luxir {
 
 struct CachedTermInfo {
-  struct SegmentFacts {
+  // Two bytes per segment; the facts of a found segment are allocated when it is found.
+  struct SegmentStatus {
     enum class Status : uint8_t { UNRESOLVED, ABSENT, FOUND };
     Status status = Status::UNRESOLVED;
     uint8_t bound = 0; // Stream readiness, independent of physical hasPositions.
-    TermsEnum::PostingsFacts facts; // Stable scalar state; stream views publish it only after binding.
   };
   struct ColdState {
-    std::span<SegmentFacts> segments = {}; // Retained staged facts survive stream upgrades and retries.
+    std::span<SegmentStatus> segments = {}; // Retained staged state survives stream upgrades and retries.
     size_t remaining = 0; // Segments with unresolved dictionary facts.
     bool hasAbsence = false; // At least one segment has an exact miss.
     bool hasNoPositions = false; // A found term's segment uses a docs-only layout.
     bool requestedReady = false; // All dependencies of the declaration union are ready.
     ReadDemand* requested = nullptr; // Declaration union, distinct from each consumer's binding mask.
+    // Direct lookups, per segment once asked: 1 a membership overlay proves the
+    // term absent, 2 no proof. Empty until a segment with such an overlay is asked.
+    std::span<uint8_t> membershipAbsence = {};
   };
   Similarity::TermStats termStats = {};
   // Scored ordinary terms can reuse this view-wide, unit-boost scorer.
@@ -57,17 +67,34 @@ struct CachedTermInfo {
     return *cold;
   }
 
+  // A found staged segment's facts: stable scalar state, whose stream views are
+  // published only after binding. metadataStates points at their state.
+  TermsEnum::PostingsFacts& foundFacts(size_t segment) const {
+    static_assert(std::is_standard_layout_v<TermsEnum::PostingsFacts>);
+    static_assert(offsetof(TermsEnum::PostingsFacts, state) == 0);
+    assert(cold && cold->segments[segment].status == SegmentStatus::Status::FOUND);
+    return *std::launder((TermsEnum::PostingsFacts*)const_cast<TermsEnum::PostingsState*>(metadataStates[segment]));
+  }
+
   // Absence completes every stream request; found facts expose only bound products.
   uint8_t available(size_t segment) const {
     if (cold && !cold->segments.empty()) {
       const auto& facts = cold->segments[segment];
-      return facts.status == SegmentFacts::Status::UNRESOLVED ? 0
-          : facts.status == SegmentFacts::Status::ABSENT ? TERM_STATS | TERM_DOCS | TERM_POSITIONS
+      return facts.status == SegmentStatus::Status::UNRESOLVED ? 0
+          : facts.status == SegmentStatus::Status::ABSENT ? TERM_STATS | TERM_DOCS | TERM_POSITIONS
           : TERM_STATS | facts.bound;
     }
     if (unresolved) return 0;
     if (!postingsStates || postingsStates[segment] == nullptr) return TERM_STATS | TERM_DOCS | TERM_POSITIONS;
     return TERM_STATS | TERM_DOCS | (postingsStates[segment]->hasPositions ? TERM_POSITIONS : 0);
+  }
+
+  // After planning. Empty means unbound, null means known absent.
+  std::optional<const TermsEnum::PostingsState*> boundPostings(size_t segment) const {
+    if (!(available(segment) & TERM_STATS)) return {};
+    if (!metadataStates || !metadataStates[segment]) return nullptr;
+    if (auto* state = positionsStates[segment]) return state;
+    return {};
   }
 
   /// Construct an independent tiered docs enum from the immutable state captured by the
@@ -80,6 +107,13 @@ struct CachedTermInfo {
       return nullptr;
     }
     return targetPool.make<BasicDocsEnum<Tier>>(*state);
+  }
+
+  // The docs of a segment, null if it lacks the term. Throws if they are not bound.
+  const TermsEnum::PostingsState* docsState(size_t segment) const {
+    auto* state = postingsStates[segment];
+    if (state == nullptr) checkAbsent(segment, DocsEnumTier::DOCS);
+    return state;
   }
 
   // Metadata only: a returned state may have no usable streams yet.
@@ -103,7 +137,8 @@ struct CachedFieldInfo {
     std::span<uint8_t> normsReady = {}; // Whole values and presence bitmap readiness per segment.
     std::span<uint8_t> exactBlockOnly = {}; // Whole-dictionary co-fetch previously failed.
     std::span<uint8_t> dictionaryReady = {}; // Routing data and term blocks held per segment.
-    bool requestedReady = false; // Unconditional norms and dictionary declarations are ready.
+    std::span<uint8_t> partsReady = {}; // Field parts held per segment.
+    bool requestedReady = false; // Unconditional norms, dictionary and parts declarations are ready.
     bool unresolved = false; // Declared field metadata opens only on a weight lookup.
     bool staged = false; // At least one field image needs range-cache acquisition.
   };
@@ -137,6 +172,9 @@ struct CachedFieldInfo {
 };
 
 class Query;
+class DocSet;
+class ArrDocSet;
+class TermQuery;
 
 // Intrusive construction state for the Boolean exclusion-routing phase.
 struct ExclusionRouting {
@@ -146,10 +184,11 @@ struct ExclusionRouting {
 // One consumer's stream use. The term and its key borrow the view cache's stable nodes.
 struct StreamUse {
   CachedFieldInfo* field;
-  CachedTermInfo* term; // Null for field-wide norms.
+  CachedTermInfo* term; // Null for field-wide norms and parts.
   std::string_view key;
   const SegmentUse* membership;
   uint8_t wanted;
+  SegmentSet segments = {}; // Field parts only: the segments that read them.
 #ifndef NDEBUG
   const VerifiedRead* declaration = nullptr;
 #endif
@@ -158,7 +197,8 @@ struct StreamUse {
 #ifndef NDEBUG
     if (declaration != other.declaration) return false;
 #endif
-    return term == other.term && field == other.field && membership == other.membership;
+    return term == other.term && field == other.field && membership == other.membership
+        && segments == other.segments;
   }
 };
 
@@ -190,6 +230,10 @@ struct TermReadUse {
   bool independent = false;
   size_t completedTermFacts = 0; // Completed required leaf lookups for a validated term conjunction.
   bool collectRequiredTerms = false;
+  // A term conjunction whose streams wait for bindProducts, which may window them.
+  const Query* windowOwner = nullptr;
+  size_t windowTerms = 0;
+  const TermQuery* windowLead = nullptr; // Its scored lead, bound whole where the filters are windowed.
   bool needsCatalog = false; // A phrase's local proof also depends on its stored source.
   bool phraseTermMissing = false; // A required phrase term is absent across the view.
   Uses products;
@@ -223,7 +267,16 @@ struct TermReadUse {
            , const VerifiedRead* declaration = nullptr
 #endif
            ) {
-    StreamUse stream{&field, term, key, retain(pool), wanted};
+    auto* membership = retain(pool);
+    if (!membership) {
+      // A use settled before its products were collected: keep its own copy.
+      if (!retained) {
+        retained = pool.make<SegmentUse>(use);
+        retained->settle(pool);
+      }
+      membership = retained;
+    }
+    StreamUse stream{&field, term, key, membership, wanted};
 #ifndef NDEBUG
     stream.declaration = declaration;
 #endif
@@ -244,14 +297,23 @@ class TermFactsCache {
   MemPool& pool;
   IndexReader& reader;
   FieldInfoMap fieldInfoMap;
+  std::map<std::pair<const DecodedFieldRecord*, int64_t>, bool> livePostingWitnesses;
   RequestMemTracker* memoryTracker;
   TermReadResolver::Checkpoint checkpoint;
   // Borrowed request slot, armed only during serial materialization.
   TermReadBatch* batch;
   size_t retainedBytes = 0;
+  // Unscored exact-term conjunctions intersected from postings group windows.
+  // Their terms' streams are not bound in a segment that has a set here.
+  struct Windowed {
+    const Query* owner;
+    std::span<DocSet*> docs; // Per segment; null where the terms' streams are bound.
+  };
+  boost::container::small_vector<Windowed, 1> windowed;
+  std::vector<std::unique_ptr<ArrDocSet>> windowSets;
+  FailedOverlays failedOverlays;
 #ifndef NDEBUG
-  // Thread affinity for today's single-thread planning, set at first binding.
-  // Resumable planning will need serial-stage ownership instead.
+  // The planning thread of the request's round, set at first binding.
   std::thread::id owningThread;
 #endif
 
@@ -294,6 +356,12 @@ public:
   }
   TermFactsCache(const TermFactsCache&) = delete;
   ~TermFactsCache();
+  // This thread plans the next round.
+  void adopt() {
+#ifndef NDEBUG
+    owningThread = std::this_thread::get_id();
+#endif
+  }
 
 #ifndef NDEBUG
   void assertOwner() const {
@@ -324,9 +392,27 @@ public:
     return iter->second;
   }
 
-  const CachedTermInfo::SegmentFacts* exactFacts(size_t segment, std::string_view field,
-                                                  std::string_view term) const;
+  const CachedTermInfo::SegmentStatus* exactFacts(size_t segment, std::string_view field,
+                                                   std::string_view term) const;
+  const CachedTermInfo* findTerm(std::string_view field, std::string_view term) const {
+    auto f = fieldInfoMap.find(field);
+    if (f == fieldInfoMap.end()) return nullptr;
+    auto t = f->second.termInfos.find(term);
+    return t == f->second.termInfos.end() ? nullptr : &t->second;
+  }
+  // A conjunction of exact terms (the owner) binds none of its unscored
+  // terms' streams in the segments it reads by windows.
   void bindProducts(TermReadUse& root);
+  // Sorted raw doc ids of the owner's conjunction in a windowed segment, or
+  // null. With a scored lead, the lead's docs that every filter holds.
+  DocSet* windowedDocs(const Query& owner, size_t segment) const {
+    for (const auto& entry : windowed) {
+      if (entry.owner == &owner) return entry.docs[segment];
+    }
+    return nullptr;
+  }
+  bool hasWindows() const noexcept { return !windowed.empty(); }
+  void publishWindow(const Query& owner, size_t segment, std::vector<int32_t> docs);
   const IndexReader& ownerReader() const noexcept { return reader; }
 
   /// Returns nullptr if the field is not found in any segment.
@@ -379,9 +465,37 @@ private:
   }
 
   // A term outside this segment's catalog bounds contributes zero frequency.
-  bool termAbsent(CachedFieldInfo& field, size_t segnum, std::string_view term);
+  // `node`, the term's cache entry, memoizes the answer when given.
+  bool termAbsent(CachedFieldInfo& field, size_t segnum, std::string_view term, CachedTermInfo* node = nullptr);
+
+  // Whether a membership overlay of the segment proves `term` absent from the
+  // field. Reads only the overlay's own bytes, synchronously. `node`, the
+  // term's cache entry, memoizes the answer when given.
+  bool membershipAbsent(CachedFieldInfo& field, size_t segnum, std::string_view term, CachedTermInfo* node);
 
 public:
+  // Whether every segment's catalog or membership overlay proves `term` absent,
+  // so the term matches nothing and no segment need be opened for it. False
+  // when no segment has a membership overlay: the term's own lookup then
+  // applies the catalog bounds.
+  bool termAbsentEverywhere(CachedFieldInfo& field, std::string_view term) {
+    if (std::ranges::none_of(reader.segments(), &IndexReader::Segment::hasTermMembership)) return false;
+    // The answers are kept on the term's entry, which resolves later as usual.
+    auto iter = field.termInfos.find(term);
+    if (iter == field.termInfos.end()) {
+      iter = field.termInfos.try_emplace(ownKey(term)).first;
+      iter->second.unresolved = true;
+    }
+    auto* node = &iter->second;
+    for (size_t i = 0; i < numSegments(); ++i) {
+      if (!termAbsent(field, i, term, node)) return false;
+    }
+    return true;
+  }
+
+  bool hasLivePosting(const IndexReader::Segment& segment, const DecodedFieldRecord& field,
+                      TermsEnum& terms, int32_t deletes);
+
   // A shared staged bind can retain request-pool allocations for sibling weights.
   // Callers must not rewind the request pool across any staged bind.
   CachedTermInfo* getCachedTerminfo(CachedFieldInfo& cachedFieldInfo, std::string_view term,
@@ -408,7 +522,7 @@ public:
       // Keep the term node and dictionary cursors below the savepoint. Only
       // the temporary postings data is rewound when the term is absent.
       for (size_t i = 0; i < numSegs; i++) {
-        if (!termAbsent(cachedFieldInfo, i, term)) getTermsEnum(cachedFieldInfo, i);
+        if (!termAbsent(cachedFieldInfo, i, term, &result)) getTermsEnum(cachedFieldInfo, i);
       }
       auto savepoint = pool.getSavePoint();
       bool found = false;
@@ -417,7 +531,7 @@ public:
         // Statistics cover the whole view. Only a proof about this term's
         // absence can skip a segment, regardless of the root's other predicates.
         auto* termsEnum = cachedFieldInfo.termsEnums[i];
-        if (!termsEnum || termAbsent(cachedFieldInfo, i, term) || !termsEnum->seek(term)) {
+        if (!termsEnum || termAbsent(cachedFieldInfo, i, term, &result) || !termsEnum->seek(term)) {
           postingsStates[i] = nullptr;
           continue;
         }

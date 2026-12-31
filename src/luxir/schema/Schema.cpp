@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "Schema.h"
+#include "luxir/query/Synonyms.h"
 #include "luxir/reader/Space.h"
 #include "luxir/util/log.h"
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/api/luxir_index.hpp"
 #include "luxir/index/MergePolicyRegistry.h"
+#include "luxir/index/SegmentOverlayRegistry.h"
 #include "luxir/util/log.h"
 
 #include <boost/unordered/unordered_flat_map.hpp>
@@ -41,6 +43,7 @@ struct SourceEntry {
   std::string_view name;
   luxir::api::FieldDef def;
   bool isTemplate = false;
+  std::optional<bool> retainedEndpos{};
 };
 
 // Resolved state for a single FieldDef during fromProto processing
@@ -53,6 +56,8 @@ struct ResolvedField {
   std::optional<LongTerms> longTerms;
   std::optional<IndexOptions> indexOptions;
   std::optional<bool> norms;
+  std::optional<bool> offsets;
+  std::optional<bool> endpos;
   std::optional<bool> storedPhrases;
   std::optional<ApiDateUnit> dateUnit;
   std::optional<int32_t> scale;
@@ -82,6 +87,11 @@ struct ResolvedField {
   std::optional<float> bm25K1;
   std::optional<float> bm25B;
   bool reverseMap = true;
+  std::optional<int32_t> depthLimit;
+  std::optional<int32_t> ignoreAbove;
+  std::optional<bool> numericCoerce;
+  // FieldDef.plugin_type, inherited; null when none.
+  const api::AnalyzerComponent* pluginType = nullptr;
 };
 
 struct ResolvedOwnership {
@@ -110,12 +120,13 @@ static bool isIdChar(char c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
 }
 
+static constexpr size_t MAX_FIELD_NAME_BYTES = 127;
+
 bool Schema::validFieldName(std::string_view name) {
   // Field names land in filenames (block-bounds, vector overlays), so bound
   // them well under the 255-byte filesystem component limit.
-  constexpr size_t kMaxFieldNameBytes = 127;
   if (name == "_version_") return true;
-  if (name.empty() || name.size() > kMaxFieldNameBytes || name.contains("__")) return false;
+  if (name.empty() || name.size() > MAX_FIELD_NAME_BYTES || name.contains("__")) return false;
   bool first = true;
   for (char c : name) {
     if (c == '.') {
@@ -273,6 +284,9 @@ static ResolvedField physicalSettings(std::string_view name, const api::FieldDef
                       " (field: " + std::string(name) + "); valid: docs, freqs, positions");
   }
   r.norms = def.norms ? def.norms : parentResolved.norms;
+  r.offsets = def.offsets ? def.offsets : parentResolved.offsets;
+  if (r.type == FieldClass::TEXT)
+    r.endpos = def.endpos ? def.endpos : parentResolved.endpos;
   r.storedPhrases = def.stored_phrases ? def.stored_phrases : parentResolved.storedPhrases;
   r.dateUnit = def.unit ? def.unit : parentResolved.dateUnit;
   if (r.dateUnit && *r.dateUnit != ApiDateUnit::MS && *r.dateUnit != ApiDateUnit::NS) {
@@ -373,6 +387,21 @@ static ResolvedField physicalSettings(std::string_view name, const api::FieldDef
                                          : parentResolved.geoIgnoreZValue;
   r.bm25K1 = def.k1 ? def.k1 : parentResolved.bm25K1;
   r.bm25B = def.b ? def.b : parentResolved.bm25B;
+  r.depthLimit = def.depth_limit ? def.depth_limit : parentResolved.depthLimit;
+  if (r.depthLimit && *r.depthLimit < 1) {
+    throw SchemaError("depth_limit must be >= 1 (field: " + std::string(name) + ")");
+  }
+  r.ignoreAbove = def.ignore_above ? def.ignore_above : parentResolved.ignoreAbove;
+  if (r.ignoreAbove && *r.ignoreAbove < 0) {
+    throw SchemaError("ignore_above must be >= 0 (field: " + std::string(name) + ")");
+  }
+  r.numericCoerce = def.coerce ? def.coerce : parentResolved.numericCoerce;
+  // An empty name clears an inherited plugin type.
+  if (def.plugin_type) {
+    r.pluginType = def.plugin_type->name.empty() ? nullptr : &*def.plugin_type;
+  } else {
+    r.pluginType = parentResolved.pluginType;
+  }
   return r;
 }
 
@@ -453,6 +482,7 @@ static void resolveField(std::string_view name, const sv_entry_map& defMap,
     parent = resolved.at(entry.def.parent);
   }
   auto r = physicalSettings(name, entry.def, parent, analyzers);
+  if (r.type == FieldClass::TEXT && entry.retainedEndpos) r.endpos = entry.retainedEndpos;
   r.isTemplate = entry.isTemplate;
   resolved.emplace(name, std::move(r));
   visiting.erase(name);
@@ -510,11 +540,27 @@ static void resolveOwnership(std::string_view name, const sv_entry_map& defMap,
 static void validateDirectProps(const SourceEntry& entry, const ResolvedField& r) {
   const auto& def = entry.def;
   std::string name(entry.name);
+  if (def.endpos && (!r.hasType || r.type != FieldClass::TEXT))
+    throw SchemaError("endpos is only valid for text fields (field: " + name + ")");
+  if (r.pluginType && !r.hasType) {
+    // A plugin-typed field's physical settings belong to its type's outputs.
+    if (def.index || def.column || def.stored || def.stored_copy || def.stored_resource
+        || (def.variants && !def.variants->entries.empty()) || analyzerSet(def) || def.normalizer
+        || def.long_terms || def.index_options || def.norms || def.offsets || def.stored_phrases || def.unit || def.scale
+        || def.dims || def.truncate_dims || def.metric || def.normalized || def.normalize_on_write
+        || def.encoding || def.ann || def.ignore_z_value || def.k1 || def.b || def.reverse_map
+        || def.depth_limit || def.ignore_above || def.coerce) {
+      throw SchemaError("a field with plugin type '" + std::string(r.pluginType->name) +
+                        "' takes only parent, multi, ignore_malformed and defaults; its type declares its "
+                        "outputs (field: " + name + ")");
+    }
+    return;
+  }
   if (r.type == FieldClass::NESTED && (def.index || def.column || def.multi || def.stored || def.stored_copy
       || def.stored_resource || def.variants || def.defaults || def.analyzer || def.normalizer
       || def.long_terms || def.unit || def.scale || def.dims || def.truncate_dims || def.metric
       || def.normalized || def.normalize_on_write || def.encoding || def.ann || def.ignore_malformed
-      || def.ignore_z_value)) {
+      || def.ignore_z_value || def.depth_limit || def.ignore_above || def.coerce)) {
     throw SchemaError("Nested path cannot have value settings: " + name);
   }
   if (def.reverse_map && r.type != FieldClass::NESTED) {
@@ -540,7 +586,10 @@ static void validateDirectProps(const SourceEntry& entry, const ResolvedField& r
       "dims/truncate_dims/metric/normalized/normalize_on_write/encoding/ann are only valid for "
       "vector fields (field: " + name + ")");
   }
-  if ((def.ignore_malformed || def.ignore_z_value) && r.type != FieldClass::GEO_POINT) {
+  if ((def.depth_limit || def.ignore_above) && r.type != FieldClass::FLATTENED) {
+    throw SchemaError("depth_limit/ignore_above are only valid for flattened fields (field: " + name + ")");
+  }
+  if (((def.ignore_malformed && !r.pluginType) || def.ignore_z_value) && r.type != FieldClass::GEO_POINT) {
     throw SchemaError("ignore_malformed/ignore_z_value are only valid for geo_point fields (field: " +
                       name + ")");
   }
@@ -557,6 +606,10 @@ static void validateDirectProps(const SourceEntry& entry, const ResolvedField& r
   }
   if (def.b && !(*def.b >= 0.0f && *def.b <= 1.0f)) {
     throw SchemaError("b must be in [0, 1] (field: " + name + ")");
+  }
+  if (def.coerce && r.type != FieldClass::INT && r.type != FieldClass::FLOAT && r.type != FieldClass::DOUBLE
+      && r.type != FieldClass::DECIMAL) {
+    throw SchemaError("coerce is only valid for int, float, double and decimal fields (field: " + name + ")");
   }
 }
 
@@ -635,7 +688,7 @@ struct FieldCompiler {
           || r.analyzer || r.normalizer || r.longTerms || r.scale || r.dateUnit
           || r.hasVectorDims || r.vectorTruncateDims || r.hasVectorMetric
           || r.hasVectorNormalized || r.hasVectorNormalizeOnWrite || r.hasVectorEncoding || r.ann
-          || r.geoIgnoreMalformed || r.geoIgnoreZValue || derived) {
+          || r.geoIgnoreMalformed || r.geoIgnoreZValue || r.depthLimit || r.ignoreAbove || derived) {
         throw SchemaError("Nested path cannot have value settings: " + std::string(name));
       }
       auto type = std::make_shared<NestedFieldType>(name, r.reverseMap);
@@ -666,6 +719,7 @@ struct FieldCompiler {
       switch (r.type) {
         case FieldClass::ID:     index = IndexMode::MATCH; break;
         case FieldClass::STRING: case FieldClass::IP: index = IndexMode::MATCH; break;
+        case FieldClass::FLATTENED: index = IndexMode::MATCH; break;
         case FieldClass::TEXT:   index = IndexMode::MATCH; break;
         case FieldClass::INT:    index = IndexMode::NONE; break;
         default: index = IndexMode::NONE; break;
@@ -689,8 +743,10 @@ struct FieldCompiler {
     }
 
     if (r.longTerms) {
-      if (r.type != FieldClass::STRING && r.type != FieldClass::TEXT && r.type != FieldClass::ID) {
-        throw SchemaError("long_terms is only valid for string, text or id fields (field: " + std::string(name) + ")");
+      if (r.type != FieldClass::STRING && r.type != FieldClass::TEXT && r.type != FieldClass::ID
+          && r.type != FieldClass::FLATTENED) {
+        throw SchemaError("long_terms is only valid for string, text, id or flattened fields (field: " +
+                          std::string(name) + ")");
       }
       if (r.type == FieldClass::STRING && index == IndexMode::NONE) {
         throw SchemaError("long_terms is not valid for a string field with index=none; "
@@ -700,11 +756,13 @@ struct FieldCompiler {
 
     // Postings shape for analyzed text. Like long_terms, TEXT accepts these
     // independently of its index mode so templates can carry them.
-    if ((r.indexOptions || r.norms || r.storedPhrases) && r.type != FieldClass::TEXT) {
-      const char* option = r.indexOptions ? "index_options" : r.norms ? "norms" : "stored_phrases";
+    if ((r.indexOptions || r.norms || r.offsets || r.storedPhrases) && r.type != FieldClass::TEXT) {
+      const char* option = r.indexOptions ? "index_options" : r.norms ? "norms" : r.offsets ? "offsets" : "stored_phrases";
       throw SchemaError(std::string(option) + " is only valid for text fields (field: " + std::string(name) + ")");
     }
     IndexOptions indexOptions = r.indexOptions.value_or(IndexOptions::POSITIONS);
+    if (r.endpos.value_or(false) && (index != IndexMode::MATCH || indexOptions != IndexOptions::POSITIONS))
+      throw SchemaError("endpos requires indexed positions (field: " + std::string(name) + ")");
     if (indexOptions == IndexOptions::DOCS && r.norms.value_or(false)) {
       throw SchemaError("norms: true is unsupported at index_options docs (field: " + std::string(name) + ")");
     }
@@ -756,6 +814,19 @@ struct FieldCompiler {
       }
     }
 
+    if (r.type == FieldClass::FLATTENED) {
+      // Every key-path query and facet is a term operation, facets read the
+      // ord column, and the column rebuilds an object that was not stored.
+      if (index != IndexMode::MATCH) {
+        throw SchemaError("flattened requires index=match (field: " + std::string(name) + ")");
+      }
+      if (!column) throw SchemaError("flattened requires column=true (field: " + std::string(name) + ")");
+      // One object holds many leaves, so the field is a set of terms.
+      if (logical.hasMulti && mode != MultiMode::SET) {
+        throw SchemaError("flattened fields are always multi=set (field: " + std::string(name) + ")");
+      }
+      mode = MultiMode::SET;
+    }
     if (r.type == FieldClass::IP) {
       if (index != IndexMode::MATCH) throw SchemaError("ip requires index=match (field: " + std::string(name) + ")");
       if (stored && !derived) throw SchemaError("stored=true is not supported for ip fields (field: " + std::string(name) + ")");
@@ -825,29 +896,39 @@ struct FieldCompiler {
         }
         auto text = std::make_shared<TextFieldType>(name, flags, analyzer);
         text->storedPhrases = r.storedPhrases.value_or(false);
+        text->offsets = r.offsets.value_or(true);
+        text->endpos = r.endpos.value_or(false);
         ft = std::move(text);
         break;
       }
       case FieldClass::INT:
         ft = std::make_shared<IntFieldType>(name, flags);
+        ft->emptyStringIsMissing = r.numericCoerce.value_or(true);
         break;
       case FieldClass::IP:
         ft = std::make_shared<IpFieldType>(name, flags);
+        break;
+      case FieldClass::FLATTENED:
+        ft = std::make_shared<FlattenedFieldType>(name, flags,
+            r.depthLimit.value_or(FlattenedFieldType::DEFAULT_DEPTH_LIMIT), r.ignoreAbove.value_or(0));
         break;
       case FieldClass::DECIMAL:
         if (!r.scale || *r.scale < 0 || *r.scale > DecimalFieldType::MAX_SCALE) {
           throw SchemaError("decimal requires scale 0..18 (field: " + std::string(name) + ")");
         }
         ft = std::make_shared<DecimalFieldType>(name, *r.scale, flags);
+        ft->emptyStringIsMissing = r.numericCoerce.value_or(true);
         break;
       case FieldClass::BOOLEAN:
         ft = std::make_shared<BoolFieldType>(name, flags);
         break;
       case FieldClass::FLOAT:
         ft = std::make_shared<FloatFieldType>(name, flags);
+        ft->emptyStringIsMissing = r.numericCoerce.value_or(true);
         break;
       case FieldClass::DOUBLE:
         ft = std::make_shared<DoubleFieldType>(name, flags);
+        ft->emptyStringIsMissing = r.numericCoerce.value_or(true);
         break;
       case FieldClass::DATE:
         ft = std::make_shared<DateFieldType>(name, flags,
@@ -988,7 +1069,7 @@ static std::string resolveBinding(std::optional<std::string_view> label,
   }
   std::string selected;
   for (const auto& [name, type] : logical.variants) {
-    if (type->type() != preferred) continue;
+    if (type->type() != preferred || type->isPluginOutput()) continue;
     if (!selected.empty()) {
       auto key = op == OpClass::SEARCH ? "search" : "value";
       throw SchemaError(std::format(
@@ -999,6 +1080,69 @@ static std::string resolveBinding(std::optional<std::string_view> label,
     selected = name;
   }
   return selected.empty() ? "self" : selected;
+}
+
+// A plugin type's outputs, as variants of the field: each declared FieldDef
+// compiles like a field's, with only its physical settings.
+static void compilePluginOutputs(LogicalField& logical, PluginField& plugin, bool isTemplate,
+                                 FieldCompiler& compiler, AnalyzerDefinitions& analyzers,
+                                 std::pmr::memory_resource& arena) {
+  const auto& type = *plugin.registered->type;
+  for (const auto& output : type.outputs) {
+    std::string name = logical.name + "__" + output.label;
+    auto fail = [&](const std::string& what) {
+      throw SchemaError("field type '" + plugin.typeName + "' output '" + output.label + "': " + what +
+                        " (field: " + logical.name + ")");
+    };
+    for (const auto& [label, variant] : logical.variants) {
+      if (foldName(label) == foldName(output.label)) fail("collides with variant '" + label + "'");
+    }
+    if (output.label.size() > 124) fail("label cannot fit in a physical name");
+    logical.maxRootLength = std::min(logical.maxRootLength, 127 - 2 - output.label.size());
+    if (!isTemplate && name.size() > 127) fail("generated physical field name exceeds 127 bytes: " + name);
+    // In the compile's arena: analysis caches key on the definition's address.
+    auto* def = api::build::allocMessage<api::FieldDef>(arena);
+    std::string error;
+    if (!api::read_json(*def, output.def, arena, &error)) fail("invalid definition " + output.def + ": " + error);
+    if (!def->parent.empty() || def->stored || def->stored_copy || def->stored_resource || def->variants
+        || def->defaults || def->plugin_type || def->ignore_malformed || def->ignore_z_value) {
+      fail("an output takes physical settings only");
+    }
+    if (!def->type) fail("names no type");
+    switch (*def->type) {
+      case FieldClass::ID: case FieldClass::NESTED: case FieldClass::FLATTENED: case FieldClass::SPARSE_VECTOR:
+        fail("an output cannot have this type");
+      default:
+        break;
+    }
+    auto branch = physicalSettings(name, *def, ResolvedField{}, analyzers);
+    validateDirectProps({name, *def, false}, branch);
+    branch.isTemplate = isTemplate;
+    ResolvedOwnership owned;
+    owned.hasMulti = def->multi.has_value();
+    owned.multi = def->multi.value_or(api::FieldDef::MultiMode::SINGLE);
+    auto ft = compiler.create(name, branch, owned, true);
+    bool storage = ft->indexed() || ft->rangeIndexed() || ft->hasColumn() || ft->type() == FieldType::VECTOR;
+    if (!storage) fail("has neither an index nor a column");
+    ft->flags_ |= FieldType::PLUGIN_OUTPUT;
+    if (output.access == OutputAccess::EXPLICIT) ft->flags_ |= FieldType::OUTPUT_EXPLICIT;
+    if (output.access == OutputAccess::PRIVATE) ft->flags_ |= FieldType::OUTPUT_PRIVATE;
+    if (!output.retrievable) ft->flags_ |= FieldType::NOT_RETRIEVABLE;
+    logical.variants.emplace(output.label, std::move(ft));
+    plugin.outputs.push_back(output.label);
+  }
+  // project() reads what a document's columns give back exactly.
+  for (const auto& label : type.projects) {
+    auto& ft = *logical.variants.at(label);
+    bool integer = FieldType::isNumericColumn(ft.type()) && ft.type() != FieldType::FLOAT
+                   && ft.type() != FieldType::DOUBLE && ft.hasColumn();
+    bool bytes = ft.type() == FieldType::STRING && !ft.indexed() && ft.hasColumn();
+    if (!integer && !bytes) {
+      throw SchemaError("field type '" + plugin.typeName + "': project() reads output '" + label +
+                        "', which is neither a column-only string nor an integer with a column (field: " +
+                        logical.name + ")");
+    }
+  }
 }
 
 // Validate one stored_resources entry and build its StoredFieldType.
@@ -1077,7 +1221,7 @@ SourceSettings SourceSettings::resolve(const api::StoredResourceDef& def) {
   if (def.zstd_level) {
     if (codec != StoredCodec::ZSTD) fail("zstd_level requires codec zstd");
     if (*def.zstd_level < 1 || *def.zstd_level > 22) fail("zstd_level must be 1 to 22");
-    out.zstdLevel = *def.zstd_level;
+    out.zstdLevel = out.mergeZstdLevel = *def.zstd_level;
   }
   if (def.chunk_size_bytes) {
     if (*def.chunk_size_bytes < 1024 || *def.chunk_size_bytes > 4 * 1024 * 1024) {
@@ -1149,6 +1293,30 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
     parseSchemaDef(base->sourceDef_, baseSrc, baseArena);
   }
 
+  using SynonymPair = std::pair<std::string_view, api::Synonyms>;
+  std::vector<SynonymPair> synonymPairs;
+  for (const auto& [name, entries] : baseSrc.synonyms) {
+    if (!def.synonyms.contains(name)) {
+      synonymPairs.emplace_back(name, entries);
+      schema->synonymSets.emplace(name, base->synonymSets.at(std::string(name)));
+    }
+  }
+  for (const auto& [name, wire] : def.synonyms) {
+    try {
+      if (name.empty()) throw RequestError("A set needs a name");
+      std::vector<SynonymEntry> entries;
+      entries.reserve(wire.entries.size());
+      for (const auto& entry : wire.entries) entries.push_back(SynonymSet::readEntry(entry, entries.size() + 1));
+      if (!schema->synonymSets.emplace(name, std::make_shared<SynonymSet>(std::move(entries))).second) {
+        throw RequestError("Duplicate set name");
+      }
+      synonymPairs.emplace_back(name, wire);
+    } catch (const RequestError& e) {
+      throw SchemaError(std::format("Synonym set '{}': {}", name, e.what()));
+    }
+  }
+  std::ranges::sort(synonymPairs, {}, &SynonymPair::first);
+
   sv_flat_set newNames;
   for (const auto& [name, fd] : def.fields) newNames.insert(name);
   for (const auto& [name, fd] : def.templates) {
@@ -1169,8 +1337,17 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
   for (const auto& [name, fd] : baseSrc.templates) {
     if (!newNames.contains(name)) entries.push_back({name, *fd, true});
   }
-  for (const auto& [name, fd] : def.fields) entries.push_back({name, *fd, false});
-  for (const auto& [name, fd] : def.templates) entries.push_back({name, *fd, true});
+  auto addEntry = [&](std::string_view name, const api::FieldDef& fd, bool isTemplate) {
+    auto& entry = entries.emplace_back(SourceEntry{name, fd, isTemplate});
+    // Replacing variants or analysis leaves the primary's authored switch
+    // in place. Resolution discards it if the primary changes type.
+    if (!fd.endpos) {
+      const auto& prior = isTemplate ? baseSrc.templates : baseSrc.fields;
+      if (auto old = prior.find(name)) entry.retainedEndpos = (*old)->endpos;
+    }
+  };
+  for (const auto& [name, fd] : def.fields) addEntry(name, *fd, false);
+  for (const auto& [name, fd] : def.templates) addEntry(name, *fd, true);
 
   // Stored resources merge the same way: a named entry replaces the base one.
   using ResourcePair = std::pair<std::string_view, api::StoredResourceDef>;
@@ -1206,6 +1383,51 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
     schema->mergePolicy = std::make_shared<const MergePolicySpec>(mergePolicy);
   } else if (base) {
     schema->mergePolicy = base->mergePolicy;
+  }
+
+  // Overlays merge by name: a named overlay is set, the others are kept, and a
+  // named overlay with no kind removes it. Kept entries reuse the base's
+  // compiled specs without rechecking them, as an omitted merge_policy does.
+  // An invalid requested entry fails the request; an invalid stored one (its
+  // kind's plugin is gone) loads with a warning and is not built.
+  std::vector<api::SegmentOverlayDef> segmentOverlays(baseSrc.segment_overlays.begin(), baseSrc.segment_overlays.end());
+  {
+    sv_flat_set requested;
+    for (const auto& overlay : def.segment_overlays) {
+      if (!requested.insert(overlay.name).second) {
+        throw SchemaError("segment_overlays: duplicate overlay '" + std::string(overlay.name) + "'");
+      }
+      auto existing = std::ranges::find(segmentOverlays, overlay.name, &api::SegmentOverlayDef::name);
+      if (overlay.kind.empty()) {
+        if (existing != segmentOverlays.end()) segmentOverlays.erase(existing);
+      } else if (existing != segmentOverlays.end()) {
+        *existing = overlay;
+      } else {
+        segmentOverlays.push_back(overlay);
+      }
+    }
+    std::ranges::sort(segmentOverlays, {}, &api::SegmentOverlayDef::name);
+    for (const auto& overlay : segmentOverlays) {
+      std::string overlayName = segmentOverlayName(overlay);
+      if (base && !requested.contains(overlay.name)) {
+        auto kept = std::ranges::find(base->segmentOverlays, overlayName, &SegmentOverlaySpec::overlayName);
+        if (kept != base->segmentOverlays.end()) {
+          schema->segmentOverlays.push_back(*kept);
+          continue;
+        }
+        if (std::ranges::find(base->unavailableOverlays, overlayName) != base->unavailableOverlays.end()) {
+          schema->unavailableOverlays.push_back(std::move(overlayName));
+          continue;
+        }
+      }
+      try {
+        schema->segmentOverlays.push_back(SegmentOverlayRegistry::global().make(overlay));
+      } catch (const std::invalid_argument& e) {
+        if (invalidStopWords == InvalidStopWords::REJECT) throw SchemaError(std::string("segment_overlays: ") + e.what());
+        LOG_WARN("Stored segment overlay '{}' is not built and its existing overlays are kept: {}", overlay.name, e.what());
+        schema->unavailableOverlays.push_back(std::move(overlayName));
+      }
+    }
   }
 
   // Materialize the reserved fields when absent: a REPLACE_ALL that omits them gets
@@ -1251,33 +1473,6 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
     map = api::map_view<std::string_view, hpp_proto::indirect_view<api::FieldDef>>(sorted);
   }
 
-  // ---- serialize the authored source (this is what GET echoes and what persists) ----
-  auto authoredSort = def.index_sort ? def.index_sort : baseSrc.index_sort;
-  {
-    std::vector<std::pair<std::string_view, hpp_proto::indirect_view<api::FieldDef>>> fieldPairs;
-    std::vector<std::pair<std::string_view, hpp_proto::indirect_view<api::FieldDef>>> templatePairs;
-    for (auto& e : entries) {
-      (e.isTemplate ? templatePairs : fieldPairs).push_back({e.name, &e.def});
-    }
-    luxir::api::SchemaDef src;
-    // A SET without index_sort keeps the base setting; one without keys clears it.
-    if (authoredSort && !authoredSort->keys.empty()) src.index_sort = authoredSort;
-    src.fields = luxir::api::map_view<std::string_view, hpp_proto::indirect_view<api::FieldDef>>(
-      std::span<const std::pair<std::string_view, hpp_proto::indirect_view<api::FieldDef>>>(fieldPairs.data(), fieldPairs.size()));
-    src.templates = luxir::api::map_view<std::string_view, hpp_proto::indirect_view<api::FieldDef>>(
-      std::span<const std::pair<std::string_view, hpp_proto::indirect_view<api::FieldDef>>>(templatePairs.data(), templatePairs.size()));
-    src.stored_resources = luxir::api::map_view<std::string_view, api::StoredResourceDef>(
-      std::span<const ResourcePair>(resources.data(), resources.size()));
-    // A SET without id_mode keeps the base setting.
-    src.id_mode = def.id_mode ? def.id_mode : baseSrc.id_mode;
-    if (src.id_mode && (int)*src.id_mode > (int)api::SchemaDef::IdMode::REQUIRE) {
-      throw SchemaError("unknown id_mode " + std::to_string((int)*src.id_mode));
-    }
-    schema->idMode = src.id_mode.value_or(api::SchemaDef::IdMode::ALLOW_MISSING);
-    src.merge_policy = def.merge_policy ? def.merge_policy : baseSrc.merge_policy;
-    schema->sourceDef_ = serializeSchemaDef(src);
-  }
-
   // ---- resolve the whole merged graph ----
   sv_entry_map defMap;
   defMap.reserve(entries.size());
@@ -1312,6 +1507,49 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
     resolveField(e.name, defMap, resolved, visiting, analyzers);
     validateDirectProps(e, resolved.find(e.name)->second);
   }
+  for (auto& e : entries) {
+    if (resolved.at(e.name).type == FieldClass::TEXT && e.retainedEndpos) e.def.endpos = e.retainedEndpos;
+  }
+
+  // ---- serialize the authored source (this is what GET echoes and what persists) ----
+  auto authoredSort = def.index_sort ? def.index_sort : baseSrc.index_sort;
+  {
+    std::vector<std::pair<std::string_view, hpp_proto::indirect_view<api::FieldDef>>> fieldPairs;
+    std::vector<std::pair<std::string_view, hpp_proto::indirect_view<api::FieldDef>>> templatePairs;
+    for (auto& e : entries) {
+      (e.isTemplate ? templatePairs : fieldPairs).push_back({e.name, &e.def});
+    }
+    luxir::api::SchemaDef src;
+    src.synonyms = api::map_view<std::string_view, api::Synonyms>(std::span<const SynonymPair>(synonymPairs));
+    // A SET without index_sort keeps the base setting; one without keys clears it.
+    if (authoredSort && !authoredSort->keys.empty()) src.index_sort = authoredSort;
+    src.fields = luxir::api::map_view<std::string_view, hpp_proto::indirect_view<api::FieldDef>>(
+      std::span<const std::pair<std::string_view, hpp_proto::indirect_view<api::FieldDef>>>(fieldPairs.data(), fieldPairs.size()));
+    src.templates = luxir::api::map_view<std::string_view, hpp_proto::indirect_view<api::FieldDef>>(
+      std::span<const std::pair<std::string_view, hpp_proto::indirect_view<api::FieldDef>>>(templatePairs.data(), templatePairs.size()));
+    src.stored_resources = luxir::api::map_view<std::string_view, api::StoredResourceDef>(
+      std::span<const ResourcePair>(resources.data(), resources.size()));
+    // A SET without id_mode keeps the base setting.
+    src.id_mode = def.id_mode ? def.id_mode : baseSrc.id_mode;
+    if (src.id_mode && (int)*src.id_mode > (int)api::SchemaDef::IdMode::REQUIRE) {
+      throw SchemaError("unknown id_mode " + std::to_string((int)*src.id_mode));
+    }
+    schema->idMode = src.id_mode.value_or(api::SchemaDef::IdMode::ALLOW_MISSING);
+    src.merge_policy = def.merge_policy ? def.merge_policy : baseSrc.merge_policy;
+    src.segment_overlays = segmentOverlays;
+    // A SET without append_only keeps the base setting; enabled=false clears it.
+    auto appendOnly = def.append_only ? def.append_only : baseSrc.append_only;
+    if (appendOnly && appendOnly->enabled) {
+      src.append_only = appendOnly;
+      schema->appendOnly = true;
+      schema->appendOnlyDropIds = appendOnly->ids == api::SchemaDef::AppendOnly::IdPolicy::DROP_IDS;
+      if (schema->idMode == api::SchemaDef::IdMode::REQUIRE) {
+        throw SchemaError("append_only takes no ids, so it cannot be combined with id_mode REQUIRE");
+      }
+    }
+    schema->sourceDef_ = serializeSchemaDef(src);
+  }
+
   ownership_map ownership;
   for (const auto& e : entries) resolveOwnership(e.name, defMap, ownership);
   validateReservedFields(resolved, ownership);
@@ -1321,7 +1559,32 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
     const auto& owned = ownership.at(e.name);
     auto logical = std::make_unique<LogicalField>();
     logical->name = e.name;
-    logical->primary = compiler.create(e.name, r, owned);
+    std::shared_ptr<PluginField> plugin;
+    if (r.pluginType) {
+      plugin = std::make_shared<PluginField>();
+      plugin->typeName = r.pluginType->name;
+      plugin->builtinPrimary = r.hasType;
+      plugin->ignoreMalformed = r.geoIgnoreMalformed.value_or(false);
+      try {
+        plugin->registered = FieldTypeRegistry::global().make(*r.pluginType);
+      } catch (const std::invalid_argument& error) {
+        // A request naming the field fails. A stored definition, or one an
+        // update keeps without naming it, loads without its type.
+        bool requested = !base || newNames.contains(e.name);
+        if (invalidStopWords == InvalidStopWords::REJECT && requested) {
+          throw SchemaError(std::string(error.what()) + " (field: " + std::string(e.name) + ")");
+        }
+        LOG_WARN("Field '{}' is unavailable until its plugin field type is: {}", e.name, error.what());
+        plugin->unavailable = error.what();
+      }
+    }
+    if (plugin && !plugin->builtinPrimary) {
+      FieldType::flag_type flags = owned.multi != api::FieldDef::MultiMode::SINGLE ? FieldType::MULTI_VALUED : 0;
+      if (r.isTemplate) flags |= FieldType::ABSTRACT;
+      logical->primary = std::make_shared<PluginTypedFieldType>(e.name, plugin->typeName, plugin->unavailable, flags);
+    } else {
+      logical->primary = compiler.create(e.name, r, owned);
+    }
     auto validateStoredPhrases = [&](FieldType& field) {
       if (field.type() == FieldType::TEXT && ((const TextFieldType&) field).storedPhrases
           && !logical->primary->hasStoredPhraseSource()) {
@@ -1342,7 +1605,10 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
     }
     logical->primary->storedCopy_ = owned.storedCopy.value_or(!resourceDeclared || resource->second.stored_copy.value_or(true));
     logical->multi = logical->primary->multiValued();
-    logical->shape = shapeFamily(r.type);
+    logical->shape = plugin && !plugin->builtinPrimary ? LogicalField::Shape::SCALAR : shapeFamily(r.type);
+    if (r.type == FieldClass::FLATTENED && owned.variants && !owned.variants->entries.empty()) {
+      throw SchemaError("flattened fields cannot have variants: " + logical->name);
+    }
     if (owned.variants) {
       boost::unordered_flat_set<std::string> labels;
       for (const auto& [label, view] : owned.variants->entries) {
@@ -1366,6 +1632,9 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
         if (def.variants || def.defaults) {
           throw SchemaError("variant cannot declare variants or defaults: " + name);
         }
+        if (def.plugin_type) {
+          throw SchemaError("variant cannot name a plugin type; name it on the field: " + name);
+        }
         ResolvedField parent;
         if (!def.parent.empty()) {
           auto it = resolved.find(def.parent);
@@ -1380,6 +1649,7 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
           throw SchemaError("variants cannot have type sparse_vector: " + name);
         }
         if (branch.type == FieldClass::ID) throw SchemaError("variant cannot have type id: " + name);
+        if (branch.type == FieldClass::FLATTENED) throw SchemaError("variant cannot have type flattened: " + name);
         if (shapeFamily(branch.type) != logical->shape) {
           throw SchemaError("variant must have the primary's shape family: " + name);
         }
@@ -1393,10 +1663,69 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
         logical->variants.emplace(label, std::move(ft));
       }
     }
-    logical->search = resolveBinding(owned.defaults ? owned.defaults->search : std::nullopt,
-                              *logical, OpClass::SEARCH);
-    logical->value = resolveBinding(owned.defaults ? owned.defaults->value : std::nullopt,
-                             *logical, OpClass::VALUE);
+    if (plugin && plugin->registered) {
+      compilePluginOutputs(*logical, *plugin, e.isTemplate, compiler, analyzers, baseArena);
+      schema->pluginIdentities[std::string(e.name)] = {plugin->registered->identity};
+    }
+    // A plugin-typed field's own bindings stand unless its defaults override
+    // them; they never apply to a field with a built-in type.
+    const PluginBindings* typeBindings = plugin && plugin->registered && !plugin->builtinPrimary
+        ? &plugin->registered->type->bindings : nullptr;
+    auto bind = [&](std::optional<std::string_view> authored, OpClass op, std::string_view key,
+                    const std::string* typeLabel) -> std::string {
+      if (authored) {
+        // Without its type, the field has no outputs to bind.
+        if (plugin && !plugin->registered && !logical->variants.contains(*authored)) return "self";
+        auto label = resolveBinding(authored, *logical, op);
+        auto output = logical->variants.find(label);
+        if (output != logical->variants.end() && (output->second->flags_ & FieldType::OUTPUT_PRIVATE)) {
+          throw SchemaError(std::format("defaults.{} names private output '{}' of field '{}'", key, label,
+                                        logical->name));
+        }
+        return label;
+      }
+      if (typeLabel && !typeLabel->empty()) return *typeLabel;
+      return resolveBinding(std::nullopt, *logical, op);
+    };
+    const auto* defaults = owned.defaults;
+    logical->search = bind(defaults ? defaults->search : std::nullopt, OpClass::SEARCH, "search",
+                           typeBindings ? &typeBindings->search : nullptr);
+    logical->value = bind(defaults ? defaults->value : std::nullopt, OpClass::VALUE, "value",
+                          typeBindings ? &typeBindings->value : nullptr);
+    if (defaults && defaults->sort) {
+      logical->sort = bind(defaults->sort, OpClass::SORT, "sort", nullptr);
+    } else {
+      logical->sort = typeBindings && !typeBindings->sort.empty() ? typeBindings->sort : logical->value;
+    }
+    if (typeBindings) {
+      if (!typeBindings->exists.empty()) logical->exists = typeBindings->exists;
+      if (!typeBindings->primary.empty()) logical->primaryOp = typeBindings->primary;
+    }
+    logical->maxPhysicalRootLength = logical->maxRootLength;
+    auto projectEnds = [&](std::string label, std::string_view sourceLabel, FieldType& type) {
+      if (type.type() != FieldType::TEXT || type.isPluginOutput()
+          || !static_cast<const TextFieldType&>(type).endpos) return;
+      auto name = logical->name + "__" + label;
+      for (const auto& [other, variant] : logical->variants) {
+        if (foldName(other) == foldName(label))
+          throw SchemaError("value ends variant collides with '" + other + "' on field: " + logical->name);
+      }
+      if (!validVariantLabel(label) || name.size() > PackedTerm::MAX_LEN)
+        throw SchemaError("generated value ends field name exceeds its label or name limits: " + name);
+      if (e.isTemplate) {
+        if (label.size() > 124)
+          throw SchemaError("value ends variant label cannot fit a template instance: " + name);
+        logical->maxRootLength = std::min(logical->maxRootLength, 127 - 2 - label.size());
+      }
+      auto flags = FieldType::COLUMN_STORED | FieldType::DERIVED
+          | (type.flags_ & (FieldType::MULTI_VALUED | FieldType::MULTI_ARRAY));
+      logical->variants.emplace(std::move(label), std::make_shared<ValueEndsFieldType>(name, flags, sourceLabel));
+    };
+    projectEnds("endpos", "self", *logical->primary);
+    for (const auto& [label, type] : logical->variants)
+      if (type->type() == FieldType::TEXT) projectEnds("endpos_" + label, label, *type);
+
+    logical->plugin = std::move(plugin);
     // Abstract variant prototypes are kept only in their logical template.
     // Concrete physical entries are also exposed through the legacy registry.
     schema->fieldTypeMap.emplace(e.name, logical->primary);
@@ -1515,10 +1844,6 @@ Schema::RootField Schema::findComponent(std::string_view root) const {
   // Tests can insert or replace FieldTypes directly without a logical definition.
   if (logical != logicalFields.end() && logical->second->primary == entry->second) {
     owner = logical->second.get();
-    if (root.size() > owner->maxRootLength) {
-      throw RequestError("Template instance root exceeds " + std::to_string(owner->maxRootLength) +
-                         " bytes needed to fit its variants: " + std::string(root), "invalid_field_name");
-    }
   }
   return {&entry->second, owner};
 }
@@ -1560,6 +1885,7 @@ const std::shared_ptr<FieldType>* Schema::findPhysical(std::string_view name) co
         ? &exact->second : nullptr;
   }
   // Generated names are resolved root-first. Never suffix-match their tails.
+  if (name.size() > PackedTerm::MAX_LEN) return nullptr;
   auto split = name.rfind("__");
   if (split == std::string_view::npos) return findRoot(name).primary;
   auto label = name.substr(split + 2);
@@ -1567,29 +1893,73 @@ const std::shared_ptr<FieldType>* Schema::findPhysical(std::string_view name) co
   auto root = findRoot(name.substr(0, split));
   if (!root.owner) return nullptr;
   auto variant = root.owner->variants.find(label);
-  return variant == root.owner->variants.end() ? nullptr : &variant->second;
+  if (variant == root.owner->variants.end()) return nullptr;
+  if (name.size() > MAX_FIELD_NAME_BYTES && !dynamic_cast<ValueEndsFieldType*>(variant->second.get()))
+    return nullptr;
+  return &variant->second;
 }
 
 static ResolvedFieldHandle handle(std::string_view root, std::string_view label,
                                    FieldType& type, const LogicalField* owner) {
   std::string physicalName(root);
-  if (label != "self") physicalName.append("__").append(label);
+  if (label != "self") {
+    size_t limit = dynamic_cast<ValueEndsFieldType*>(&type) ? (size_t)PackedTerm::MAX_LEN : MAX_FIELD_NAME_BYTES;
+    if (root.size() + 2 + label.size() > limit) {
+      throw RequestError("Generated field name exceeds " + std::to_string(limit) + " bytes: "
+                         + physicalName + "__" + std::string(label), "invalid_field_name");
+    }
+    physicalName.append("__").append(label);
+  }
   return {std::string(root), std::move(physicalName), &type,
           label == "self" ? FieldRole::PRIMARY : FieldRole::VARIANT, owner,
           std::string(spaceParentPath(root))};
 }
 
-ResolvedFieldHandle Schema::resolveInput(std::string_view docKey) const {
+ResolvedFieldHandle Schema::resolveInput(std::string_view docKey,
+    std::function_ref<bool(std::string_view)> existing) const {
   if (!validFieldName(docKey)) {
     throw RequestError("Invalid logical document key (derived selectors are not input fields): " +
                        std::string(docKey), "invalid_field_name");
   }
   auto root = findRoot(docKey);
   if (!root.primary) throw RequestError("Field not found: " + std::string(docKey), "unknown_field");
+  if (root.owner && docKey.size() > root.owner->maxRootLength
+      && (docKey.size() > root.owner->maxPhysicalRootLength || !existing(docKey))) {
+    throw RequestError("Template instance root exceeds " + std::to_string(root.owner->maxRootLength) +
+                       " bytes needed to fit its variants: " + std::string(docKey), "invalid_field_name");
+  }
   return handle(docKey, "self", **root.primary, root.owner);
 }
 
+// "field.key.path" names a key path inside a FLATTENED field. A flattened
+// field cannot be a path component of a declared field, so the first prefix
+// that resolves to one (after any nested path components) is the field, and
+// the rest is the key path, which may hold any bytes except NUL.
+std::optional<ResolvedFieldHandle> Schema::resolveKeyPath(std::string_view name, OpClass op) const {
+  for (size_t dot = name.find('.'); dot != std::string_view::npos; dot = name.find('.', dot + 1)) {
+    auto prefix = name.substr(0, dot);
+    auto root = findRoot(prefix);
+    if (!root.primary) return std::nullopt;
+    if ((*root.primary)->type() == FieldType::NESTED) continue;
+    if (!flattenedType(root.primary->get())) return std::nullopt;
+    auto key = name.substr(dot + 1);
+    if (key.empty() || key.find('\0') != std::string_view::npos) {
+      throw RequestError("Invalid flattened key path: " + std::string(name), "invalid_field_name");
+    }
+    if (op == OpClass::RETRIEVE || op == OpClass::PRIMARY) {
+      throw RequestError("Field '" + std::string(name) + "' is a key path of flattened field '" +
+                         std::string(prefix) + "'; retrieve '" + std::string(prefix) + "' instead",
+                         "invalid_field");
+    }
+    auto target = handle(prefix, "self", **root.primary, root.owner);
+    target.flatPrefix.assign(key).push_back('\0');
+    return target;
+  }
+  return std::nullopt;
+}
+
 ResolvedFieldHandle Schema::resolveFor(std::string_view name, OpClass op) const {
+  if (auto keyPath = resolveKeyPath(name, op)) return std::move(*keyPath);
   auto split = name.rfind("__");
   auto rootName = split == std::string_view::npos ? name : name.substr(0, split);
   if (!validFieldName(rootName)) {
@@ -1608,24 +1978,87 @@ ResolvedFieldHandle Schema::resolveFor(std::string_view name, OpClass op) const 
   std::string_view label = "self";
   if (split != std::string_view::npos) {
     label = name.substr(split + 2);
-    if (foldName(label) == "self") return handle(rootName, "self", **root.primary, root.owner);
-    if (!validVariantLabel(label)) {
+    if (foldName(label) == "self") {
+      label = "self";
+    } else if (!validVariantLabel(label)) {
       throw RequestError("Invalid variant selector: " + std::string(name), "invalid_field_name");
     }
-  } else if (root.owner && op == OpClass::SEARCH) {
-    label = root.owner->search;
-  } else if (root.owner && op == OpClass::VALUE) {
-    label = root.owner->value;
+  } else if (root.owner) {
+    label = root.owner->binding(op);
   }
-  if (label == "self") return handle(rootName, label, **root.primary, root.owner);
+  if (label == "self") {
+    auto target = handle(rootName, label, **root.primary, root.owner);
+    // A bare flattened root matches and facets leaf values under any key.
+    if ((op == OpClass::SEARCH || op == OpClass::VALUE || op == OpClass::SORT) && flattenedType(target.fieldType)) {
+      target.flatPrefix.push_back('\0');
+    }
+    return target;
+  }
   if (root.owner) {
     auto variant = root.owner->variants.find(label);
     if (variant != root.owner->variants.end()) {
-      return handle(rootName, label, *variant->second, root.owner);
+      // A binding may lead to any output; a name only to one the type exposes.
+      auto& type = *variant->second;
+      if (split != std::string_view::npos && type.isPluginOutput()) {
+        if (type.flags_ & FieldType::OUTPUT_PRIVATE) {
+          throw RequestError("Unknown variant label '" + std::string(label) + "' on field: " +
+                             std::string(rootName), "unknown_field");
+        }
+        if (op == OpClass::RETRIEVE && (type.flags_ & FieldType::NOT_RETRIEVABLE)) {
+          throw RequestError("Field '" + std::string(name) + "' is not retrievable", "invalid_field");
+        }
+      }
+      return handle(rootName, label, type, root.owner);
     }
   }
   throw RequestError("Unknown variant label '" + std::string(label) + "' on field: " +
                      std::string(rootName), "unknown_field");
+}
+
+ResolvedFieldHandle Schema::resolveOutput(const ResolvedFieldHandle& field, std::string_view label) const {
+  const auto* plugin = field.owner ? field.owner->plugin.get() : nullptr;
+  if (!plugin || !plugin->registered) {
+    throw RequestError("Field '" + field.logicalName + "' has no plugin field type", "invalid_field");
+  }
+  auto output = field.owner->variants.find(label);
+  if (output == field.owner->variants.end() || !output->second->isPluginOutput()) {
+    throw RequestError("Field type '" + plugin->typeName + "' of field '" + field.logicalName +
+                       "' has no output '" + std::string(label) + "'", "unknown_field");
+  }
+  return handle(field.logicalName, label, *output->second, field.owner);
+}
+
+const PluginField* Schema::pluginField(std::string_view name) const {
+  auto logical = logicalFields.find(name);
+  return logical == logicalFields.end() ? nullptr : logical->second->plugin.get();
+}
+
+const LogicalField* Schema::logicalOwner(std::string_view root) const { return findRoot(root).owner; }
+
+void Schema::disablePluginField(std::string_view name, std::string reason) {
+  auto entry = logicalFields.find(name);
+  if (entry == logicalFields.end() || !entry->second->plugin) return;
+  auto logical = std::make_shared<LogicalField>(*entry->second);
+  auto plugin = std::make_shared<PluginField>(*logical->plugin);
+  bool concrete = !logical->primary->isAbstract();
+  for (const auto& label : plugin->outputs) {
+    logical->variants.erase(label);
+    if (concrete) fieldTypeMap.erase(logical->name + "__" + label);
+  }
+  for (auto* binding : {&logical->search, &logical->value, &logical->sort, &logical->exists, &logical->primaryOp}) {
+    if (!logical->variants.contains(*binding)) *binding = "self";
+  }
+  if (!plugin->builtinPrimary) {
+    auto primary = std::make_shared<PluginTypedFieldType>(logical->name, plugin->typeName, reason,
+                                                          logical->primary->flags_);
+    fieldTypeMap[logical->name] = primary;
+    logical->primary = std::move(primary);
+  }
+  plugin->registered.reset();
+  plugin->outputs.clear();
+  plugin->unavailable = std::move(reason);
+  logical->plugin = std::move(plugin);
+  entry->second = std::move(logical);
 }
 
 FieldType* Schema::physical(std::string_view name) const {
@@ -1655,14 +2088,16 @@ std::vector<std::string> Schema::searchableFields(
       if (!getFieldTypePtr(root)) continue;
       target = resolveFor(root, OpClass::SEARCH);
     } catch (const RequestError&) {
-      // A schema edit can retire an old dynamic root or make it too long.
+      // The selected search representation can outgrow an existing template instance.
       continue;
     }
     auto relative = path.empty() ? root : root.substr(path.size() + 1);
     if (termTarget(*target.fieldType)) names.emplace_back(relative);
     if (target.owner) {
       for (const auto& [label, type] : target.owner->variants) {
-        if (termTarget(*type)) names.push_back(std::string(relative) + "__" + label);
+        if (root.size() + 2 + label.size() <= MAX_FIELD_NAME_BYTES && termTarget(*type) && !type->hiddenOutput()) {
+          names.push_back(std::string(relative) + "__" + label);
+        }
       }
     }
   }
@@ -1679,7 +2114,7 @@ void Schema::toProto(luxir::api::SchemaDef* def, std::pmr::memory_resource& aren
 }
 
 
-std::shared_ptr<Schema> Schema::createDefaultSchema() {
+std::shared_ptr<Schema> Schema::createDefaultSchema(bool newCollection) {
   // Authored-source build: sparse defs that lean on the per-type defaults, so
   // the persisted/echoed schema reads the way a person would have written it.
   // All strings are literals; the pair vectors + arena outlive the fromProto call.
@@ -1780,6 +2215,7 @@ std::shared_ptr<Schema> Schema::createDefaultSchema() {
 
   // Names search as folded words and use the original whole value for facets/sort.
   auto& name = add(templates, "_name", FieldClass::TEXT);
+  if (newCollection) name.endpos = true;
   setAnalyzer(name, "unicode_word", {"nfkc_cf", "fold"});
   auto* wholeName = api::build::allocMessage<api::FieldDef>(arena);
   wholeName->parent = "_s";

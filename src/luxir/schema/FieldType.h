@@ -43,6 +43,11 @@ struct CoerceContext {
 // before indexing any data.
 class FieldType {
 public:
+  // Ingest only: a zero-length string counts as no value. Set from the schema's
+  // coerce option on INT, FLOAT, DOUBLE and DECIMAL fields; query parsing still
+  // rejects it.
+  bool emptyStringIsMissing = false;
+
   // Field records persist these ordinals. Append new types and update LAST_TYPE.
   enum Type {
     NONE=0,
@@ -87,6 +92,10 @@ public:
     return storage(type) == Storage::INT64 && type != GEO_POINT && type != INTERVAL;
   }
 
+  // Every type in the shared int64 column, also geo points and intervals:
+  // the column layout is the same, only the meaning of each value differs.
+  static constexpr bool isInt64Column(Type type) { return storage(type) == Storage::INT64; }
+
   static constexpr uint32_t DICTIONARY_BOUNDS_CAP = 32;
 
   static constexpr uint32_t dictionaryBoundsCap(Type type) noexcept {
@@ -118,9 +127,18 @@ public:
   // Type support only; callers validate indexing and column configuration.
   virtual uint32_t capabilities() const;
   virtual std::string_view capabilityRemedy(uint32_t required) const { return {}; }
+  // The schema type name in errors; a class sharing a physical type can differ.
+  virtual std::string_view typeLabel() const { return typeName(type_); }
   bool supports(uint32_t required) const { return (capabilities() & required) == required; }
-  void requireCapability(uint32_t required, std::string_view operation,
-                         std::string_view fieldName) const;
+  // `operation` names what needs the capability, or makes the name for an error.
+  template <typename Operation>
+  void requireCapability(uint32_t required, const Operation& operation, std::string_view fieldName) const {
+    if (supports(required)) return;
+    if constexpr (std::is_invocable_v<const Operation&>) lacksCapability(required, operation(), fieldName);
+    else lacksCapability(required, operation, fieldName);
+  }
+  [[noreturn]] void lacksCapability(uint32_t required, std::string_view operation,
+                                    std::string_view fieldName) const;
 
   // Physical projection available to index sorting under this configuration.
   enum class KeyProjection { NONE, NUMBER, TERM, HILBERT };
@@ -152,8 +170,19 @@ public:
   // Schema-only roles.
   static constexpr flag_type ABSTRACT = (1 << 29);  // Usable via suffix matching or inheritance.
   static constexpr flag_type DERIVED = (1 << 30);   // Named representation of a logical field.
+  // A plugin field type's output: its values come from the type's split of
+  // the submitted value, not the value itself (see FieldTypeRegistry.h).
+  static constexpr flag_type PLUGIN_OUTPUT = (1 << 25);
+  // An output addressable by its exact name only: no patterns or catalogs.
+  static constexpr flag_type OUTPUT_EXPLICIT = (1 << 26);
+  // An output only its type reaches: a request naming it gets the error of an
+  // unknown name, and it is in no pattern or catalog.
+  static constexpr flag_type OUTPUT_PRIVATE = (1 << 27);
+  // An output whose values a request cannot retrieve by name.
+  static constexpr flag_type NOT_RETRIEVABLE = (1 << 28);
 
-  static constexpr flag_type SCHEMA_ROLES = ABSTRACT | DERIVED;
+  static constexpr flag_type SCHEMA_ROLES = ABSTRACT | DERIVED | PLUGIN_OUTPUT | OUTPUT_EXPLICIT
+      | OUTPUT_PRIVATE | NOT_RETRIEVABLE;
   // Every recognized flag, including the roles that stay in the schema.
   static constexpr flag_type KNOWN_FLAGS = [] {
     constexpr flag_type bits[] = {
@@ -202,7 +231,7 @@ public:
   virtual ~FieldType() = default;
 
   // Return the basic type of the field.
-  FieldType::Type type() { return type_; }
+  FieldType::Type type() const { return type_; }
 
 
   // The name of the field type (which is not necessarily the name of the field)
@@ -210,6 +239,9 @@ public:
 
   bool isAbstract() { return (bool) (flags_ & ABSTRACT); }
   bool isDerived() const { return (bool) (flags_ & DERIVED); }
+  bool isPluginOutput() const { return (bool) (flags_ & PLUGIN_OUTPUT); }
+  // Left out of patterns and catalogs: an explicit or private output.
+  bool hiddenOutput() const { return (bool) (flags_ & (OUTPUT_EXPLICIT | OUTPUT_PRIVATE)); }
 
   // Segment flags record the schema's indexing and value semantics. End ranks
   // are optional for singleton columns.
@@ -222,7 +254,7 @@ public:
   virtual uint32_t segmentTypeParameters() const { return 0; }
 
   // TODO: check standard on cast of int to bool (check generated code too)
-  bool indexed() { return (bool) (flags_ & INDEX_DOCS); }
+  bool indexed() const { return (bool) (flags_ & INDEX_DOCS); }
 
   bool rangeIndexed() const { return (bool) (flags_ & INDEX_RANGE); }
 
@@ -335,11 +367,15 @@ public:
   // authored definition; equal inline definitions may have separate plans.
   std::shared_ptr<const Analyzer> analyzer_;
   bool storedPhrases = false;
+  // Whether the field can tell a phrase from its words.
+  bool matchesPhrases() { return hasPositions() || storedPhrases; }
+  bool offsets = true;  // Record position checkpoints beside stored text.
+  bool endpos = false;  // Store exclusive value ends.
 
   // Positions jump by this between values of a multi-valued text field. The
   // gap discourages ordinary phrase matches but does not isolate values:
   // slop >= 100 can cross the boundary (adjacent raw positions differ by 101).
-  static constexpr int POSITION_INCREMENT_GAP = 100;
+  static constexpr int POSITION_INCREMENT_GAP = TextPosition::GAP;
 
   TextFieldType(std::string_view name, int flags, std::shared_ptr<const Analyzer> analyzer)
     : FieldType(name, FieldType::TEXT, flags, true), analyzer_(std::move(analyzer)) {}
@@ -350,6 +386,17 @@ public:
   TextFieldType(std::string_view name, int flags = INDEX_DOCS_FREQS_POSITIONS,
                 std::string_view tokenizer = "whitespace", std::vector<std::string> filters = {});
   void signatureProps(SignatureProps& out) const override;
+  uint64_t analysisFingerprint() const {
+    return indexed() && !isPluginOutput() ? analyzer_->fingerprint(longTerms) : 0;
+  }
+  bool matchesAnalysisFingerprint(uint64_t fingerprint) const {
+    return fingerprint && fingerprint == analysisFingerprint();
+  }
+
+  // Whether a text has the same terms in a field of the other type.
+  bool analyzesLike(const TextFieldType& other) const {
+    return analyzer_->sameDefinitionAs(*other.analyzer_) && longTerms == other.longTerms;
+  }
 
   std::string_view capabilityRemedy(uint32_t required) const override {
     return (required & (SORT | VALUE_EXPR | COLLAPSE | RANGE_FACET)) ? "use a string variant" : "";
@@ -368,6 +415,8 @@ public:
 class StrFieldType : public FieldType {
 public:
   std::shared_ptr<const Analyzer> normalizer;
+  // Set only by FlattenedFieldType; see flattenedType().
+  const bool flattened = false;
 
   KeyProjection keyProjection() const override {
     return hasColumn() && (segmentFlags() & INDEX_DOCS) ? KeyProjection::TERM : KeyProjection::NONE;
@@ -378,12 +427,65 @@ public:
     : FieldType(name, FieldType::STRING, flags, true), normalizer(std::move(normalizer)) {}
   void signatureProps(SignatureProps& out) const override;
 
+  // Whether a value is the same term in a field of the other type, apart from its
+  // length limit.
+  bool normalizesLike(const StrFieldType& other) const {
+    if (!normalizer || !other.normalizer) return normalizer == other.normalizer;
+    return normalizer->sameDefinitionAs(*other.normalizer);
+  }
+
   // Hot paths (ingest and query literals) must retain a chain from normalizer->createChain().
   void normalize(std::string& value) const;
 
   std::string_view coerceTerm(const api::Val& val, std::string_view fieldName,
                               std::span<char> buf) const override;
+
+protected:
+  StrFieldType(std::string_view name, int flags, bool flattened)
+    : FieldType(name, FieldType::STRING, flags, true), flattened(flattened) {}
 };
+
+// The FLATTENED schema class. Each value is a JSON object whose leaves are
+// indexed into this one multi-valued STRING field (schema/Flattened.h):
+//
+//   "<key path>\0<leaf>"   one per leaf, the key path joining keys with '.'
+//   "\0<leaf>"             the same leaf without its key (bare-value terms)
+//
+// Segments record a plain STRING with an ord column, so writers, merges and
+// readers are unchanged and the index format does not move. A query or facet
+// on "field.key.path" resolves to the root with that path's term prefix
+// (ResolvedFieldHandle::flatPrefix), so only term-dictionary operations apply.
+class FlattenedFieldType final : public StrFieldType {
+public:
+  static constexpr int32_t DEFAULT_DEPTH_LIMIT = 20;
+  // Ingest-time options: kept out of the signature, since changing them does
+  // not change what existing segments hold.
+  int32_t depthLimit;
+  int32_t ignoreAbove;  // leaves longer than this are not indexed; 0 = no limit
+
+  FlattenedFieldType(std::string_view name, int flags, int32_t depthLimit = DEFAULT_DEPTH_LIMIT,
+                     int32_t ignoreAbove = 0)
+    : StrFieldType(name, flags, true), depthLimit(depthLimit), ignoreAbove(ignoreAbove) {}
+
+  void signatureProps(SignatureProps& out) const override;
+  // Term-dictionary operations only: values have no per-key column, and an
+  // automaton would have to skip the key path inside each term.
+  uint32_t capabilities() const override {
+    return MATCH | ANY_OF | PREFIX | RANGE | FIELD_FACET | TERM_FILTER;
+  }
+  std::string_view capabilityRemedy(uint32_t) const override {
+    return "flattened fields support match, any_of, prefix, range and exists queries and field facets";
+  }
+  std::string_view typeLabel() const override { return "flattened"; }
+  // Terms mix key paths, so no term orders a document.
+  KeyProjection keyProjection() const override { return KeyProjection::NONE; }
+};
+
+// The field as a FLATTENED field, or null.
+inline const FlattenedFieldType* flattenedType(const FieldType* type) {
+  if (type == nullptr || type->type_ != FieldType::STRING) return nullptr;
+  return static_cast<const StrFieldType*>(type)->flattened ? static_cast<const FlattenedFieldType*>(type) : nullptr;
+}
 
 class IpFieldType : public FieldType {
 public:
@@ -418,6 +520,16 @@ public:
   std::optional<int64_t> tryCoerceColInt64(
       const api::Val& val, std::string_view fieldName,
       const CoerceContext& context = {}) const override;
+};
+
+class ValueEndsFieldType final : public IntFieldType {
+public:
+  const std::string sourceLabel;
+
+  ValueEndsFieldType(std::string_view name, flag_type flags, std::string_view source)
+      : IntFieldType(name, flags), sourceLabel(source) {}
+  KeyProjection keyProjection() const override { return KeyProjection::NONE; }
+  void signatureProps(SignatureProps& out) const override;
 };
 
 class DecimalFieldType : public FieldType {
@@ -763,6 +875,11 @@ public:
   Metric metric() const { return metric_; }
   bool normalized() const { return normalized_; }
   bool normalizeOnWrite() const { return normalizeOnWrite_; }
+  // Whether segments written under this type get unit vectors: cosine with
+  // write-time normalization or caller-asserted unit input.  A segment records
+  // what it got on its column (VectorReader::writtenUnit); readers and merges
+  // never take it from here.
+  bool writesUnitVectors() const { return metric_ == METRIC_COSINE && (normalized_ || normalizeOnWrite_); }
   VectorEncoding encoding() const { return encoding_; }
   const VectorAnnConfig& ann() const { return ann_; }
 

@@ -78,6 +78,9 @@ void buildBenchIndex(CollectionHelper& helper, int64_t nDocs, std::span<const in
       // read consults twice per doc.  1/64 of docs hold a second value, so the
       // value ranks are a near-unit ramp.
       Inverter::InputHandler& i4 = inverter.getIndexHandler("u10_is");
+      // The u10m_i values in a multi-valued field: one value per doc, so its
+      // column carries no endValueRank sidecar.
+      Inverter::InputHandler& i5 = inverter.getIndexHandler("u10m_is");
 
       std::string s;
       for (int i = 0; i < segDocs; i++) {
@@ -124,7 +127,9 @@ void buildBenchIndex(CollectionHelper& helper, int64_t nDocs, std::span<const in
         auto iVal = r.rint(10000);
         i2.index(inverter, iVal);
 
-        i3.index(inverter, r.rint(10000000));
+        int64_t mVal = r.rint(10000000);
+        i3.index(inverter, mVal);
+        i5.index(inverter, mVal);
 
         // One call carrying every value: the multi-valued handler records the
         // doc once per call, so calling it per value would add the doc to a
@@ -485,6 +490,7 @@ LUXIR_BENCHMARK_CAPTURE(BM_Query, short_u1m_s_para, nDocs, shape, "all", "short_
 LUXIR_BENCHMARK_CAPTURE(BM_QueryRescore, rescore_col_u10m,        nDocs, shape, "all", "u10m_i", 0);
 LUXIR_BENCHMARK_CAPTURE(BM_QueryRescore, rescore_col_u10m_count,  nDocs, shape, "all", "u10m_i", -1);
 LUXIR_BENCHMARK_CAPTURE(BM_QueryRescore, rescore_log_u10m,        nDocs, shape, "all", "log1p(u10m_i) * 2", 0);
+LUXIR_BENCHMARK_CAPTURE(BM_QueryRescore, rescore_log_array_u10m,  nDocs, shape, "all", "score * (log(1.2 * min(u10m_is) + 2) / 2.302585092994046)", 0);
 LUXIR_BENCHMARK_CAPTURE(BM_QueryRescore, rescore_decay_u10k,      nDocs, shape, "all", "gauss_decay(u10k_i, 5000, 100)", 0);
 LUXIR_BENCHMARK_CAPTURE(BM_QueryRescore, rescore_decay_term,      nDocs, shape, "short_u10_s", "score * gauss_decay(u10k_i, 5000, 100)", 0);
 

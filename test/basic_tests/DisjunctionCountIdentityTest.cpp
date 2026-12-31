@@ -179,6 +179,18 @@ TEST_F(DisjunctionCountIdentityTest, skewedTermsMatchEnumeratedOracle) {
   EXPECT_LT(identity.docBlocksDecoded, enumerated.docBlocksDecoded);
 }
 
+TEST_F(DisjunctionCountIdentityTest, exclusionInsideThatMatchesNothingKeepsItsTerm) {
+  auto nested = [](OpCursor& cursor) {
+    auto& mr = cursor.mr();
+    std::array common = {qb::match(mr, "body_w", "common")}, absent = {qb::match(mr, "body_w", "absent")};
+    return qb::boolean(mr, {}, {qb::match(mr, "body_w", "rare"), qb::boolean(mr, {}, common, absent)});
+  };
+  EXPECT_EQ(252, run(nested, true).count);
+  Run identity = run(nested);
+  EXPECT_EQ(252, identity.count);
+  EXPECT_EQ(1, identity.engagements);
+}
+
 TEST_F(DisjunctionCountIdentityTest, balancedTermsStayOnWindowEnumeration) {
   auto balanced = [](OpCursor& cursor) {
     auto& mr = cursor.mr();

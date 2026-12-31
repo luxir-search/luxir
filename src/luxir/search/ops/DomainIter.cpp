@@ -62,7 +62,7 @@ OrdValueBatches::OrdValueBatches(DocSet* domain, const OrdColReader& column,
 }
 
 bool OrdValueBatches::next(Batch& batch) {
-  pollRequest();
+  pollReadWindow();
   batch.size = 0;
   switch (walk) {
     case Walk::DOCID_ARRAY: fillDocIdArray(batch); break;
@@ -79,6 +79,18 @@ bool OrdValueBatches::next(Batch& batch) {
   }
   ordSpace.globalOrdsOfStored(batch.stored, batch.size, batch.ords);
   return batch.size > 0;
+}
+
+void OrdValueBatches::skipTo(int32_t doc) {
+  if (pendingDoc < doc) pendingRank = pendingEnd;
+  if (arrayNext != nullptr) {
+    arrayNext = std::lower_bound(arrayNext, arrayEnd, doc);
+  } else if (walk == Walk::RANK) {
+    cursor = std::max(cursor, doc);
+  } else {
+    // The doc-indexed walks decode whole blocks.
+    cursor = std::max(cursor, doc & ~(ORD_BLOCK - 1));
+  }
 }
 
 // Point decodes, a batch's worth of domain docs at a time.

@@ -10,6 +10,7 @@
 #include "luxir/util/Signal.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/schema/ValCoerce.h"
+#include "luxir/source/MapOrder.h"
 #include "luxir/source/SourceFilter.h"
 #include "luxir/source/SourceJson.h"
 
@@ -102,12 +103,23 @@ static std::string_view docId(const IndexVal* val, std::span<char> buf) {
   }
 }
 
+// Resolves like `map`, but drops the id field (append_only with drop_ids).
+struct WithoutId {
+  const FieldNameMap& map;
+  std::optional<std::string_view> resolve(std::string_view name) const {
+    auto fname = map.resolve(name);
+    if (fname && *fname == "id") return std::nullopt;
+    return fname;
+  }
+};
+
 class SourceCapture {
   const source::SourceFilter* filter;
   std::string json;
   std::string filteredJson;
   std::vector<std::byte> bytes;
-  std::pmr::monotonic_buffer_resource arena;
+  alignas(std::max_align_t) std::byte initial[4096];
+  std::pmr::monotonic_buffer_resource arena{initial, sizeof(initial)};
 
 public:
   explicit SourceCapture(const source::SourceFilter& filter) : filter(filter.empty() ? nullptr : &filter) {}
@@ -130,15 +142,10 @@ public:
     if (asJson) {
       flags |= source::kFlagMinifiedJson;
     } else {
-      const api::Map* kept = &doc;
-      api::Map filtered;
-      if (filter) {
-        arena.release();
-        filtered = filter->filterMap(doc, arena);
-        kept = &filtered;
-      }
+      arena.release();
+      api::Map kept = source::sortKeys(filter ? filter->filterMap(doc, arena) : doc, arena);
       bytes.clear();
-      if (!api::encode(*kept, bytes)) throw std::runtime_error("failed to serialize document source");
+      if (!api::encode(kept, bytes)) throw std::runtime_error("failed to serialize document source");
       body = std::string_view((const char*)bytes.data(), bytes.size());
       flags |= source::kFlagProtoMap;
     }
@@ -164,6 +171,9 @@ static void indexDocs(Inverter& inverter, const api::UpdateRequest& request, con
   const IdMode idMode = inverter.schema->idMode;
   char idBuf[coerce::TEXT_BUF_SIZE];
   char generatedBuf[IdGenerator::ENCODED_LEN];
+  // An append-only collection takes no ids from the client: one is rejected or dropped.
+  const bool appendOnly = inverter.schema->appendOnly;
+  const bool dropIds = appendOnly && inverter.schema->appendOnlyDropIds;
 
   std::optional<SourceCapture> capture;
   uint8_t sourceFlags = 0;
@@ -184,8 +194,13 @@ static void indexDocs(Inverter& inverter, const api::UpdateRequest& request, con
     std::string_view generatedId;
 
     try {
+      // A dropped id counts as absent everywhere below.
+      if (dropIds) id = nullptr;
       // An array or map id throws its coercion error here.
       missingId = id == nullptr || !coerce::idText(*id, idBuf);
+      if (appendOnly && !missingId) {
+        throw DocumentError("Collection is append-only: documents may not carry an id");
+      }
       if (missingId && idMode == IdMode::REQUIRE) {
         throw DocumentError("Document has no id; the collection's id_mode is REQUIRE", "missing_id");
       }
@@ -198,7 +213,11 @@ static void indexDocs(Inverter& inverter, const api::UpdateRequest& request, con
         if (!rawDocs.empty()) raw = rawDocs[(size_t)docIndex];
         capture->add(inverter, doc, raw, missingId ? generatedId : docId(id, idBuf), updateVersion, sourceFlags);
       }
-      objectFields.index(inverter, doc, fieldMap);
+      if (dropIds) {
+        objectFields.index(inverter, doc, WithoutId{fieldMap});
+      } else {
+        objectFields.index(inverter, doc, fieldMap);
+      }
       if (!generatedId.empty()) inverter.indexGeneratedId(generatedId);
 
       inverter.finishDoc();
@@ -211,6 +230,7 @@ static void indexDocs(Inverter& inverter, const api::UpdateRequest& request, con
       // allocation failure has the same segment-fatal policy.
       throw;
     } catch (...) {
+      if (inverter.failed()) throw;
       // Segment-fatal failures were rethrown above.  A document's own faults
       // announce themselves (DocumentError, RequestError from the handlers);
       // anything else is an engine fault, reported on the document it hit and
@@ -357,7 +377,8 @@ static std::vector<std::vector<int32_t>> partitionDocs(const api::UpdateRequest&
   std::vector<std::vector<int32_t>> chunks((size_t)nChunks);
   for (auto& chunk : chunks) chunk.reserve((size_t)chunkSize);
 
-  const FieldType* idType = schema.getFieldTypePtr("id");
+  // Append-only ids are rejected or dropped, so none overwrites another.
+  const FieldType* idType = schema.appendOnly ? nullptr : schema.getFieldTypePtr("id");
   if (idType == nullptr) {
     for (int32_t i = 0; i < nDocs; i++) chunks[(size_t)(i / chunkSize)].push_back(i);
     return chunks;
@@ -386,9 +407,11 @@ static std::vector<uint64_t> assignIds(const api::UpdateRequest& request, const 
   if (schema.idMode != api::SchemaDef::IdMode::GENERATE) return ids;
   ids.resize(request.docs.size());
   char buf[coerce::TEXT_BUF_SIZE];
+  // An append-only drop_ids document is indexed as if it carried no id.
+  const bool dropIds = schema.appendOnly && schema.appendOnlyDropIds;
   for (size_t i = 0; i < ids.size(); i++) {
     // A rejected id leaves its number unused; the document fails on its own.
-    if (docId(idValue(request.docs[i], fieldMap), buf).empty()) ids[i] = idGenerator.next();
+    if (dropIds || docId(idValue(request.docs[i], fieldMap), buf).empty()) ids[i] = idGenerator.next();
   }
   return ids;
 }
@@ -416,10 +439,17 @@ static void updateSplit(ProtoUpdateMessage& msg, IndexWriter& iw, const std::sha
   std::vector<std::string> ids(request.return_ids ? request.docs.size() : 0);
 
   std::vector<std::optional<ReleaseGuard>> guards((size_t)nChunks);
+  // Where each chunk's part of the request starts, to roll it back.
+  std::vector<Inverter::UndoMark> marks((size_t)nChunks);
+  std::vector<int32_t> firstDocs((size_t)nChunks);
   for (int32_t c = 0; c < nChunks; c++) {
     Inverter& inverter = iw.obtainInverter(msg.updateVersion, schema);
     guards[(size_t)c].emplace(iw, inverter);
-    inverter.overwrite = true;
+    marks[(size_t)c] = inverter.undoMark();
+    firstDocs[(size_t)c] = inverter.getMaxDoc();
+    inverter.splitVersion = msg.updateVersion;
+    // As in handle(): append-only takes no client ids, so nothing is looked up.
+    inverter.overwrite = !inverter.schema->appendOnly;
     inverter.coerceContext.dateMathNowEpochMillis = msg.dateMathNowEpochMillis;
     if (!Inverter::rowsFit((uint64_t)inverter.getMaxDoc(), chunkDocs[(size_t)c].size())) {
       guards[(size_t)c]->flushOnRelease = true;
@@ -449,35 +479,54 @@ static void updateSplit(ProtoUpdateMessage& msg, IndexWriter& iw, const std::sha
   // Isolated so a worker waiting here only runs this message's chunks, never an
   // unrelated flow-graph task (a commit or flush body) that could wait on this
   // message in turn.  A segment-fatal failure in one chunk fails only that chunk's
-  // inverter; parallel_for cancels unstarted chunks and rethrows it here.
-  oneapi::tbb::this_task_arena::isolate([&] {
-    oneapi::tbb::parallel_for(
-        oneapi::tbb::blocked_range<int32_t>(0, nChunks, 1),
-        [&](const oneapi::tbb::blocked_range<int32_t>& range) {
-          for (int32_t c = range.begin(); c != range.end(); c++) {
-            ReleaseGuard& guard = *guards[(size_t)c];
-            auto& chunkFailures = failures[(size_t)c];
-            try {
-              indexDocs(guard.inverter, request, fieldMap, iw.idGenerator, requestFilter, msg.rawDocs,
-                  msg.updateVersion, assignedIds, chunkDocs[(size_t)c],
-                  [&](int32_t docIndex, std::string_view id, ErrorInfo&& info) {
-                    chunkFailures.push_back({docIndex, std::string(id), std::move(info)});
-                    return false;
-                  },
-                  [&](int32_t docIndex, std::string_view id) {
-                    indexed[(size_t)docIndex] = 1;
-                    if (!ids.empty()) ids[(size_t)docIndex] = id;
-                  });
-              // See the end-of-batch flush check in handle().
-              guard.flushOnRelease = guard.inverter.shouldFlush(iw.perInverterRamBytes, iw.perInverterMaxDocs);
-            } catch (...) {
-              guard.failure = std::current_exception();
-              throw;
+  // inverter; parallel_for cancels unstarted chunks and rethrows it here once the
+  // running ones finish.  The request then reports an error, so the other chunks
+  // are rolled back as all_or_none rolls back a request: their inverters may hold
+  // acknowledged updates of earlier requests and go back to the pool.
+  try {
+    oneapi::tbb::this_task_arena::isolate([&] {
+      oneapi::tbb::parallel_for(
+          oneapi::tbb::blocked_range<int32_t>(0, nChunks, 1),
+          [&](const oneapi::tbb::blocked_range<int32_t>& range) {
+            for (int32_t c = range.begin(); c != range.end(); c++) {
+              ReleaseGuard& guard = *guards[(size_t)c];
+              auto& chunkFailures = failures[(size_t)c];
+              try {
+                indexDocs(guard.inverter, request, fieldMap, iw.idGenerator, requestFilter, msg.rawDocs,
+                    msg.updateVersion, assignedIds, chunkDocs[(size_t)c],
+                    [&](int32_t docIndex, std::string_view id, ErrorInfo&& info) {
+                      chunkFailures.push_back({docIndex, std::string(id), std::move(info)});
+                      return false;
+                    },
+                    [&](int32_t docIndex, std::string_view id) {
+                      indexed[(size_t)docIndex] = 1;
+                      if (!ids.empty()) ids[(size_t)docIndex] = id;
+                    });
+                // See the end-of-batch flush check in handle().
+                guard.flushOnRelease = guard.inverter.shouldFlush(iw.perInverterRamBytes, iw.perInverterMaxDocs);
+              } catch (...) {
+                guard.failure = std::current_exception();
+                throw;
+              }
             }
-          }
-        },
-        oneapi::tbb::simple_partitioner());
-  });
+          },
+          oneapi::tbb::simple_partitioner());
+    });
+  } catch (...) {
+    for (int32_t c = 0; c < nChunks; c++) {
+      ReleaseGuard& guard = *guards[(size_t)c];
+      if (guard.failure != nullptr) continue;
+      try {
+        guard.inverter.rollbackTo(marks[(size_t)c]);
+        for (int32_t docid = firstDocs[(size_t)c]; docid <= guard.inverter.getDoc(); docid++) {
+          guard.inverter.deleteDoc(docid);
+        }
+      } catch (...) {
+        guard.failure = std::current_exception();
+      }
+    }
+    throw;
+  }
 
   std::vector<DocFailure> allFailures;
   for (auto& chunk : failures) {
@@ -495,9 +544,10 @@ static void updateSplit(ProtoUpdateMessage& msg, IndexWriter& iw, const std::sha
 
 
 // Chunks to split this message into; 1 keeps it in a single inverter.
-static int32_t splitChunks(const IndexWriter& iw, const api::UpdateRequest& request, int32_t inHandle) {
+static int32_t splitChunks(const IndexWriter& iw, const ProtoUpdateMessage& msg, int32_t inHandle) {
+  const auto& request = *msg.req;
   // all_or_none needs one undo scope to roll the whole request back.
-  if (request.all_or_none || iw.parallelUpdateChunkDocs == 0) return 1;
+  if (msg.preBatched || request.all_or_none || iw.parallelUpdateChunkDocs == 0) return 1;
   size_t byDocs = request.docs.size() / iw.parallelUpdateChunkDocs;
   if (byDocs < 2) return 1;
   int32_t width = oneapi::tbb::this_task_arena::max_concurrency();
@@ -588,8 +638,12 @@ void ProtoUpdateMessage::handle(IndexWriter& iw) {
     return;
   }
 
+  if (!req->delete_ids.empty() && (this->schema ? this->schema : iw.getSchema())->appendOnly) {
+    throw RequestError("Collection is append-only: delete_ids are not accepted");
+  }
+
   InHandle inHandle(iw.updatesInHandle);
-  if (int32_t nChunks = splitChunks(iw, *req, inHandle.value); nChunks > 1) {
+  if (int32_t nChunks = splitChunks(iw, *this, inHandle.value); nChunks > 1) {
     // One schema for every chunk's inverter.
     updateSplit(*this, iw, this->schema ? this->schema : iw.getSchema(), requestFilter, nChunks);
     return;
@@ -599,7 +653,8 @@ void ProtoUpdateMessage::handle(IndexWriter& iw) {
   ReleaseGuard releaseGuard{iw, inverter};
   // A document with an id replaces the live document with that id. Generated
   // ids skip this (Inverter::indexGeneratedId): they are new by construction.
-  inverter.overwrite = true;
+  // Append-only takes no client ids, so nothing is ever looked up.
+  inverter.overwrite = !inverter.schema->appendOnly;
   inverter.coerceContext.dateMathNowEpochMillis = dateMathNowEpochMillis;
 
   // Captured before deletes are queued so an all_or_none failure rolls them back too.

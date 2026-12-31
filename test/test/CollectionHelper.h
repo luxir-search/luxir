@@ -37,6 +37,7 @@ struct IndexResult {
   };
 
   uint64_t updateVersion = 0;
+  uint64_t writerEpoch = 0;
   std::optional<CommitId> commit;
   bool success = false;  // false if the message errored or the response status is ERROR
   Status status = Status::UNKNOWN;
@@ -58,6 +59,7 @@ private:
   static void fillResult(ProtoUpdateMessage& msg, IndexResult& out) {
     auto* rsp = msg.finishResponse();
     out.updateVersion = rsp->update_version;
+    out.writerEpoch = rsp->writer_epoch;
     if (!rsp->commit.empty()) out.commit = CommitId::parse(rsp->commit);
     out.status = rsp->status;
     out.error_message.clear();
@@ -220,10 +222,11 @@ public:
       request_.request_id = build::arenaStr(mr_, id);
       return *this;
     }
-    UpdateBuilder& commit(bool waitForMerges = false, uint32_t maxSegments = 0) {
+    UpdateBuilder& commit(bool waitForMerges = false, uint32_t maxSegments = 0, bool respectMergeCaps = false) {
       auto& p = request_.commit.emplace();
       p.wait_for_merges = waitForMerges;
       p.max_segments = maxSegments;
+      p.respect_merge_caps = respectMergeCaps;
       return *this;
     }
     UpdateBuilder& commitWithin(uint64_t ms) {
@@ -257,6 +260,8 @@ public:
     : node_(&node) {
     collection_ = node.getOrCreateCollection(id);
     getIndexWriter()->setMergeFactor(node.getConfig().index.merge_factor);
+    getIndexWriter()->setAutomaticMerges(true);
+    getIndexWriter()->rabitqBlocks.reset();
     // Tests lay out segments one update message at a time (see LuxirTest.cpp).
     getIndexWriter()->parallelUpdateChunkDocs = 0;
   }
@@ -426,8 +431,11 @@ public:
   }
 
   // True if the current index matches the shape of docsPerSeg (for index reuse).
+  // Merges stay off until the collection gets its next helper, so that a
+  // benchmark measures the shape it asked for.
   bool indexMatchesShape(std::span<const int32_t> docsPerSeg) {
     auto iw = getIndexWriter();
+    iw->setAutomaticMerges(false);
     auto reader = iw->snapshots.readers.getReader();
     auto readerSegs = reader->segments().size();
     bool reuseIndex = readerSegs == docsPerSeg.size();

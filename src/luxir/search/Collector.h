@@ -4,53 +4,47 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <numbers>
+#include <type_traits>
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #include "luxir/query/Query.h"
+#include "luxir/search/DocIdRun.h"
 #include "luxir/search/DocSet.h"
 #include "luxir/search/Collapse.h"
 #include "luxir/search/Diversify.h"
-#include "luxir/store/RequestCheckpoint.h"
+#include "luxir/search/SegDoc.h"
 
 namespace luxir {
 
-LUXIR_UNALIGNED_START
-class segdoc {
-  // docid must come first in little-endian for it to make up the low bytes of the int64_t
-  int32_t docid;
-  int32_t seg;
-public:
-  segdoc() {}
-  segdoc(int32_t segment, int32_t docid) : docid(docid), seg(segment) {}
-
-  int32_t segment() const {
-    return seg;
+// Which of count scores, at most 16, reach the floor, as a mask. Reads no other.
+inline uint32_t scoresAtLeast(const float* scores, int32_t count, float floor) {
+  assert(count > 0 && count <= 16);
+#if defined(__AVX512F__)
+  auto valid = (__mmask16)(0xffffu >> (16 - count));
+  return _mm512_mask_cmp_ps_mask(valid, _mm512_maskz_loadu_ps(valid, scores), _mm512_set1_ps(floor), _CMP_GE_OQ);
+#else
+#if defined(__AVX2__)
+  if (count == 16) {
+    auto half = [&](int32_t at) {
+      return (uint32_t)_mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(scores + at), _mm256_set1_ps(floor), _CMP_GE_OQ));
+    };
+    return half(0) | half(8) << 8;
   }
-
-  int32_t docId() const {
-    return docid;
-  }
-
-  auto operator<=>(const segdoc &other) const {
-    return std::bit_cast<int64_t>(*this) <=> std::bit_cast<int64_t>(other);
-  }
-
-  bool operator==(const segdoc &other) const {
-    return std::bit_cast<int64_t>(*this) == std::bit_cast<int64_t>(other);
-  }
-
-  // return negative if this < other, positive if this > other, 0 if equal
-  int64_t compare(const segdoc &other) const {
-    return std::bit_cast<int64_t>(*this) - std::bit_cast<int64_t>(other);
-  }
-
-} LUXIR_UNALIGNED_END;
-
-
-
+#endif
+  uint32_t reached = 0;
+  for (int32_t i = 0; i < count; i++) reached |= (uint32_t)(scores[i] >= floor) << i;
+  return reached;
+#endif
+}
 
 struct NoCollapseAdmission {};
 
@@ -161,6 +155,9 @@ class ScoreCollector {
     }
   }
 
+  // Counts hits whose scores are below minCompetitiveVal without a look at each.
+  void countLosers(int64_t hits) requires (!Collapsed) { hitCount += hits; }
+
   bool losesToFloor(int32_t segment, int32_t docid, float score) const requires Collapsed {
     if (pq.size() < (size_t)topCount) return false;
     const ScoreDoc& floor = pq.top();
@@ -191,6 +188,12 @@ class ScoreCollector {
       return std::nextafter(floor.score, std::numeric_limits<float>::infinity());
     }
     return floor.score;
+  }
+
+  // Whether the kept hits all precede `segment`, so that no hit there can
+  // enter at an equal score.
+  bool fullBefore(int32_t segment) const {
+    return topCount > 0 && (int64_t)pq.size() >= topCount && pq.top().doc < segdoc(segment, 0);
   }
 
   int64_t totalHits() const {
@@ -236,11 +239,12 @@ class ScoreCollector {
 
   // Since we use min-heap comparators in our priority queues, the list will be reverse-sorted (smallest last)
   // Repeated calls to pop() on the priority queue will also return the docs in order.
+  // Ends the collection, and may be called again.
   std::span<ScoreDoc> sort() {
     // sort_heap must use the same comparator the heap was built with (scoreAndDocComp),
     // which also gives the stable response order: score desc, then (seg, docid) asc at ties.
     std::span<ScoreDoc> docs = pq.span();
-    std::sort_heap(docs.begin(), docs.end(), scoreAndDocComp);
+    if (!std::is_sorted(docs.begin(), docs.end(), scoreAndDocComp)) std::sort_heap(docs.begin(), docs.end(), scoreAndDocComp);
     return docs;
   }
 
@@ -424,12 +428,14 @@ public:
   int64_t hitThreshold = 0;
   std::atomic<int64_t> hitsCounted{0};
   std::atomic<bool> pruningOpen{true};
+  std::span<segdoc> hitDocs;
 
   MaxScoreAccumulator() : maxScore(std::numeric_limits<float>::lowest()) {
   }
 
-  void holdUntilHits(int64_t threshold, bool boundProven) {
+  void holdUntilHits(int64_t threshold, bool boundProven, std::span<segdoc> docs = {}) {
     hitThreshold = threshold;
+    hitDocs = docs;
     pruningOpen.store(boundProven || threshold <= 0, std::memory_order_relaxed);
   }
 
@@ -437,12 +443,25 @@ public:
     return pruningOpen.load(std::memory_order_relaxed);
   }
 
+  // Hits still to count before pruning opens.
+  int64_t hitsToPrune() const {
+    return canPrune() ? 0
+        : std::max<int64_t>(0, hitThreshold - hitsCounted.load(std::memory_order_relaxed));
+  }
+
   // Returns whether pruning is open after counting `hits` more.
-  bool countHits(int64_t hits) {
+  bool countHits(int64_t hits, int32_t segment = 0, std::span<const int32_t> docs = {}) {
     if (canPrune()) return true;
-    if (hitsCounted.fetch_add(hits, std::memory_order_relaxed) + hits >= hitThreshold) {
+    int64_t from = hitsCounted.fetch_add(hits, std::memory_order_relaxed);
+    if (from + hits >= hitThreshold) {
       pruningOpen.store(true, std::memory_order_relaxed);
       return true;
+    }
+    if (!hitDocs.empty()) {
+      // The count reserves disjoint ranges. The list reads them after all
+      // streams finish, and only if the threshold was never reached.
+      assert(docs.size() == (size_t)hits && (size_t)(from + hits) <= hitDocs.size());
+      std::ranges::transform(docs, hitDocs.begin() + from, [segment](int32_t doc) { return segdoc(segment, doc); });
     }
     return false;
   }
@@ -484,13 +503,15 @@ public:
 class HeldHitCounter {
   static constexpr int64_t kBatch = 32;
   MaxScoreAccumulator* accumulator;
+  int32_t segment;
   int64_t pending = 0;
+  std::array<int32_t, kBatch> docs;
 
 public:
   bool holding;
 
-  HeldHitCounter(MaxScoreAccumulator* accumulator, bool active)
-      : accumulator(accumulator),
+  HeldHitCounter(MaxScoreAccumulator* accumulator, bool active, int32_t segment = 0)
+      : accumulator(accumulator), segment(segment),
         holding(active && accumulator != nullptr && !accumulator->canPrune()) {}
 
   HeldHitCounter(const HeldHitCounter&) = delete;
@@ -501,7 +522,11 @@ public:
   }
 
   bool flush() {
-    if (holding && pending > 0) holding = !accumulator->countHits(pending);
+    if (holding && pending > 0) {
+      auto saved = accumulator->hitDocs.empty()
+          ? std::span<const int32_t>{} : std::span<const int32_t>(docs).first((size_t)pending);
+      holding = !accumulator->countHits(pending, segment, saved);
+    }
     pending = 0;
     return !holding;
   }
@@ -510,9 +535,18 @@ public:
   bool add(int64_t hits) {
     pending += hits;
     if (pending < kBatch) return false;
-    holding = !accumulator->countHits(pending);
-    pending = 0;
-    return !holding;
+    return flush();
+  }
+
+  bool addDoc(int32_t doc) {
+    if (accumulator->hitDocs.empty()) return add(1);
+    docs[(size_t)pending++] = doc;
+    return pending >= std::min(kBatch, accumulator->hitThreshold) && flush();
+  }
+
+  void addWindow(std::span<const int32_t> window) {
+    if (accumulator->hitDocs.empty()) add((int64_t)window.size());
+    else if (!window.empty()) holding = !accumulator->countHits((int64_t)window.size(), segment, window);
   }
 };
 
@@ -533,6 +567,9 @@ enum class DomainBuildMode : uint8_t {
 // allowPruning=false keeps the competitive threshold at lowest. Exact totals
 // may instead come from a separate count or known membership. A bounded count
 // holds the threshold until enough hits have been counted, then permits pruning.
+// visitedRuns (sorted, disjoint, within [0, maxDoc)) are doc runs a seed-window
+// pass already collected: the field-sort prune jumps them like noncompetitive
+// blocks, so it needs sort pruning (allowPruning, no builder).
 template <typename Collector>
 void collectTopK(int32_t segnum, Query::Scorer* scorer, DocSet* filter,
                  DocSetBuilder* builder, Collector& collector, bool allowPruning = true,
@@ -540,12 +577,14 @@ void collectTopK(int32_t segnum, Query::Scorer* scorer, DocSet* filter,
                  DomainBuildMode buildMode = DomainBuildMode::FILTERED_MATCHES,
                  DocSet* rawDomain = nullptr,
                  Query::ReportedTwoPhase reportedTwoPhase =
-                     Query::ReportedTwoPhase::UNKNOWN) {
+                     Query::ReportedTwoPhase::UNKNOWN,
+                 std::span<const DocIdRun> visitedRuns = {},
+                 int32_t maxDoc = PostingsReader::END) {
   constexpr int32_t kAccumulatorPollPeriod = 1024;
   float lastPushedMinCompetitiveScore = std::numeric_limits<float>::lowest();
   int32_t accumulatorPollCount = 0;
   // A bounded hit count holds theta at lowest until enough hits are counted.
-  HeldHitCounter held(accumulator, allowPruning && builder == nullptr);
+  HeldHitCounter held(accumulator, allowPruning && builder == nullptr, segnum);
   auto localMinCompetitiveScore = [&](int32_t nextDoc) {
     if constexpr (requires {
         collector.minCompetitiveScoreForNextDoc(segnum, nextDoc);
@@ -596,7 +635,7 @@ void collectTopK(int32_t segnum, Query::Scorer* scorer, DocSet* filter,
       collector.collect(segnum, doc, score);
       bool localRise = collector.minCompetitiveVal > oldMinCompetitiveVal;
       bool periodicPoll = false;
-      if (held.holding) periodicPoll = held.add(1);
+      if (held.holding) periodicPoll = held.addDoc(doc);
       if (allowPruning && builder == nullptr && accumulator != nullptr) {
         accumulatorPollCount++;
         if (accumulatorPollCount >= kAccumulatorPollPeriod) {
@@ -653,14 +692,33 @@ void collectTopK(int32_t segnum, Query::Scorer* scorer, DocSet* filter,
   if constexpr (hasSortRanges) {
     sortPrune = allowPruning && builder == nullptr;
   }
+  assert(visitedRuns.empty() || sortPrune);
+  // The collector's next competitive range from `from`, less the visited
+  // runs. Consults ascend, so the run cursor only moves forward. Generic in
+  // the collector, so collectors without ranges never instantiate it.
+  [[maybe_unused]] size_t run = 0;
+  [[maybe_unused]] auto nextRange = [&](auto& ranges, int32_t from) {
+    for (;;) {
+      auto range = ranges.nextCompetitiveRange(segnum, from);
+      if (visitedRuns.empty() || range.begin == PostingsReader::END) return range;
+      while (run < visitedRuns.size() && visitedRuns[run].end <= range.begin) run++;
+      if (run == visitedRuns.size()) return range;
+      if (visitedRuns[run].begin > range.begin) {
+        range.end = std::min(range.end, visitedRuns[run].begin);
+        return range;
+      }
+      from = visitedRuns[run].end;
+      if (from >= maxDoc) return decltype(range){PostingsReader::END, PostingsReader::END};
+    }
+  };
 
   if (buildMode == DomainBuildMode::RAW_QUERY_MATCHES) {
     assert(builder != nullptr);
     DocSetProbe rawEligibility(rawDomain);
     DocSetProbe accepted(filter);
-    RequestPoll poll;
+    ReadRequestPoll poll(READ_POLL_DOCS);
     for (;;) {
-      poll.tick();
+      poll();
       int32_t doc = scorer->next();
       if (doc == PostingsReader::END) break;
       if (!rawEligibility.get(doc)) continue;
@@ -738,9 +796,9 @@ void collectTopK(int32_t segnum, Query::Scorer* scorer, DocSet* filter,
 
       int32_t candidate = -1;
       int32_t cursor = 0;
-      RequestPoll poll;
+      ReadRequestPoll poll(READ_POLL_DOCS);
       for (;;) {
-        auto range = collector.nextCompetitiveRange(segnum, cursor);
+        auto range = nextRange(collector, cursor);
         if (range.begin == PostingsReader::END) return;
         if (candidate < range.begin) candidate = align(range.begin);
         if (candidate == PostingsReader::END) return;
@@ -750,7 +808,7 @@ void collectTopK(int32_t segnum, Query::Scorer* scorer, DocSet* filter,
         }
 
         while (candidate < range.end) {
-          poll.tick();
+          poll();
           skipCount(SkipStats::fieldSortExternalApproxCandidates);
           bool inDomain = true;
           if (domainBits != nullptr) {
@@ -795,16 +853,16 @@ void collectTopK(int32_t segnum, Query::Scorer* scorer, DocSet* filter,
   if (filter == nullptr || filter->type == DocSet::BITSET) {
     BitDocSet* bitDocs = (BitDocSet*)filter;
     auto* domainBits = bitDocs ? &bitDocs->bits() : nullptr;
-    RequestPoll poll;
+    ReadRequestPoll poll(READ_POLL_DOCS);
     for (;;) {
-      poll.tick();
+      poll();
       auto doc = scorer->next();
       if (doc == PostingsReader::END) {
         break;
       }
       if constexpr (hasSortRanges) {
         while (sortPrune && doc >= competitiveEnd) {
-          auto range = collector.nextCompetitiveRange(segnum, doc);
+          auto range = nextRange(collector, doc);
           competitiveEnd = range.end;
           if (range.begin <= doc) break;
           doc = scorer->advance(range.begin);
@@ -827,13 +885,13 @@ void collectTopK(int32_t segnum, Query::Scorer* scorer, DocSet* filter,
     std::span<const int32_t> arr = arrDocs->docs();
     const int32_t* cur = arr.data();
     const int32_t* arrEnd = cur + arr.size();
-    RequestPoll poll;
+    ReadRequestPoll poll(READ_POLL_DOCS);
     while (cur != arrEnd) {
-      poll.tick();
+      poll();
       int32_t doc = *cur;
       if constexpr (hasSortRanges) {
         if (sortPrune && doc >= competitiveEnd) {
-          auto range = collector.nextCompetitiveRange(segnum, doc);
+          auto range = nextRange(collector, doc);
           competitiveEnd = range.end;
           if (range.begin > doc) {
             cur = screaming::gallopLowerBound(cur, arrEnd, range.begin);
@@ -875,7 +933,7 @@ inline int64_t collectFirstKConstant(int32_t segnum, Query::Scorer* scorer,
           && segdoc(segnum, doc) >= collector.pq.top().doc;
     } else { unused(doc); return collected >= topCount && !held.holding; }
   };
-  RequestPoll poll;
+  ReadRequestPoll poll(READ_POLL_DOCS);
   auto collectOne = [&](int32_t doc) {
     if (collected < topCount || std::remove_cvref_t<decltype(collector)>::isCollapsed) {
       collector.collect(segnum, doc, scorer->score());
@@ -891,7 +949,7 @@ inline int64_t collectFirstKConstant(int32_t segnum, Query::Scorer* scorer,
     BitDocSet* bitDocs = (BitDocSet*) filter;
     auto* domainBits = bitDocs == nullptr ? nullptr : &bitDocs->bits();
     while (!complete(0)) {
-      poll.tick();
+      poll();
       int32_t doc = scorer->next();
       if (doc == PostingsReader::END) {
         break;
@@ -904,7 +962,7 @@ inline int64_t collectFirstKConstant(int32_t segnum, Query::Scorer* scorer,
     }
   } else {
     for (int32_t doc : ((ArrDocSet*) filter)->docs()) {
-      poll.tick();
+      poll();
       if (scorer->docId() < doc) {
         scorer->advance(doc);
       }
@@ -934,7 +992,7 @@ inline void collectConstantTopKAndDomain(
   assert(collector.topCount > 0);
   skipCount(SkipStats::constantPullDomainCollections);
   int64_t collected = 0;
-  RequestPoll poll;
+  ReadRequestPoll poll(READ_POLL_DOCS);
   auto collectOne = [&](int32_t doc) {
     builder.add(doc);
     if (collected < collector.topCount) {
@@ -949,7 +1007,7 @@ inline void collectConstantTopKAndDomain(
     BitDocSet* bitDocs = (BitDocSet*) filter;
     auto* domainBits = bitDocs == nullptr ? nullptr : &bitDocs->bits();
     for (;;) {
-      poll.tick();
+      poll();
       int32_t doc = scorer->next();
       if (doc == PostingsReader::END) {
         break;
@@ -962,7 +1020,7 @@ inline void collectConstantTopKAndDomain(
   } else {
     assert(filter->type == DocSet::ARRAY);
     for (int32_t doc : ((ArrDocSet*) filter)->docs()) {
-      poll.tick();
+      poll();
       if (scorer->docId() < doc) {
         scorer->advance(doc);
       }
@@ -982,7 +1040,7 @@ inline int64_t countMatchesWindowed(BulkScorer* bulk, DocSet* filter,
   int64_t count = 0;
   int32_t cursor = 0;
   while (cursor != PostingsReader::END && cursor < maxDoc) {
-    pollRequest();
+    pollReadWindow();
     int32_t next = bulk->countNextWindow(count, builder, filter, cursor, maxDoc);
     if (next == PostingsReader::END) {
       break;
@@ -1002,7 +1060,7 @@ inline int64_t countMatchesInRange(BulkScorer* bulk, DocSet* filter,
   int64_t count = 0;
   int32_t cursor = min;
   while (cursor != PostingsReader::END && cursor < max) {
-    pollRequest();
+    pollReadWindow();
     int32_t next = bulk->countNextWindow(count, nullptr, filter, cursor, max);
     if (next == PostingsReader::END) break;
     assert(next > cursor);
@@ -1025,9 +1083,9 @@ void visitMatchesInRange(Query::Scorer* scorer, DocSet* filter,
       return scorer->docId() < target ? scorer->advance(target) : scorer->docId();
     } else return scorer->advanceWindow(target, max);
   };
-  RequestPoll poll;
+  ReadRequestPoll poll(READ_POLL_DOCS);
   for (int32_t doc = advance(min); doc < max; doc = advance(doc + 1)) {
-    poll.tick();
+    poll();
     if (accepted.get(doc) && !visitor(doc)) break;
   }
 }
@@ -1079,7 +1137,7 @@ inline void collectFirstKConstantWindowed(
   ScoreWindow window;
   while (cursor != PostingsReader::END && cursor < maxDoc
          && collected < collector.topCount) {
-    pollRequest();
+    pollReadWindow();
     int32_t next = bulk->scoreNextWindow(window, filter, cursor, maxDoc,
                                          std::numeric_limits<float>::lowest());
     if (builder != nullptr) {
@@ -1127,7 +1185,7 @@ inline void collectFirstKConstantWindowed(
   }
   int64_t count = 0;
   while (cursor != PostingsReader::END && cursor < maxDoc) {
-    pollRequest();
+    pollReadWindow();
     int64_t before = count;
     int32_t next = bulk->countNextWindow(count, builder, filter, cursor, maxDoc);
     if (held.holding) {
@@ -1163,7 +1221,7 @@ int64_t feedMatchWindows(int32_t segnum, BulkScorer* bulk, DocSet* filter,
   int32_t cursor = begin;
   int64_t emitted = 0;
   while (cursor < end) {
-    pollRequest();
+    pollReadWindow();
     int32_t next = bulk->matchNextWindow(window, filter, cursor, end);
     emitted += window.size;
     if (builder != nullptr) {
@@ -1214,15 +1272,19 @@ inline int64_t nextVisitedLeaf(std::span<const uint64_t> visited,
 // uncounted. visitedBlocks (with its block geometry) marks key blocks an
 // earlier seeded pass already enumerated: the walk jumps them, and window
 // production stops before the next visited block, coalescing unvisited runs.
+// visitedRuns (sorted, disjoint) are doc runs a seed-window pass already
+// collected: the walk jumps them the same way.
 template <typename Collector>
 void collectTopKMatchWindowed(int32_t segnum, BulkScorer* bulk, DocSet* filter,
                               DocSetBuilder* builder, Collector& collector,
                               int32_t maxDoc, bool allowPruning = false,
                               std::span<const uint64_t> visitedBlocks = {},
-                              int32_t visitedBlockSize = 0) {
+                              int32_t visitedBlockSize = 0,
+                              std::span<const DocIdRun> visitedRuns = {}) {
   assert(bulk != nullptr);
   assert(visitedBlocks.empty() || visitedBlockSize > 0);
   int32_t cursor = 0;
+  size_t run = 0;
   constexpr bool hasSortRanges =
       requires { collector.nextCompetitiveRange(segnum, (int32_t)0); };
   [[maybe_unused]] bool sortPrune = false;
@@ -1256,6 +1318,16 @@ void collectTopKMatchWindowed(int32_t segnum, BulkScorer* bulk, DocSet* filter,
       int64_t limit = ((int64_t)rangeEnd + visitedBlockSize - 1) / visitedBlockSize;
       int64_t next = nextVisitedLeaf(visitedBlocks, block + 1, limit);
       rangeEnd = (int32_t)std::min<int64_t>(rangeEnd, next * visitedBlockSize);
+    }
+    if (run < visitedRuns.size()) {
+      while (run < visitedRuns.size() && visitedRuns[run].end <= cursor) run++;
+      if (run < visitedRuns.size()) {
+        if (visitedRuns[run].begin <= cursor) {
+          cursor = visitedRuns[run].end;
+          continue;
+        }
+        rangeEnd = std::min(rangeEnd, visitedRuns[run].begin);
+      }
     }
     feedMatchWindows(segnum, bulk, filter, builder, collector, cursor,
                      rangeEnd);
@@ -1362,6 +1434,10 @@ struct ExactDomainSortCosts {
   static constexpr double kScanDocCost = 1;
   // Per level of the heap (log2 k) a doc entering the top k sifts through.
   static constexpr double kAdmitLevelCost = 3;
+  // A leaf of a value-range domain (ValueRangeSortDomain): every value of it
+  // is decoded and tested, however few lie in the range.
+  static constexpr double kRangeLeafCost =
+      kBoundOrderLeafCost + kScanDocCost * NumColumnFormat::LEAF_ZONE_SIZE;
   // The first bound-order checkpoint waits for this many expected proofs
   // under the prior, so a domain that meets it rarely shows none: P ~
   // exp(-8); and for at least kMinCheckpointLeaves leaves, which small floors
@@ -1704,7 +1780,8 @@ inline bool leafVisited(std::span<const uint64_t> visited, int64_t leaf) {
 // leaves from `leaf` on in doc order, unclassified, until at least `budget`
 // docs and the end of a leaf, returning the leaf to resume at (the scan).
 // The forward walks share one cursor, so the walk resumes at any level
-// where it stopped.
+// where it stopped. boundOrderLeaf(rank) gives bound order over the ranks
+// [boundOrderBegin, boundOrderEnd); a leaf outside them holds no domain doc.
 //
 // Bitset domain: a whole-segment word span (a cached set or liveDocs), or an
 // empty span meaning every doc (match-all with no deletes). Leaves gather
@@ -1740,6 +1817,10 @@ public:
     }
     return n;
   }
+
+  int64_t boundOrderBegin() const { return 0; }
+  int64_t boundOrderEnd() const { return plan.leafCount; }
+  auto boundOrderLeaf(int64_t rank) const { return plan.batch->boundOrderLeaf(rank); }
 
   int64_t nextLeaf(int64_t leaf) const {
     if (words.empty()) return leaf;
@@ -1803,6 +1884,10 @@ public:
         outKeys(pool.make_span<int64_t>((size_t)plan.leafSize)),
         cursor(docs.data()) {}
 
+  int64_t boundOrderBegin() const { return 0; }
+  int64_t boundOrderEnd() const { return plan.leafCount; }
+  auto boundOrderLeaf(int64_t rank) const { return plan.batch->boundOrderLeaf(rank); }
+
   void gatherLeaf(int64_t leaf) {
     const int32_t* end = docs.data() + docs.size();
     const int32_t* lo = std::lower_bound(docs.data(), end, leafStart(leaf));
@@ -1850,7 +1935,7 @@ public:
       }
       budget -= hi - cursor;
       while (cursor < hi) {
-        pollRequest();
+        pollReadWindow();
         const int32_t* batchEnd =
             cursor + std::min((size_t)(hi - cursor), outKeys.size());
         feed(cursor, batchEnd);
@@ -1859,6 +1944,74 @@ public:
       if (resume >= 0) return std::min(resume, plan.leafCount);
     }
     return plan.leafCount;
+  }
+};
+
+// Value-range domain: the docs whose value in the sort column lies inside the
+// envelope of `keys`, of every doc or of a live-docs word span. No set exists;
+// a leaf crossing an edge tests each value it gathers. The column's bound order
+// starts with every leaf bounded before the envelope's best edge, those past it
+// and those crossing it alike, so this order is a rearrangement: the leaves
+// past the edge (never visited), the ones crossing it, bounded by the edge
+// itself, then the column's own order up to the leaves past the worst edge.
+template <typename Collector>
+class ValueRangeSortDomain {
+  using KeyBlockPlan = typename Collector::KeyBlockPlan;
+  using SegmentKeys = typename Collector::SegmentKeys;
+  using RankedLeaf = decltype(std::declval<const SegmentKeys&>().boundOrderLeaf(0));
+  int32_t segnum;
+  std::span<const uint64_t> words;
+  const SegmentKeys& keys;
+  Collector& collector;
+  KeyBlockPlan plan;
+  typename SegmentKeys::Outside outside;
+  std::span<int64_t> crossing;
+  std::span<int32_t> outDocs;
+  std::span<int64_t> outKeys;
+
+public:
+  ValueRangeSortDomain(int32_t segnum, std::span<const uint64_t> words,
+                       const SegmentKeys& keys,
+                       Collector& collector, const KeyBlockPlan& plan,
+                       MemPool& pool)
+      : segnum(segnum), words(words), keys(keys), collector(collector),
+        plan(plan), outside(keys.leavesOutside()),
+        crossing(pool.make_span<int64_t>(
+            (size_t)(keys.leavesBoundedBefore(keys.keyFloor()) - outside.best))),
+        outDocs(pool.make_span<int32_t>((size_t)plan.leafSize)),
+        outKeys(pool.make_span<int64_t>((size_t)plan.leafSize)) {
+    assert(keys.values() > 0);  // an inverted envelope has no best edge
+    keys.leavesAcrossFloor(crossing);
+  }
+
+  int64_t boundOrderBegin() const { return outside.best; }
+  int64_t boundOrderEnd() const { return plan.leafCount - outside.worst; }
+  auto boundOrderLeaf(int64_t rank) const {
+    size_t i = (size_t)(rank - outside.best);
+    return i < crossing.size()
+        ? RankedLeaf{crossing[i], keys.keyFloor()}
+        : keys.boundOrderLeaf(rank);
+  }
+
+  int32_t gatherLeaf(int64_t leaf) {
+    int32_t gathered = plan.batch->gatherLeafMasked(leaf, words, outDocs, outKeys);
+    int32_t n = gathered;
+    if (!keys.leafWithinValues(leaf)) {
+      int64_t floor = keys.keyFloor();
+      int64_t ceiling = keys.keyCeiling();
+      n = 0;
+      for (int32_t i = 0; i < gathered; i++) {
+        int64_t key = outKeys[(size_t)i];
+        outDocs[(size_t)n] = outDocs[(size_t)i];
+        outKeys[(size_t)n] = key;
+        n += (int32_t)((key >= floor) & (key <= ceiling));
+      }
+    }
+    if (n > 0) {
+      collector.admitGathered(segnum, outDocs.first((size_t)n),
+                              outKeys.first((size_t)n), plan.batch);
+    }
+    return n;
   }
 };
 
@@ -1888,7 +2041,7 @@ int64_t walkInDocOrder(int32_t segnum, Collector& collector,
   for (leaf = domain.nextLeaf(leaf); leaf < plan.leafCount;
        leaf = domain.nextLeaf(leaf + 1)) {
     if (leafVisited(visited, leaf)) continue;
-    pollRequest();
+    pollReadWindow();
     if (collector.hitCount - start >= budget) return leaf;
     if (collector.heapFull()) {
       int32_t firstUnseen = (int32_t)(leaf * (int64_t)plan.leafSize);
@@ -1958,8 +2111,9 @@ ExactDomainSortCosts::Rest exactDomainRest(
 }
 
 // Bound order: leaves in ascending (bound, leaf) order, which the column
-// persists per direction (KeyBatch::boundOrderLeaf), so the phase is a scan
-// of that order, resumed at state.rank. A SKIP_STRICT leaf proves global
+// persists per direction (KeyBatch::boundOrderLeaf) and the domain may
+// rearrange around its values, so the phase is a scan of that order, resumed
+// at state.rank. A SKIP_STRICT leaf proves global
 // termination (every later leaf's bound is at least as bad, and the bottom
 // only improves); a SKIP_TIE leaf is skipped alone, and stays settled for
 // the walk. Leaves before state.walked (the walk's prefix) and visited
@@ -1991,8 +2145,9 @@ std::optional<ExactDomainSortPhase> collectTopKBoundOrder(
         ? Costs::firstCheckpoint(state.floor, topCount, route.empty)
         : std::numeric_limits<int64_t>::max();
   }
-  for (; state.rank < plan.leafCount; state.rank++) {
-    auto [leaf, bound] = plan.batch->boundOrderLeaf(state.rank);
+  int64_t end = domain.boundOrderEnd();
+  for (; state.rank < end; state.rank++) {
+    auto [leaf, bound] = domain.boundOrderLeaf(state.rank);
     if (collector.heapFull()) {
       auto cls = collector.classifyBlock(
           segnum, (int32_t)(leaf * (int64_t)plan.leafSize), bound,
@@ -2001,9 +2156,9 @@ std::optional<ExactDomainSortPhase> collectTopKBoundOrder(
         // Every leaf from here on not yet settled is skipped.
         skipCount(SkipStats::fieldSortBestFirstTerminations);
         if (SkipStats::enabled) {
-          for (int64_t r = state.rank; r < plan.leafCount; r++) {
+          for (int64_t r = state.rank; r < end; r++) {
             SkipStats::fieldSortLeavesSkipped +=
-                !settled(plan.batch->boundOrderLeaf(r).leaf);
+                !settled(domain.boundOrderLeaf(r).leaf);
           }
         }
         return std::nullopt;
@@ -2017,13 +2172,13 @@ std::optional<ExactDomainSortPhase> collectTopKBoundOrder(
       }
     }
     if (settled(leaf)) continue;
-    pollRequest();
+    pollReadWindow();
     settle(leaf);
     skipCount(SkipStats::fieldSortBestFirstLeaves);
     domain.gatherLeaf(leaf);
     leafGathers++;
     int64_t ranks = state.rank + 1;
-    if (ranks == plan.leafCount) return std::nullopt;
+    if (ranks == end) return std::nullopt;
     bool capped = route.gatherCapForTests > 0
         && leafGathers >= route.gatherCapForTests;
     if (capped || ranks >= state.boundCheckpoint) {
@@ -2036,7 +2191,7 @@ std::optional<ExactDomainSortPhase> collectTopKBoundOrder(
           : Costs::readBoundOrder(
                 state.floor, ranks,
                 collector.countKeysBelow(
-                    plan.batch->boundOrderLeaf(ranks).bound, plan.batch),
+                    domain.boundOrderLeaf(ranks).bound, plan.batch),
                 topCount, admitted, route.empty, collector.heapFull());
       auto costs = Costs::costs(exactDomainRest(collector, plan, route, state,
                                                 ranks, plan.leafCount - ranks,
@@ -2072,6 +2227,7 @@ void collectTopKExactDomain(int32_t segnum, Collector& collector,
   assert(plan.batch != nullptr && plan.leafSize != 0);
   ExactDomainSortState state;
   state.floor = route.floor;
+  state.rank = domain.boundOrderBegin();
   state.gatheredBefore = collector.hitCount;
   int64_t firstWalkCheckpoint =
       std::max<int64_t>(collector.topCount, plan.leafSize);
@@ -2142,6 +2298,32 @@ void collectTopKArrayDomain(int32_t segnum,
   ArraySortDomain<Collector> domain(segnum, domainDocs, collector, plan,
                                     pool);
   collectTopKExactDomain(segnum, collector, pool, plan, route, domain);
+}
+
+// Value-range entry: the docs inside the collector's primary value envelope,
+// which must be the whole constraint and hold some value of the segment;
+// liveWords is empty when no doc is deleted. Bound order runs to its proof: a
+// walk in doc order would decode the same leaves, so there is nothing to hand
+// the rest to. False, with nothing collected, when the column has no leaf keys.
+template <typename Collector>
+bool collectTopKValueRange(int32_t segnum, std::span<const uint64_t> liveWords,
+                           Collector& collector, MemPool& pool) {
+  auto plan = collector.maskedKeyBlockPlan();
+  if (plan.batch == nullptr || !collector.primaryKeys.has_value()) return false;
+  const auto& keys = *collector.primaryKeys;
+  // No key inside the envelope reaches what earlier segments hold.
+  if (collector.heapFull() && collector.bottomPrimaryKey() < keys.keyFloor()) return true;
+  ValueRangeSortDomain<Collector> domain(segnum, liveWords, keys, collector, plan, pool);
+  ExactDomainSortRoute route;
+  route.phase = ExactDomainSortPhase::BOUND_ORDER;
+  route.checkProgress = false;
+  ExactDomainSortState state;
+  state.rank = domain.boundOrderBegin();
+  state.visited = pool.make_span_zeroed<uint64_t>((size_t)((plan.leafCount + 63) >> 6));
+  auto rest = collectTopKBoundOrder(segnum, collector, plan, route, domain, state);
+  assert(!rest.has_value());
+  (void)rest;
+  return true;
 }
 
 // Seeded two-pass query-driven field-sort driver. Select the best-bounded
@@ -2307,21 +2489,134 @@ void collectTopKMatchWindowedSeeded(
                            maxDoc, true, visited, plan.leafSize);
 }
 
+// Seed-window driver for a sort whose primary pruner offers seed windows
+// (SortKeyPruner::seedWindows): run the query over the windows, which fills
+// the heap with real matches holding keys near the best; while the heap is
+// short (the pruner sized the windows from a density estimate, and the query
+// may be sparser near the best keys), rebind the clauses, reposition and run
+// the next round's windows, without the runs already visited; then rebind
+// once more, reposition the same product and sweep the segment from its start
+// through the competitive ranges, jumping every visited run. Only the visit
+// order changes, so the results are the unseeded path's; each match is
+// collected once, so hitCount keeps pruned-path semantics. The plan must
+// support reposition.
+template <typename Collector>
+void collectTopKMatchWindowedSeedWindows(int32_t segnum, BulkScorer* bulk,
+                                         DocSet* filter, Collector& collector,
+                                         int32_t maxDoc) {
+  assert(bulk != nullptr);
+  std::span<const DocIdRun> windows = collector.takeSeedWindows(0);
+  if (!windows.empty()) {
+    skipCount(SkipStats::fieldSortSeedWindowActivations);
+    for (int32_t round = 0;;) {
+      for (const DocIdRun& window : windows) {
+        feedMatchWindows(segnum, bulk, filter, nullptr, collector, window.begin,
+                         window.end);
+        skipCount(SkipStats::fieldSortSeedWindows);
+      }
+      if (!collector.wantsSeedRound(++round)) break;
+      windows = collector.takeSeedWindows(round);
+      if (windows.empty()) break;
+      skipCount(SkipStats::fieldSortSeedWindowRounds);
+      collector.rebindAfterSeeding();
+      bulk->reposition(0);
+    }
+    collector.rebindAfterSeeding();
+    bulk->reposition(0);
+  }
+  collectTopKMatchWindowed(segnum, bulk, filter, nullptr, collector, maxDoc,
+                           true, {}, 0, collector.seededRuns());
+}
+
+// The pull-scorer form of collectTopKMatchWindowedSeedWindows, for plans
+// with no match-window product (such as an uncached range on a column-only
+// field): advance the scorer through each round's seed windows, collecting
+// the matches inside them, rebind the clauses and reset the scorer between
+// rounds and before the pruned collectTopK over the segment, which jumps
+// every visited run. The same guarantees hold: only the visit order changes
+// and each match is collected once. The plan must support reset, and the
+// collector needs no scores.
+template <typename Collector>
+void collectTopKSeedWindows(int32_t segnum, Query::Scorer* scorer, DocSet* filter,
+                            Collector& collector, int32_t maxDoc,
+                            Query::ReportedTwoPhase reportedTwoPhase) {
+  assert(scorer != nullptr);
+  assert(!collector.needsScores);
+  std::span<const DocIdRun> windows = collector.takeSeedWindows(0);
+  if (!windows.empty()) {
+    skipCount(SkipStats::fieldSortSeedWindowActivations);
+    skipCount(SkipStats::fieldSortSeedWindowPullActivations);
+    DocSetProbe accepted(filter);
+    ReadRequestPoll poll(READ_POLL_DOCS);
+    for (int32_t round = 0;;) {
+      for (const DocIdRun& window : windows) {
+        int32_t doc = scorer->docId();
+        if (doc < window.begin) doc = scorer->advance(window.begin);
+        for (; doc < window.end; doc = scorer->next()) {
+          poll();
+          if (accepted.get(doc)) collector.collect(segnum, doc, 0.0f);
+        }
+        skipCount(SkipStats::fieldSortSeedWindows);
+        if (doc == PostingsReader::END) break;
+      }
+      if (!collector.wantsSeedRound(++round)) break;
+      windows = collector.takeSeedWindows(round);
+      if (windows.empty()) break;
+      skipCount(SkipStats::fieldSortSeedWindowRounds);
+      collector.rebindAfterSeeding();
+      scorer->reset();
+      accepted.reset(filter);  // a forward probe, rewound with the scorer
+    }
+    collector.rebindAfterSeeding();
+    scorer->reset();
+  }
+  collectTopK(segnum, scorer, filter, nullptr, collector, true, nullptr,
+              DomainBuildMode::FILTERED_MATCHES, nullptr, reportedTwoPhase,
+              collector.seededRuns(), maxDoc);
+}
+
 // Rank score windows into a top-k collector. This is intentionally only a
 // ranking primitive; callers that need an exact count or materialized domain
 // compose it with countMatchesWindowed using an independent scorer supplier.
 // allowPruning=false pins theta at lowest so every match is scored.
-template <typename Collector>
+//
+// exactSource rescores pruned candidates in the canonical clause order (see
+// BulkScorer::scoreCandidatesExact), so every route ranks by the same score
+// bits. It is a BulkScorer* or a callable that builds one on first use and may
+// return nullptr. Only a candidate that can still enter the collector is
+// rescored, and only from a window whose scores are not already canonical:
+// the rest are rejected on either score, since the two differ by rounding only.
+template <typename Collector, typename ExactSource = std::nullptr_t>
 void collectTopKWindowed(int32_t segnum, BulkScorer* bulk, DocSet* filter,
                          Collector& collector, MaxScoreAccumulator* accumulator,
                          int32_t maxDoc, bool allowPruning = true,
-                         BulkScorer* exactScorer = nullptr) {
+                         ExactSource exactSource = nullptr) {
   static_assert(requires(Collector& c) { c.minCompetitiveVal; },
                 "collectTopKWindowed is only for score top-k collectors");
+  constexpr bool lazyExact = std::is_invocable_r_v<BulkScorer*, ExactSource&>;
+  // A pruned sum is within a few ulps of its canonical rescore.
+  constexpr float rescoreMargin = 0x1p-16f;
+  auto belowMargin = [](float score) { return score - std::fabs(score) * rescoreMargin; };
+
+  BulkScorer* exactScorer = nullptr;
+  bool rescoring = false;
+  if constexpr (lazyExact) {
+    rescoring = collector.topCount > 0;
+  } else {
+    exactScorer = exactSource;
+    rescoring = exactScorer != nullptr && collector.topCount > 0;
+  }
 
   assert(bulk != nullptr);
+  // Without rounding a threshold needs no margin, so hits that tie at the
+  // largest possible score end the search.
+  if (bulk->scoresInAnyOrder()) rescoring = false;
+  // Only a bulk that rescores exactly itself vouches for its windows: a
+  // wrapper may forward an inner bulk's window and then change its scores.
+  bool trustCanonical = bulk->supportsExactCandidateScoring();
   bulk->setTopKDepth(collector.topCount, allowPruning);
-  HeldHitCounter held(accumulator, allowPruning);
+  if (rescoring || !allowPruning) bulk->allowAnySumOrder();
+  HeldHitCounter held(accumulator, allowPruning, segnum);
   int32_t cursor = 0;
   ScoreWindow window;
   while (cursor != PostingsReader::END && cursor < maxDoc) {
@@ -2342,25 +2637,56 @@ void collectTopKWindowed(int32_t segnum, BulkScorer* bulk, DocSet* filter,
         && theta > std::numeric_limits<float>::lowest()) {
       collector.countIncomplete = true;
     }
-    pollRequest();
-    int32_t next = bulk->scoreNextWindow(window, filter, cursor, maxDoc, theta);
-
-    if (exactScorer != nullptr && window.size > 0) {
-      assert(exactScorer->supportsExactCandidateScoring());
-      exactScorer->scoreCandidatesExact(
-          window.docs.first((size_t) window.size),
-          window.scores.first((size_t) window.size));
+    if (rescoring && theta > std::numeric_limits<float>::lowest()) {
+      // Keep candidates whose pruned sum rounds just below theta, so a
+      // canonical tie at theta survives to be rescored.
+      theta = belowMargin(theta);
     }
-    for (int32_t i = 0; i < window.size; i++) {
+    window.canonicalScores = false;
+    pollReadWindow();
+    int32_t next = bulk->scoreNextWindow(window, filter, cursor, maxDoc, theta);
+    bool rescoreWindow = rescoring && !(trustCanonical && window.canonicalScores);
+
+    auto collect = [&](int32_t i) LUXIR_INLINE {
       int32_t doc = window.docs[(size_t) i];
       float score = window.scores[(size_t) i];
+      if (rescoreWindow) {
+        float floor = collector.minCompetitiveVal;
+        if (accumulator != nullptr) floor = std::max(floor, accumulator->get());
+        if (score >= belowMargin(floor)) {
+          if constexpr (lazyExact) {
+            if (exactScorer == nullptr) {
+              exactScorer = exactSource();
+              rescoring = rescoreWindow = exactScorer != nullptr;
+            }
+          }
+          if (exactScorer != nullptr) {
+            assert(exactScorer->supportsExactCandidateScoring());
+            exactScorer->scoreCandidatesExact(std::span<int32_t>(&doc, 1),
+                                              std::span<float>(&score, 1));
+          }
+        }
+      }
       float oldMinCompetitiveVal = collector.minCompetitiveVal;
       collector.collect(segnum, doc, score);
       if (accumulator != nullptr && collector.minCompetitiveVal > oldMinCompetitiveVal) {
         accumulator->accumulate(collector.minCompetitiveVal);
       }
+    };
+    if constexpr (requires { collector.countLosers(0); }) {
+      // Most hits of a long list lose to those that are held.
+      constexpr int32_t GROUP = 16;
+      for (int32_t start = 0; start < window.size; start += GROUP) {
+        int32_t count = std::min(GROUP, window.size - start);
+        float floor = collector.minCompetitiveVal;
+        uint32_t hits = scoresAtLeast(window.scores.data() + start, count, rescoreWindow ? belowMargin(floor) : floor);
+        collector.countLosers(count - std::popcount(hits));
+        for (; hits != 0; hits &= hits - 1) collect(start + std::countr_zero(hits));
+      }
+    } else {
+      for (int32_t i = 0; i < window.size; i++) collect(i);
     }
-    if (held.holding) held.add(window.size);
+    if (held.holding) held.addWindow(window.docs.first((size_t)window.size));
 
     if (next == PostingsReader::END) {
       break;

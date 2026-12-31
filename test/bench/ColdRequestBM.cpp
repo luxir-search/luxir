@@ -12,6 +12,7 @@
 #include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/query/BooleanQuery.h"
+#include "luxir/query/TermInSetQuery.h"
 #include "luxir/search/Collector.h"
 #include "luxir/store/CacheRound.h"
 #include "luxir/store/FSDirectory.h"
@@ -40,6 +41,7 @@
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <numbers>
 #include <numeric>
 #include <semaphore>
 #include <set>
@@ -75,6 +77,17 @@ uint32_t envNumber(const char* key, std::string_view fallback) {
 
 void require(bool condition, std::string_view message) {
   if (!condition) throw std::runtime_error(std::string(message));
+}
+
+// A slow source: LUXIR_BENCH_DELAY_US per read, LUXIR_BENCH_DELAY_CONCURRENCY reads at once, and
+// LUXIR_BENCH_DELAY_MB_PER_S of aggregate bandwidth in units of 10^6 bytes (0 for unlimited).
+ReadDelay sourceDelay() {
+  ReadDelay delay;
+  delay.latency = std::chrono::microseconds(envNumber("LUXIR_BENCH_DELAY_US", "0"));
+  delay.bytesPerSecond = (uint64_t)envNumber("LUXIR_BENCH_DELAY_MB_PER_S", "0") * 1'000'000;
+  delay.concurrency = envNumber("LUXIR_BENCH_DELAY_CONCURRENCY", "64");
+  require(delay.concurrency > 0, "LUXIR_BENCH_DELAY_CONCURRENCY must be positive");
+  return delay;
 }
 
 class SourceDirectory {
@@ -137,11 +150,13 @@ struct SourceDispatch {
   std::atomic<uint32_t> active = 0;
   std::atomic<uint32_t> peak = 0;
   std::atomic<uint64_t> calls = 0;
+  std::atomic<uint64_t> waves = 0; // Delayed reads that found the source idle: dependent round trips.
 
   explicit SourceDispatch(ReadDelay delay) : delay(delay) {}
   void resetPeak() {
     peak = 0;
-    if (delay.latency.count()) {
+    waves = 0;
+    if (delay.slows()) {
       delayed.reset();
       delayed = std::make_unique<DelayingReadSource>(mux, delay);
     }
@@ -161,7 +176,7 @@ public:
   Shape shape() const override {
     auto shape = file->shape();
     // RAM reads complete inline. The delayed source accepts async submissions.
-    if (dispatch->delay.latency.count()) shape.concurrency = dispatch->delay.concurrency;
+    if (dispatch->delay.slows()) shape.concurrency = dispatch->delay.concurrency;
     return shape;
   }
   void read(std::span<const ReadOp> ops, ReadDone done) noexcept override {
@@ -172,8 +187,11 @@ public:
           auto op = ops[i];
           checkReadOp(op, size());
           op.offset += offset;
-          dispatch->delayed->read(std::span(&op, 1),
-              [done, i](size_t, std::exception_ptr error) { done(i, error); });
+          if (!dispatch->active.fetch_add(1)) ++dispatch->waves;
+          dispatch->delayed->read(std::span(&op, 1), [source = dispatch, done, i](size_t, std::exception_ptr error) {
+            --source->active;
+            done(i, error);
+          });
         } catch (...) { done(i, std::current_exception()); }
       }
       return;
@@ -447,6 +465,7 @@ struct Sample {
   uint32_t peak = 0;
   uint64_t warmCalls = 0;
   uint32_t retrievalWaves = 0;
+  uint64_t sourceWaves = 0;
 };
 
 void collect(Sample& sample, const MeasuredDirectory::Mark& open, const MeasuredDirectory::Mark& cold,
@@ -484,10 +503,7 @@ void coldRequest(benchmark::State& state, Shape shape, const char* name, int seg
                  OrdFormat idFormat) {
   auto mode = env("LUXIR_BENCH_COLD_SOURCE", "ram");
   require(mode == "ram" || mode == "fs" || mode == "direct", "invalid LUXIR_BENCH_COLD_SOURCE");
-  ReadDelay delay;
-  delay.latency = std::chrono::microseconds(envNumber("LUXIR_BENCH_DELAY_US", "0"));
-  delay.concurrency = envNumber("LUXIR_BENCH_DELAY_CONCURRENCY", "64");
-  require(delay.concurrency > 0, "LUXIR_BENCH_DELAY_CONCURRENCY must be positive");
+  auto delay = sourceDelay();
   auto hook = env("LUXIR_BENCH_COLD_HOOK");
   bool trace = env("LUXIR_BENCH_COLD_TRACE") == "1";
   auto cell = std::format("{}/{}/{}", name, segments, large ? "large" : "small");
@@ -555,6 +571,8 @@ void coldRequest(benchmark::State& state, Shape shape, const char* name, int seg
   options.capacityBytes = 2 * indexBytes + (64ULL << 20);
   options.chunkBytes = 4096;
   options.reclaimReserveBytes = 0;
+  // The cache's merge gap in bytes (cache.merge-gap-bytes), standing in for a remote source's declared gap.
+  options.mergeGapBytes = envNumber("LUXIR_BENCH_COLD_GAP", "0");
   std::vector<Sample> samples;
   std::map<std::string_view, uint64_t> logicalBytes;
   std::array<uint64_t, logicalKindNames.size()> askedBytes{};
@@ -619,7 +637,10 @@ void coldRequest(benchmark::State& state, Shape shape, const char* name, int seg
         }
       }
     }
-    if (counted) sample.peak = counted->dispatch->peakConcurrency();
+    if (counted) {
+      sample.peak = counted->dispatch->peakConcurrency();
+      sample.sourceWaves = counted->dispatch->waves;
+    }
     auto warm = request(engine, reader, shape, ids);
     warm->execute(-2);
     require(answers(*warm, shape, ids) == expected, "warm answer differs from direct");
@@ -645,6 +666,8 @@ void coldRequest(benchmark::State& state, Shape shape, const char* name, int seg
   state.counters["bytes"] = average(&Sample::bytes);
   state.counters["peak"] = average(&Sample::peak);
   state.counters["warm_calls"] = average(&Sample::warmCalls);
+  if (delay.slows()) state.counters["source_waves"] = average(&Sample::sourceWaves);
+  if (delay.bytesPerSecond) state.counters["mb_per_s"] = (double)delay.bytesPerSecond / 1e6;
   if (trace) {
     state.counters["retrieval_waves"] = average(&Sample::retrievalWaves);
     state.counters["id_trie_asked_bytes"] = (double)idTrieAsked / samples.size();
@@ -850,6 +873,7 @@ public:
                                 ReadExtent extent, PartKind kind) override {
     return core->tryPin(ledger, file, extent, kind);
   }
+  uint64_t readThroughBytes(cache::FileState& file) const noexcept override { return core->readThroughBytes(file); }
   cache::SubmitResult submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
       std::span<const cache::CacheRead> advisory, std::span<cache::CacheResult> results, RequestControl* caller,
       const ReadContextPtr& context) noexcept override {
@@ -881,6 +905,7 @@ public:
   }
   void adopt(cache::Ledger& parent, cache::Ledger& round) noexcept override { core->adopt(parent, round); }
   void release(cache::Ledger& ledger) noexcept override { core->release(ledger); }
+  void finishedReading(cache::FileState& file, ReadExtent extent) noexcept override { core->finishedReading(file, extent); }
 };
 
 using Chunks = std::set<std::pair<std::string, uint64_t>>;
@@ -1280,6 +1305,7 @@ void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t ch
   options.headroom = false;
   options.evict = true;
   options.reclaimReserveBytes = 0;
+  options.mergeGapBytes = envNumber("LUXIR_BENCH_COLD_GAP", "0");
   Footprints footprint;
   auto sample = [&](ReadDelay delay, bool probe, size_t iteration) {
     auto counted = std::make_shared<MeasuredDirectory>(ram, snapshot.files, delay);
@@ -1323,7 +1349,7 @@ void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t ch
     auto& cold = *coldOwner;
     BaselineSample result;
     {
-      if (cell.stored) {
+      if (cell.stored || ids) {
         Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* {
           ++result.retrievalWaves;
           return nullptr;
@@ -1334,7 +1360,7 @@ void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t ch
         });
       }
       auto unlisten = scope_guard([&] {
-        if (cell.stored) {
+        if (cell.stored || ids) {
           Signal::unlisten("retrievalReadWave");
           Signal::unlisten("retrievalStoredChunkDecoded");
         }
@@ -1437,9 +1463,7 @@ void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t ch
       (unsigned long long)indexBytes, (unsigned long long)options.capacityBytes,
       (unsigned long long)footprint.consumed, (unsigned long long)footprint.projected,
       (unsigned long long)footprint.open, (unsigned long long)footprint.overhead, (unsigned long long)footprint.cap);
-  ReadDelay delay;
-  delay.latency = std::chrono::microseconds(envNumber("LUXIR_BENCH_DELAY_US", "0"));
-  delay.concurrency = envNumber("LUXIR_BENCH_DELAY_CONCURRENCY", "64");
+  auto delay = sourceDelay();
   std::vector<BaselineSample> samples;
   for (auto _ : state) {
     auto entry = sample(delay, false, samples.size());
@@ -1469,10 +1493,8 @@ void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t ch
   state.counters["bytes"] = med.source.bytes;
   state.counters["term_rounds"] = med.termRounds;
   state.counters["source_rounds"] = med.sourceRounds;
-  if (cell.stored) {
-    state.counters["retrieval_waves"] = med.retrievalWaves;
-    state.counters["decodes"] = med.decodes;
-  }
+  if (cell.stored || ids) state.counters["retrieval_waves"] = med.retrievalWaves;
+  if (cell.stored) state.counters["decodes"] = med.decodes;
   state.counters["submit_rounds"] = med.rounds;
   state.counters["pinned_peak"] = med.pins;
   state.counters["cache_peak"] = med.charge;
@@ -1635,9 +1657,7 @@ void ordinalPage(benchmark::State& state, int segments, bool large, OrdFormat fo
     const auto& [file, kind, start, bytes] = range;
     return std::format("{} {} {} +{}", file, logicalKindNames[(size_t)kind], start, bytes);
   };
-  ReadDelay delay;
-  delay.latency = std::chrono::microseconds(envNumber("LUXIR_BENCH_DELAY_US", "0"));
-  delay.concurrency = envNumber("LUXIR_BENCH_DELAY_CONCURRENCY", "64");
+  auto delay = sourceDelay();
   for (auto _ : state) {
     auto counted = std::make_shared<MeasuredDirectory>(source, snapshot.files, delay);
     cache::CacheOptions options;
@@ -1847,9 +1867,7 @@ void numericPage(benchmark::State& state, int segments, bool sparse, bool constr
   auto values = [](const LocalReq& req) { return std::get<api::ColInt>(req.docList("q")->columns.at("value_i").kind).v; };
   auto expected = run(direct);
   require(expected->ok() && expected->getMatchCount("q") == pageHits, "wrong direct page");
-  ReadDelay delay;
-  delay.latency = std::chrono::microseconds(envNumber("LUXIR_BENCH_DELAY_US", "0"));
-  delay.concurrency = envNumber("LUXIR_BENCH_DELAY_CONCURRENCY", "64");
+  auto delay = sourceDelay();
   uint64_t waits = 0, calls = 0, bytes = 0, warmCalls = 0, failures = 0;
   for (auto _ : state) {
     auto counted = std::make_shared<MeasuredDirectory>(source, snapshot.files, delay);
@@ -1892,6 +1910,174 @@ void numericPage(benchmark::State& state, int segments, bool sparse, bool constr
   state.counters["warm_calls"] = (double)warmCalls / ok;
   state.counters["bytes"] = (double)bytes / ok;
   state.counters["failures"] = (double)failures;
+}
+
+// Geo and range field queries over points spread evenly: 90% of the locations in a region of 25 by 40
+// degrees, the rest over the world, and intervals of up to 1e5 in 1e9.
+struct PointsFixture {
+  std::shared_ptr<RAMDir> dir = std::make_shared<RAMDir>();
+  CommitSnapshot snapshot;
+  uint64_t bytes = 0;
+};
+
+void pointsSchema(CollectionHelper& helper) {
+  SchemaBuilder schema;
+  auto& text = schema.field(body);
+  text.type = api::FieldDef::FieldClass::TEXT;
+  text.stored = false;
+  schema.analyzer(text, "whitespace");
+  auto& location = schema.field("location");
+  location.type = api::FieldDef::FieldClass::GEO_POINT;
+  location.index = api::FieldDef::IndexMode::RANGE;
+  location.column = true;
+  auto& span = schema.field("span");
+  span.type = api::FieldDef::FieldClass::LONG_RANGE;
+  span.index = api::FieldDef::IndexMode::RANGE;
+  schema.set(helper.collection());
+}
+
+// The index of the last segment count asked for; every cell of a count shares it.
+const PointsFixture& pointsFixture(int segments) {
+  static int built = 0;
+  static std::optional<PointsFixture> fixture;
+  if (built == segments) return *fixture;
+  fixture.emplace();
+  built = segments;
+  LuxirNode node;
+  CollectionHelper helper(node);
+  pointsSchema(helper);
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(segments + 2);
+  writer->perInverterRamBytes = 512ULL << 20;
+  int docs = (unit_tests ? 1 << 14 : 1 << 21) / segments;
+  SplitMix64 rng(17);
+  auto uniform = [&](double lo, double hi) { return lo + (hi - lo) * (double)(rng() >> 11) * 0x1p-53; };
+  auto slot = [](api::Map& map, std::string_view name, auto& mr) -> auto& {
+    return api::build::mapSlot<api::Val>(map.fields, 3, name, mr)->kind;
+  };
+  for (int segment = 0; segment < segments; ++segment) {
+    for (int start = 0; start < docs; start += 4096) {
+      CollectionHelper::UpdateBuilder batch;
+      for (int doc = start; doc < std::min(start + 4096, docs); ++doc) {
+        batch.addRaw([&](api::Map& map, std::pmr::memory_resource& mr) {
+          slot(map, body, mr) = std::string_view(rng() % 100 ? "filler" : "needle");
+          bool region = rng() % 10 != 0;
+          auto& point = slot(map, "location", mr).template emplace<api::ArrDouble>();
+          auto* lonLat = api::build::allocArray(point.v, 2, mr);
+          lonLat[0] = region ? uniform(-10, 30) : uniform(-180, 180);
+          lonLat[1] = region ? uniform(35, 60) : uniform(-90, 90);
+          auto& interval = slot(map, "span", mr).template emplace<api::Map>();
+          int64_t from = (int64_t)(rng() % 1'000'000'000);
+          api::build::mapSlot<api::Val>(interval.fields, 2, "gte", mr)->kind = from;
+          api::build::mapSlot<api::Val>(interval.fields, 2, "lte", mr)->kind = from + (int64_t)(rng() % 100'000);
+        });
+      }
+      require(helper.submit(batch).success, "points indexing failed");
+    }
+    helper.commit();
+  }
+  fixture->snapshot = *writer->snapshots.snapshot();
+  fixture->snapshot.openCores.clear();
+  for (const auto& file : fixture->snapshot.files) {
+    fixture->dir->copyFile(writer->dir, file.name);
+    fixture->bytes += file.size;
+  }
+  return *fixture;
+}
+
+enum class PointsUse { COUNT, PAGE, TERM };
+enum class PointsStore { COLD, REPEAT, CACHED, DIRECT };
+
+// Each iteration of a cold cell opens a fresh cache over the delayed source. The others repeat one
+// request: over a cache holding what it read the first time, or every point, or over direct images.
+void pointsRequest(benchmark::State& state, std::string_view query, int segments, PointsUse use, PointsStore store) {
+  const auto& fixture = pointsFixture(segments);
+  LuxirNode node;
+  CollectionHelper helper(node);
+  pointsSchema(helper);
+  auto direct = std::make_shared<IndexReader>(*fixture.dir, fixture.snapshot);
+  require(direct->segments().size() == (size_t)segments, "wrong segment count");
+  auto run = [&](const auto& reader, std::string_view query, PointsUse use) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = reader;
+    auto& top = req->topDocs("q").countLimit().getScores().documentFormat(api::DocFormat::COLUMNS).fields({"_score_"});
+    auto& mr = top.mr();
+    auto build = [&]() -> api::Query {
+      if (query == "box_small") return qb::geoBox(mr, "location", 48.0, 48.5, 2.0, 2.5);
+      if (query == "box_medium") return qb::geoBox(mr, "location", 45.0, 50.0, 2.0, 7.0);
+      if (query == "box_half") return qb::geoBox(mr, "location", 34.0, 61.0, -11.0, 11.0);
+      if (query == "box_most") return qb::geoBox(mr, "location", 34.0, 61.0, -11.0, 25.0);
+      if (query == "box_global") return qb::geoBox(mr, "location", -89.0, 89.0, -179.0, 179.0);
+      if (query == "distance") return qb::geoDistance(mr, "location", 48.0, 2.0, 20'000);
+      if (query == "polygon") {
+        qb::GeoRing ring;
+        for (int i = 0; i < 64; ++i) {
+          double angle = i * std::numbers::pi / 32, radius = i % 2 ? 1.0 : 1.5;
+          ring.emplace_back(48 + radius * std::sin(angle), 10 + radius * std::cos(angle));
+        }
+        return qb::geoPolygon(mr, "location", {{ring}});
+      }
+      if (query == "range_all") return qb::range(mr, "span", qb::valI64(mr, 0), nullptr, {}, nullptr);
+      return qb::range(mr, "span", qb::valI64(mr, 500'000'000), nullptr, qb::valI64(mr, 500'100'000), nullptr);
+    };
+    if (use == PointsUse::TERM) top.matchQuery(body, "needle").filter(build());
+    else top.rawQuery() = build();
+    top.limit(use == PointsUse::COUNT ? 0 : pageHits);
+    req->execute(-2);
+    require(req->ok(), req->ok() ? "" : req->errorMsg());
+    return req;
+  };
+  auto expected = run(direct, query, use)->getMatchCount("q");
+  auto delay = sourceDelay();
+  cache::CacheOptions options;
+  options.capacityBytes = 2 * fixture.bytes + (64ULL << 20);
+  options.chunkBytes = envNumber("LUXIR_BENCH_POINTS_CHUNK", "65536");
+  options.reclaimReserveBytes = 0;
+  options.mergeGapBytes = envNumber("LUXIR_BENCH_COLD_GAP", "0");
+  auto open = [&](const auto& counted) {
+    auto cache = std::make_shared<CacheStorage>(options, std::make_shared<StorageMemory>());
+    auto directory = std::make_shared<CacheDirectory>(counted, cache);
+    return std::pair(directory, std::make_shared<IndexReader>(*directory, fixture.snapshot));
+  };
+  auto timed = [&](const auto& reader) {
+    auto start = std::chrono::steady_clock::now();
+    auto matches = run(reader, query, use)->getMatchCount("q");
+    state.SetIterationTime(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+    require(matches == expected, "answer differs from direct");
+  };
+  state.counters["matches"] = (double)expected;
+  if (store == PointsStore::DIRECT) {
+    for (auto _ : state) timed(direct);
+    return;
+  }
+  if (store == PointsStore::REPEAT || store == PointsStore::CACHED) {
+    auto [directory, reader] = open(std::make_shared<MeasuredDirectory>(fixture.dir, fixture.snapshot.files, ReadDelay()));
+    if (store == PointsStore::CACHED) {
+      // The first reads every leaf, the second every value.
+      auto all = query == "range_field" ? "range_all" : "box_global";
+      run(reader, all, PointsUse::PAGE);
+      run(reader, all, PointsUse::TERM);
+    }
+    run(reader, query, use);
+    for (auto _ : state) timed(reader);
+    return;
+  }
+  uint64_t ops = 0, bytes = 0, waves = 0;
+  for (auto _ : state) {
+    auto counted = std::make_shared<MeasuredDirectory>(fixture.dir, fixture.snapshot.files, delay);
+    auto [directory, reader] = open(counted);
+    auto before = counted->mark();
+    counted->dispatch->resetPeak();
+    timed(reader);
+    for (const auto& [file, after] : counted->mark()) {
+      ops += after.ops - before.at(file).ops;
+      bytes += after.bytes - before.at(file).bytes;
+    }
+    waves += counted->dispatch->waves;
+  }
+  state.counters["requests"] = (double)ops / state.iterations();
+  state.counters["mb"] = (double)bytes / 1e6 / state.iterations();
+  if (delay.slows()) state.counters["waves"] = (double)waves / state.iterations();
 }
 
 using ColdClock = std::chrono::steady_clock;
@@ -1943,7 +2129,7 @@ public:
           std::exception_ptr error;
           try { file->read(op, PreadOptions{}); } catch (...) { error = std::current_exception(); }
           done(i, error);
-        })) continue;
+        }, &op)) continue;
         throw std::runtime_error("probe enqueue refused");
       } catch (...) { done(i, std::current_exception()); }
     }
@@ -2017,8 +2203,9 @@ void BM_LateColdRead(benchmark::State& state, bool usePread, bool late) {
       auto cache = std::make_shared<cache::RangeCache>(options);
       auto smallLedger = cache->createLedger(ReadRole::REQUEST, {});
       auto largeLedger = cache->createLedger(ReadRole::REQUEST, {});
-      cache::Round small(cache, smallLedger, ReadRole::REQUEST, {});
-      cache::Round large(cache, largeLedger, ReadRole::REQUEST, {});
+      // Two requests, so each has its own context: sources serve their reads by turns.
+      cache::Round small(cache, smallLedger, ReadRole::REQUEST, {}, nullptr, std::make_shared<ReadContext>());
+      cache::Round large(cache, largeLedger, ReadRole::REQUEST, {}, nullptr, std::make_shared<ReadContext>());
       auto open = [&](const auto& source) { return cache->open(source->identity(), source->size(), source, {}); };
       small.require({open(sources.front()), ReadExtent(bytes, 0, 1), PartKind::DOCS});
       for (size_t i = 1; i < sources.size(); ++i) {
@@ -2712,17 +2899,34 @@ struct ColdIntersectionReader {
   std::shared_ptr<IndexReader> reader;
 
   ColdIntersectionReader(const std::shared_ptr<Directory>& below, const CommitSnapshot& snapshot,
-                         const ReadDelay& delay, const cache::CacheOptions& options)
+                         const ReadDelay& delay, const cache::CacheOptions& options, bool deletes = true)
       : source(std::make_shared<MeasuredDirectory>(below, snapshot.files, delay)),
         storage(std::make_shared<CacheStorage>(options, memory)),
         core(std::make_shared<RoundCountingCore>(storage->engine(), source->dispatch, source.get())),
         directory(source, trace, core, memory), reader(std::make_shared<IndexReader>(directory, snapshot)) {
     TestReadScope liveScope;
-    for (const auto& segment : reader->segments()) require(segment.liveDocs() != nullptr, "missing fixture delete");
+    for (const auto& segment : reader->segments()) {
+      require(!deletes || segment.liveDocs() != nullptr, "missing fixture delete");
+    }
   }
 };
 
-void coldIntersection(benchmark::State& state, IntersectionCell cell, int segments, bool large) {
+uint64_t intersectionChunks(const IntersectionRanges& ranges) {
+  std::set<std::pair<std::string, uint64_t>> chunks;
+  for (const auto& [file, kind, offset, bytes] : ranges) {
+    for (uint64_t chunk = offset / intersectionChunk; chunk <= (offset + bytes + 15) / intersectionChunk; ++chunk) {
+      chunks.emplace(file, chunk);
+    }
+  }
+  return chunks.size();
+}
+
+// A pinned cell limits the request to the chunks of the widest segment's
+// window ranges, below any segment's whole docs. The conjunction then reads
+// the lead's docs and the followers' group entries, then the landing groups:
+// the oracle's window ranges, at least one dependent wait more than whole
+// reads. A scored lead and its norms are read whole and stay pinned.
+void coldIntersection(benchmark::State& state, IntersectionCell cell, int segments, bool large, bool pinned = false) {
   CollectionHelper helper(std::format("bench_docs_intersection_v2_s{}_{}", segments, large ? "large" : "small"));
   buildIntersection(helper, segments, large);
   auto writer = helper.getIndexWriter();
@@ -2751,16 +2955,33 @@ void coldIntersection(benchmark::State& state, IntersectionCell cell, int segmen
   auto reference = intersectionRequest(engine, direct, cell);
   reference->execute(-2);
   require(reference->ok() && reference->getMatchCount("q") == (int64_t)ids.size(), "unexpected direct count");
+  const bool windows = pinned;
+  uint64_t pins = 0;
+  if (pinned) {
+    std::map<int32_t, IntersectionRanges> windowed, whole;
+    for (const auto& [use, alternatives] : oracle.uses) {
+      windowed[std::get<0>(use)].insert(alternatives.window.begin(), alternatives.window.end());
+      whole[std::get<0>(use)].insert(alternatives.whole.begin(), alternatives.whole.end());
+    }
+    uint64_t widest = 0, narrowest = UINT64_MAX;
+    for (const auto& [segment, ranges] : windowed) widest = std::max(widest, intersectionChunks(ranges));
+    for (const auto& [segment, ranges] : whole) narrowest = std::min(narrowest, intersectionChunks(ranges));
+    require(widest < narrowest, "window ranges cover the whole docs");
+    pins = widest * intersectionChunk;
+  }
+  state.counters["pin_limit"] = (double)pins;
+  const auto& expectedAsks = windows ? oracle.window : oracle.whole;
+  auto limit = [&](LocalReqHandle req) {
+    if (pins) req->setReadPinLimit(pins);
+    return req;
+  };
   auto check = [&](const LocalReq& req) {
     require(req.ok(), req.errorMsg());
     require(req.getMatchCount("q") == (int64_t)ids.size(), "wrong intersection count");
     if (cell.scores()) require(answer(req, "q", false) == answer(*reference, "q", false), "scored answer changed");
   };
 
-  ReadDelay delay;
-  delay.latency = std::chrono::microseconds(envNumber("LUXIR_BENCH_DELAY_US", "0"));
-  delay.concurrency = envNumber("LUXIR_BENCH_DELAY_CONCURRENCY", "64");
-  require(delay.concurrency > 0, "source concurrency must be positive");
+  auto delay = sourceDelay();
   cache::CacheOptions options;
   options.capacityBytes = 2 * indexBytes + (64ULL << 20);
   options.chunkBytes = intersectionChunk;
@@ -2786,16 +3007,21 @@ void coldIntersection(benchmark::State& state, IntersectionCell cell, int segmen
       return nullptr;
     });
     auto unlisten = scope_guard([] { Signal::unlisten("typedReadProbe"); });
-    auto req = intersectionRequest(engine, twin.reader, cell);
+    auto req = limit(intersectionRequest(engine, twin.reader, cell));
     req->execute(-2);
     check(*req);
-    route.check(*req, cell, segments);
+    if (windows) {
+      require(SkipStats::termWindowSegments == segments, "pin-limited conjunction did not read windows");
+      require(req->readPinnedPeak() <= pins, "pin-limited conjunction exceeded its limit");
+    } else {
+      route.check(*req, cell, segments);
+    }
     if (cell.scores()) route.checkRankedIds(answer(*identity, "q", true));
-    else route.checkCountIds(ids, segments);
+    else if (!windows) route.checkCountIds(ids, segments);
     require(twin.source->dispatch->calls.load() > openedCalls, "intersection twin did not read cold source");
     require(std::string_view(req->readScope.protection()) == "recorded", "cold request escaped recording");
     for (const auto& probe : probes) {
-      require(oracle.whole.contains(probe.range), "unexpected typed product probe");
+      require(expectedAsks.contains(probe.range), "unexpected typed product probe");
       auto prefix = std::string(logicalKindNames[(size_t)std::get<1>(probe.range)]);
       state.counters[prefix + "_probes"] += 1;
       if (probe.hit) state.counters[prefix + "_resident_probes"] += 1;
@@ -2825,8 +3051,9 @@ void coldIntersection(benchmark::State& state, IntersectionCell cell, int segmen
       }
     };
     TermReadResolver::Observer observer(onWave);
+    uint64_t pinnedPeak = 0;
     {
-      auto req = intersectionRequest(engine, reader, cell);
+      auto req = limit(intersectionRequest(engine, reader, cell));
       auto* old = TermReadResolver::setObserverForTests(&observer);
       auto restore = scope_guard([&] { TermReadResolver::setObserverForTests(old); });
       auto start = std::chrono::steady_clock::now();
@@ -2834,6 +3061,7 @@ void coldIntersection(benchmark::State& state, IntersectionCell cell, int segmen
       state.SetIterationTime(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
       check(*req);
       require(std::string_view(req->readScope.protection()) == "recorded", "cold request escaped recording");
+      pinnedPeak = req->readPinnedPeak();
     }
     auto cold = counted->mark();
     uint64_t engineSubmits = core->rounds;
@@ -2851,14 +3079,14 @@ void coldIntersection(benchmark::State& state, IntersectionCell cell, int segmen
         }
       }
     }
-    require(asks == oracle.whole, "logical products differ from independent whole-term oracle");
-    require(std::ranges::includes(oracle.whole, submitted), "unexpected submitted product extent");
+    require(asks == expectedAsks, "logical products differ from the independent oracle");
+    require(std::ranges::includes(expectedAsks, submitted), "unexpected submitted product extent");
     for (const auto& [file, kind, offset, bytes] : submitted) {
       totals[std::string(logicalKindNames[(size_t)kind]) + "_submitted_bytes"] += bytes;
     }
 
     {
-      auto req = intersectionRequest(engine, reader, cell);
+      auto req = limit(intersectionRequest(engine, reader, cell));
       req->execute(-2);
       check(*req);
     }
@@ -2867,15 +3095,17 @@ void coldIntersection(benchmark::State& state, IntersectionCell cell, int segmen
     collect(sample, open, cold, counted->mark(), cell.name, false, {}, unused);
     require(sample.warmCalls == 0, "warm intersection made source reads");
     require(callsInWaves == sample.calls, "intersection source call escaped a resolver wave");
-    uint64_t expectedWaits = large ? 3 : 2;
-    require(cell.shape == IntersectionShape::DEAD_OR ? waits > 0 && waits <= expectedWaits : waits == expectedWaits,
-            "unexpected cold dependency depth");
-    auto cachedIds = intersectionRequest(engine, reader, cell, true);
+    uint64_t expectedWaits = (large ? 3 : 2) + windows;
+    // A limit below a small dictionary's blocks also splits the dictionary wave.
+    require(cell.shape == IntersectionShape::DEAD_OR ? waits > 0 && waits <= expectedWaits
+            : windows ? waits >= expectedWaits : waits == expectedWaits, "unexpected cold dependency depth");
+    auto cachedIds = limit(intersectionRequest(engine, reader, cell, true));
     cachedIds->execute(-2);
     checkIntersectionIds(*cachedIds, ids);
     if (cell.scores()) require(answer(*cachedIds, "q", true) == answer(*identity, "q", true), "ordered scores differ");
     collectIntersectionSourceKinds(allSubmitted, open, cold, totals);
     totals["dependent_waits"] += waits;
+    totals["pinned_peak"] += pinnedPeak;
     totals["engine_submits"] += engineSubmits;
     totals["calls"] += sample.calls;
     totals["ops"] += sample.ops;
@@ -2890,6 +3120,110 @@ void coldIntersection(benchmark::State& state, IntersectionCell cell, int segmen
     }
   }
   for (const auto& [name, value] : totals) state.counters[name] = value / state.iterations();
+}
+
+// Term sets over many segments: each named term bound as an exact lookup
+// (declared) against one forward walk of each segment's dictionary, by set
+// size. Every segment holds a random eighth of the vocabulary, so most lookups
+// miss. Cold runs read through an empty cache, warm runs repeat on a filled one.
+constexpr int termSetVocabulary = 32768;
+
+std::string termSetTag(int tag) { return std::format("g{:05d}", tag); }
+
+void buildTermSets(CollectionHelper& helper, int segments, int docs) {
+  auto writer = helper.getIndexWriter();
+  std::vector<int32_t> shape(segments, docs);
+  if (helper.indexMatchesShape(shape)) return;
+  require(writer->snapshots.readers.getReader()->segments().empty(), "unexpected existing term set snapshot");
+  writer->setMergeFactor(segments + 2);
+  SplitMix64 random(29);
+  for (int segment = 0; segment < segments; ++segment) {
+    std::vector<Doc> batch;
+    batch.reserve(docs);
+    for (int doc = 0; doc < docs; ++doc) {
+      batch.push_back(flatdoc("id", docId(segment, doc), "tag_s", termSetTag((int)(random() % termSetVocabulary))));
+    }
+    auto result = helper.indexAll(batch, UpdateMessage::COMMIT);
+    require(result.success && !result.total_errors, "failed to write term set fixture: " + result.error_message);
+  }
+}
+
+LocalReqHandle termSetRequest(SearchEngine& engine, const std::shared_ptr<IndexReader>& reader,
+                              std::span<const std::string> tags) {
+  auto req = localReq(engine);
+  req->reader = reader;
+  auto& top = req->topDocs().countLimit().limit(10);
+  top.rawQuery() = qb::anyOf(top.mr(), "tag_s", tags);
+  return req;
+}
+
+void termSetLookup(benchmark::State& state, int terms, bool declared, bool warm) {
+  int segments = unit_tests ? 4 : (int)envNumber("LUXIR_BENCH_TERMSET_SEGMENTS", "64");
+  int docs = unit_tests ? 256 : 4096;
+  // A second helper on the collection would restore the default merge factor and merge it.
+  static std::map<int, std::unique_ptr<CollectionHelper>> helpers;
+  auto& owned = helpers[segments];
+  if (!owned) owned = std::make_unique<CollectionHelper>(std::format("bench_docs_term_sets_s{}_d{}", segments, docs));
+  auto& helper = *owned;
+  buildTermSets(helper, segments, docs);
+  auto writer = helper.getIndexWriter();
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  auto below = std::make_shared<RAMDir>();
+  uint64_t indexBytes = 0;
+  for (const auto& file : snapshot.files) {
+    below->copyFile(writer->dir, file.name);
+    indexBytes += file.size;
+  }
+  auto direct = std::make_shared<IndexReader>(*below, snapshot);
+  require(direct->segments().size() == (size_t)segments, "lost term set segments");
+  std::vector<std::string> tags;
+  for (int i = 0; i < terms; ++i) tags.push_back(termSetTag((int)((int64_t)i * termSetVocabulary / terms)));
+  auto& engine = helper.getSearchEngine();
+  auto reference = termSetRequest(engine, direct, tags);
+  reference->execute(-2);
+  require(reference->ok(), reference->errorMsg());
+  auto expected = reference->getMatchCount();
+  state.counters["matches"] = (double)expected;
+
+  auto cap = std::exchange(TermInSetQuery::maxDeclaredTermsForTests, declared ? SIZE_MAX : 0);
+  auto restore = scope_guard([&] { TermInSetQuery::maxDeclaredTermsForTests = cap; });
+  auto delay = sourceDelay();
+  cache::CacheOptions options;
+  options.capacityBytes = 2 * indexBytes + (64ULL << 20);
+  options.headroom = false;
+  options.reclaimReserveBytes = 0;
+  std::optional<ColdIntersectionReader> shared;
+  if (warm) {
+    shared.emplace(below, snapshot, delay, options, false);
+    auto req = termSetRequest(engine, shared->reader, tags);
+    req->execute(-2);
+    require(req->ok() && req->getMatchCount() == expected, "wrong warm-up term set count");
+  }
+  double calls = 0, waves = 0, peak = 0, batches = 0;
+  for (auto _ : state) {
+    std::optional<ColdIntersectionReader> fresh;
+    if (!warm) fresh.emplace(below, snapshot, delay, options, false);
+    auto& reader = warm ? *shared : *fresh;
+    auto& dispatch = *reader.source->dispatch;
+    auto before = dispatch.calls.load();
+    auto wavesBefore = dispatch.waves.load();
+    auto req = termSetRequest(engine, reader.reader, tags);
+    SkipStatsScope stats;
+    auto start = std::chrono::steady_clock::now();
+    req->execute(-2);
+    state.SetIterationTime(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+    require(req->ok(), req->errorMsg());
+    require(req->getMatchCount() == expected, "wrong term set count");
+    calls += (double)(dispatch.calls.load() - before);
+    waves += (double)(dispatch.waves.load() - wavesBefore);
+    peak += (double)req->memoryTracker.peak();
+    batches += (double)SkipStats::termReadBatches;
+  }
+  state.counters["source_calls"] = calls / state.iterations();
+  state.counters["source_waves"] = waves / state.iterations();
+  state.counters["peak_request_bytes"] = peak / state.iterations();
+  state.counters["term_read_batches"] = batches / state.iterations();
 }
 
 void registerIntersectionCells() {
@@ -2920,6 +3254,18 @@ void registerIntersectionCells() {
   for (auto cell : intersectionCells) {
     warm(cell, cell.name);
     cold(cell, cell.name);
+  }
+  // Term conjunctions under a pin limit below their whole docs: unscored, and
+  // a scored lead with a term filter (far_seek).
+  for (auto cell : {intersectionCells[0], intersectionCells[1], intersectionCells[2], intersectionCells[3],
+                    intersectionCells[4]}) {
+    for (bool large : {false, true}) {
+      auto label = std::format("BM_ColdRequest/{}/segments:1/dict:{}/intersection/pinned", cell.name,
+                               large ? "large" : "small");
+      benchmark::RegisterBenchmark(label, [=](benchmark::State& state) {
+        wrap(state, [&] { coldIntersection(state, cell, 1, large, true); });
+      })->UseManualTime()->Unit(benchmark::kMillisecond);
+    }
   }
   for (int df : {4, 128, 1024}) {
     for (bool spread : {true, false}) {
@@ -2956,6 +3302,22 @@ const bool registered = [] {
     benchmark::RegisterBenchmark("Tuning/BM_DeepColdQueue", BM_DeepColdQueue)->UseRealTime()->Unit(benchmark::kMillisecond);
   }
   registerIntersectionCells();
+  for (bool warm : {false, true}) {
+    for (int terms : {1024, 2048, 4096, 8192, 16384}) {
+      for (bool declared : {true, false}) {
+        auto label = std::format("BM_TermSetLookup/{}/terms:{}/{}", warm ? "warm" : "cold", terms,
+                                 declared ? "declared" : "walk");
+        benchmark::RegisterBenchmark(label, [=](benchmark::State& state) {
+          try {
+            termSetLookup(state, terms, declared, warm);
+          } catch (const std::exception& error) {
+            state.SkipWithError(error.what());
+            if (unit_tests) ADD_FAILURE() << label << ": " << error.what();
+          }
+        })->UseManualTime()->Unit(benchmark::kMillisecond);
+      }
+    }
+  }
   const std::pair<const char*, Shape> shapes[] = {
       {"term", Shape::TERM}, {"phrase", Shape::PHRASE}, {"or4", Shape::OR4}, {"and2", Shape::AND2},
       {"two_ops", Shape::TWO_OPS}, {"term_range", Shape::TERM_RANGE}, {"count", Shape::COUNT}};
@@ -3015,6 +3377,27 @@ const bool registered = [] {
             if (unit_tests) ADD_FAILURE() << label << ": " << error.what();
           }
         })->UseManualTime()->Unit(benchmark::kMillisecond);
+      }
+    }
+  }
+  for (int n : {1, 8}) {
+    for (auto query : {"box_small", "box_medium", "box_half", "box_most", "box_global", "distance", "polygon",
+                       "range_field"}) {
+      for (auto [use, useName] : {std::pair(PointsUse::COUNT, "count"), std::pair(PointsUse::PAGE, "page"),
+                                  std::pair(PointsUse::TERM, "term")}) {
+        for (auto [store, storeName] : {std::pair(PointsStore::COLD, "cold"), std::pair(PointsStore::REPEAT, "repeat"),
+                                        std::pair(PointsStore::CACHED, "cached"),
+                                        std::pair(PointsStore::DIRECT, "direct")}) {
+          auto label = std::format("BM_PointsRequest/{}/{}/segments:{}/{}", query, useName, n, storeName);
+          benchmark::RegisterBenchmark(label, [=](benchmark::State& state) {
+            try {
+              pointsRequest(state, query, n, use, store);
+            } catch (const std::exception& error) {
+              state.SkipWithError(error.what());
+              if (unit_tests) ADD_FAILURE() << label << ": " << error.what();
+            }
+          })->UseManualTime()->Unit(benchmark::kMillisecond);
+        }
       }
     }
   }

@@ -6,6 +6,7 @@
 #include "luxir/store/VerifiedDirectory.h"
 #include "luxir/store/Manifest.h"
 #include "luxir/util/Signal.h"
+#include "luxir/util/log.h"
 #include "luxir/util/luxir_util.h"
 
 namespace luxir {
@@ -18,7 +19,7 @@ std::shared_ptr<const CommitSnapshot> CommitSnapshotRegistry::resolve(CommitSnap
 }
 
 void CommitSnapshotRegistry::publish(std::shared_ptr<const CommitSnapshot> snapshot,
-                                     std::shared_ptr<IndexReader> opened) {
+                                     std::shared_ptr<IndexReader> opened, bool idle) {
   if (retention.count()) {
     auto previous = this->snapshot();
     if (previous && previous->manifestName() != snapshot->manifestName()) {
@@ -26,7 +27,7 @@ void CommitSnapshotRegistry::publish(std::shared_ptr<const CommitSnapshot> snaps
     }
   }
   // With retention disabled, publication takes no pin lock.
-  readers.publish(std::move(snapshot), std::move(opened));
+  readers.publish(std::move(snapshot), std::move(opened), idle);
   notifyChange();
   // Publication also ends expired holds: the periodic expiry runs only with HTTP.
   if (retention.count()) expire();
@@ -41,29 +42,51 @@ auto CommitSnapshotRegistry::retentionDeadline() -> Clock::time_point {
 void CommitSnapshotRegistry::retain(const CommitSnapshot& snapshot, Clock::time_point until) {
   std::lock_guard lock(mutex);
   if (closed) return;
-  auto hold = [&](const std::string& name, uint64_t size) {
-    auto& ref = files.try_emplace(name, FileRef{size}).first->second;
-    if (!ref.until && ref.retired && ref.pins) counters.retainedBytes -= ref.size;
-    ref.until = std::max(ref.until.value_or(until), until);
-  };
+  for (const auto& file : snapshot.files) holdLocked(file.name, file.size, until);
+  holdLocked(snapshot.manifestName(), snapshot.bytes->size() + 16, until);
+}
+
+void CommitSnapshotRegistry::holdLocked(const std::string& name, uint64_t size, Clock::time_point until) {
+  auto& ref = files.try_emplace(name, FileRef{size}).first->second;
+  if (!ref.until && ref.retired && ref.pins) counters.retainedBytes -= ref.size;
+  ref.until = std::max(ref.until.value_or(until), until);
   nextExpiry = std::min(nextExpiry.value_or(until), until);
-  for (const auto& file : snapshot.files) hold(file.name, file.size);
-  hold(snapshot.manifestName(), snapshot.bytes->size() + 16);
+}
+
+auto CommitSnapshotRegistry::historyWindowLocked() -> std::optional<Clock::time_point> {
+  if (closed || !retention.count()) return {};
+  // Publication times are unknown after restart. History found on disk gets
+  // one window from the first sweep. A later sweep that meets a manifest
+  // again (its unlink failed) never holds it or its files past that.
+  if (!historyDeadline) historyDeadline = retentionDeadline();
+  if (*historyDeadline <= now()) return {};
+  return historyDeadline;
+}
+
+void CommitSnapshotRegistry::retainListed(std::span<const Directory::FileInfo> listing, const CommitSnapshot& current) {
+  auto history = [&](const auto& file) {
+    auto generation = Manifest::generationOf(file.name);
+    return generation && generation < current.id.index_gen;
+  };
+  if (std::ranges::none_of(listing, history)) return;
+  auto root = current.manifestName();
+  boost::unordered_flat_set<std::string_view> live{root};
+  for (const auto& file : current.files) live.insert(file.name);
+  std::lock_guard lock(mutex);
+  auto until = historyWindowLocked();
+  if (!until) return;
+  for (const auto& file : listing) {
+    if (Manifest::indexFile(file.name) && !live.contains(file.name)) holdLocked(file.name, file.size, *until);
+  }
 }
 
 void CommitSnapshotRegistry::retainHistory(std::span<const Directory::FileInfo> listing, const CommitSnapshot& current) {
-  if (!retention.count()) return;
-  Clock::time_point until;
+  std::optional<Clock::time_point> until;
   {
     std::lock_guard lock(mutex);
-    if (closed) return;
-    // Publication times are unknown after restart. History found on disk gets
-    // one window from the first sweep. A later sweep that meets a manifest
-    // again (its unlink failed) never holds it or its files past that.
-    if (!historyDeadline) historyDeadline = retentionDeadline();
-    until = *historyDeadline;
-    if (until <= now()) return;
+    until = historyWindowLocked();
   }
+  if (!until) return;
   for (const auto& file : listing) {
     auto [generation, epoch] = Manifest::candidate(file.name);
     if (!generation || generation >= current.id.index_gen) continue;
@@ -72,7 +95,7 @@ void CommitSnapshotRegistry::retainHistory(std::span<const Directory::FileInfo> 
       std::lock_guard lock(mutex);
       if (files.contains(file.name)) continue;
     }
-    if (auto bytes = Manifest::read(dir, generation, epoch)) retain(*CommitSnapshot::fromBytes(std::move(bytes)), until);
+    if (auto bytes = Manifest::read(dir, generation, epoch)) retain(*CommitSnapshot::fromBytes(std::move(bytes)), *until);
   }
 }
 
@@ -116,7 +139,8 @@ std::vector<std::string> CommitSnapshotRegistry::openLocalSnapshot(bool verify) 
     {
       FileVerification verification;
       try {
-        observed = CorruptionMarker::read(dir, manifest.listingOf(dir));
+        observed = manifest.avoidListing(dir) ? CorruptionMarker::read(dir)
+                                              : CorruptionMarker::read(dir, manifest.listingOf(dir));
         verification.open(dir, snapshot->files, verify, observed.suspects);
       } catch (...) {
         if (!changed()) throw;
@@ -214,13 +238,34 @@ void CommitSnapshotRegistry::sweepOrphans(Manifest& manifest, uint64_t writerEpo
               manifest.generation, manifest.highestGeneration);
     return;
   }
-  // The open's listing supplies best-effort cleanup candidates. Late files
-  // from older epochs stay for a later sweep.
-  auto listing = manifest.listingOf(dir);
+  sweepOrphans(manifest.listingOf(dir), writerEpoch);
+}
+
+void CommitSnapshotRegistry::sweepOrphans(const CommitSnapshot& opened, uint64_t writerEpoch) {
+  std::vector<Directory::FileInfo> listing;
+  dir.listFiles(listing);
+  // A merge can still read, and its output reference, files of the opened
+  // commit that a later commit dropped. The writer retires those itself.
+  boost::unordered_flat_set<std::string_view> owned;
+  for (const auto& file : opened.files) owned.insert(file.name);
+  auto root = opened.manifestName();
+  owned.insert(root);
+  std::erase_if(listing, [&](const auto& file) { return owned.contains(file.name); });
+  sweepOrphans(std::move(listing), writerEpoch);
+}
+
+void CommitSnapshotRegistry::sweepOrphans(std::vector<Directory::FileInfo> listing, uint64_t writerEpoch) {
+  // The listing supplies best-effort cleanup candidates. Late files from
+  // older epochs stay for a later sweep. The writer's own files are never
+  // candidates: it may have committed since the open.
   std::erase_if(listing, [&](const auto& file) {
     auto epoch = Manifest::fileEpoch(file.name);
     return !epoch || epoch >= writerEpoch;
   });
+  // A new writer never references an older epoch's unreferenced file again, so
+  // holding all of them covers every older commit without reading its root.
+  // On an object store those reads would each delay the open by a round trip.
+  retainListed(listing, *snapshot());
   retireUnreferenced(listing);
 }
 
@@ -333,19 +378,24 @@ std::shared_ptr<ReadSource> CommitSnapshotRegistry::openSource(const CommitId& i
   return openPinned(id, name, cancellation, [&](OpenOptions options) { return dir.openSource(name, options); });
 }
 
-void CommitSnapshotRegistry::requireHeld(const FileDescriptor& descriptor) {
-  std::lock_guard lock(mutex);
+auto CommitSnapshotRegistry::currentFilesLocked() -> const decltype(indexedFiles)& {
   auto published = snapshot();
   if (published != indexed) {
     indexedFiles.clear();
     if (published) for (const auto& file : published->files) indexedFiles.emplace(file.name, &file);
-    indexed = published;
+    indexed = std::move(published);
   }
+  return indexedFiles;
+}
+
+void CommitSnapshotRegistry::requireHeld(const FileDescriptor& descriptor) {
+  std::lock_guard lock(mutex);
+  const auto& current = currentFilesLocked();
   auto holds = [&](const auto& files) {
     auto it = files.find(descriptor.name);
     return it != files.end() && *it->second == descriptor;
   };
-  bool held = !closed && (holds(indexedFiles) || std::ranges::any_of(pins, [&](const auto& pin) { return holds(pin.second.files); }));
+  bool held = !closed && (holds(current) || std::ranges::any_of(pins, [&](const auto& pin) { return holds(pin.second.files); }));
   if (!held) throw ApiError(ErrorKind::NOT_FOUND, "file_not_held", "no current or pinned snapshot holds this file");
 }
 
@@ -402,6 +452,9 @@ void CommitSnapshotRegistry::releaseLocked(const CommitId& id, std::vector<std::
 void CommitSnapshotRegistry::enforceBudgetLocked(std::vector<std::string>& retired) {
   while (counters.retainedBytes > policy.retainedBytes && !pins.empty()) {
     auto oldest = std::ranges::min_element(pins, {}, [](const auto& entry) { return entry.second.created; });
+    LOG_LIMITED(LOG_WARN, "dropped snapshot pin {} early: retired files held only by pins ({} bytes) exceed "
+                "pin-retained-bytes ({}); a follower copying it starts over",
+                oldest->first.token(), counters.retainedBytes, policy.retainedBytes);
     releaseLocked(oldest->first, retired);
     counters.budgetDrops++;
   }
@@ -439,6 +492,8 @@ bool CommitSnapshotRegistry::reclaimOldestPin() {
     std::lock_guard lock(mutex);
     auto oldest = oldestReclaimableLocked();
     if (oldest == pins.end()) return false;
+    LOG_LIMITED(LOG_WARN, "dropped snapshot pin {} early to reclaim storage; a follower copying it starts over",
+                oldest->first.token());
     releaseLocked(oldest->first, retired);
     counters.budgetDrops++;
   }
@@ -519,31 +574,13 @@ CommitSnapshotRegistry::Stats CommitSnapshotRegistry::stats(bool expire) {
 }
 
 void CommitSnapshotRegistry::retire(std::span<const std::string> names) {
-  std::vector<std::string> retired, retries;
+  std::vector<std::string> retired;
   retired.reserve(names.size());
-  auto cleanup = scope_guard([&] {
-    unlink(retired);
-    if (retries.empty()) return;
-    std::lock_guard retirementLock(retirementMutex);
-    {
-      std::lock_guard lock(mutex);
-      if (closed) return;
-    }
-    unlinkFiles(retries);
-  });
+  auto cleanup = scope_guard([&] { unlinkRetired(retired); });
   std::lock_guard lock(mutex);
   if (closed) return;
   expireLocked(retired);
   auto published = snapshot();
-  if (!unlinkFailures.empty()) {
-    // Names are never reused, but never unlink one a snapshot holds again.
-    boost::unordered_flat_set<std::string_view> current;
-    if (published) for (const auto& file : published->files) current.insert(file.name);
-    for (auto& name : unlinkFailures) {
-      if (!files.contains(name) && !current.contains(name)) retries.push_back(std::move(name));
-    }
-    unlinkFailures.clear();
-  }
   for (const auto& name : names) {
     assert(!published || std::ranges::none_of(published->files,
         [&](const auto& file) { return file.name == name; }));
@@ -567,31 +604,8 @@ void CommitSnapshotRegistry::testReset() {
   std::lock_guard lock(mutex);
   closed = false;
   counters = {};
+  retirementOwner = std::stop_source();
   readers.testReset();
-}
-
-void CommitSnapshotRegistry::retirePrefix(std::string_view prefix) {
-  expire();
-  std::vector<std::string> names;
-  {
-    std::lock_guard retirementLock(retirementMutex);
-    bool unpinned;
-    {
-      std::lock_guard lock(mutex);
-      if (closed) return;
-      unpinned = pins.empty() && files.empty();
-    }
-    // New pins can only acquire current, which cannot contain this dead
-    // segment. Preserve the backend's cheap prefix erase with no pins.
-    if (unpinned) {
-      dir.deletePrefix(prefix);
-      return;
-    }
-    std::vector<Directory::FileInfo> listing;
-    dir.listFiles(listing);
-    for (auto& file : listing) if (file.name.starts_with(prefix)) names.push_back(std::move(file.name));
-  }
-  retire(names);
 }
 
 void CommitSnapshotRegistry::unlink(std::span<const std::string> names) noexcept {
@@ -601,23 +615,68 @@ void CommitSnapshotRegistry::unlink(std::span<const std::string> names) noexcept
     std::lock_guard lock(mutex);
     if (closed) return;
   }
-  unlinkFiles(names, true);
+  unlinkFiles(names);
 }
 
-void CommitSnapshotRegistry::unlinkFiles(std::span<const std::string> names, bool recordFailures) noexcept {
-  for (const auto& name : names) {
-    try {
-      dir.deleteFile(name);
-    } catch (const std::exception& e) {
-      LOG_WARN("Snapshot file cleanup failed for {}: {}", name, e.what());
-      // The next retire() tries once more; a writer's next open sweep also
-      // finds what is still left. Bounded so a dead store cannot grow it.
-      if (!recordFailures) continue;
-      try {
-        std::lock_guard lock(mutex);
-        if (!closed && unlinkFailures.size() < kMaxUnlinkRetries) unlinkFailures.push_back(name);
-      } catch (...) {}
+void CommitSnapshotRegistry::unlinkRetired(std::vector<std::string>& retired) noexcept {
+  try {
+    // Selection and unlinks under one retirementMutex hold: overlapping
+    // retirements take turns, each with its own share of the retries.
+    std::lock_guard retirementLock(retirementMutex);
+    {
+      std::lock_guard lock(mutex);
+      if (closed) return;
+      if (!unlinkFailures.empty()) {
+        // Names are never reused, but never unlink one a snapshot holds again.
+        const auto& current = currentFilesLocked();
+        boost::unordered::erase_if(unlinkFailures, [&](const auto& failure) {
+          return files.contains(failure.first) || current.contains(failure.first);
+        });
+      }
     }
+    std::vector<std::string> retries;
+    if (!unlinkFailures.empty()) {
+      // A recorded name waits its turn, even when a sweep finds it again.
+      std::erase_if(retired, [&](const std::string& name) { return unlinkFailures.contains(name); });
+      std::vector<std::pair<uint64_t, const std::string*>> order;
+      order.reserve(unlinkFailures.size());
+      for (const auto& [name, tried] : unlinkFailures) order.emplace_back(tried, &name);
+      auto count = std::min(order.size(), kUnlinkRetriesPerRetire);
+      std::ranges::partial_sort(order, order.begin() + (ptrdiff_t)count);
+      for (size_t i = 0; i < count; i++) retries.push_back(*order[i].second);
+    }
+    unlinkFiles(retries);
+    unlinkFiles(retired);
+  } catch (...) {}
+}
+
+void CommitSnapshotRegistry::unlinkFiles(std::span<const std::string> names) noexcept {
+  for (const auto& name : names) {
+    std::exception_ptr failure;
+    try {
+      dir.retireFile(name, retirementOwner.get_token());  // a missing file is not a failure
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    try {
+      auto it = unlinkFailures.find(name);
+      bool retried = it != unlinkFailures.end();
+      if (!failure) {
+        if (retried) unlinkFailures.erase(it);
+        continue;
+      }
+      if (retried) it->second = ++unlinkTries;  // to the back of the turn order
+      else if (unlinkFailures.size() < kMaxUnlinkRetries) unlinkFailures.emplace(name, ++unlinkTries);
+      std::string what = "unknown exception";
+      try {
+        std::rethrow_exception(failure);
+      } catch (const std::exception& e) {
+        what = e.what();
+      } catch (...) {}
+      // Warn once per name; its retries fail on every retirement.
+      if (retried) LOG_DEBUG("Snapshot file cleanup failed again for {}: {}", name, what);
+      else LOG_WARN("Snapshot file cleanup failed for {}: {}", name, what);
+    } catch (...) {}
   }
 }
 
@@ -627,6 +686,7 @@ void CommitSnapshotRegistry::close() noexcept {
 }
 
 void CommitSnapshotRegistry::detach() noexcept {
+  retirementOwner.request_stop();
   {
     std::lock_guard lock(mutex);
     closed = true;
@@ -643,7 +703,6 @@ void CommitSnapshotRegistry::detach() noexcept {
     retired.swap(files);
     historyDeadline.reset();
     nextExpiry.reset();
-    unlinkFailures.clear();
     counters.retainedBytes = 0;
     // Admitted metadata requests can still hold the collection after close.
     // Keep its immutable current snapshot until the owner is destroyed.
@@ -651,6 +710,7 @@ void CommitSnapshotRegistry::detach() noexcept {
   for (const auto& [name, ref] : retired) {
     if (ref.retired && !ref.until) unlinkFiles({&name, 1});
   }
+  unlinkFailures.clear();  // a closed registry retries nothing
 }
 
 }

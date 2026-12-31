@@ -28,6 +28,7 @@ public:
     uint64_t ops = 0;
     uint64_t bytes = 0;
     std::vector<Op> submissions;
+    std::vector<Op> promotions;  // Round is the number of read calls before it.
   };
 private:
   std::shared_ptr<ReadSource> inner;
@@ -39,6 +40,7 @@ public:
   const ReadIdentity& identity() const override { return inner->identity(); }
   Shape shape() const override { return inner->shape(); }
   void read(std::span<const ReadOp> ops, ReadDone done) noexcept override;
+  void promote(const ReadOp& op) noexcept override;
   Counts snapshot() const;
 };
 
@@ -53,6 +55,7 @@ public:
   const ReadIdentity& identity() const override { return inner->identity(); }
   Shape shape() const override { return inner->shape(); }
   void read(std::span<const ReadOp> ops, ReadDone done) noexcept override;
+  void promote(const ReadOp& op) noexcept override { inner->promote(op); }
   void setEnqueueLimit(size_t accepted);  // Excess ops fail inline without issue. Lowering applies to a submission under way.
   std::vector<uint64_t> pending() const;
   // Waits for the underlying op, then delivers its completion, optionally replacing its error.
@@ -65,8 +68,10 @@ struct ReadDelay {
   uint32_t concurrency = 1;
   uint64_t throttleEvery = 0;  // Every Nth op fails with EAGAIN; zero disables injection.
   std::function<void(const ReadOp&)> onStart = nullptr;  // Runs on the worker before the simulated delay.
+  bool slows() const { return latency.count() || bytesPerSecond; }
 };
 
+// An op whose context expires during its latency fails with ReadAbandonedError, as a remote source would.
 class DelayingReadSource final : public ReadSource {
   struct State;
   std::shared_ptr<State> state;
@@ -78,6 +83,7 @@ public:
   const ReadIdentity& identity() const override;
   Shape shape() const override;
   void read(std::span<const ReadOp> ops, ReadDone done) noexcept override;
+  void promote(const ReadOp& op) noexcept override { pool->promote(op); }
   uint32_t peakConcurrency() const;
 };
 

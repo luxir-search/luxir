@@ -23,7 +23,10 @@
 #include "luxir/store/DelegatingDirectory.h"
 #include "luxir/util/geo.h"
 #include "test/FieldRecordTest.h"
+#include "test/CollectionHelper.h"
+#include "test/SchemaBuilder.h"
 #include "test/TestUtils.h"
+#include "test/TextValueEndsTest.h"
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/mman.h>
@@ -224,10 +227,10 @@ TEST(FieldRecordCodecTest, stringDictionaryRoundTripsAndChecksItsParts) {
   field.header.type = FieldType::STRING;
   field.header.flags = FieldType::COLUMN_STORED;
   auto offset = Postings::LUXIR_HEADER.size();
-  // Two 3-byte entries, then the ordinals: one descriptor after at most one payload byte.
+  // Two 3-byte entries, then the ordinals: at most one payload byte, then one descriptor.
   field_parts::BytesColumn column;
   column.values = {{0, offset}, 6};
-  column.ords = {{0, offset + 6}, OrdColumnFormat::metadataBytes(2) + 1};
+  column.ords = {{0, offset + 6}, 1, field_parts::OrdMode::PREDICTED, field_parts::OrdIndexing::RANK};
   column.entries = 2;
   column.valueBytes = 6;
   std::array<uint64_t, 1> files{offset + 64};
@@ -243,17 +246,41 @@ TEST(FieldRecordCodecTest, stringDictionaryRoundTripsAndChecksItsParts) {
 
   auto single = column;
   single.entries = 1;
-  single.ords = {};
+  single.ords.location = {0, offset + 3};
+  single.ords.valuesBytes = 0;
   single.values.bytes = 3;
   EXPECT_EQ(single, *decode(single)->bytesColumn());
 
-  auto tooMany = column;
-  tooMany.entries = 3;
-  tooMany.values.bytes = 9;
-  EXPECT_ANY_THROW(decode(tooMany));
-  auto oversized = column;
-  oversized.ords.bytes += 1;
-  EXPECT_ANY_THROW(decode(oversized));
+  // The record ends with the column: entries, plain size, then the ord column's
+  // options, file, offset and payload size, one byte each.
+  field.setColumn(WrittenColumn{column, 2, {2, {}}, {}, {}, {}});
+  EncodedFieldRecord record(field, 2);
+  ASSERT_LT(offset + 6, 128u);
+  auto end = record.bytes.size();
+  auto expectInvalid = [&](const std::vector<char>& bytes, std::string_view reason) {
+    try {
+      FieldRecordCodec::decode(bytes, 2, files, -1);
+      ADD_FAILURE() << "Expected corruption: " << reason;
+    } catch (const std::runtime_error& e) {
+      EXPECT_TRUE(std::string_view(e.what()).contains(reason)) << e.what();
+    }
+  };
+  ASSERT_EQ(2, record.bytes[end - 6]);
+  ASSERT_EQ(1, record.bytes[end - 4]);  // PREDICTED, indexed by rank.
+  ASSERT_EQ(1, record.bytes[end - 1]);
+  auto tooMany = record.bytes;
+  tooMany[end - 6] = 3;
+  expectInvalid(tooMany, "more dictionary entries than values");
+  auto direct = record.bytes;  // A DIRECT ord column records no payload size.
+  direct[end - 4] = 0;
+  direct.pop_back();
+  expectInvalid(direct, "dictionary ordinal mode");
+  auto docIndexed = record.bytes;
+  docIndexed[end - 4] = 3;
+  expectInvalid(docIndexed, "dictionary ordinal mode");
+  auto oversized = record.bytes;  // Two values over two entries take one bit each.
+  oversized[end - 1] = 2;
+  expectInvalid(oversized, "predicted ordinal payload size");
 }
 
 TEST(FieldRecordCodecTest, zeroDocRecordIsRejectedAndOmitted) {
@@ -331,6 +358,211 @@ TEST(FieldRecordCodecTest, intervalValuesRequireBounds) {
     EXPECT_TRUE(std::string_view(error.what()).contains("interval values require interval bounds"));
   }
   out.close();
+}
+
+TEST(FieldRecordCodecTest, textValueEndsRejectBadDescriptorAndRanks) {
+  RAMDir dir;
+  PostingsWriter writer(dir, 1, 1, 2);
+  auto& field = writer.addField(ROOT, "title");
+  field.header.type = FieldType::TEXT;
+  field.header.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS | FieldType::OMIT_NORMS | FieldType::MULTI_VALUED;
+  auto values = writer.getOutputStream();
+  IntColWriter numbers(*values, field.header, true);
+  for (int64_t end : {0, 100, 2}) numbers.addInt64(end);
+  auto column = numbers.finish(writer, std::move(values));
+  auto ranks = writer.getOutputStream();
+  MonoWriter rankWriter(MemPool::threadLocal(), *ranks);
+  rankWriter.addInt64(2);
+  rankWriter.addInt64(4);  // The last rank must be 3.
+  field.setValueEnds(column, {2, {}}, rankWriter.finish(writer, std::move(ranks)));
+  auto valid = field;
+  for (auto bounds : {field_parts::ScalarBounds{-2, 100}, {-1, -1}, {101, 100}, {0, INT32_MAX}}) {
+    field.valueEnds.bounds = bounds;
+    EXPECT_THROW(EncodedFieldRecord(field, 2), std::logic_error);
+  }
+  field = valid;
+  field.header.flags |= FieldType::COLUMN_STORED;
+  EXPECT_THROW(EncodedFieldRecord(field, 2), std::logic_error);
+  field = valid;
+  writeUnversionedRuns(writer);
+  ASSERT_TRUE(writer.finish());
+  SegmentCore core(dir, 1, 1);
+  auto& reader = core.rootReader();
+  auto* info = reader.fieldInfo("title");
+  ASSERT_NE(nullptr, info);
+  EncodedFieldRecord encoded(*info, 2);
+  auto files = segmentFileSizes(dir, 1, 1);
+  encoded.check(2, files);
+  auto offset = encoded.headerBytes;
+  InputStream wire(encoded.bytes.data() + offset, encoded.bytes.data() + encoded.bytes.size());
+  wire.checkedVint();   // File.
+  wire.checkedVlong();  // Offset.
+  wire.checkedVlong();  // Payload bytes.
+  wire.checkedVlong();  // Directory bytes.
+  offset += wire.offset();
+  ASSERT_EQ(0, encoded.bytes[offset]);
+  encoded.bytes[offset] = 1;  // Zigzag -1.
+  EXPECT_EQ(-1, FieldRecordCodec::decode(encoded.bytes, 2, files, 0)->valueEnds()->bounds.min);
+  encoded.bytes[offset] = 3;  // Zigzag -2.
+  EXPECT_THROW(FieldRecordCodec::decode(encoded.bytes, 2, files, 0), SegmentCorruptError);
+  EXPECT_THROW(IntColReader(reader, *info, *info->valueEnds()), SegmentCorruptError);
+}
+
+TEST(TextValueEndsTest, plainPackingKeepsExtremeEndsAmongConstants) {
+  constexpr int32_t count = IntColWriter::BLOCK_SIZE + 3;
+  RAMDir dir;
+  PostingsWriter writer(dir, 1, 1, count);
+  auto& field = writer.addField(ROOT, "title");
+  field.header.type = FieldType::TEXT;
+  field.header.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS | FieldType::OMIT_NORMS;
+  auto stream = writer.getOutputStream();
+  IntColWriter values(*stream, field.header, false);
+  for (int32_t i = 0; i < count; ++i) {
+    values.addInt64(i == 127 ? -1 : i == 4095 ? INT32_MAX - 1 : 1);
+  }
+  field.setValueEnds(values.finish(writer, std::move(stream)), {count, {}}, {});
+  writeUnversionedRuns(writer);
+  ASSERT_TRUE(writer.finish());
+  SegmentCore core(dir, 1, 1);
+  auto& reader = core.rootReader();
+  auto* record = reader.fieldInfo("title");
+  ASSERT_TRUE(record && record->valueEnds());
+  EXPECT_EQ((field_parts::ScalarBounds{-1, INT32_MAX - 1}), record->valueEnds()->bounds);
+  IntColReader column(reader, *record, *record->valueEnds());
+  EXPECT_TRUE(column.blockInfo(0).forPacked());
+  EXPECT_EQ(0, column.blockInfo(0).scaledSlope);
+  IntColReader::BlockValues cursor(column, false);
+  EXPECT_EQ(-1, cursor.valueAt(127));
+  EXPECT_EQ(1, cursor.valueAt(128));
+  EXPECT_EQ(INT32_MAX - 1, cursor.valueAt(4095));
+  EXPECT_EQ(1, cursor.valueAt(4096));
+}
+
+TEST(TextValueEndsTest, sparseNoNormsAndRollback) {
+  CollectionHelper helper;
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef def;
+  ASSERT_TRUE(api::read_json(def, R"({"fields":{"id":"id","title":{"type":"text","multi":true,
+    "norms":false,"long_terms":"reject","analyzer":{"tokenizer":"whitespace",
+    "filters":[{"name":"stop","params":{"words":["the"]}}]}}}})", arena));
+  auto schema = Schema::fromProto(def);
+  static_cast<TextFieldType&>(*schema->getFieldTypeEx("title")).endpos = true;
+  helper.collection().setSchema(schema);
+
+  std::string tooLong(256, 'x');
+  CollectionHelper::UpdateBuilder batch;
+  batch.add(flatdoc("id", "missing"));
+  batch.add(flatdoc("id", "empty", "title", ""));
+  batch.add(flatdoc("id", "failed_first", "title", "partial " + tooLong));
+  batch.add(flatdoc("id", "failed_later", "title", std::vector<std::string>{"yes yes", "", tooLong}));
+  batch.add(flatdoc("id", "valid", "title", std::vector<std::string>{"the red red the", "", "the the", "x"})).commit();
+  auto result = helper.submit(batch);
+  ASSERT_EQ(2, result.total_errors);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  EXPECT_EQ(3, reader->liveDocs());
+  auto& postings = reader->segments().front().postingsReader();
+  auto* field = postings.fieldInfo("title");
+  ASSERT_NE(nullptr, field);
+  ASSERT_NE(nullptr, field->valueEnds());
+  EXPECT_FALSE(field->norms());
+  EXPECT_FALSE(field->flags & FieldType::COLUMN_STORED);
+  ASSERT_NE(nullptr, field->dictionaryBounds());
+  EXPECT_EQ("partial", std::string_view(field->dictionaryBounds()->lower));
+  EXPECT_EQ("yes", std::string_view(field->dictionaryBounds()->upper));
+  EXPECT_EQ((field_parts::ScalarBounds{0, 307}), field->valueEnds()->bounds);
+  IntColReader ends(postings, *field, *field->valueEnds());
+  EXPECT_EQ(-1, ends.docsReader().rankOf(0));
+  IntColReader::BulkValues values(ends);
+  const std::vector<int64_t> expected[] = {{0}, {0}, {2, 102}, {4, 104, 206, 307}};
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_EQ(i, ends.docsReader().rankOf(i + 1));
+    auto [start, end] = ends.getStartEndValueRank(i);
+    ASSERT_EQ(expected[i].size(), (size_t)(end - start));
+    for (int64_t rank = start; rank < end; ++rank) EXPECT_EQ(expected[i][rank - start], values.valueAt(rank));
+  }
+}
+
+TEST(TextValueEndsTest, columnBoundaries) {
+  for (int n : {127, 128, 129, 511, 512, 513, 4095, 4096, 4097}) {
+    SCOPED_TRACE(n);
+    for (bool manyValues : {false, true}) {
+      RAMDir dir;
+      SchemaBuilder builder;
+      auto& def = builder.field("title");
+      def.type = api::FieldDef::FieldClass::TEXT;
+      def.multi = manyValues ? api::FieldDef::MultiMode::ARRAY : api::FieldDef::MultiMode::SINGLE;
+      auto schema = builder.build();
+      static_cast<TextFieldType&>(*schema->getFieldTypeEx("title")).endpos = true;
+      Inverter inv(dir, 1, 1, schema);
+      auto& input = inv.getIndexHandler("title");
+      constexpr std::string_view inputs[] = {"", "x", "x x", "x x x", "x x x x"};
+      std::vector<std::string_view> text;
+      std::vector<int64_t> expected;
+      int64_t end = -TextPosition::GAP;
+      for (int i = 0; i < n; ++i) {
+        text.push_back(inputs[i % std::size(inputs)]);
+        end = (manyValues ? end + TextPosition::GAP : 0) + i % std::size(inputs);
+        expected.push_back(end);
+      }
+      for (int i = 0; i < (manyValues ? 1 : n); ++i) {
+        inv.startDoc();
+        if (manyValues) input.index(inv, std::span<const std::string_view>(text));
+        else input.index(inv, text[i]);
+      }
+      ASSERT_TRUE(inv.flush());
+      SegmentCore core(dir, 1, 1);
+      auto& reader = core.rootReader();
+      auto* field = reader.fieldInfo("title");
+      ASSERT_NE(nullptr, field);
+      ASSERT_NE(nullptr, field->valueEnds());
+      ASSERT_EQ(n, field->numValues);
+      EXPECT_EQ(manyValues, bool(field->endValueRanks()));
+      auto [min, max] = std::ranges::minmax(expected);
+      EXPECT_EQ((field_parts::ScalarBounds{min, max}), field->valueEnds()->bounds);
+      IntColReader ends(reader, *field, *field->valueEnds());
+      IntColReader::BulkValues values(ends);
+      for (int i = 0; i < n; ++i) ASSERT_EQ(expected[i], values.valueAt(i));
+      if (manyValues) {
+        EXPECT_EQ((std::pair<int64_t, int64_t>{0, n}), ends.getStartEndValueRank(0));
+      }
+    }
+  }
+}
+
+TEST(TextValueEndsTest, sparseNormsEmptyOnlyAndNested) {
+  CollectionHelper helper;
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef def;
+  ASSERT_TRUE(api::read_json(def, R"({"fields":{"items_nested":"nested",
+    "items_nested.marked":{"parent":"_w","multi":true},
+    "items_nested.plain":{"parent":"_w","multi":true},
+    "items_nested.empty":{"parent":"_w","multi":false}}})", arena));
+  auto schema = Schema::fromProto(def, Schema::createDefaultSchema().get());
+  enableValueEnds(*schema, "items_nested.marked");
+  enableValueEnds(*schema, "items_nested.empty");
+  helper.collection().setSchema(schema);
+  CollectionHelper::UpdateBuilder batch;
+  batch.addRaw([](auto& doc, auto& mr) {
+    ASSERT_TRUE(api::read_json(doc, R"({"id":"a","items_nested":[
+      {"marked":["red red","blue"],"plain":["red red","blue"],"empty":""},{},
+      {"marked":["","green"],"plain":["","green"],"empty":""}]})", mr));
+  }).commit();
+  ASSERT_TRUE(helper.submit(batch).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader()->view("items_nested");
+  auto& postings = reader->segments().front().postingsReader();
+  auto* marked = postings.fieldInfo("items_nested.marked");
+  auto* plain = postings.fieldInfo("items_nested.plain");
+  auto* empty = postings.fieldInfo("items_nested.empty");
+  ASSERT_TRUE(marked && plain && empty);
+  ASSERT_TRUE(marked->valueEnds() && empty->valueEnds());
+  EXPECT_FALSE(plain->valueEnds());
+  EXPECT_TRUE(marked->norms());
+  EXPECT_TRUE(marked->docsBitmap());
+  EXPECT_FALSE(empty->terms());
+  EXPECT_EQ((std::vector<std::vector<int64_t>>{{2, 103}, {}, {0, 101}}), readValueEnds(postings, *marked));
+  EXPECT_EQ((std::vector<std::vector<int64_t>>{{0}, {}, {0}}), readValueEnds(postings, *empty));
+  expectTextParity(postings, *marked, postings, *plain);
 }
 
 TEST(FieldRecordCodecTest, shortCachePage) {
@@ -767,7 +999,13 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
     reject("vec", [](auto& record) { record.field.bytes.vectorEncoding = (uint8_t)VectorEncoding::BIT + 1; },
            "unknown vector encoding");
     reject("bytes", [](auto& record) { record.field.bytes.vectorEncoding = (uint8_t)VectorEncoding::F16; },
-           "vector encoding on a non-vector column");
+           "vector options on a non-vector column");
+    reject("bytes", [](auto& record) { record.field.bytes.vectorWrittenUnit = true; },
+           "vector options on a non-vector column");
+    reject("vec", [](auto& record) {
+      record.field.bytes.vectorEncoding = (uint8_t)VectorEncoding::BIT;
+      record.field.bytes.vectorWrittenUnit = true;
+    }, "bit column recorded as unit vectors");
     reject("vec", [](auto& record) {
       record.field.bytes.vectorEncoding = (uint8_t)VectorEncoding::F16;
       record.field.bytes.values.bytes = 7;
@@ -931,7 +1169,7 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
   EXPECT_FALSE(ordInfo.bytesColumn());
   OrdColReader currentOrds(postings, ordInfo);
   for (int32_t doc = 0; doc < NUM_DOCS; ++doc) {
-    EXPECT_EQ(doc % 2 + 1, currentOrds.firstOrdAt(doc));
+    EXPECT_EQ(doc % 2 + 1, currentOrds.ordAt(doc));
   }
 
   auto& bytesInfo = *postings.fieldInfo("bytes");
@@ -978,7 +1216,7 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
   const auto& normInfo = textInfo;
   EXPECT_EQ(*normInfo.norms(), *norms);
   EXPECT_EQ((uint64_t)normCount, textInfo.normsValues(NUM_DOCS).bytes);
-  EXPECT_EQ(alternate ? field_parts::NormsMode::SPARSE : field_parts::NormsMode::FLAT, norms->mode);
+  EXPECT_EQ(alternate ? field_parts::NormsMode::CONSTANT : field_parts::NormsMode::FLAT, norms->mode);
   EXPECT_EQ(2u, NormsReader(postings, normInfo).value(0));
   EXPECT_EQ(alternate, prepared.presence.bitmap.has_value());
   if (prepared.presence.bitmap) {

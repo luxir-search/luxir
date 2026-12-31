@@ -12,7 +12,6 @@
 #include <vector>
 #include "TaskWork.h"
 #include "luxir/store/ReadScopeBinding.h"
-#include "luxir/store/RequestCheckpoint.h"
 #include "luxir/store/RequestControl.h"
 #include "LoadSignal.h"
 #include "luxir_util.h"
@@ -71,6 +70,16 @@ class FanoutScope {
               bool isolatedContext, uint64_t grain)
       : arena(arena), policy(policy), isolatedContext(isolatedContext),
         grain(grain == 0 && policy == FanoutPolicy::ADAPTIVE ? FANOUT_GRAIN_NEVER : grain) {}
+
+  oneapi::tbb::task_group_status drain() {
+    auto status = oneapi::tbb::complete;
+    enter([&] {
+      // TBB drains and resets its context even when wait rethrows a task error.
+      auto finish = scope_guard([&] { joined.store(true, std::memory_order_relaxed); });
+      status = group->wait();
+    });
+    return status;
+  }
 
 public:
   FanoutScope(oneapi::tbb::task_arena* arena, FanoutPolicy policy, bool isolatedContext = false)
@@ -134,19 +143,19 @@ public:
     });
   }
 
+  // Throws if the group was cancelled: a task that had not started never runs, so
+  // what the fan-out produced can be incomplete.
   void join() {
-    if (!group) return;
-    enter([&] {
-      // TBB drains and resets its context even when wait rethrows a task error.
-      auto finish = scope_guard([&] { joined.store(true, std::memory_order_relaxed); });
-      group->wait();
-    });
+    if (!group || drain() != oneapi::tbb::canceled) return;
+    if (auto* caller = currentReadFrame.caller) caller->taskCancelled();
+    throw RequestInterrupted(RequestControl::StopReason::SCHEDULER_CANCELLED);
   }
 
   ~FanoutScope() {
     if (!group || joined.load(std::memory_order_relaxed)) return;
     cancel();
-    try { join(); } catch (...) {}
+    // Not join(): this can unwind an error the request has not recorded yet.
+    try { drain(); } catch (...) {}
   }
 };
 
@@ -183,10 +192,12 @@ auto makeFanoutTask(ReadFrame frame, MakeTask& makeTask, size_t i) {
 }
 
 // Every child starts at a checkpoint: a stopped request runs no further segment.
+// It checks the request only. A cancelled group of the scope itself is for
+// join() to report, and one around the scope need not be the scope's own.
 template<class MakeTask>
 void runFanoutTask(ReadFrame frame, MakeTask& makeTask, size_t i) {
   auto task = makeFanoutTask(frame, makeTask, i);
-  withReadFrame(frame, [&] { checkRequest(); task(); });
+  withReadFrame(frame, [&] { checkReadRequest(); task(); });
 }
 
 // Construct owned children on the caller before handing the share to TBB.
@@ -201,7 +212,7 @@ void publishFanoutShare(FanoutScope* tg, size_t begin, size_t end,
       FanoutShareTiming timing(publishedNs, publisher, estimatedNs);
       LoadScope load(LoadKind::SHARE);
       FanoutCreditScope credit;
-      checkRequest();
+      checkReadRequest();
       task();
     });
   };
@@ -215,7 +226,7 @@ void publishFanoutShare(FanoutScope* tg, size_t begin, size_t end,
       auto frame = currentReadFrame;
       for (size_t i = tasks.size(); i-- > 0;) {
         if (tg->canceled()) break;
-        withReadFrame(frame, [&] { if (i + 1 < tasks.size()) checkRequest(); tasks[i](); });
+        withReadFrame(frame, [&] { if (i + 1 < tasks.size()) checkReadRequest(); tasks[i](); });
       }
     });
   }
@@ -247,6 +258,13 @@ enum class FanoutKind {
 // True when the sized fan-out starts the caller at the last child.
 inline bool fanoutCallerStartsAtBack(const FanoutScope* tg) {
   return tg && (tg->publishesEvery() || tg->grainNs() != FANOUT_GRAIN_NEVER);
+}
+
+// Whether an adaptive fan-out would find a free core now. The siblings of busy ones do not
+// count, as they only get larger shares.
+inline bool fanoutFindsFreeCore(const FanoutScope* tg) {
+  return tg && !tg->publishesEvery() && tg->grainNs() != FANOUT_GRAIN_NEVER
+      && LoadRegistry::look() == LoadClass::IDLE_CORE;
 }
 
 /// Children are listed so the LAST is what the caller should run first.

@@ -96,6 +96,10 @@ public:
     MERGE
   };
 
+  /// Whether 1-bit RaBitQ lists also store their codes in 32-row blocks. Unset:
+  /// where scans on this machine read them (RaBitQScorer::blockKernel).
+  std::optional<bool> rabitqBlocks;
+
   /// One segment's worth of input.
   struct SegInput {
     uint64_t segId;

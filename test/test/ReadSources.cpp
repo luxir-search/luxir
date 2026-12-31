@@ -33,6 +33,14 @@ void CountingReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexce
   inner->read(ops, std::move(done));
 }
 
+void CountingReadSource::promote(const ReadOp& op) noexcept {
+  try {
+    std::lock_guard lock(mutex);
+    counts.promotions.push_back({counts.calls, op.offset, op.length, op.advisory, op.metadata, op.context});
+  } catch (...) {}  // A hint: losing the record loses nothing else.
+  inner->promote(op);
+}
+
 CountingReadSource::Counts CountingReadSource::snapshot() const {
   std::lock_guard lock(mutex);
   return counts;
@@ -173,6 +181,14 @@ struct DelayingReadSource::State {
       nextByte = begin + duration;
       due = nextByte;
     }
+    if (op.context) {
+      // Latency is waiting to start: past the reader's deadline or stop, give the op up (ReadContext).
+      std::mutex waiting;
+      std::condition_variable_any woken;
+      std::unique_lock lock(waiting);
+      woken.wait_until(lock, op.context->stop, std::min(due, op.context->deadline), [] { return false; });
+      op.context->check();
+    }
     std::this_thread::sleep_until(due);
     if (delay.throttleEvery && (sequence + 1) % delay.throttleEvery == 0) {
       throw std::system_error(EAGAIN, std::generic_category(), "injected read throttling");
@@ -248,7 +264,7 @@ void DelayingReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexce
           --state->active;
         }
         (*completion)(i, failure);
-      })) throw std::system_error(ECANCELED, std::generic_category(), "delaying source is stopping");
+      }, &op)) throw std::system_error(ECANCELED, std::generic_category(), "delaying source is stopping");
       continue;
     } catch (...) { error = std::current_exception(); }
     (*completion)(i, error);

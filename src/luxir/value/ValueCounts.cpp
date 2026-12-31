@@ -5,10 +5,7 @@
 
 #include <array>
 #include <bit>
-#include <algorithm>
 #include <limits>
-#include <string_view>
-#include <vector>
 
 #include "luxir/search/DocSet.h"
 #include "luxir/search/ops/DomainIter.h"
@@ -30,39 +27,7 @@ int64_t largestNumber(FieldType::Type columnType) {
 // when the documents to seek are this many times fewer.
 constexpr int64_t SEEK_RATIO = 16;
 
-// Distinct keys among one document's values. Arrays are short, so each key
-// is compared with the distinct ones seen before it; a long array sorts a copy.
-template <typename Key, typename Read>
-int64_t distinctKeys(int64_t first, int64_t end, Read&& read) {
-  constexpr int64_t PAIRWISE_KEYS = 16;
-  if (end - first <= PAIRWISE_KEYS) {
-    std::array<Key, PAIRWISE_KEYS> seen;
-    int64_t distinct = 0;
-    for (int64_t rank = first; rank < end; rank++) {
-      Key key = read(rank);
-      bool repeat = false;
-      for (int64_t i = 0; i < distinct; i++) repeat |= seen[(size_t)i] == key;
-      if (!repeat) seen[(size_t)distinct++] = key;
-    }
-    return distinct;
-  }
-  std::vector<Key> keys;
-  keys.reserve((size_t)(end - first));
-  for (int64_t rank = first; rank < end; rank++) keys.push_back(read(rank));
-  std::sort(keys.begin(), keys.end());
-  return std::unique(keys.begin(), keys.end()) - keys.begin();
-}
-
 } // namespace
-
-int64_t BoundValueCounts::distinctValues(int64_t first, int64_t end) const {
-  if (end - first < 2) return end - first;
-  if (ords != nullptr) {
-    return distinctKeys<int32_t>(first, end, [&](int64_t rank) { return ords->valueAt(rank); });
-  }
-  assert(strings != nullptr);
-  return distinctKeys<std::string_view>(first, end, [&](int64_t rank) { return strings->valueAt(rank); });
-}
 
 int64_t BoundValueCounts::countExact(int32_t docid) {
   // count() of the column: a missing value counts 0, NaN included.
@@ -78,29 +43,8 @@ int64_t BoundValueCounts::countExact(int32_t docid) {
 
 int64_t BoundValueCounts::countSlow(int32_t docid) {
   if (exact != nullptr) return countExact(docid);
-  if (mapping == nullptr) {
-    if (!cursor || !cursor->seek(docid)) return 0;
-    return distinctValues(cursor->begin(), cursor->end());
-  }
-  if (!distinct()) {
-    auto [first, end] = mapping->range(docid);
-    return end - first;
-  }
-  auto family = mapping->owners.seek(docid);
-  int64_t total = 0;
-  for (int32_t row = family.first; row < family.end; row++) {
-    if (mapping->values.seek(row)) total += distinctValues(mapping->values.begin(), mapping->values.end());
-  }
-  return total;
-}
-
-int64_t BoundValueCounts::countDistinctShape(DocSet* domain, int32_t maxDoc) {
-  if (domain != nullptr) return countDocs(domain, maxDoc);
-  int64_t total = 0;
-  shape->forEachDoc([&](int32_t, int64_t first, int64_t end) LUXIR_INLINE {
-    total += end - first > 1 ? distinctValues(first, end) : end - first;
-  });
-  return total;
+  auto [first, end] = mapping->range(docid);
+  return end - first;
 }
 
 int64_t BoundValueCounts::countDocs(DocSet* domain, int32_t maxDoc) {
@@ -181,13 +125,11 @@ int64_t BoundValueCounts::countDomain(DocSet* domain, int32_t maxDoc) {
   }
   if (mapping != nullptr) return countDocs(domain, maxDoc);
   if (shape == nullptr) return 0;
-  if (distinct()) return countDistinctShape(domain, maxDoc);
   return countShape(domain, maxDoc);
 }
 
 BoundValueCounts* bindValueCounts(MemPool& pool, const ValueProgram& input, BoundValueProgram& values,
-                                  IndexReader::Segment& segment, ValueFieldInfos fields,
-                                  bool distinctTerms, bool terms) {
+                                  IndexReader::Segment& segment, ValueFieldInfos fields) {
   const ValueNode& root = input.root();
   BoundValueNode& rootBinding = values.nodes[input.rootNode];
   auto* counts = pool.make<BoundValueCounts>();
@@ -205,16 +147,6 @@ BoundValueCounts* bindValueCounts(MemPool& pool, const ValueProgram& input, Boun
     counts->shape = rootBinding.stringColumn != nullptr ? &rootBinding.stringColumn->shape
         : pool.make<ColumnShape>(segment.postingsReader(), *info);
     counts->cursor.emplace(*counts->shape);
-  }
-  // Repeats within an ARRAY terms column count once.
-  if (distinctTerms && terms && (info->flags & FieldType::MULTI_ARRAY) != 0 && info->endValueRanks()) {
-    if (info->ordColumn() != nullptr) {
-      counts->ords = pool.make<OrdColReader::BulkOrds>(
-          *pool.make<OrdColReader>(source.postingsReader(), *info));
-    } else {
-      counts->strings = pool.make<StrColReader::DocValues>(
-          *pool.make<StrColReader>(source.postingsReader(), *info));
-    }
   }
   if (root.columnType == FieldType::FLOAT || root.columnType == FieldType::DOUBLE) {
     const auto* bounds = info->scalarBounds();

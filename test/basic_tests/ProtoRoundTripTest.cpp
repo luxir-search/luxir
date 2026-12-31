@@ -182,6 +182,10 @@ void fillMessage(M& m, std::pmr::memory_resource& mr, int depth) {
     items[0] = 1;
     items[1] = 2;
     m.selected = selected;
+  } else if constexpr (std::is_same_v<M, P::SortSpec>) {
+    P::Val* missing = B::allocMessage<P::Val>(mr);
+    missing->kind = std::string_view("_first");
+    m.missing = missing;
   } else if constexpr (std::is_same_v<M, P::QueryFacet>) {
     for (size_t i = 0; i < m.buckets.size(); i++) {
       const_cast<P::QueryBucket&>(m.buckets[i]).name =
@@ -282,9 +286,9 @@ void roundTripType(const char* nm) {
   X(SearchRequest) X(SearchOp) X(ExprOp) X(TopDocs) X(Fusion) X(RrfFusion) X(LinearFusion) X(SourceNormalization) X(SortSpec)             \
   X(Query) X(ExistsQuery) X(ConstantScoreQuery) X(BoostQuery) X(RescoreQuery) X(KnnQuery) X(Match) X(AnyOfQuery) X(Filter)    \
   X(BooleanQuery) X(PrefixQuery) X(WildcardQuery) X(RegexQuery) X(FuzzyQuery) X(PhraseQuery)       \
-  X(MatchPhrasePrefixQuery)                                                                        \
+  X(MatchPhrasePrefixQuery) X(InstantQuery) X(InstantField) X(Popularity) X(Recency)                               \
   X(SimpleQuery) X(RangeQuery) X(GeoBoxQuery) X(GeoDistanceQuery) X(ExprQuery) X(Warning)           \
-  X(WeightedField) X(PhraseOptions) X(MultiMatchQuery) X(DisMaxQuery)                                         \
+  X(WeightedField) X(Qualifier) X(Typos) X(Relax) X(PhraseOptions) X(MultiMatchQuery) X(DisMaxQuery)          \
   X(FieldFacet) X(ExecutionProfile) X(ExecutionProfileOp) X(ExecutionProfilePiece)                 \
   X(CalendarGap) X(RangeFacet) X(QueryBucket) X(QueryFacet) X(Domain)                               \
   X(SearchResponse) X(DocList) X(FacetResult) X(CommitParams) X(UpdateRequest)                     \
@@ -296,8 +300,9 @@ void roundTripType(const char* nm) {
   X(CreateCollectionRequest) X(CreateCollectionResponse)                                           \
   X(DeleteCollectionRequest) X(DeleteCollectionResponse) X(ListCollectionsResponse)                \
   X(StatsRequest) X(StatsResponse) X(StatsTotals) X(CollectionStats) X(ShardStats) X(IndexStats)    \
-  X(SegmentStats) X(AuxStats) X(QueryCacheStats) X(IndexRamStats) X(ArenaStats) X(JemallocStats)   \
-  X(FieldMetadataStats) X(RangeCacheStats) X(MemoryStats) X(ScrubStats) X(InflightRequestStats) X(UncleanExitStats) X(StorageRamStats) X(OutcomeStats) X(CollectionActivityStats) \
+  X(IndexLockStats) X(CommitPhaseStats) X(DeleteLookupStats)                                    \
+  X(SegmentStats) X(ColumnZoneStats) X(FieldBytesStats) X(AuxStats) X(QueryCacheStats) X(IndexRamStats) X(ArenaStats) X(JemallocStats)   \
+  X(FieldMetadataStats) X(FuzzyTablesStats) X(SegmentTableStats) X(RangeCacheStats) X(MemoryStats) X(ScrubStats) X(InflightRequestStats) X(UncleanExitStats) X(StorageRamStats) X(OutcomeStats) X(CollectionActivityStats) \
   X(HistogramStats) X(ActivityStats) X(TransportStats) X(ServiceStats) X(SystemStats) X(HostStats)             \
   X(ProcessStats) X(ProcessIoStats) X(CpuTimes) X(HostCpuStats) X(HostMemoryStats) X(NetworkInterfaceStats)        \
   X(TcpStats) X(DiskStats) X(FilesystemStats) X(PressureStats) X(CgroupStats)                    \

@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <stop_token>
 #include <string>
 #include <system_error>
@@ -26,6 +27,15 @@ struct ReadIdentity {
 
 struct ReadIdentityHash {
   size_t operator()(const ReadIdentity& identity) const noexcept;
+};
+
+// A source gave an op up because its context expired: nobody waits for the bytes any more. The
+// cache fails the fill like any other error, and a round whose own context has not expired reads
+// the range again instead of failing with another reader's deadline.
+class ReadAbandonedError : public std::runtime_error {
+public:
+  const bool cancelled;  // The stop token, not the deadline, ended the wait.
+  explicit ReadAbandonedError(bool cancelled);
 };
 
 // What the owner of a read scope tells the sources that fill it. Immutable but for its counters.
@@ -45,6 +55,8 @@ struct ReadContext {
   mutable std::atomic<uint64_t> requests = 0;
   mutable std::atomic<uint64_t> bytes = 0;
   bool expired() const noexcept { return stop.stop_requested() || Clock::now() >= deadline; }
+  // Throws ReadAbandonedError once expired; a source calls it before it starts an op's work.
+  void check() const;
 };
 using ReadContextPtr = std::shared_ptr<const ReadContext>;
 
@@ -74,6 +86,9 @@ public:
     uint32_t concurrency;  // At least one per file. The source bounds active work across files.
     // Upper bound on additional retained bytes per cache op. Zero if inline or budgeted by the source.
     uint32_t queuedBytes = 0;
+    // The widest run of unasked bytes the source would rather read through than pay a second request
+    // for: roughly its per-request latency times its throughput. Zero never reads through for it.
+    uint64_t gapBytes = 0;
   };
   virtual ~ReadSource() = default;
   virtual uint64_t size() const = 0;
@@ -87,6 +102,11 @@ public:
   // A source that needs time between attempts is responsible for that delay.
   virtual void read(std::span<const ReadOp> ops, ReadDone done) noexcept = 0;
   virtual Shape shape() const = 0;
+  // A required read now waits on an op issued as advisory and not yet reported done. op names it by
+  // dest and carries its new class. A source that may still hold the op queued behind other advice
+  // can serve it as required from here on. A hint: it may be ignored or name an op already started.
+  // Called under the caller's locks: do not block or call back.
+  virtual void promote(const ReadOp& op) noexcept { (void)op; }
 };
 
 // A proved loss of an already opened immutable file; opening a missing name is not expiry.

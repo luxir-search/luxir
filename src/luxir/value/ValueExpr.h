@@ -28,6 +28,9 @@
 
 namespace luxir {
 
+class PluginValueBinding;
+class PluginValueCall;
+
 enum class ValueNodeKind : uint8_t {
   CONSTANT,
   MISSING,
@@ -44,6 +47,9 @@ struct ValueNode {
   ValueNature nature = ValueNature::NUMBER;
   ValueOpcode opcode = ValueOpcode::NONE;
   const ValueFunction* function = nullptr;
+  // A plugin function's call (function->plugin set): its arguments are in
+  // the call, so the node has no children.
+  const PluginValueCall* plugin = nullptr;
   std::array<uint32_t, VALUE_MAX_ARITY> children{};
   uint32_t arrayOffset = 0;
   uint32_t arraySize = 0;
@@ -170,7 +176,7 @@ struct BoundStringColumn {
   // cursor.seek(docid) found it.
   int32_t storedOrd(int32_t docid, int64_t rank) {
     assert(ords != nullptr && rank >= cursor.begin() && rank < cursor.end());
-    int64_t index = !ords->multiValued() && ords->docIdIndexed() ? docid : rank;
+    int64_t index = ords->docIdIndexed() ? docid : rank;
     return ordValues->valueAt(index);
   }
 };
@@ -203,6 +209,8 @@ struct BoundValueNode {
   std::optional<IntColReader::BulkIterator> bulkIterator;
   BoundStringColumn* stringColumn = nullptr;
   BoundColumnRange* mapping = nullptr;
+  // A plugin call's binding to the segment (ValueNode::plugin).
+  PluginValueBinding* plugin = nullptr;
   ValueBounds bounds;
   ValueBounds windowBounds;
   screaming::BitSet::Iterator* windowDocs = nullptr;
@@ -218,15 +226,30 @@ struct BoundValueNode {
   uint32_t singleValueColumn = UINT32_MAX;
   bool cachedPresent = false;
   bool hasWindowBounds = false;
+  // A bound number column whose stored values are all values: no NaN,
+  // which evaluates as missing (count() then needs no decode).
+  bool storedAreValues = false;
 };
 
 class BoundValueProgram {
   MemPool* pool = nullptr;
   ValueBounds cachedScoreBounds;
   bool boundsCached = false;
-  // Numeric single-valued column nodes, whose per-leaf stats can narrow bounds.
+  // Numeric column nodes with at most one value per document in this segment,
+  // whose per-leaf stats can narrow bounds.
   std::span<uint32_t> windowColumns;
   std::span<ValueBounds> windowScratch;
+  std::span<const ValueBounds*> folded;  // by node, of the last fold
+  struct ScalarBatch {
+    uint32_t root = UINT32_MAX;
+    std::span<uint32_t> order;
+    std::span<ScalarValueResult> values;
+  };
+  ScalarBatch* scalarBatch = nullptr;
+
+  bool prepareScalarBatch(uint32_t root);
+  void evalScalarBlock(std::span<const int32_t> docids,
+                       std::span<ScalarValueResult> results);
 
 public:
   const ValueProgram& program;
@@ -256,6 +279,9 @@ public:
   ValueResult evalSingleValue(uint32_t node, int32_t docid, float score, bool sequential);
   void evalBatch(std::span<const int32_t> docids, std::span<const float> scores,
                  std::span<ValueResult> results);
+  static constexpr size_t SCALAR_BLOCK_SIZE = 128;
+  void evalScalarBatch(uint32_t root, std::span<const int32_t> docids,
+                       std::span<ScalarValueResult> results);
   void evalScalarBatch(std::span<const int32_t> docids,
                        std::span<ScalarValueResult> results);
   ValueResult evalArrayElement(const ValueArrayRef& array, int64_t index);
@@ -269,22 +295,45 @@ public:
   int32_t columnWindowUpTo(int32_t doc);
   // Bounds of the program over the window columnWindowUpTo last computed.
   // Never throws: a proof of invalidity inside a window only makes it unbounded.
-  const ValueBounds& boundsForColumnWindow(const ValueBounds& scoreBounds);
+  const ValueBounds& boundsForColumnWindow(const ValueBounds& scoreBounds) {
+    return boundsForColumnWindow(program.rootNode, scoreBounds);
+  }
+  const ValueBounds& boundsForColumnWindow(uint32_t node, const ValueBounds& scoreBounds);
+  // Bounds of a node that reads no score over documents whose values of one
+  // numeric column are in [min, max], as stored, or which have none.
+  struct StoredRange {
+    int64_t min;
+    int64_t max;
+  };
+  const ValueBounds& boundsForColumnValues(uint32_t node, uint32_t column, std::optional<StoredRange> values);
   std::string_view firstUnboundedNode() const;
 
   ValueResult evalColumn(uint32_t node, int32_t docid, float score);
+  bool readColumnSequential(uint32_t node, int32_t docid, int64_t& raw);
+  // Whether scalar column node `node` has a value for docid, not decoding
+  // it (a node without a value mapping).
+  bool columnHasValue(uint32_t node, int32_t docid);
   ValueResult evalConstant(uint32_t node, int32_t docid, float score) const;
   int64_t arraySize(uint32_t node, int32_t docid, float score);
 
 private:
   ValueResult evalShared(uint32_t index, const ValueNode& node, int32_t docid, float score);
+  // Positions column node `index` at docid: cachedPresent and its value
+  // ranks [valueStart, valueEnd).
+  void seekColumn(uint32_t index, int32_t docid);
   ValueResult evalColumnSequential(uint32_t node, int32_t docid,
                                    float score);
-  bool readColumnSequential(uint32_t node, int32_t docid, int64_t& raw);
-  void evalColumnBatch(uint32_t node, std::span<const int32_t> docids,
-                       std::span<ValueResult> results);
+  void evalScalarColumnBlock(uint32_t node, std::span<const int32_t> docids,
+                             std::span<ScalarValueResult> results, bool forward);
   void propagateBounds(const ValueBounds& scoreBounds);
   int32_t narrowColumnToWindow(uint32_t node, int32_t doc);
+  // Bounds of a node from those that known(index) gives, or null for a node that is to be
+  // folded from its children.
+  template <class Known>
+  const ValueBounds& foldBounds(uint32_t node, Known&& known);
+  bool folds(uint32_t node) const {
+    return program.nodes[node].kind == ValueNodeKind::FUNCTION && program.nodes[node].plugin == nullptr;
+  }
 };
 
 } // namespace luxir

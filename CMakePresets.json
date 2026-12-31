@@ -160,7 +160,7 @@
       "name": "clang-fuzz",
       "inherits": ["base-native", "base-debug"],
       "displayName": "Clang libFuzzer targets (ASan + UBSan)",
-      "description": "Builds the fuzz/ targets with libFuzzer. Needs clang-18 and its compiler-rt (the dev container has them) and the clang ASan dependencies (deps/make_deps.sh with LUXIR_DEPS_VARIANTS=clang-asan).",
+      "description": "Builds the fuzz/ targets with libFuzzer. Needs clang-18 and its compiler-rt (the dependency image lacks them; tools/nightly-fuzz adds them) and the clang ASan dependencies (deps/make_deps.sh with LUXIR_DEPS_VARIANTS=clang-asan).",
       "cacheVariables": {
         "CMAKE_C_COMPILER": "clang-18",
         "CMAKE_CXX_COMPILER": "clang++-18",

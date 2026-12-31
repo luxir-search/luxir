@@ -148,6 +148,22 @@ public:
 #else
   using save_point = std::pair<size_t,size_t>;  // pointers.size(), pool.size() pair
 #endif
+private:
+  struct Owned {
+    Owned* previous;
+    save_point end;
+    int block;
+    void (*destroy)(Owned*) noexcept;
+  };
+  Owned* owned = nullptr;
+  void destroyOwnedFrom(const save_point& savePoint) noexcept;
+  void destroyOwned() noexcept {
+    auto* allocation = owned;
+    owned = allocation->previous;
+    allocation->destroy(allocation);
+  }
+
+public:
   static constexpr char SCRIBBLE_CHAR = 'Z';
 
 // TODO - make a lot of this stuff private
@@ -158,6 +174,9 @@ public:
   static constexpr uint32_t BYTE_BLOCK_SHIFT = 22;
   static constexpr uint32_t BYTE_BLOCK_SIZE = 1 << BYTE_BLOCK_SHIFT;
   static constexpr uint32_t BYTE_BLOCK_MASK = BYTE_BLOCK_SIZE - 1;
+  // A rewind keeps no larger block: an idle thread would hold it for good, and
+  // allocating one costs little next to the work that fills it.
+  static constexpr uint32_t MAX_RESERVED_SIZE = 256 << 10;
   // Byte-block addresses pack (bufferIdx << BYTE_BLOCK_SHIFT) | pos into 32 bits,
   // so one pool can hold at most this many blocks (4 GiB at full block size).
   // nextBuffer() throws rather than letting bbAddress() wrap and alias blocks.
@@ -201,6 +220,22 @@ public:
     return make_unique_at<T>(storage, std::forward<Args>(args)...);
   }
 
+  // Own a destructor until this allocation is rewound, or the pool exits.
+  // Use this for objects that own memory or resources outside the pool.
+  template <typename T, typename... Args>
+  T* make_scoped(Args&&... args) {
+    struct Allocation : Owned { T value; };
+    auto* storage = alloc(sizeof(Allocation), alignof(Allocation));
+    auto* allocation = new (storage) Allocation{
+        {nullptr, {}, 0, [](Owned* node) noexcept { static_cast<Allocation*>(node)->~Allocation(); }},
+        T(std::forward<Args>(args)...)};
+    allocation->previous = owned;
+    allocation->end = getSavePoint();
+    allocation->block = bufferIdx;
+    owned = allocation;
+    return &allocation->value;
+  }
+
   template <typename T, typename... Args>
   T* make(Args&&... args) {
     static_assert(std::is_trivially_destructible<T>::value, "type for MemPool::make() must be trivially destructible");
@@ -223,20 +258,29 @@ public:
     return new (storage) vec_type(std::forward<Args>(args)..., getAllocator());
   }
 
+  // An array of a postings block or more starts on a cache line. Small windows
+  // write the start of theirs again and again; where the first vector store
+  // crosses the end of a page, a request can take twice the cycles.
+  // The alignment stays a constant of either call, as small arrays are many.
+  char* allocArray(size_t bytes, size_t alignment) {
+    return bytes >= 512 ? alloc(bytes, std::max<size_t>(alignment, 64)) : alloc(bytes, alignment);
+  }
+
   // make an array of DEFAULT-initialized elements: types with default
   // member initializers (or user default constructors) are constructed, but
   // trivial element types are left UNINITIALIZED - pool memory is recycled,
   // so their contents are garbage and every element must be written before
   // it is read. Callers that want cleared storage say so with
   // make_arr_zeroed/make_span_zeroed. Debug builds poison the storage first
-  // so reliance on the pre-2026-08 zeroing behavior fails loudly instead of
-  // reading recycled bytes.
+  // so reliance on zeros fails loudly instead of reading recycled bytes. As
+  // a float or double the poison is far below zero, so no sum or limit hides
+  // it: a tiny number would vanish in the first one, and std::max drops a NaN.
   template <typename T>
   T* make_arr(size_t size) {
     static_assert(std::is_trivially_destructible<T>::value, "element type for MemPool::make_arr() must be trivially destructible");
-    char* storage = alloc(sizeof(T)*size, alignof(T));
+    char* storage = allocArray(sizeof(T)*size, alignof(T));
 #ifndef NDEBUG
-    memset(storage, 0xA5, sizeof(T) * size);
+    memset(storage, 0xFE, sizeof(T) * size);
 #endif
     return new (storage) T[size];
   }
@@ -245,7 +289,7 @@ public:
   template <typename T>
   T* make_arr_zeroed(size_t size) {
     static_assert(std::is_trivially_destructible<T>::value, "element type for MemPool::make_arr_zeroed() must be trivially destructible");
-    char* storage = alloc(sizeof(T)*size, alignof(T));
+    char* storage = allocArray(sizeof(T)*size, alignof(T));
     return new (storage) T[size]();
   }
 
@@ -262,8 +306,8 @@ public:
   }
 
   template <typename T>
-  std::span<T> copy_span(std::span<T> span) {
-    T* arr = make_arr<T>(span.size());
+  std::span<std::remove_const_t<T>> copy_span(std::span<T> span) {
+    auto* arr = make_arr<std::remove_const_t<T>>(span.size());
     std::copy(span.begin(), span.end(), arr);
     return {arr, span.size()};
   }
@@ -506,11 +550,11 @@ public:
   void _rewind(const save_point &savePoint, uint32_t buffersToSave);
 
   /// Rewinds to the rewindPoint, effectively deallocating all allocations after that point.
-  /// buffersToSave is the number of buffers to hold in reserve for use during subsequent pool expansions.
-  /// If you are going to be repeating some type of work you just did, and hence expect the same order of
-  /// magnitude of memory allocation, consider passing INT_MAX.  Otherwise, 1 may be a good general purpose choice.
-  /// 0 may be better if one has many pools.
+  /// buffersToSave is the number of buffers to hold in reserve for use during subsequent pool expansions,
+  /// the largest ones up to MAX_RESERVED_SIZE first. 1 holds as much as all smaller ones together, so
+  /// repeating the work just done allocates little or nothing. 0 may be better if one has many pools.
   void rewind(const save_point &savePoint, uint32_t buffersToSave = 1) {
+    if (owned) destroyOwnedFrom(savePoint);
 #ifndef MEMPOOL_MALLOC
     // A save point is never before buffer + HEADER_SIZE. One equal to buffer is the end of
     // the previous, exactly full buffer when upstream returned the two adjacently.
@@ -590,6 +634,7 @@ public:
   }
 
   void nextBuffer(size_t size);
+  LUXIR_NOINLINE void addBuffer(size_t size);
   char* backupAlloc(size_t size);
   char* backupAlloc(size_t size, size_t alignment);
 };

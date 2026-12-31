@@ -2,22 +2,35 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Collection merge limits (MergePolicyDef max_merged_segment_bytes,
-// max_merged_segment_docs, deletes_pct_allowed), the merge working-set gate,
-// the log policy's cap-fill merges and the writer's delete-reclaim merges.
+// max_merged_segment_docs, deletes_pct_allowed, idle_merge_after_ms), the
+// merge working-set gate, the log policy's cap-fill and idle merges and the
+// writer's delete-reclaim merges.
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <format>
+#include <map>
 #include <numeric>
+#include <string>
+#include <thread>
+#include <vector>
 
+#include "luxir/server/LuxirNode.h"
+#include "luxir/index/LogMergePolicy.h"
 #include "luxir/index/MergePolicyRegistry.h"
+#include "luxir/index/SegmentMerger.h"
+#include "luxir/reader/Postings.h"
 #include "test/CollectionHelper.h"
 #include "test/LuxirTest.h"
+#include "test/SchemaBuilder.h"
+#include "test/SignalGate.h"
 #include "test/TestUtils.h"
 
 using namespace luxir;
 using namespace luxir::test;
+using namespace std::chrono_literals;
 
 namespace {
 
@@ -83,6 +96,7 @@ TEST_F(MergeLimitsTest, defaultsFollowCollectionKind) {
   EXPECT_EQ(MergeLimits::DEFAULT_MAX_BYTES, generic.maxMergedSegmentBytes);
   EXPECT_EQ(MergeLimits::DEFAULT_MAX_DOCS, generic.maxMergedSegmentDocs);
   EXPECT_EQ(MergeLimits::DEFAULT_DELETES_PCT_ALLOWED, generic.deletesPctAllowed);
+  EXPECT_EQ(MergeLimits::DEFAULT_IDLE_MERGE_AFTER_MS, generic.idleMergeAfterMs);
   auto vectors = resolveMergeLimits(nullptr, false, true);
   EXPECT_EQ(MergeLimits::VECTOR_MAX_BYTES, vectors.maxMergedSegmentBytes);
   EXPECT_EQ(MergeLimits::VECTOR_MAX_DOCS, vectors.maxMergedSegmentDocs);
@@ -93,16 +107,19 @@ TEST_F(MergeLimitsTest, defaultsFollowCollectionKind) {
   api::MergePolicyDef def;
   def.max_merged_segment_bytes = 0;
   def.deletes_pct_allowed = 50;
+  def.idle_merge_after_ms = 0;
   auto explicitLimits = resolveMergeLimits(&def, true, false);
   EXPECT_EQ(0u, explicitLimits.maxMergedSegmentBytes);
   EXPECT_EQ(MergeLimits::REMOTE_MAX_DOCS, explicitLimits.maxMergedSegmentDocs);
   EXPECT_EQ(50, explicitLimits.deletesPctAllowed);
+  EXPECT_EQ(0, explicitLimits.idleMergeAfterMs);
 }
 
 TEST_F(MergeLimitsTest, invalidLimitsFailTheSchema) {
   CollectionHelper helper("merge_limits_invalid");
   std::pmr::monotonic_buffer_resource arena;
-  for (std::string_view json : {R"({"deletes_pct_allowed":0})", R"({"max_merged_segment_docs":4294967296})"}) {
+  for (std::string_view json : {R"({"deletes_pct_allowed":0})", R"({"max_merged_segment_docs":4294967296})",
+                                 R"({"idle_merge_after_ms":2592000001})"}) {
     api::SchemaDef def;
     std::string text = R"({"merge_policy":)" + std::string(json) + "}";
     ASSERT_TRUE(api::read_json(def, text, arena)) << text;
@@ -152,6 +169,40 @@ TEST_F(MergeLimitsTest, naturalMergesRespectMaxMergedSegmentBytes) {
   EXPECT_GT(largest, cap);
 }
 
+// The source files a segment references are carried by a merge, not rewritten:
+// they stay out of the size the caps and the log policy levels see, for a
+// flushed segment and for a merged one that lists its inputs' files.
+TEST_F(MergeLimitsTest, mergeBytesLeaveOutSharedSourceFiles) {
+  CollectionHelper helper("merge_limits_shared_sources");
+  auto iw = helper.getIndexWriter();
+  iw->setMergeFactor(100);
+  {
+    SchemaBuilder b;
+    auto& source = b.storedResource(Postings::SOURCE_RESOURCE);
+    source.min_file_bytes = 0;  // a merge references the inputs' files as they are
+    source.max_files = 100;
+    b.set(helper.collection());
+  }
+  auto check = [&](size_t expectedSegments) {
+    ASSERT_EQ(expectedSegments, iw->segInfos.size());
+    for (const auto& [segId, seg] : iw->segInfos) {
+      ASSERT_FALSE(seg->sharedFiles.empty()) << segId;
+      uint64_t all = 0, shared = 0;
+      for (const auto& file : seg->baseFiles) all += file.size;
+      for (const auto& file : seg->sharedFiles) shared += file.size;
+      ASSERT_GT(shared, 0u) << segId;
+      EXPECT_EQ(all - shared, seg->mergeBytes()) << segId;
+      EXPECT_EQ(seg->mergeBytes(), seg->liveMergeBytes()) << segId;
+    }
+  };
+  addSegment(helper, "a");
+  addSegment(helper, "b");
+  check(2);
+  forceMergeToOne(helper);
+  check(1);
+  EXPECT_EQ(2u, iw->segInfos.begin()->second->sharedFiles.size());
+}
+
 // A segment's deletes bring it back under half of the cap, and lower its
 // log policy level, so it merges with smaller segments again.
 TEST_F(MergeLimitsTest, mostlyDeletedLargeSegmentRejoinsMerges) {
@@ -193,6 +244,94 @@ TEST_F(MergeLimitsTest, capFillMergesNearTerminalSegments) {
   EXPECT_EQ(std::vector<int32_t>{6}, liveDocs(helper));
 }
 
+// The demo's static collection: 20 segments past half the byte cap and a
+// tail of 9 + 8 + 8 small segments on three levels, each short of
+// merge_factor. Ordinary selection leaves the tail; one idle pass merges it,
+// and the next finds nothing.
+TEST_F(MergeLimitsTest, idleMergePacksTheSmallSegmentTail) {
+  MergeLimits limits{.maxMergedSegmentBytes = 1000, .maxMergedSegmentDocs = 0};
+  LogMergePolicy policy(10, limits);
+  std::vector<MergeSegment> segments;
+  auto add = [&](int32_t docs, uint64_t bytes) {
+    segments.push_back({.segId = segments.size() + 1, .maxDoc = docs, .liveDocs = docs, .rows = docs,
+                        .bytes = bytes, .terminal = limits.terminal(bytes, docs)});
+  };
+  for (int i = 0; i < 20; i++) add(100'000, 550 + 5 * i);
+  struct Level { int count; int32_t docs; uint64_t bytes; };
+  MergeSpec tail;
+  for (const Level& level : {Level{9, 5000, 20}, Level{8, 500, 8}, Level{8, 50, 2}}) {
+    for (int i = 0; i < level.count; i++) {
+      add(level.docs, level.bytes);
+      tail.push_back(segments.back().segId);
+    }
+  }
+  ASSERT_EQ(45u, segments.size());
+  EXPECT_TRUE(policy.findMerges(segments).empty());
+  EXPECT_EQ(std::vector<MergeSpec>{tail}, policy.findIdleMerges(segments));
+
+  segments.resize(20);
+  add(49'400, 260);
+  EXPECT_TRUE(policy.findMerges(segments).empty());
+  EXPECT_TRUE(policy.findIdleMerges(segments).empty());
+
+  // Small flushes that follow do not rewrite the merged tail: an idle merge
+  // at least doubles its largest source, so they merge with each other.
+  add(50, 2);
+  EXPECT_TRUE(policy.findIdleMerges(segments).empty());
+  add(50, 2);
+  EXPECT_EQ(std::vector<MergeSpec>{(MergeSpec{22, 23})}, policy.findIdleMerges(segments));
+
+  // A bin closes before the segment that would carry it past a cap.
+  segments.clear();
+  for (int i = 0; i < 3; i++) add(10, 400);
+  EXPECT_EQ(std::vector<MergeSpec>{(MergeSpec{1, 2})}, policy.findIdleMerges(segments));
+}
+
+// An idle merge waits idle_merge_after_ms past the last flush, and each flush
+// restarts the wait.
+TEST_F(MergeLimitsTest, idleMergeWaitsForTheCollectionToGoQuiet) {
+  CollectionHelper helper("idle_merge_quiet");
+  // The wait leaves the two writes below room on a loaded host: were they to
+  // take longer, the first merge would start before the last write.
+  setMergePolicy(helper, R"({"params":{"merge_factor":10},"idle_merge_after_ms":2000})");
+  SignalGate starts("mergeStart");
+  addSegments(helper, "a", 2);
+  std::this_thread::sleep_for(400ms);
+  auto lastWrite = std::chrono::steady_clock::now();
+  addSegment(helper, "b");
+  ASSERT_TRUE(starts.wait());
+  EXPECT_GE(std::chrono::duration_cast<std::chrono::milliseconds>(starts.arrival(1) - lastWrite).count(), 2000);
+  helper.getIndexWriter()->testDrain();
+  EXPECT_EQ(std::vector<int32_t>{6}, liveDocs(helper));
+  // A lone segment has nothing to merge with in later quiet periods.
+  std::this_thread::sleep_for(2500ms);
+  EXPECT_EQ(1u, starts.calls().size());
+}
+
+// A failed idle merge stalls its set like any merge: the quiet timer does not
+// retry it while the set is unchanged, and it merges once a member changes.
+TEST_F(MergeLimitsTest, failedIdleMergeNeitherSpinsNorIsLost) {
+  CollectionHelper helper("idle_merge_failure");
+  setMergePolicy(helper, R"({"params":{"merge_factor":10},"idle_merge_after_ms":200})");
+  {
+    SignalGate fail("mergeStart", 1, 1, nullptr, true);
+    addSegments(helper, "a", 2);
+    ASSERT_TRUE(fail.wait());
+    fail.open();
+    std::this_thread::sleep_for(1000ms);
+    EXPECT_EQ(1u, fail.calls().size());
+  }
+  helper.getIndexWriter()->testDrain();
+  EXPECT_EQ((std::vector<int32_t>{2, 2}), liveDocs(helper));
+  deleteIds(helper, {"a0_0"});
+  addSegment(helper, "b");
+  auto deadline = std::chrono::steady_clock::now() + 10s;
+  while (liveDocs(helper) != std::vector<int32_t>{5} && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(20ms);
+  }
+  EXPECT_EQ(std::vector<int32_t>{5}, liveDocs(helper));
+}
+
 TEST_F(MergeLimitsTest, reclaimRewritesTerminalSegmentPastDeletesPct) {
   CollectionHelper helper("merge_limits_reclaim");
   buildTerminalSegment(helper, "");
@@ -203,6 +342,89 @@ TEST_F(MergeLimitsTest, reclaimRewritesTerminalSegmentPastDeletesPct) {
   for (const auto& segment : segments(helper)) rewritten |= segment.maxDoc == 6 && segment.liveDocs == 6;
   EXPECT_TRUE(rewritten);
   EXPECT_EQ(1u, helper.getIndexWriter()->stats(false).reclaimMerges);
+}
+
+TEST_F(MergeLimitsTest, incompatibleReclaimKeepsWinner) {
+  CollectionHelper helper("incompatible_reclaim");
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(100);
+  SchemaBuilder schema;
+  auto& field = schema.field("value");
+  field.type = api::FieldDef::FieldClass::STRING;
+  field.column = true;
+  field.index = api::FieldDef::IndexMode::MATCH;
+  schema.set(helper.collection());
+  CollectionHelper::UpdateBuilder small;
+  for (int i = 0; i < 8; ++i) small.add(flatdoc("id", "small" + std::to_string(i), "value", "indexed"));
+  ASSERT_TRUE(helper.submit(small.commit(true)).success);
+
+  field.index = api::FieldDef::IndexMode::NONE;
+  schema.set(helper.collection());
+  CollectionHelper::UpdateBuilder large;
+  for (int i = 0; i < 4; ++i) {
+    large.add(flatdoc("id", "large" + std::to_string(i), "value", std::string(4096, (char)('a' + i))));
+  }
+  ASSERT_TRUE(helper.submit(large.commit(true)).success);
+  auto before = readDurableIndexInfo(writer->dir);
+  ASSERT_EQ(2u, before->segments.size());
+  auto bytes = [](const auto& seg) {
+    return std::accumulate(seg.files.begin(), seg.files.end(), uint64_t{0},
+                           [](uint64_t sum, const auto& file) { return sum + file.size; });
+  };
+  auto heavyBytes = bytes(before->segments[1]);
+  auto byteCap = 3 * heavyBytes / 4;
+  ASSERT_LT(bytes(before->segments[0]), heavyBytes / 4);
+  // After deletes the older segment is terminal by docs and the newer one
+  // by bytes. They fit together, but the newer one has more dead bytes.
+  setMergePolicy(helper, std::format(R"({{"max_merged_segment_docs":10,"max_merged_segment_bytes":{}}})", byteCap));
+  SignalGate swaps("mergeSwap");
+  deleteIds(helper, {"small0", "small1", "large0", "large1"});
+  writer->setMergeFactor(99);
+  writer->testDrain();
+  ASSERT_EQ(2u, swaps.calls().size());
+  auto rewritten = segments(helper);
+  ASSERT_EQ(2u, rewritten.size());
+  auto first = std::ranges::find(rewritten, swaps.calls()[0][0], &IndexWriter::SegmentStats::segId);
+  ASSERT_NE(rewritten.end(), first);
+  EXPECT_EQ(2, first->maxDoc);
+  EXPECT_EQ((std::vector<int32_t>{2, 6}), liveDocs(helper));
+  for (const auto& seg : rewritten) EXPECT_EQ(seg.liveDocs, seg.maxDoc);
+  EXPECT_EQ(2u, writer->stats(false).reclaimMerges);
+  EXPECT_FALSE(writer->testLastMergeFailure());
+}
+
+TEST_F(MergeLimitsTest, rightmostReclaimWinnerKeepsCompatibleLeftNeighbor) {
+  CollectionHelper helper("reclaim_left");
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(100);
+  addSegment(helper, "left", 8);
+  SchemaBuilder schema;
+  auto& field = schema.field("payload");
+  field.type = api::FieldDef::FieldClass::STRING;
+  field.column = true;
+  field.index = api::FieldDef::IndexMode::NONE;
+  schema.set(helper.collection());
+  CollectionHelper::UpdateBuilder right;
+  for (int i = 0; i < 4; ++i) {
+    right.add(flatdoc("id", "right" + std::to_string(i), "tag_s", "t", "payload", std::string(4096, (char)('a' + i))));
+  }
+  ASSERT_TRUE(helper.submit(right.commit(true)).success);
+  auto before = readDurableIndexInfo(writer->dir);
+  ASSERT_EQ(2u, before->segments.size());
+  auto bytes = [](const auto& seg) {
+    return std::accumulate(seg.files.begin(), seg.files.end(), uint64_t{0},
+                           [](uint64_t sum, const auto& file) { return sum + file.size; });
+  };
+  auto rightBytes = bytes(before->segments[1]);
+  ASSERT_LT(bytes(before->segments[0]), rightBytes / 4);
+  setMergePolicy(helper, std::format(R"({{"max_merged_segment_docs":10,"max_merged_segment_bytes":{}}})",
+                                     3 * rightBytes / 4));
+  deleteIds(helper, {"left0", "left1", "right0", "right1"});
+  writer->setMergeFactor(99);
+  writer->testDrain();
+  EXPECT_EQ(std::vector<int32_t>{8}, liveDocs(helper));
+  EXPECT_EQ(1u, writer->stats(false).reclaimMerges);
+  EXPECT_FALSE(writer->testLastMergeFailure());
 }
 
 TEST_F(MergeLimitsTest, reclaimLeavesSegmentUnderDeletesPct) {
@@ -265,4 +487,168 @@ TEST_F(MergeLimitsTest, naturalMergesRespectMaxMergeWorkingSet) {
   EXPECT_EQ((std::vector<int32_t>{2, 2, 2, 2}), liveDocs(helper));
   forceMergeToOne(helper);
   EXPECT_EQ(std::vector<int32_t>{8}, liveDocs(helper));
+}
+
+// A packing force merge (respect_merge_caps) builds no segment over the caps:
+// it packs adjacent segments first-fit until no two non-terminal segments
+// remain, or stops once it reaches max_segments.
+TEST_F(MergeLimitsTest, packingForceMergeRespectsCaps) {
+  CollectionHelper helper("merge_limits_packing");
+  auto iw = helper.getIndexWriter();
+  // Hold background merges off so only the force merge shapes the layout.
+  Signal::listen("rejectMergeSubmit", [target = iw.get()](void* writer, void* msg, void*) -> void* {
+    return writer == target && ((MergeMessage*)msg)->forcedBy == nullptr ? msg : nullptr;
+  });
+  auto clear = scope_guard([] { Signal::unlisten("rejectMergeSubmit"); });
+  setMergePolicy(helper, R"({"max_merged_segment_docs":6})");
+  auto pack = [&](uint32_t maxSegments) {
+    CollectionHelper::UpdateBuilder update;
+    update.commit(true, maxSegments, true);
+    ASSERT_TRUE(helper.submit(update).success);
+  };
+  addSegments(helper, "a", 7);
+  pack(6);
+  EXPECT_EQ((std::vector<int32_t>{2, 2, 2, 2, 2, 4}), liveDocs(helper));
+  pack(1);
+  // 14 docs under a cap of 6 need 3 segments.
+  EXPECT_EQ((std::vector<int32_t>{4, 4, 6}), liveDocs(helper));
+  pack(1);
+  EXPECT_EQ((std::vector<int32_t>{4, 4, 6}), liveDocs(helper));
+}
+
+// A packing force merge stays inside the merge working-set gate.
+TEST_F(MergeLimitsTest, packingForceMergeRespectsWorkingSet) {
+  CollectionHelper helper("merge_limits_packing_working_set");
+  auto iw = helper.getIndexWriter();
+  setMergePolicy(helper, R"({"params":{"merge_factor":2}})");
+  iw->maxMergeWorkingSetBytes = 1;  // any second source passes it
+  addSegments(helper, "a", 4);
+  CollectionHelper::UpdateBuilder update;
+  update.commit(true, 1, true);
+  ASSERT_TRUE(helper.submit(update).success);
+  EXPECT_EQ((std::vector<int32_t>{2, 2, 2, 2}), liveDocs(helper));
+}
+
+// The working set merge admission prices for merging these root spaces: its
+// most expensive field's SegmentMerger::estimateFieldCost.
+static int64_t mergeWorkingSet(IndexWriter& iw, const std::vector<PostingsReader*>& readers) {
+  std::map<std::string, std::vector<SegmentMerger::FieldCostSource>> fields;
+  int64_t rows = 0;
+  for (auto* reader : readers) {
+    rows += reader->maxDoc();
+    for (int32_t ordinal = 0; ordinal < reader->numFields(); ordinal++) {
+      const auto* record = reader->fieldInfo(ordinal);
+      if (record->stored()) continue;
+      fields[std::string(std::string_view(record->name))].push_back({record, record->numValues, reader->maxDoc()});
+    }
+  }
+  SegmentMerger::FieldCostContext context;
+  context.mergedMaxDoc = context.rootMaxDoc = rows;
+  context.rootSpace = true;
+  context.filesystemTemps = !iw.dir.privateTemps.empty();
+  context.ordMapSpillMinBytes = iw.ordMapSpillMinBytes;
+  context.idFilter = iw.idFilterOptions;
+  int64_t cost = 0;
+  for (const auto& [name, sources] : fields) cost = std::max(cost, SegmentMerger::estimateFieldCost(sources, context));
+  return cost;
+}
+
+// A first source beside which no other fits the working set is left out, and
+// the rest of the proposal still merges.
+TEST_F(MergeLimitsTest, workingSetLeavesOutAHeavyFirstSource) {
+  // The first segment carries a field the two after it lack.
+  auto build = [](CollectionHelper& helper) {
+    CollectionHelper::UpdateBuilder request;
+    for (int i = 0; i < 2; i++) {
+      std::vector<std::string> many;
+      for (int v = 0; v < 2000; v++) many.push_back(std::format("v{}_{}", i, v));
+      request.add(flatdoc("id", std::format("h{}", i), "tag_s", "t", "many_ss", many));
+    }
+    request.commit(true);
+    ASSERT_TRUE(helper.submit(request).success);
+    addSegments(helper, "p", 2);
+  };
+  CollectionHelper priced("merge_limits_priced");
+  setMergePolicy(priced, R"({"params":{"merge_factor":100}})");
+  build(priced);
+  auto pricedWriter = priced.getIndexWriter();
+  auto reader = pricedWriter->snapshots.readers.getReader();
+  ASSERT_EQ(3u, reader->segments().size());
+  std::vector<PostingsReader*> heavy, light;
+  for (const auto& segment : reader->segments()) {
+    (segment.postingsReader().fieldInfo("many_ss") ? heavy : light).push_back(&segment.postingsReader());
+  }
+  ASSERT_EQ(1u, heavy.size());
+  ASSERT_EQ(2u, light.size());
+  int64_t together = std::max({mergeWorkingSet(*pricedWriter, light), mergeWorkingSet(*pricedWriter, {light[0]}),
+                               mergeWorkingSet(*pricedWriter, {light[1]})});
+  ASSERT_GT(mergeWorkingSet(*pricedWriter, heavy), together);
+
+  CollectionHelper helper("merge_limits_heavy_first");
+  setMergePolicy(helper, R"({"params":{"merge_factor":3}})");
+  helper.getIndexWriter()->maxMergeWorkingSetBytes = together;  // fits the two light segments
+  build(helper);
+  EXPECT_EQ((std::vector<int32_t>{2, 4}), liveDocs(helper));
+}
+
+TEST_F(MergeLimitsTest, lowerCapAdmitsSubsetOfStalledMerge) {
+  CollectionHelper helper("cap_after_stall");
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(100);
+  addSegments(helper, "a", 3);
+  auto before = readDurableIndexInfo(writer->dir);
+  ASSERT_EQ(3u, before->segments.size());
+  {
+    SignalGate fail("mergeStart", 1, 1, nullptr, true);
+    writer->setMergeFactor(3);
+    ASSERT_TRUE(fail.wait());
+    fail.open();
+    writer->testDrain();
+  }
+  auto failure = writer->testLastMergeFailure();
+  ASSERT_TRUE(failure);
+  EXPECT_EQ((std::vector{before->segments[0].seg_id, before->segments[1].seg_id, before->segments[2].seg_id}),
+            failure->sourceSegIds);
+  EXPECT_EQ((std::vector<int32_t>{2, 2, 2}), liveDocs(helper));
+
+  setMergePolicy(helper, R"({"params":{"merge_factor":3},"max_merged_segment_docs":4})");
+  writer->testDrain();
+  EXPECT_EQ((std::vector<int32_t>{2, 4}), liveDocs(helper));
+}
+
+TEST_F(MergeLimitsTest, nodeDefaultsReplaceConstantsButNotExplicitFields) {
+  MergeLimitDefaults node;
+  node.maxBytes = 7;
+  node.maxDocs = 70;
+  node.vectorMaxBytes = 8;
+  node.vectorMaxDocs = 80;
+  node.remoteMaxBytes = 9;
+  node.remoteMaxDocs = 90;
+  auto generic = resolveMergeLimits(nullptr, false, false, node);
+  EXPECT_EQ(7u, generic.maxMergedSegmentBytes);
+  EXPECT_EQ(70, generic.maxMergedSegmentDocs);
+  auto vectors = resolveMergeLimits(nullptr, false, true, node);
+  EXPECT_EQ(8u, vectors.maxMergedSegmentBytes);
+  EXPECT_EQ(80, vectors.maxMergedSegmentDocs);
+  auto remote = resolveMergeLimits(nullptr, true, true, node);
+  EXPECT_EQ(9u, remote.maxMergedSegmentBytes);
+  EXPECT_EQ(90, remote.maxMergedSegmentDocs);
+  api::MergePolicyDef def;
+  def.max_merged_segment_docs = 5;
+  auto explicitLimits = resolveMergeLimits(&def, true, false, node);
+  EXPECT_EQ(9u, explicitLimits.maxMergedSegmentBytes);
+  EXPECT_EQ(5, explicitLimits.maxMergedSegmentDocs);
+}
+
+// --indexing.merge-max-* reaches the writers a node opens. The default schema
+// declares vector suffixes, so its collections take the vector caps.
+TEST_F(MergeLimitsTest, nodeDefaultsCapAWritersMerges) {
+  LuxirConfig config;
+  config.store.backend = "ram";
+  config.index.merge_factor = 2;
+  config.index.merge_max_docs_vector = 8;
+  LuxirNode node(config);
+  CollectionHelper helper(node);
+  addSegments(helper, "a", 8);
+  EXPECT_EQ((std::vector<int32_t>{8, 8}), liveDocs(helper));
 }

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <filesystem>
 #include <memory_resource>
 #include <string>
 #include <string_view>
@@ -16,7 +17,8 @@ class LuxirNode;
 // Only the node-wide counters and memory summary run on a transport thread.
 inline bool canGatherStatsInline(const api::StatsRequest& request) {
   return request.collection.empty() && request.tenant.empty() && !request.collections &&
-         !request.system && !request.host && !request.files && !request.segments;
+         !request.system && !request.host && !request.files && !request.segments && !request.field_bytes &&
+         !request.columns;
 }
 
 // Build one typed stats response. The response borrows all repeated/string
@@ -35,6 +37,10 @@ void gatherSystemStats(api::SystemStats* system, api::HostStats* host, std::stri
 
 // This process's cgroup v2 directory, or empty when it cannot be found.
 std::string cgroupDirectoryPath();
+
+// This process's cgroup v2 directory, matched to its cgroup2 mount (cgroup
+// namespaces and bind mounts included). Throws when there is none.
+std::filesystem::path cgroupV2Directory();
 
 // Apply the requested filter-cache actions (max_bytes resize / flush /
 // reset_admission / reset_counters) and gather post-action stats plus an

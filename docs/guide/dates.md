@@ -299,3 +299,14 @@ microseconds per segment on counts and tens of microseconds on narrow
 filters. Keep it for dates that arrive in no particular order (birth dates,
 due dates, backfilled data), where the zones prune nothing and every query
 decodes the whole column.
+
+## Time clustering
+
+Range filters and histograms on a DATE field are cheapest when each segment's
+values arrive roughly in time order, so that each 4096-value block of the
+column covers a short time span and whole blocks can be skipped. Check this
+per segment with `GET /collections/{collection}/_stats?columns=true`: a
+`zone_overlap` near 1 means the blocks tile the segment's time range; one near
+the block count means arrival order is effectively random, and such a field
+is one that `index: "range"` (above) pays for. See
+[operations.md](operations.md#column-zone-statistics).

@@ -7,8 +7,10 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -31,17 +33,18 @@ class NightlyTest(unittest.TestCase):
             arch, preset = nightly.split_leg(leg_id)
             leg = self.root / f"nightly-{arch}-{preset}"
             (leg / "assets").mkdir(parents=True)
-            asset_arch = "aarch64" if arch == "linux-arm64" else "x86_64-v2"
-            suffix = "-debug" if preset == "container-debug" else ""
-            asset_platform = "macos-arm64" if arch == "macos-arm64" else f"linux-{asset_arch}"
-            asset = leg / "assets" / f"luxir-nightly-{asset_platform}{suffix}.tar.gz"
-            asset.write_bytes(preset.encode())
-            (leg / "assets/SHA256SUMS").write_text(f"{nightly.digest(asset)}  {asset.name}\n")
+            files = leg / "assets"
+            for name in nightly.package_files(leg_id):
+                (files / name).write_bytes(preset.encode())
+            (files / "SHA256SUMS").write_text("".join(
+                f"{nightly.digest(p)}  {p.name}\n" for p in files.iterdir()))
             (leg / "result.json").write_text(json.dumps({
                 "platform": arch, "preset": preset, "commit": self.commit, "subject": "Fixture", "date": "2026-11-11",
                 "builder": ({"kind": "native", "dependency_digest": "sha256:" + "b" * 64, "toolchain": "fixture"}
                             if arch == "macos-arm64" else {"kind": "container", "image": "sha256:" + "b" * 64}),
-                "tests": {binary: {"status": status, "exit_code": 1 if status == "fail" else None}
+                "tests": {binary: {"status": "not built on this platform"
+                                            if binary == "cache_core_test" and arch == "macos-arm64" else status,
+                                   "exit_code": 1 if status == "fail" else None}
                           for binary in nightly.TESTS}}))
 
     def assemble(self):
@@ -49,12 +52,14 @@ class NightlyTest(unittest.TestCase):
 
     def test_advisory_results_and_combined_checksums(self):
         assets, notes = self.assemble()
-        self.assertEqual(len(list(assets.iterdir())), 5)
+        self.assertEqual(len(list(assets.iterdir())), 11)
         for line in (assets / "SHA256SUMS").read_text().splitlines():
             checksum, name = line.split("  ")
             self.assertEqual(nightly.digest(assets / name), checksum)
         self.assertIn("not run on this CPU", notes.read_text())
         self.assertIn("| fail |", notes.read_text())
+        self.assertIn("| cache_core_test |", notes.read_text())
+        self.assertIn("| not built on this platform |", notes.read_text())
 
     def test_missing_preset_blocks_assembly(self):
         (self.root / "nightly-linux-amd64-container-debug/result.json").unlink()
@@ -62,17 +67,79 @@ class NightlyTest(unittest.TestCase):
             self.assemble()
 
     def test_failed_leg_is_left_out_and_noted(self):
-        import shutil
         shutil.rmtree(self.root / "nightly-macos-arm64-macos-release")
         os.environ["NIGHTLY_LEGS"] = " ".join(self.presets)
         self.addCleanup(os.environ.pop, "NIGHTLY_LEGS")
         legs, missing = nightly.built_legs(self.root)
         self.assertEqual(missing, ["macos-arm64/macos-release"])
         assets, notes = nightly.assemble(self.root, self.commit, "registry:key", legs, missing)
-        self.assertEqual(len(list(assets.iterdir())), 4)
+        self.assertEqual(len(list(assets.iterdir())), 8)
         self.assertIn("did not run): `macos-arm64/macos-release`", notes.read_text())
         for leg in legs:
             shutil.rmtree(self.root / ("nightly-" + "-".join(nightly.split_leg(leg))))
+        with self.assertRaisesRegex(RuntimeError, "No nightly leg"):
+            nightly.built_legs(self.root)
+
+    def test_retain_missing_v2_across_nights(self):
+        base = "luxir-nightly-linux-x86_64-v2"
+        previous = self.root / "previous"
+        previous.mkdir()
+        manifest = self.root / "BUILD.json"
+        original = "d" * 40
+        manifest.write_text(json.dumps({"source_commit": original, "source_commit_date": "2026-11-10"}))
+        with tarfile.open(previous / (base + ".tar.gz"), "w:gz") as archive:
+            archive.add(manifest, arcname=base + "/BUILD.json")
+        (previous / base).write_bytes(b"original")
+        (previous / (base + "-symbols.tar.gz")).write_bytes(b"symbols")
+        missing = self.presets[:1]
+        for _ in range(2):
+            old = {"assets": [{"name": p.name, "digest": "sha256:" + nightly.digest(p)}
+                              for p in previous.iterdir()]}
+            packages = nightly.previous_packages(old, missing)
+            assets, notes = nightly.assemble(self.root, self.commit, "registry:key",
+                                            self.presets[1:], missing, packages)
+            self.assertIn(f"{missing[0]}: `{original}`", notes.read_text())
+            self.assertNotIn("Not in this nightly", notes.read_text())
+            self.assertEqual((assets / base).read_bytes(), b"original")
+            self.assertEqual((assets / (base + "-debug.tar.gz")).read_bytes(), b"container-debug")
+            self.assertEqual(len((assets / "SHA256SUMS").read_text().splitlines()), 10)
+            shutil.rmtree(previous)
+            assets.rename(previous)
+        (previous / base).write_bytes(b"corrupt")
+        with self.assertRaisesRegex(ValueError, "Corrupt previous"):
+            nightly.assemble(self.root, self.commit, "registry:key", self.presets[1:], missing, packages)
+
+    def test_incomplete_package_cannot_replace_previous_build(self):
+        base = "luxir-nightly-linux-x86_64-v2"
+        files = self.root / "nightly-linux-amd64-container-release/assets"
+        (files / base).unlink()
+        sums = files / "SHA256SUMS"
+        sums.write_text("".join(line for line in sums.read_text().splitlines(True)
+                                if not line.rstrip().endswith(base)))
+        with self.assertRaisesRegex(ValueError, "Incomplete assets"):
+            self.assemble()
+        with self.assertRaisesRegex(ValueError, "Incomplete previous"):
+            nightly.previous_packages({"assets": [{"name": base, "digest": "unused"}]}, self.presets)
+
+    def test_test_only_leg_reports_without_assets(self):
+        source = self.root / "nightly-linux-amd64-container-debug"
+        leg = self.root / "nightly-linux-amd64-container-ubsan"
+        leg.mkdir()
+        report = json.loads((source / "result.json").read_text())
+        report["preset"] = "container-ubsan"
+        (leg / "result.json").write_text(json.dumps(report))
+        self.presets += ("linux-amd64/container-ubsan",)
+        assets, notes = self.assemble()
+        self.assertEqual(len(list(assets.iterdir())), 11)
+        self.assertIn("| linux-amd64 | container-ubsan |", notes.read_text())
+        shutil.rmtree(assets)
+        (leg / "assets").mkdir()
+        with self.assertRaisesRegex(ValueError, "Unexpected assets"):
+            self.assemble()
+        for packaged in self.presets[:-1]:
+            shutil.rmtree(self.root / ("nightly-" + "-".join(nightly.split_leg(packaged))))
+        os.environ["NIGHTLY_LEGS"] = " ".join(self.presets)
+        self.addCleanup(os.environ.pop, "NIGHTLY_LEGS")
         with self.assertRaisesRegex(RuntimeError, "No nightly leg"):
             nightly.built_legs(self.root)
 

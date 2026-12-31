@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include "luxir/server/JsonRequest.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/util/Signal.h"
 #include "test/CanonicalJson.h"
 #include "test/CollectionHelper.h"
@@ -28,6 +29,12 @@ using namespace luxir::test;
 // checkpoint leaves nothing behind that changes a later search.
 class SearchDeadlineTest : public LuxirTest {
 protected:
+  void SetUp() override {
+    pollEveryCallForTests = true;
+    readWindowsLeft = 1;
+  }
+  void TearDown() override { pollEveryCallForTests = false; }
+
   // Three segments of 1500 docs, so serial and parallel lanes differ.
   static void indexCorpus(CollectionHelper& h) {
     SchemaBuilder b;
@@ -47,6 +54,7 @@ protected:
                                "cat_s", "c" + std::to_string(id % 11),
                                "word_s", "w" + std::to_string(id % 97),
                                "pop_i", (int64_t)((id * 37) % 1000),
+                               "loc_p", std::vector<double>{(double)(id % 90), (double)(id % 60)},
                                "embedding_v", std::vector<float>{(float)(id % 13), (float)(id % 5), 1, 0}));
       }
       ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
@@ -75,6 +83,12 @@ protected:
       R"j({"query":"word_s:w1*","limit":3,"fields":["id"],"count_limit":-1})j",
       // flat kNN
       R"j({"query":{"knn":{"field":"embedding_v","query":[3,2,1,0],"k":5,"exact":true}},"fields":["id"]})j",
+      // kNN as a filter, whose hits are cached for later searches
+      R"j({"query":"body_w:alpha","filter":[{"knn":{"field":"embedding_v","query":[3,2,1,0],"k":50,"exact":true}}],
+          "limit":5,"fields":["id"],"count_limit":-1})j",
+      // geo points
+      R"j({"query":{"geo_box":{"field":"loc_p","min_lat":3,"max_lat":41,"min_lon":5,"max_lon":66}},
+          "limit":3,"fields":["id"],"count_limit":-1})j",
       // rescore and fusion
       R"j({"query":"rescore(body_w:alpha, pop_i)","limit":5,"fields":["id"]})j",
       R"j({"ops":{"q":{"fusion":{"sources":{"a":{"query":"body_w:beta","limit":20},

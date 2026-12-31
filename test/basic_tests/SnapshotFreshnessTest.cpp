@@ -368,6 +368,41 @@ TEST_F(SnapshotFreshnessTest, PolicyOrderingAndLocalOptOut) {
   EXPECT_NO_THROW(manager().getReader());
 }
 
+TEST_F(SnapshotFreshnessTest, ReadOnlyAttachOnAWriterNodeFollowsTheSharedSelection) {
+  auto cfg = config(false);
+  cfg.node.id = "other";
+  LuxirNode other(cfg, LuxirNode::Mode::PULL, clock());
+  auto view = other.attachCollection(CollectionId::of("main"), Collections::Role::READ_ONLY);
+  EXPECT_TRUE(view->getReaderManager().freshnessStats().admissible);
+  CollectionHelper h(*writer, "main");
+  ASSERT_TRUE(h.index(flatdoc("id", "two"), UpdateMessage::COMMIT).success);
+  timeMs += 1500;
+  other.collections().refreshSharedStorage(other.getControlExecutor()).get();
+  EXPECT_FALSE(view->getReaderManager().isClosed()); // not closed for lacking the assignment
+  EXPECT_TRUE(view->getReaderManager().freshnessStats().admissible);
+  EXPECT_EQ(2, view->getReaderManager().getReader()->liveDocs());
+}
+
+// A demoted writer is a view: when another node takes the assignment it is
+// not failed, and it follows the new writer's commits of the same incarnation.
+TEST_F(SnapshotFreshnessTest, DemotedWriterKeepsServingAfterTheAssignmentMoves) {
+  writer->demoteCollection(CollectionId::of("main"));
+  auto demoted = writer->getCollection("main");
+  auto cfg = config(false);
+  cfg.node.id = "other";
+  LuxirNode other(cfg, LuxirNode::Mode::PULL, clock());
+  other.attachCollection(CollectionId::of("main"), Collections::Role::WRITER, true);
+  CollectionHelper h(other, "main");
+  ASSERT_TRUE(h.index(flatdoc("id", "two"), UpdateMessage::COMMIT).success);
+  timeMs += 1500;
+  writer->collections().refreshSharedStorage(writer->getControlExecutor()).get();
+  EXPECT_FALSE(demoted->isFailed());
+  EXPECT_FALSE(demoted->getReaderManager().isClosed());
+  EXPECT_TRUE(demoted->getReaderManager().freshnessStats().admissible);
+  EXPECT_EQ(2, demoted->getReaderManager().getReader()->liveDocs());
+  EXPECT_THROW(demoted->getShard()->requireIndexWriter(), ReadOnlyError);
+}
+
 TEST_F(SnapshotFreshnessTest, SearchWaitsForTheReopenInProgress) {
   auto& readers = manager();
   auto waits = [&] { return readers.metrics->counts().activities[metricActivity(MetricStage::READER_WAIT)].started; };

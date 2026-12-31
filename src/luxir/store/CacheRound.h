@@ -25,6 +25,7 @@ class Round {
   ReadContextPtr context;
   void interrupt(RequestControl::StopReason reason) noexcept;
   void checkSettled() const;
+  void reread(size_t slot);
 public:
   Round(std::shared_ptr<CacheCore> core, std::shared_ptr<Ledger> parent,
         ReadRole role, std::shared_ptr<PinAccount> account, RequestControl* caller = nullptr,

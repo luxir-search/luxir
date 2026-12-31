@@ -210,6 +210,17 @@ TEST_P(CountShortcutTest, scalarCountUsesConstantsWindowsAndPull) {
 
   EXPECT_EQ(2, SkipStats::scalarCountWindows);
 
+  // A constant score leaves the windows of its child to those who only match.
+  ConstantScoreQuery constant(&conjunction, 2.0f);
+  auto planOf = [&](int32_t flags, Query::ExecutionUse use) {
+    return constant.createWeight(context, flags)->scorerSupplier(pool, segment)->planBulk(use, {}).available;
+  };
+  EXPECT_EQ(Query::ScorerSupplier::BulkAnswer::YES, planOf(0, Query::ExecutionUse::COUNT_WINDOWS));
+  EXPECT_EQ(Query::ScorerSupplier::BulkAnswer::NO, planOf(Query::NEED_SCORES, Query::ExecutionUse::SCORED_WINDOWS));
+  EXPECT_EQ(DOCS / 2, QueryPrep::countSegment(pool, constant.createWeight(context, 0)
+      ->scorerSupplier(pool, segment), nullptr, DOCS));
+  EXPECT_EQ(3, SkipStats::scalarCountWindows);
+
   std::array<std::string_view, 2> terms{"alpha", "beta"};
   std::array<int32_t, 2> positions{0, 1};
   PhraseQuery phrase("body_w", terms, positions);
@@ -704,9 +715,10 @@ TEST_P(CountShortcutTest, multiTermCountSurvivesPayloadRelease) {
       return (Query::ScorerSupplier*)nullptr;
     }));
     auto* supplier = weight->scorerSupplier(pool, segment);
+    auto unions = SkipStats::multitermUnionBuilds;
     auto count = QueryPrep::supplierCount(supplier);
     ASSERT_TRUE(count);
-    EXPECT_EQ(0, SkipStats::multitermUnionBuilds);
+    EXPECT_EQ(unions, SkipStats::multitermUnionBuilds);
     EXPECT_EQ(Query::CountHow::METADATA, ranking->countShortcut(segment, nullptr).how);
     EXPECT_EQ(*count, ranking->countShortcut(segment, nullptr).minMatches);
     EXPECT_EQ(*count, iterated(ranking->scorerSupplier(pool, segment), pool, segment, nullptr));

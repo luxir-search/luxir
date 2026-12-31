@@ -12,7 +12,7 @@ namespace luxir {
 
 bool RetrievalBatch::cachedNumericArrays(PostingsReader& reader, const DecodedFieldRecord& field) {
   const auto* number = field.numberColumn();
-  if (!number || !FieldType::isNumericColumn(field.type)) return false;
+  if (!number || !FieldType::isInt64Column(field.type)) return false;
   auto& core = reader.core();
   return core.isCached(number->index()) || (field.docsBitmap() && core.isCached(field.docsBitmap())) ||
       (field.endValueRanks() && core.isCached(field.endValueRanks()));
@@ -212,8 +212,14 @@ struct RetrievalBatch::NumericArrays {
       readValues(windows.first(middle));
       readValues(windows.subspan(middle));
     } else {
-      if (windows.front().end == windows.front().begin + 1) std::rethrow_exception(error);
-      readValues(windows.front().split());
+      const auto& refused = windows.front();
+      if (refused.end == refused.begin + 1) std::rethrow_exception(error);
+      auto halves = refused.split();
+      // A half that keeps the refused window's bytes would be refused as it was.
+      for (const auto& half : halves) {
+        if (!refused.block().narrows(half.extent, refused.extent)) std::rethrow_exception(error);
+      }
+      readValues(halves);
     }
   }
 

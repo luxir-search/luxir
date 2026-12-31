@@ -90,7 +90,8 @@ public:
 // default for the collection's kind. A REMOTE directory takes the remote
 // defaults, else a schema with a vector field the vector defaults, else the
 // generic ones (MergeLimits). `def` may be null.
-MergeLimits resolveMergeLimits(const api::MergePolicyDef* def, bool remote, bool vectors);
+MergeLimits resolveMergeLimits(const api::MergePolicyDef* def, bool remote, bool vectors,
+                               const MergeLimitDefaults& defaults = {});
 // Throws std::invalid_argument for out-of-range limit fields in `def`.
 void validateMergeLimits(const api::MergePolicyDef& def);
 

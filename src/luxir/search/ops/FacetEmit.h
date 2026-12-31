@@ -36,6 +36,8 @@ struct FinalizedFacetBucket {
   int64_t count = 0;
   std::optional<Payload> payload;
   size_t pinIndex = std::numeric_limits<size_t>::max();
+  // A selected value appended after the ordinary page.
+  bool appended = false;
 
   bool pinned() const {
     return pinIndex != std::numeric_limits<size_t>::max();
@@ -178,6 +180,7 @@ void mergePinnedBuckets(
         .count = pinValues[i].count,
         .payload = pinValues[i].payload,
         .pinIndex = i,
+        .appended = true,
     });
   }
 }
@@ -206,7 +209,7 @@ inline constexpr auto countFieldBucketOrder =
     };
 
 // A field facet order made of count and bucket-value keys only (FieldFacet.sort
-// with `_count` and `_key`). Keys are unique, so a value key ends the order.
+// with `count` and `val`). Keys are unique, so a value key ends the order.
 struct FacetCountOrder {
   int8_t count = -1;          // -1 descending, 1 ascending, 0 value only
   bool keyDescending = false;

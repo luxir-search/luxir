@@ -13,6 +13,7 @@
 #include <utility>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include <fmt/format.h>
 
@@ -20,28 +21,21 @@
 #include "luxir/util/NumericUtils.h"
 #include "luxir/util/geo.h"
 #include "luxir/value/AggregateExpr.h"
+#include "luxir/value/PluginValueFunction.h"
 #include "luxir/value/ValueFunctionSupport.h"
+#include "luxir/value/ValueScalarKernel.h"
 #include "luxir/util/Decimal.h"
 #include "luxir/schema/ValCoerce.h"
 
 namespace luxir {
+
+[[gnu::noinline]] double valuefn::linearDecayScore(double ratio, double coefficient) {
+  return std::max(0.0, 1.0 - ratio * coefficient);
+}
+
 namespace {
 
 using namespace valuefn;
-
-ValueResult decodeScalarColumnValue(const ValueNode& node, int64_t raw) {
-  if (node.columnType == FieldType::FLOAT) {
-    double decoded = (double)sortableInt32ToFloat((int32_t)raw);
-    return std::isnan(decoded) ? ValueResult::missing(node.type)
-                               : ValueResult::floating(decoded);
-  }
-  if (node.columnType == FieldType::DOUBLE) {
-    double decoded = sortableInt64ToDouble(raw);
-    return std::isnan(decoded) ? ValueResult::missing(node.type)
-                               : ValueResult::floating(decoded);
-  }
-  return ValueResult::integer(raw);
-}
 
 bool sumFunction(const ValueNode& node) {
   return node.kind == ValueNodeKind::FUNCTION && node.opcode == ValueOpcode::NONE
@@ -193,6 +187,14 @@ ResolvedValue sumResolve(std::span<const ResolvedValue> args) {
   return {valueScalarType(args[0].type), args[0].nature};
 }
 
+ResolvedValue medianResolve(std::span<const ResolvedValue> args) {
+  requireNumeric(args);
+  if (!valueArray(args[0].type)) {
+    throw std::runtime_error("median() requires a numeric array");
+  }
+  return {ValueType::DOUBLE, args[0].nature};
+}
+
 // count() takes any value (an ANY operand): it counts a STRING or ID
 // column's values from the column's shape, and a GEO_POINT's points.
 ResolvedValue countResolve(std::span<const ResolvedValue> args) {
@@ -248,299 +250,6 @@ ResolvedValue geoDistanceResolve(std::span<const ResolvedValue> args) {
           ValueNature::NUMBER};
 }
 
-enum class ScalarKernelFailure : uint8_t {
-  NONE,
-  INTEGER_OVERFLOW,
-  NON_FINITE,
-};
-
-template <class Int>
-struct ScalarKernelValue {
-  bool valid = false;
-  bool floating = false;
-  ScalarKernelFailure failure = ScalarKernelFailure::NONE;
-  Int intValue = 0;
-  double doubleValue = 0.0;
-};
-
-template <class Int>
-ScalarKernelValue<Int> integerKernelValue(Int value) {
-  ScalarKernelValue<Int> result;
-  result.valid = true;
-  result.intValue = value;
-  return result;
-}
-
-template <class Int>
-ScalarKernelValue<Int> floatingKernelValue(double value) {
-  ScalarKernelValue<Int> result;
-  result.valid = true;
-  result.floating = true;
-  result.doubleValue = value;
-  return result;
-}
-
-template <class Int>
-ScalarKernelValue<Int> failedKernelValue(ScalarKernelFailure failure,
-                                         bool floating) {
-  ScalarKernelValue<Int> result;
-  result.floating = floating;
-  result.failure = failure;
-  return result;
-}
-
-template <class Int>
-double kernelDouble(const ScalarKernelValue<Int>& value) {
-  return value.floating ? value.doubleValue : (double)value.intValue;
-}
-
-template <class Int>
-bool kernelTruthy(const ScalarKernelValue<Int>& value) {
-  return value.floating ? value.doubleValue != 0.0 : value.intValue != 0;
-}
-
-bool comparisonOpcode(ValueOpcode opcode) {
-  return opcode == ValueOpcode::LT || opcode == ValueOpcode::LE
-      || opcode == ValueOpcode::GT || opcode == ValueOpcode::GE
-      || opcode == ValueOpcode::EQ || opcode == ValueOpcode::NE;
-}
-
-template <class T>
-bool compareValues(ValueOpcode opcode, T a, T b) {
-  switch (opcode) {
-    case ValueOpcode::LT: return a < b;
-    case ValueOpcode::LE: return a <= b;
-    case ValueOpcode::GT: return a > b;
-    case ValueOpcode::GE: return a >= b;
-    case ValueOpcode::EQ: return a == b;
-    case ValueOpcode::NE: return a != b;
-    case ValueOpcode::NONE:
-    case ValueOpcode::DEF:
-    case ValueOpcode::ADD:
-    case ValueOpcode::SUB:
-    case ValueOpcode::MUL:
-    case ValueOpcode::DIV:
-    case ValueOpcode::NEG:
-    case ValueOpcode::ABS:
-    case ValueOpcode::SQRT:
-    case ValueOpcode::LOG:
-    case ValueOpcode::LOG1P:
-    case ValueOpcode::MIN:
-    case ValueOpcode::MAX:
-    case ValueOpcode::AVG:
-    case ValueOpcode::AND:
-    case ValueOpcode::OR:
-    case ValueOpcode::NOT:
-    case ValueOpcode::IF:
-    case ValueOpcode::RANDOM:
-    case ValueOpcode::DECAY:
-    case ValueOpcode::GEO_DISTANCE:
-      throw std::logic_error("invalid comparison ValueExpr opcode");
-  }
-  std::unreachable();
-}
-
-template <class Int>
-ScalarKernelValue<Int> evalUnaryKernel(
-    ValueOpcode opcode, const ScalarKernelValue<Int>& input,
-    bool outputDouble) {
-  if (!input.valid) return {};
-  if (opcode == ValueOpcode::NOT) {
-    return integerKernelValue<Int>(kernelTruthy(input) ? 0 : 1);
-  }
-  if (outputDouble) {
-    double value = kernelDouble(input);
-    double output = 0.0;
-    switch (opcode) {
-      case ValueOpcode::NEG: output = -value; break;
-      case ValueOpcode::ABS: output = std::abs(value); break;
-      case ValueOpcode::SQRT:
-      case ValueOpcode::LOG:
-      case ValueOpcode::LOG1P:
-      case ValueOpcode::NONE:
-      case ValueOpcode::DEF:
-      case ValueOpcode::ADD:
-      case ValueOpcode::SUB:
-      case ValueOpcode::MUL:
-      case ValueOpcode::DIV:
-      case ValueOpcode::MIN:
-      case ValueOpcode::MAX:
-      case ValueOpcode::AVG:
-      case ValueOpcode::LT:
-      case ValueOpcode::LE:
-      case ValueOpcode::GT:
-      case ValueOpcode::GE:
-      case ValueOpcode::EQ:
-      case ValueOpcode::NE:
-      case ValueOpcode::AND:
-      case ValueOpcode::OR:
-      case ValueOpcode::NOT:
-      case ValueOpcode::IF:
-      case ValueOpcode::RANDOM:
-      case ValueOpcode::DECAY:
-      case ValueOpcode::GEO_DISTANCE:
-        throw std::logic_error("invalid unary ValueExpr opcode");
-    }
-    if (!std::isfinite(output)
-        && opcode != ValueOpcode::MIN && opcode != ValueOpcode::MAX) {
-      return failedKernelValue<Int>(ScalarKernelFailure::NON_FINITE, true);
-    }
-    return floatingKernelValue<Int>(output);
-  }
-
-  Int output = 0;
-  bool overflow = false;
-  switch (opcode) {
-    case ValueOpcode::NEG:
-      overflow = __builtin_sub_overflow((Int)0, input.intValue, &output);
-      break;
-    case ValueOpcode::ABS:
-      if (input.intValue >= 0) return integerKernelValue(input.intValue);
-      overflow = __builtin_sub_overflow((Int)0, input.intValue, &output);
-      break;
-    case ValueOpcode::NONE:
-    case ValueOpcode::DEF:
-    case ValueOpcode::ADD:
-    case ValueOpcode::SUB:
-    case ValueOpcode::MUL:
-    case ValueOpcode::DIV:
-    case ValueOpcode::SQRT:
-    case ValueOpcode::LOG:
-    case ValueOpcode::LOG1P:
-    case ValueOpcode::MIN:
-    case ValueOpcode::MAX:
-    case ValueOpcode::AVG:
-    case ValueOpcode::LT:
-    case ValueOpcode::LE:
-    case ValueOpcode::GT:
-    case ValueOpcode::GE:
-    case ValueOpcode::EQ:
-    case ValueOpcode::NE:
-    case ValueOpcode::AND:
-    case ValueOpcode::OR:
-    case ValueOpcode::NOT:
-    case ValueOpcode::IF:
-    case ValueOpcode::RANDOM:
-    case ValueOpcode::DECAY:
-    case ValueOpcode::GEO_DISTANCE:
-      throw std::logic_error("invalid integer unary ValueExpr opcode");
-  }
-  return overflow
-      ? failedKernelValue<Int>(ScalarKernelFailure::INTEGER_OVERFLOW, false)
-      : integerKernelValue(output);
-}
-
-template <class Int>
-ScalarKernelValue<Int> evalBinaryKernel(
-    ValueOpcode opcode, const ScalarKernelValue<Int>& left,
-    const ScalarKernelValue<Int>& right, bool outputDouble) {
-  if (opcode == ValueOpcode::AND || opcode == ValueOpcode::OR) {
-    if (!left.valid) return {};
-    bool leftTrue = kernelTruthy(left);
-    if (opcode == ValueOpcode::AND && !leftTrue) return integerKernelValue<Int>(0);
-    if (opcode == ValueOpcode::OR && leftTrue) return integerKernelValue<Int>(1);
-    if (!right.valid) return {};
-    return integerKernelValue<Int>(kernelTruthy(right) ? 1 : 0);
-  }
-  if (!left.valid || !right.valid) return {};
-  if (comparisonOpcode(opcode)) {
-    bool result = left.floating || right.floating
-        ? compareValues(opcode, kernelDouble(left), kernelDouble(right))
-        : compareValues(opcode, left.intValue, right.intValue);
-    return integerKernelValue<Int>(result ? 1 : 0);
-  }
-  if (outputDouble) {
-    double a = kernelDouble(left);
-    double b = kernelDouble(right);
-    if (opcode == ValueOpcode::DIV && b == 0.0) return {};
-    double output = 0.0;
-    switch (opcode) {
-      case ValueOpcode::ADD: output = a + b; break;
-      case ValueOpcode::SUB: output = a - b; break;
-      case ValueOpcode::MUL: output = a * b; break;
-      case ValueOpcode::DIV: output = a / b; break;
-      case ValueOpcode::MIN: output = std::min(a, b); break;
-      case ValueOpcode::MAX: output = std::max(a, b); break;
-      case ValueOpcode::NONE:
-      case ValueOpcode::DEF:
-      case ValueOpcode::NEG:
-      case ValueOpcode::ABS:
-      case ValueOpcode::SQRT:
-      case ValueOpcode::LOG:
-      case ValueOpcode::LOG1P:
-      case ValueOpcode::AVG:
-      case ValueOpcode::LT:
-      case ValueOpcode::LE:
-      case ValueOpcode::GT:
-      case ValueOpcode::GE:
-      case ValueOpcode::EQ:
-      case ValueOpcode::NE:
-      case ValueOpcode::AND:
-      case ValueOpcode::OR:
-      case ValueOpcode::NOT:
-      case ValueOpcode::IF:
-      case ValueOpcode::RANDOM:
-      case ValueOpcode::DECAY:
-      case ValueOpcode::GEO_DISTANCE:
-        throw std::logic_error("invalid binary ValueExpr opcode");
-    }
-    if (!std::isfinite(output)
-        && opcode != ValueOpcode::MIN && opcode != ValueOpcode::MAX) {
-      return failedKernelValue<Int>(ScalarKernelFailure::NON_FINITE, true);
-    }
-    return floatingKernelValue<Int>(output);
-  }
-
-  Int output = 0;
-  bool overflow = false;
-  switch (opcode) {
-    case ValueOpcode::ADD:
-      overflow = __builtin_add_overflow(left.intValue, right.intValue,
-                                        &output);
-      break;
-    case ValueOpcode::SUB:
-      overflow = __builtin_sub_overflow(left.intValue, right.intValue,
-                                        &output);
-      break;
-    case ValueOpcode::MUL:
-      overflow = __builtin_mul_overflow(left.intValue, right.intValue,
-                                        &output);
-      break;
-    case ValueOpcode::MIN:
-      output = std::min(left.intValue, right.intValue);
-      break;
-    case ValueOpcode::MAX:
-      output = std::max(left.intValue, right.intValue);
-      break;
-    case ValueOpcode::NONE:
-    case ValueOpcode::DEF:
-    case ValueOpcode::DIV:
-    case ValueOpcode::NEG:
-    case ValueOpcode::ABS:
-    case ValueOpcode::SQRT:
-    case ValueOpcode::LOG:
-    case ValueOpcode::LOG1P:
-    case ValueOpcode::AVG:
-    case ValueOpcode::LT:
-    case ValueOpcode::LE:
-    case ValueOpcode::GT:
-    case ValueOpcode::GE:
-    case ValueOpcode::EQ:
-    case ValueOpcode::NE:
-    case ValueOpcode::AND:
-    case ValueOpcode::OR:
-    case ValueOpcode::NOT:
-    case ValueOpcode::IF:
-    case ValueOpcode::RANDOM:
-    case ValueOpcode::DECAY:
-    case ValueOpcode::GEO_DISTANCE:
-      throw std::logic_error("invalid integer binary ValueExpr opcode");
-  }
-  return overflow
-      ? failedKernelValue<Int>(ScalarKernelFailure::INTEGER_OVERFLOW, false)
-      : integerKernelValue(output);
-}
-
 ScalarKernelValue<int64_t> kernelValue(const ValueResult& value) {
   if (!value.valid) return {};
   return value.type == ValueType::DOUBLE
@@ -548,8 +257,8 @@ ScalarKernelValue<int64_t> kernelValue(const ValueResult& value) {
       : integerKernelValue<int64_t>(value.intValue);
 }
 
-ValueResult evalBinaryScalar(const ValueNode& node, const ValueResult& left, const ValueResult& right,
-                             int32_t docid) {
+[[gnu::noinline]] ValueResult evalBinaryScalar(
+    const ValueNode& node, const ValueResult& left, const ValueResult& right, int32_t docid) {
   ScalarKernelValue<int64_t> result = evalBinaryKernel(
       node.opcode, kernelValue(left), kernelValue(right),
       node.type == ValueType::DOUBLE);
@@ -680,6 +389,37 @@ ValueResult evalSumPoint(BoundValueProgram& program, const ValueNode& node,
   return ValueResult::integer((int64_t)intSum);
 }
 
+// The middle present value, or the mean of the two middle values for an
+// even count (Elasticsearch's median sort mode).
+ValueResult evalMedianPoint(BoundValueProgram& program, const ValueNode& node,
+                            int32_t docid, float score) {
+  ValueResult input = program.evalNode(node.children[0], docid, score);
+  if (!input.valid || input.array.size == 0) {
+    return ValueResult::missing(node.type);
+  }
+  thread_local std::vector<double> values;
+  values.clear();
+  for (int64_t i = 0; i < input.array.size; i++) {
+    ValueResult value = program.evalArrayElement(input.array, i);
+    if (!value.valid) continue;
+    double number = value.type == ValueType::DOUBLE ? value.doubleValue
+                                                    : (double)value.intValue;
+    // Like avg(), a NaN or infinite input fails the document whichever
+    // position it would take.
+    if (!std::isfinite(number)) runtimeInvalid(node, docid, "produced NaN or infinity");
+    values.push_back(number);
+  }
+  if (values.empty()) return ValueResult::missing(node.type);
+  size_t mid = values.size() / 2;
+  std::nth_element(values.begin(), values.begin() + (ptrdiff_t)mid, values.end());
+  double upper = values[mid];
+  if (values.size() % 2 == 1) return ValueResult::floating(upper);
+  double lower = *std::max_element(values.begin(), values.begin() + (ptrdiff_t)mid);
+  double out = lower + (upper - lower) / 2;
+  if (!std::isfinite(out)) runtimeInvalid(node, docid, "produced NaN or infinity");
+  return ValueResult::floating(out);
+}
+
 ValueResult evalCountPoint(BoundValueProgram& program, const ValueNode& node,
                            int32_t docid, float score) {
   if (program.program.nodes[node.children[0]].type == ValueType::COLUMN_ONLY) {
@@ -690,6 +430,14 @@ ValueResult evalCountPoint(BoundValueProgram& program, const ValueNode& node,
     }
     if (column == nullptr || !column->cursor.seek(docid)) return ValueResult::integer(0);
     return ValueResult::integer(column->cursor.count());
+  }
+  // A scalar column whose stored values are all values (no NaN) counts
+  // its presence; its value is never decoded.
+  const ValueNode& child = program.program.nodes[node.children[0]];
+  const BoundValueNode& boundChild = program.nodes[node.children[0]];
+  if (child.kind == ValueNodeKind::COLUMN && !valueArray(child.type)
+      && boundChild.storedAreValues && !boundChild.mapping) {
+    return ValueResult::integer(program.columnHasValue(node.children[0], docid) ? 1 : 0);
   }
   ValueResult input = program.evalNode(node.children[0], docid, score);
   if (!input.valid) return ValueResult::integer(0);
@@ -713,6 +461,11 @@ ValueResult invalidReducerElement(
 
 ValueResult evalSumElement(BoundValueProgram& program, const ValueNode& node,
                            const ValueArrayRef& array, int64_t index) {
+  return invalidReducerElement(program, node, array, index);
+}
+
+ValueResult evalMedianElement(BoundValueProgram& program, const ValueNode& node,
+                              const ValueArrayRef& array, int64_t index) {
   return invalidReducerElement(program, node, array, index);
 }
 
@@ -924,10 +677,6 @@ ResolvedValue decayResolve(std::span<const ResolvedValue> args) {
   return {ValueType::DOUBLE, ValueNature::NUMBER};
 }
 
-enum class DecayShape : uint8_t { GAUSS, EXP, LINEAR };
-
-// A decay node keeps its shape in intValue and its precomputed coefficient
-// (1 - decay for linear, ln(decay) otherwise) in doubleValue.
 template <DecayShape Shape>
 void prepareDecay(ValueNode& node, std::span<const ValueNode* const> args) {
   double origin = numberOf(*args[1]);
@@ -944,31 +693,12 @@ void prepareDecay(ValueNode& node, std::span<const ValueNode* const> args) {
   if (!(decay > 0.0 && decay < 1.0)) {
     throw std::runtime_error("decay must be strictly between 0 and 1");
   }
+  double missing = args.size() > 5 ? numberOf(*args[5]) : 1.0;
+  if (!(missing >= 0.0 && missing <= 1.0)) {
+    throw std::runtime_error("the score of a missing value must be between 0 and 1");
+  }
   node.intValue = (int64_t)Shape;
   node.doubleValue = Shape == DecayShape::LINEAR ? 1.0 - decay : std::log(decay);
-}
-
-double decayDistance(const ValueResult& value, const ValueResult& origin, double offset) {
-  double distance;
-  if (value.type == ValueType::INT64 && origin.type == ValueType::INT64) {
-    __int128 delta = (__int128)value.intValue - origin.intValue;
-    distance = (double)(delta < 0 ? -delta : delta);
-  } else {
-    double v = value.type == ValueType::DOUBLE ? value.doubleValue : (double)value.intValue;
-    double o = origin.type == ValueType::DOUBLE ? origin.doubleValue : (double)origin.intValue;
-    distance = std::abs(v - o);
-  }
-  return std::max(0.0, distance - offset);
-}
-
-double decayScore(const ValueNode& node, double distance, double scale) {
-  double ratio = distance / scale;
-  switch ((DecayShape)node.intValue) {
-    case DecayShape::GAUSS: return std::exp(node.doubleValue * (ratio * ratio));
-    case DecayShape::EXP: return std::exp(node.doubleValue * ratio);
-    case DecayShape::LINEAR: return std::max(0.0, 1.0 - ratio * node.doubleValue);
-  }
-  std::unreachable();
 }
 
 ValueResult evalDecayPoint(BoundValueProgram& program, const ValueNode& node,
@@ -979,8 +709,9 @@ ValueResult evalDecayPoint(BoundValueProgram& program, const ValueNode& node,
       ? ValueResult::integer(originNode.intValue) : ValueResult::floating(originNode.doubleValue);
   double scale = numberOf(nodes[node.children[2]]);
   double offset = node.childCount > 3 ? numberOf(nodes[node.children[3]]) : 0.0;
+  double missing = node.childCount > 5 ? numberOf(nodes[node.children[5]]) : 1.0;
   ValueResult value = program.evalNode(node.children[0], docid, score);
-  if (!value.valid) return ValueResult::floating(1.0);
+  if (!value.valid) return ValueResult::floating(missing);
   auto distance = [&](const ValueResult& element) {
     return decayDistance(element, origin, offset);
   };
@@ -997,7 +728,7 @@ ValueResult evalDecayPoint(BoundValueProgram& program, const ValueNode& node,
     closest = distance(value);
     present = true;
   }
-  return ValueResult::floating(present ? decayScore(node, closest, scale) : 1.0);
+  return ValueResult::floating(present ? decayScore(node, closest, scale) : missing);
 }
 
 ValueResult evalFunctionElement(BoundValueProgram& program, const ValueNode& node,
@@ -1407,6 +1138,19 @@ ValueBounds sumBounds(const ValueNode& node,
   return ValueBounds::unbounded(node.type, true, args[0].alwaysMissing);
 }
 
+// A median lies within its array's bounds.
+ValueBounds medianBounds(const ValueNode& node,
+                         std::span<const ValueBounds> args) {
+  if (invalid(args[0])) return retag(args[0], node.type);
+  ValueBounds out = args[0];
+  if (bounded(out)) {
+    out.doubleMin = boundMinAsDouble(args[0]);
+    out.doubleMax = boundMaxAsDouble(args[0]);
+  }
+  out.type = ValueType::DOUBLE;
+  return out;
+}
+
 ValueBounds countBounds(const ValueNode& node,
                         std::span<const ValueBounds> args) {
   if (invalid(args[0])) return retag(args[0], node.type);
@@ -1585,7 +1329,8 @@ ValueBounds geoDistanceBounds(const ValueNode& node, std::span<const ValueBounds
 
 ValueBounds decayBounds(const ValueNode& node, std::span<const ValueBounds> args) {
   const ValueBounds& input = args[0];
-  if (input.alwaysMissing) return ValueBounds::floatingValue(1.0);
+  double missing = args.size() > 5 ? boundMinAsDouble(args[5]) : 1.0;
+  if (input.alwaysMissing) return ValueBounds::floatingValue(missing);
   if (!bounded(input)) {
     ValueBounds out = ValueBounds::floatingRange(0.0, 1.0);
     out.minAttained = out.maxAttained = false;
@@ -1616,9 +1361,13 @@ ValueBounds decayBounds(const ValueNode& node, std::span<const ValueBounds> args
   ValueBounds out = ValueBounds::floatingRange(decayScore(node, far, scale), decayScore(node, near, scale));
   out.minAttained = farAttained && !valueArray(input.type);
   out.maxAttained = nearAttained;
-  if (input.mayBeMissing && out.doubleMax != 1.0) {
-    out.doubleMax = 1.0;
+  if (input.mayBeMissing && missing > out.doubleMax) {
+    out.doubleMax = missing;
     out.maxAttained = false;
+  }
+  if (input.mayBeMissing && missing < out.doubleMin) {
+    out.doubleMin = missing;
+    out.minAttained = false;
   }
   return out;
 }
@@ -1696,6 +1445,9 @@ constexpr ValueFunction FUNCTIONS[] = {
      propagateBounds, evalFunctionElement, 1, 1, {RAW}, nullptr, nullptr, NaturePolicy::DECIMAL},
     {ValueOpcode::NONE, "sum", sumResolve, evalSumPoint, evalFunctionBatch,
      sumBounds, evalSumElement, 1, 1, {RAW}, nullptr, nullptr, NaturePolicy::DECIMAL},
+    {ValueOpcode::NONE, "median", medianResolve, evalMedianPoint,
+     evalFunctionBatch, medianBounds, evalMedianElement, 1, 1, {RAW}, nullptr, nullptr,
+     NaturePolicy::DECIMAL},
     {ValueOpcode::NONE, "count", countResolve, evalCountPoint,
      evalFunctionBatch, countBounds, evalCountElement, 1, 1, {ANY_VALUE}, nullptr},
     {ValueOpcode::LT, "lt", truthResolve, evalBinaryPoint, evalFunctionBatch,
@@ -1733,16 +1485,16 @@ constexpr ValueFunction FUNCTIONS[] = {
      evalFunctionBatch, geoDistanceBounds, evalGeoDistanceElement, 3, 3,
      {GEO_POINT, CONSTANT_RAW, CONSTANT_RAW}, nullptr, prepareGeoDistance},
     {ValueOpcode::DECAY, "gauss_decay", decayResolve, evalDecayPoint, evalFunctionBatch,
-     decayBounds, evalScalarOnlyElement, 3, 5,
-     {RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW}, nullptr,
+     decayBounds, evalScalarOnlyElement, 3, 6,
+     {RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW}, nullptr,
      prepareDecay<DecayShape::GAUSS>},
     {ValueOpcode::DECAY, "exp_decay", decayResolve, evalDecayPoint, evalFunctionBatch,
-     decayBounds, evalScalarOnlyElement, 3, 5,
-     {RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW}, nullptr,
+     decayBounds, evalScalarOnlyElement, 3, 6,
+     {RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW}, nullptr,
      prepareDecay<DecayShape::EXP>},
     {ValueOpcode::DECAY, "linear_decay", decayResolve, evalDecayPoint, evalFunctionBatch,
-     decayBounds, evalScalarOnlyElement, 3, 5,
-     {RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW}, nullptr,
+     decayBounds, evalScalarOnlyElement, 3, 6,
+     {RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW, CONSTANT_RAW}, nullptr,
      prepareDecay<DecayShape::LINEAR>},
 };
 
@@ -1882,12 +1634,17 @@ ValueFunctionRegistry::Entries allFunctions() {
 
 } // namespace
 
-const ValueFunction* ValueFunctionRegistry::find(std::string_view name) {
+const ValueFunction* ValueFunctionRegistry::findBuiltin(std::string_view name) {
   if (name == "ln") name = "log";
   for (const ValueFunction& function : allFunctions()) {
     if (function.name == name) return &function;
   }
   return nullptr;
+}
+
+const ValueFunction* ValueFunctionRegistry::find(std::string_view name) {
+  if (const ValueFunction* function = findBuiltin(name)) return function;
+  return PluginValueFunctionRegistry::global().find(name);
 }
 
 ValueFunctionRegistry::Entries ValueFunctionRegistry::entries() {
@@ -1992,6 +1749,7 @@ size_t nodeHash(const ValueProgram& program, const ValueNode& node) {
     }
   } else if (kind == ValueNodeKind::FUNCTION) {
     add(node.function);
+    add(node.plugin);
     add((uint8_t)node.opcode);
     add(node.intValue);
     add(node.intValue2);
@@ -2031,7 +1789,10 @@ bool nodeEqual(const ValueProgram& a, const ValueNode& left,
           && (left.source == nullptr) == (right.source == nullptr)
           && (!left.source || left.source->path() == right.source->path());
     case ValueNodeKind::FUNCTION:
-      return left.function == right.function && left.opcode == right.opcode
+      // Plugin calls are equal only to themselves: their arguments are
+      // the call object's.
+      return left.function == right.function && left.plugin == right.plugin
+          && left.opcode == right.opcode
           && left.childCount == right.childCount && left.intValue == right.intValue
           && left.intValue2 == right.intValue2
           && std::bit_cast<uint64_t>(left.doubleValue) == std::bit_cast<uint64_t>(right.doubleValue)
@@ -2179,7 +1940,25 @@ BoundValueProgram::BoundValueProgram(MemPool& pool, const ValueProgram& program,
           bound.bounds = ValueBounds::unbounded(node.type, missing,
                                                 bound.column->docsWithField() == 0);
         }
-        if (!valueArray(node.type) && FieldType::isNumericColumn(node.columnType)
+        // Every stored value is a value unless the column can hold NaN: a
+        // FLOAT or DOUBLE one whose extremes are not both numbers (NaN
+        // sorts outside the infinities, so numbers at both ends exclude it).
+        // Read from the encoded extremes: decodeColumnBounds widens a NaN
+        // extreme to unbounded.
+        bool floating = node.columnType == FieldType::FLOAT || node.columnType == FieldType::DOUBLE;
+        bool numbers = false;
+        if (floating && encoded) {
+          auto decode = [&](int64_t bits) {
+            return node.columnType == FieldType::FLOAT ? (double)sortableInt32ToFloat((int32_t)bits)
+                                                       : sortableInt64ToDouble(bits);
+          };
+          numbers = !std::isnan(decode(encoded->min)) && !std::isnan(decode(encoded->max));
+        }
+        bound.storedAreValues = !floating || numbers;
+        // Leaf zones are per value rank, which is the document rank only when
+        // this segment's column has one value per document. That can hold for
+        // a multi-valued field too, so ask the column and not the node type.
+        if (FieldType::isNumericColumn(node.columnType)
             && !bound.column->multiValued() && encoded != nullptr && !node.source) {
           bound.hasWindowBounds = true;
           windowColumnCount++;
@@ -2193,6 +1972,11 @@ BoundValueProgram::BoundValueProgram(MemPool& pool, const ValueProgram& program,
         auto* shape = bound.stringColumn ? &bound.stringColumn->shape
             : pool.make<ColumnShape>(source.postingsReader(), *fieldInfo);
         bound.mapping = pool.make<BoundColumnRange>(pool, mapper, *shape);
+      }
+    } else if (node.plugin != nullptr) {
+      bound.plugin = node.plugin->bind(segment, pool);
+      if (bound.plugin == nullptr) {
+        throw std::logic_error(fmt::format("plugin value function {}() bound no segment", node.text));
       }
     } else if (singleValueReducer(node) && !disableSingleValueColumnsForTests) {
       // Children bind first. A column without end value ranks holds at most
@@ -2224,6 +2008,10 @@ void BoundValueProgram::propagateBounds(const ValueBounds& scoreBounds) {
     if (node.kind == ValueNodeKind::SCORE) {
       bound.bounds = scoreBounds;
       bound.bounds.type = ValueType::DOUBLE;
+    } else if (node.plugin != nullptr) {
+      auto bounds = bound.plugin->bounds();
+      bound.bounds = bounds.has_value() ? *bounds : ValueBounds::unbounded(node.type, true);
+      bound.bounds.type = node.type;
     } else if (node.kind == ValueNodeKind::FUNCTION) {
       std::array<ValueBounds, VALUE_MAX_ARITY> children{};
       for (uint8_t child = 0; child < node.childCount; child++) {
@@ -2308,33 +2096,62 @@ int32_t BoundValueProgram::columnWindowUpTo(int32_t doc) {
   return upTo;
 }
 
-const ValueBounds& BoundValueProgram::boundsForColumnWindow(
-    const ValueBounds& scoreBounds) {
+template <class Known>
+const ValueBounds& BoundValueProgram::foldBounds(uint32_t root, Known&& known) {
   if (windowScratch.empty()) {
     windowScratch = pool->make_span<ValueBounds>(nodes.size());
+    folded = pool->make_span<const ValueBounds*>(nodes.size());
   }
-  for (uint32_t index = 0; index < program.nodes.size(); index++) {
+  for (uint32_t index = 0; index <= root; index++) {
     const ValueNode& node = program.nodes[index];
-    const BoundValueNode& bound = nodes[index];
-    ValueBounds& out = windowScratch[index];
-    if (node.kind == ValueNodeKind::SCORE) {
-      out = scoreBounds;
-      out.type = ValueType::DOUBLE;
-    } else if (node.kind == ValueNodeKind::FUNCTION) {
+    ValueBounds& scratch = windowScratch[index];
+    const ValueBounds*& out = folded[index] = known(index);
+    if (out == nullptr) {
       std::array<ValueBounds, VALUE_MAX_ARITY> children{};
       for (uint8_t child = 0; child < node.childCount; child++) {
-        children[child] = windowScratch[node.children[child]];
+        children[child] = *folded[node.children[child]];
       }
-      out = node.function->bounds(
+      scratch = node.function->bounds(
           node, std::span<const ValueBounds>(children.data(), node.childCount));
-    } else if (bound.hasWindowBounds) {
-      out = bound.windowBounds;
-    } else {
-      out = bound.bounds;
+      out = &scratch;
     }
-    if (invalid(out)) out = ValueBounds::unbounded(node.type, true);
+    if (invalid(*out)) {
+      scratch = ValueBounds::unbounded(node.type, true);
+      out = &scratch;
+    }
   }
-  return windowScratch[program.rootNode];
+  return *folded[root];
+}
+
+const ValueBounds& BoundValueProgram::boundsForColumnWindow(
+    uint32_t root, const ValueBounds& scoreBounds) {
+  return foldBounds(root, [&](uint32_t index) -> const ValueBounds* {
+    const BoundValueNode& bound = nodes[index];
+    if (program.nodes[index].kind == ValueNodeKind::SCORE) {
+      windowScratch[index] = scoreBounds;
+      windowScratch[index].type = ValueType::DOUBLE;
+      return &windowScratch[index];
+    }
+    if (folds(index)) return nullptr;
+    return bound.hasWindowBounds ? &bound.windowBounds : &bound.bounds;
+  });
+}
+
+const ValueBounds& BoundValueProgram::boundsForColumnValues(
+    uint32_t root, uint32_t column, std::optional<StoredRange> values) {
+  const ValueNode& node = program.nodes[column];
+  assert(node.kind == ValueNodeKind::COLUMN && !(program.nodes[root].flags & ValueNode::READS_SCORE));
+  return foldBounds(root, [&](uint32_t index) -> const ValueBounds* {
+    if (index == column) {
+      windowScratch[index] = values ? decodeColumnBounds(node, values->min, values->max, false, false)
+                                    : ValueBounds::unbounded(node.type, true, true);
+      return &windowScratch[index];
+    }
+    // What the column is no part of has the same bounds for all values.
+    auto changed = [&](uint32_t child) { return folded[child] != &nodes[child].bounds; };
+    const auto children = std::span(program.nodes[index].children).first(program.nodes[index].childCount);
+    return folds(index) && std::ranges::any_of(children, changed) ? nullptr : &nodes[index].bounds;
+  });
 }
 
 std::string_view BoundValueProgram::firstUnboundedNode() const {
@@ -2386,6 +2203,30 @@ ValueResult BoundValueProgram::evalConstant(uint32_t index, int32_t docid, float
   return ValueResult::arrayValue(node.type, index, docid, score, node.arraySize);
 }
 
+inline LUXIR_INLINE void BoundValueProgram::seekColumn(uint32_t index, int32_t docid) {
+  BoundValueNode& bound = nodes[index];
+  if (bound.cachedDoc != docid) {
+    if (!bound.iterator || bound.iterator->docId() > docid) {
+      bound.iterator.reset();
+      bound.iterator.emplace(*bound.column);
+    }
+    int32_t found = bound.iterator->docId();
+    if (found < docid) found = bound.iterator->advance(docid);
+    bound.cachedDoc = docid;
+    bound.cachedPresent = found == docid;
+    if (bound.cachedPresent) {
+      if (bound.column->multiValued()) {
+        auto range = bound.column->getStartEndValueRank(bound.iterator->rank());
+        bound.valueStart = range.first;
+        bound.valueEnd = range.second;
+      } else {
+        bound.valueStart = bound.iterator->rank();
+        bound.valueEnd = bound.valueStart + 1;
+      }
+    }
+  }
+}
+
 ValueResult BoundValueProgram::evalColumn(uint32_t index, int32_t docid, float score) {
   const ValueNode& node = program.nodes[index];
   BoundValueNode& bound = nodes[index];
@@ -2401,33 +2242,21 @@ ValueResult BoundValueProgram::evalColumn(uint32_t index, int32_t docid, float s
         : ValueResult::missing(node.type);
   }
   if (!bound.column) return ValueResult::missing(node.type);
-  if (bound.cachedDoc != docid) {
-    if (!bound.iterator || bound.iterator->docId() > docid) {
-      bound.iterator.reset();
-      bound.iterator.emplace(*bound.column);
-    }
-    int32_t found = bound.iterator->docId();
-    if (found < docid) found = bound.iterator->advance(docid);
-    bound.cachedDoc = docid;
-    bound.cachedPresent = found == docid;
-    if (bound.cachedPresent) {
-      if (node.columnMultiValued && bound.column->multiValued()) {
-        auto range = bound.column->getStartEndValueRank(bound.iterator->rank());
-        bound.valueStart = range.first;
-        bound.valueEnd = range.second;
-      } else {
-        bound.valueStart = bound.iterator->rank();
-        bound.valueEnd = bound.valueStart + 1;
-      }
-    }
-  }
+  seekColumn(index, docid);
   if (!bound.cachedPresent) return ValueResult::missing(node.type);
   if (valueArray(node.type)) {
     return ValueResult::arrayValue(node.type, index, docid, score,
                                    bound.valueEnd - bound.valueStart);
   }
-  return decodeScalarColumnValue(
-      node, bound.iterator->values().valueAt(bound.valueStart));
+  return decodeScalarColumnValue(node, bound.iterator->values().valueAt(bound.valueStart));
+}
+
+bool BoundValueProgram::columnHasValue(uint32_t index, int32_t docid) {
+  BoundValueNode& bound = nodes[index];
+  assert(!bound.mapping);
+  if (!bound.column) return false;
+  seekColumn(index, docid);
+  return bound.cachedPresent;
 }
 
 ValueResult BoundValueProgram::evalShared(uint32_t index, const ValueNode& node,
@@ -2475,20 +2304,24 @@ ValueResult BoundValueProgram::evalColumnSequential(
   return decodeScalarColumnValue(node, raw);
 }
 
-bool BoundValueProgram::readColumnSequential(
-    uint32_t index, int32_t docid, int64_t& raw) {
-  BoundValueNode& bound = nodes[index];
-  if (!bound.column) return false;
-  if (docid < bound.bulkLastDoc) {
-    bound.bulkIterator.reset();
-    bound.bulkIterator.emplace(*bound.column);
-  }
-  bound.bulkLastDoc = docid;
-  int32_t found = bound.bulkIterator->docId();
-  if (found < docid) found = bound.bulkIterator->advance(docid);
+template <bool Ranked, class Iterator>
+static inline LUXIR_INLINE bool readBoundColumn(
+    Iterator& iterator, int32_t& lastDoc, int32_t docid, int64_t& raw) {
+  if (docid < lastDoc) iterator.reset();
+  lastDoc = docid;
+  int32_t found = iterator.docId();
+  if (found < docid) found = iterator.advance(docid);
   if (found != docid) return false;
-  raw = bound.bulkIterator->values().valueAt(bound.bulkIterator->rank());
+  raw = iterator.template value<Ranked>();
   return true;
+}
+
+bool BoundValueProgram::readColumnSequential(uint32_t index, int32_t docid, int64_t& raw) {
+  auto& bound = nodes[index];
+  if (!bound.column) return false;
+  return bound.column->multiValued()
+      ? readBoundColumn<true>(*bound.bulkIterator, bound.bulkLastDoc, docid, raw)
+      : readBoundColumn<false>(*bound.bulkIterator, bound.bulkLastDoc, docid, raw);
 }
 
 ValueResult BoundValueProgram::evalSingleValue(uint32_t index, int32_t docid,
@@ -2553,66 +2386,32 @@ bool BoundValueProgram::evalSequentialDouble(int32_t docid, double& value) {
   return true;
 }
 
-void BoundValueProgram::evalColumnBatch(
-    uint32_t index, std::span<const int32_t> docids,
-    std::span<ValueResult> results) {
-  for (size_t i = 0; i < docids.size(); i++) {
-    results[i] = evalColumnSequential(index, docids[i], 0.0f);
+void BoundValueProgram::evalScalarColumnBlock(
+    uint32_t index, std::span<const int32_t> docids, std::span<ScalarValueResult> results,
+    bool forward) {
+  const auto& node = program.nodes[index];
+  auto& bound = nodes[index];
+  if (!bound.column) {
+    std::ranges::fill(results, ScalarValueResult{});
+    return;
   }
-}
-
-void BoundValueProgram::evalScalarBatch(
-    std::span<const int32_t> docids,
-    std::span<ScalarValueResult> results) {
-  if (results.size() != docids.size()) {
-    throw std::runtime_error("ValueExpr scalar batch spans have different lengths");
-  }
-  const ValueNode& root = program.root();
-  if (root.kind == ValueNodeKind::COLUMN && !valueArray(root.type)) {
-    if (root.type == ValueType::DOUBLE) {
+  auto scan = [&](auto& iterator, int32_t& lastDoc) {
+    auto run = [&]<bool Ranked>() {
       for (size_t i = 0; i < docids.size(); i++) {
-        double value;
-        results[i] = evalSequentialDouble(docids[i], value)
-            ? ScalarValueResult::floating(value) : ScalarValueResult{};
+        int64_t raw;
+        results[i] = readBoundColumn<Ranked>(iterator, lastDoc, docids[i], raw)
+            ? decodeScalarColumnValue<ScalarValueResult>(node, raw) : ScalarValueResult{};
       }
-    } else {
-      for (size_t i = 0; i < docids.size(); i++) {
-        int64_t value;
-        results[i] = evalSequentialInt64(docids[i], value)
-            ? ScalarValueResult::integer(value) : ScalarValueResult{};
-      }
-    }
-    return;
-  }
-  for (size_t i = 0; i < docids.size(); i++) {
-    ValueResult value = evalSequentialPoint(docids[i], 0.0f);
-    if (!value.valid) {
-      results[i] = ScalarValueResult{};
-    } else if (root.type == ValueType::DOUBLE) {
-      results[i] = ScalarValueResult::floating(value.doubleValue);
-    } else {
-      results[i] = ScalarValueResult::integer(value.intValue);
-    }
-  }
-}
-
-void BoundValueProgram::evalBatch(std::span<const int32_t> docids,
-                                  std::span<const float> scores,
-                                  std::span<ValueResult> results) {
-  if (results.size() != docids.size() || (!scores.empty() && scores.size() != docids.size())) {
-    throw std::runtime_error("ValueExpr batch spans have different lengths");
-  }
-  const ValueNode& root = program.root();
-  if (root.kind == ValueNodeKind::COLUMN && !valueArray(root.type)) {
-    evalColumnBatch(program.rootNode, docids, results);
-    return;
-  }
-  if (root.kind == ValueNodeKind::FUNCTION) {
-    root.function->evalBatch(*this, root, docids, scores, results);
-    return;
-  }
-  for (size_t i = 0; i < docids.size(); i++) {
-    results[i] = evalNode(program.rootNode, docids[i], scores.empty() ? 0.0f : scores[i]);
+    };
+    if (bound.column->multiValued()) run.template operator()<true>();
+    else run.template operator()<false>();
+  };
+  if (forward) {
+    scan(*bound.bulkIterator, bound.bulkLastDoc);
+  } else {
+    IntColReader::SparseIterator iterator(*bound.column);
+    int32_t lastDoc = -1;
+    scan(iterator, lastDoc);
   }
 }
 

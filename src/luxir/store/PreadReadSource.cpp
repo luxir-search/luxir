@@ -20,7 +20,10 @@ void checkPreadOp(ReadOp op, uint64_t size) {
 }
 
 std::exception_ptr preadOp(FSReadHandle& file, const PreadOptions& options, ReadOp op) noexcept {
-  try { file.read(op, options); } catch (...) { return std::current_exception(); }
+  try {
+    if (op.context) op.context->check();  // Queued past its reader's deadline: never started.
+    file.read(op, options);
+  } catch (...) { return std::current_exception(); }
   return nullptr;
 }
 
@@ -60,6 +63,8 @@ ReadSource::Shape PreadReadSource::shape() const {
   return {256 * 1024, 0, pool->concurrency(), ReadIOPool::queuedBytes<PreadTask>()};
 }
 
+void PreadReadSource::promote(const ReadOp& op) noexcept { pool->promote(op); }
+
 void PreadReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexcept {
   if (ops.size() == 1) {
     PreadTask task = {file, options, ops.front(), std::move(done)};
@@ -67,7 +72,7 @@ void PreadReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexcept 
     try {
       checkPreadOp(task.op, task.file->size());
       if (task.op.length) {
-        if (pool->tryEnqueue(task)) return;
+        if (pool->tryEnqueue(task, &task.op)) return;
         throw std::system_error(ECANCELED, std::generic_category(), "read I/O pool is stopping");
       }
     } catch (...) { error = std::current_exception(); }
@@ -91,7 +96,7 @@ void PreadReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexcept 
       if (op.length) {
         if (!pool->enqueue([file = file, options = options, op, completion, i]() noexcept {
           (*completion)(i, preadOp(*file, options, op));
-        })) throw std::system_error(ECANCELED, std::generic_category(), "read I/O pool is stopping");
+        }, &op)) throw std::system_error(ECANCELED, std::generic_category(), "read I/O pool is stopping");
         continue;
       }
     } catch (...) { error = std::current_exception(); }

@@ -90,6 +90,24 @@ TEST_F(RadixDistinctSetTest, repeatedKeysAfterSpillStayCompact) {
   EXPECT_EQ(20'000u, set.distinctCount());
 }
 
+// Workers that saw the same keys merge into a compact union, not one copy of
+// every key per worker.
+TEST_F(RadixDistinctSetTest, mergingRepeatedWorkersStaysCompact) {
+  using Radix = RadixDistinctSet<int64_t>;
+  constexpr int64_t keys = 100'000;
+  constexpr int32_t workers = 16;
+  Radix merged;
+  for (int32_t w = 0; w < workers; w++) {
+    Radix worker;
+    for (int64_t i = 0; i < keys; i++) worker.insert((int64_t)mix((uint64_t)i));
+    ASSERT_TRUE(worker.partitioned());
+    if (merged.entries() < worker.entries()) merged.swap(worker);
+    merged.merge(worker);
+    EXPECT_LE(merged.entries(), (size_t)keys * 4 + Radix::PARTS * Radix::MIN_CHECK) << w;
+  }
+  EXPECT_EQ((size_t)keys, merged.distinctCount());
+}
+
 // Facet and collapse distinct counts over a numeric key large enough to take
 // the partitioned path agree between serial and parallel execution and with a
 // brute-force oracle.

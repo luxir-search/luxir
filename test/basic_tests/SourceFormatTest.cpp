@@ -277,6 +277,9 @@ TEST(SourceFormat, IndexReadsALongFooterByRange) {
   ASSERT_EQ(3u, log.reads.size());  // head, tail, then the whole footer
   EXPECT_GT(log.reads[2].second, FileReader::kIndexTailBytes);
   EXPECT_EQ(bytes.size(), log.reads[2].first + log.reads[2].second);
+  std::vector rest{log.reads[2]};
+  EXPECT_EQ(rest, FileReader::indexRangesAfter(bytes.size(), log.file.substr(log.reads[1].first)));
+  EXPECT_TRUE(FileReader::indexRangesAfter(bytes.size(), log.file.substr(rest[0].first)).empty());
   expectEveryRecordByRange(*file, bytes, 12000);
 }
 
@@ -304,6 +307,8 @@ TEST(SourceFormat, IndexReadsDictionariesByRange) {
   ASSERT_EQ(3u, log.reads.size());  // head, tail, dictionary
   EXPECT_EQ(writer.header().size, log.reads[2].first);
   EXPECT_EQ(file->blocks()[0].offset, log.reads[2].first + log.reads[2].second);
+  EXPECT_EQ(std::vector{log.reads[2]},
+            FileReader::indexRangesAfter(sink.bytes.size(), log.file.substr(log.reads[1].first)));
   expectEveryRecordByRange(*file, sink.bytes, 100);
   auto [offset, length] = file->blockExtent(2);
   FileReader::RawBlock raw;
@@ -320,6 +325,7 @@ TEST(SourceFormat, IndexRefusesADamagedFooter) {
   std::string error;
   EXPECT_FALSE(FileReader::openIndex(bytes.size(), log.reader(), &error));
   EXPECT_NE(error.find("footer"), std::string::npos);
+  EXPECT_TRUE(FileReader::indexRangesAfter(bytes.size(), bytes).empty());
   auto file = FileReader::open(bytes);
   ASSERT_TRUE(file);
   EXPECT_FALSE(file->footerVerified());
@@ -347,6 +353,8 @@ TEST(SourceJson, FindsTheDocElementsOfAnUpdateBody) {
   EXPECT_TRUE(spans.empty());
   EXPECT_FALSE(findUpdateDocSpans(R"({"docs":[{"id":1})", spans));
   EXPECT_FALSE(findUpdateDocSpans("[1]", spans));
+  ASSERT_TRUE(findUpdateDocSpans(R"({"_update_":{"docs":[{"id":1.0}, {}],"commit":{}},"x":1})", spans, "_update_"));
+  EXPECT_EQ((std::vector<std::string_view>{R"({"id":1.0})", "{}"}), spans);
 }
 
 }  // namespace luxir::test

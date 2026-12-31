@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/analysis/AnalysisRegistry.h"
+#include "luxir/api/padded_input.h"
 
 #include <memory_resource>
 #include <set>
@@ -9,10 +10,8 @@
 
 namespace luxir {
 
-// Registry-owned copy of an AnalyzerDef: the def's views point into `json` and
-// `arena`, both of which live as long as the entry.
+// Registry-owned copy of an AnalyzerDef: its views point into the arena.
 struct AnalysisRegistry::Preset {
-  std::string json;
   std::pmr::monotonic_buffer_resource arena;
   api::AnalyzerDef def;
   std::shared_ptr<const Analyzer> compiled;
@@ -119,10 +118,10 @@ void AnalysisRegistry::addAnalyzer(std::string name, const api::AnalyzerDef& def
                                 std::string(def.name) + "'");
   }
   auto preset = std::make_unique<Preset>();
-  if (!api::write_json(def, preset->json)) throw std::runtime_error("Cannot copy analyzer '" + name + "'");
-  std::string err;
-  if (!api::read_json(preset->def, preset->json, preset->arena, &err)) {
-    throw std::runtime_error("Cannot copy analyzer '" + name + "': " + err);
+  std::vector<std::byte> bytes;
+  if (!api::encode(def, bytes) ||
+      !api::decode(preset->def, api::copyToPaddedInput(bytes, preset->arena), preset->arena)) {
+    throw std::runtime_error("Cannot copy analyzer '" + name + "'");
   }
   analyzers.emplace(std::move(name), std::move(preset));
 }
