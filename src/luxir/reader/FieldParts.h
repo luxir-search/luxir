@@ -124,6 +124,30 @@ struct ValueEnds {
   bool operator==(const ValueEnds&) const = default;
 };
 
+// Says which pairs of words the pair field of a text field holds: all whose words are both covered.
+struct CommonGrams {
+  static constexpr size_t MAX_WORD_BYTES = 127;
+  int64_t minTtf = 1;  // Coverage uses this segment's raw parent dictionary frequencies.
+  uint32_t numWords = 0;
+
+  static bool eligible(std::string_view word) {
+    return !word.empty() && word.size() <= MAX_WORD_BYTES && !word.contains(' ');
+  }
+
+  static PackedTerm key(char* bytes, std::string_view first, std::string_view second) {
+    assert(eligible(first) && eligible(second));
+    bytes[0] = (char)(1 + first.size() + second.size());
+    std::ranges::copy(first, bytes + 1);
+    bytes[1 + first.size()] = ' ';
+    std::ranges::copy(second, bytes + 2 + first.size());
+    return PackedTerm(bytes);
+  }
+
+  static bool covers(const CommonGrams* part, int64_t ttf, std::string_view word) {
+    return part && ttf >= part->minTtf && eligible(word);
+  }
+};
+
 // A frequent term's zero-based ordinal and raw document frequency.
 struct FrequentTerm {
   uint32_t ordinal;

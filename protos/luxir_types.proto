@@ -2881,6 +2881,8 @@ message ServiceStats {
   uint64 documents_accepted = 11;
   uint64 documents_rejected = 12;
   uint64 delete_ids_accepted = 13;
+  // Segment fields whose common word pairs were omitted at build time, by limit reason.
+  map<string, uint64> common_grams_omitted = 95;
   // Documents rejected with an error of their own, keyed by error kind. The
   // rest of documents_rejected were rolled back with a failed batch.
   map<string, uint64> document_errors = 19;
@@ -3671,6 +3673,9 @@ message FieldBytesStats {
   uint64 terms = 19;
   uint64 postings = 20;  // sum of doc freqs
   uint64 positions = 21; // sum of term freqs, for fields with positions
+  uint64 common_gram_pairs = 22;  // stored pairs, summed across segments
+  uint64 common_gram_words = 23;  // covered words, summed across segments
+  uint32 common_gram_segments = 24; // segments with at least one stored pair
 }
 
 // Ids and generations that appear in filenames are reported in their
@@ -4240,6 +4245,11 @@ message FieldDef {
 
   // TEXT with indexed positions only. Store the exclusive end of each value.
   optional bool endpos = 42;
+
+  // TEXT with indexed positions only. Store adjacent pairs of common words in
+  // a generated field such as title__cgram_. Its terms can change at merge time.
+  // The positive integer is the inverse frequency threshold. Unset inherits.
+  optional int32 common_grams = 43;
 
   // VECTOR only. Keep the first truncate_dims components of every indexed
   // and query vector, for Matryoshka (MRL) embeddings whose prefixes are

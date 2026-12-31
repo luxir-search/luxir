@@ -42,8 +42,18 @@ enum class MetricCounter {
   SEARCH_READ_ROUNDS, SEARCH_READ_RANGES, SEARCH_READ_BYTES,  // A finished search's ReadCounts.
   SEARCH_SOURCE_REQUESTS, SEARCH_SOURCE_BYTES,  // Its ReadContext's counts.
   UPDATE_BATCHES_HELD, UPDATE_HELD_MICROS,  // Held for the indexing budget; micros count at release.
+  COMMON_GRAMS_INDEX_RAM, COMMON_GRAMS_CACHE_PINS, COMMON_GRAMS_REPRESENTATION, COMMON_GRAMS_ALLOCATION,
+  COMMON_GRAMS_SCRATCH_SPACE,
   COUNT
 };
+
+inline constexpr std::array<std::pair<MetricCounter, std::string_view>, 5> commonGramOmissionCounters = {{
+    {MetricCounter::COMMON_GRAMS_INDEX_RAM, "indexing_ram"},
+    {MetricCounter::COMMON_GRAMS_CACHE_PINS, "cache_pins"},
+    {MetricCounter::COMMON_GRAMS_REPRESENTATION, "representation_limit"},
+    {MetricCounter::COMMON_GRAMS_ALLOCATION, "allocation_failure"},
+    {MetricCounter::COMMON_GRAMS_SCRATCH_SPACE, "scratch_space"},
+}};
 enum class MetricTransportCounter { RECEIVED_BYTES, SENT_BYTES, STREAM_PAUSES, COUNT };
 // HTTP connection limits: connections refused past server.http.max-connections,
 // failed accepts, connections closed by each client timeout, and requests

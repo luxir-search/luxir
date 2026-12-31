@@ -1170,6 +1170,7 @@ IndexWriter::MergeCandidates IndexWriter::_collectMergeCandidatesLocked(std::spa
     for (const auto& space : core.spaces()) {
       auto& reader = *core.spaceReader(space.path);
       for (int32_t ordinal = 0; ordinal < reader.numFields(); ++ordinal) {
+        if (isGeneratedField((std::string_view)reader.fieldName(ordinal))) continue;
         auto header = reader.fieldHeader(ordinal);
         if (!header.docsWithField || header.type == FieldType::BIN) continue;
         auto signature = MergeFieldSignature::classify(header, reader, ordinal);
@@ -1353,6 +1354,7 @@ struct IndexWriter::MergeAdmission {
     std::vector<std::pair<std::string, SegmentMerger::FieldCostSource>> candidateInfos;
     auto fieldsFit = [&](PostingsReader& reader, std::string_view path, int32_t rows) {
       for (int32_t ordinal = 0; ordinal < reader.numFields(); ++ordinal) {
+        if (isGeneratedField((std::string_view)reader.fieldName(ordinal))) continue;
         auto header = reader.fieldHeader(ordinal);
         bool text = header.type == FieldType::TEXT;
         if (header.type != FieldType::BIN && (text || !candidate.deadFields.contains(std::string_view(header.name)))) {
@@ -2252,7 +2254,7 @@ std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
         for (int32_t ordinal = 0; ordinal < reader.numFields(); ++ordinal) {
           auto header = reader.fieldHeader(ordinal);
           std::string_view name(header.name);
-          if (auto split = labelSplit(name); !refusedPlugins.empty() && split != std::string_view::npos) {
+          if (auto split = labelSplit(name); !refusedPlugins.empty() && split != name.npos && !isGeneratedField(name)) {
             const auto* owner = previous->logicalOwner(name.substr(0, split));
             auto refused = owner && owner->plugin ? refusedPlugins.find(owner->name) : refusedPlugins.end();
             if (refused != refusedPlugins.end()) {
@@ -2321,6 +2323,7 @@ Inverter& IndexWriter::obtainInverter(uint64_t updateVersion, std::shared_ptr<Sc
       return reader->hasPhysicalField(name);
     };
     newInverter->getPostingsWriter().idFilterOptions = idFilterOptions;
+    newInverter->getPostingsWriter().metrics = metrics.get();
     inverter = newInverter.get();
     inverter->updateVersions(updateVersion);
     busyInverters.emplace(inverter, std::move(newInverter));
@@ -5362,6 +5365,7 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
       auto& outputDir = bulk ? (Directory&)*bulk : dir;
       PostingsWriter pwriter(outputDir, outputSegId, writerEpoch);
       pwriter.idFilterOptions = idFilterOptions;
+      pwriter.metrics = metrics.get();
 
       phase = "segment_merge";
       // Do the actual merge.  The current schema chooses each stored-fields

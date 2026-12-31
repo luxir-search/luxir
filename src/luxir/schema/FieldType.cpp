@@ -34,6 +34,7 @@ void TextFieldType::signatureProps(SignatureProps& out) const {
   }
   out["offsets"] = offsets ? "true" : "false";
   if (endpos) out["endpos"] = "true";
+  if (commonGrams) out["common_grams"] = std::to_string(commonGrams);
   out["stored_phrases"] = storedPhrases ? "true" : "false";
   out["analyzer"] = analyzer_->canonical;
 }

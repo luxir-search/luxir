@@ -138,6 +138,9 @@ std::set<double> renderedNumbers(const std::string& text) {
 // cannot silently miss the Prometheus format.
 TEST_F(StatsMetricsTest, EveryNumericFieldIsRenderedOrJsonOnly) {
   static const std::set<std::string> jsonOnly = {
+      "collections.shards.index.field_bytes.common_gram_pairs",
+      "collections.shards.index.field_bytes.common_gram_words",
+      "collections.shards.index.field_bytes.common_gram_segments",
       // Generations, shard ids and segment layout: introspection, not monitoring.
       "collections.schema_gen", "collections.shards.shard_id", "collections.shards.index.index_gen",
       "collections.shards.index.core_gen", "collections.shards.index.schema_gen",

@@ -396,6 +396,7 @@ struct FieldDef {
   std::optional<std::int32_t> truncate_dims;                    // align 4
   std::optional<std::int32_t> depth_limit;                      // align 4
   std::optional<std::int32_t> ignore_above;                     // align 4
+  std::optional<std::int32_t> common_grams;
   std::optional<Metric> metric;                                 // align 4 (enum)
   std::optional<Encoding> encoding;                             // align 4 (enum)
   std::optional<MultiMode> multi;
@@ -594,6 +595,7 @@ struct FieldBytesStats {
   std::string_view field;
   std::string_view type;
   uint32_t segments = 0;
+  uint32_t common_gram_segments = 0;
   uint64_t bytes = 0;
   uint64_t terms_bytes = 0;
   uint64_t term_index_bytes = 0;
@@ -607,6 +609,8 @@ struct FieldBytesStats {
   uint64_t stored_bytes = 0;
   uint64_t vector_bytes = 0;
   uint64_t vector_index_bytes = 0;
+  uint64_t common_gram_pairs = 0;
+  uint64_t common_gram_words = 0;
   uint64_t docs = 0;
   uint64_t values = 0;
   uint64_t terms = 0;
@@ -908,6 +912,7 @@ struct ServiceStats {
   UpdateAdmissionStats update_admission;
   ActivityStats search;
   map_view<std::string_view, uint64_t> document_errors;
+  map_view<std::string_view, uint64_t> common_grams_omitted;
   HistogramStats search_execution;
   HistogramStats search_queue_wait;
   HistogramStats update_wait;

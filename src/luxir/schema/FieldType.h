@@ -371,6 +371,7 @@ public:
   bool matchesPhrases() { return hasPositions() || storedPhrases; }
   bool offsets = true;  // Record position checkpoints beside stored text.
   bool endpos = false;  // Store exclusive value ends.
+  int32_t commonGrams = 0;  // Inverse frequency cutoff for adjacent pairs.
 
   // Positions jump by this between values of a multi-valued text field. The
   // gap discourages ordinary phrase matches but does not isolate values:

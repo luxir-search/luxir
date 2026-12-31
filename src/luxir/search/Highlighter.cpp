@@ -430,7 +430,7 @@ class Highlighter final : public HitDecorator, private QueryVisitor {
   Variant* target(std::string_view physical) {
     req.control.check();
     auto* type = req.schema->physical(physical);
-    if (!isText(type)) return {};
+    if (!isText(type) || isGeneratedField(physical)) return {};
     auto root = physical.substr(0, labelSplit(physical));
     if (spaceParentPath(root) != path || !isStoredText(req.schema->physical(root))) return {};
     auto it = fields.find(root);

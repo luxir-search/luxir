@@ -938,9 +938,18 @@ TEST_F(HttpApiTest, statsColumnZones) {
 }
 
 TEST_F(HttpApiTest, statsFieldBytes) {
+  helper.getIndexWriter()->setAutomaticMerges(false);
+  auto old = httpRequest(port(), http::verb::post, "/collections/main/_update",
+      R"({"docs":[{"id":"fb-2","title_w":"beta"}],"commit":{}})");
+  ASSERT_EQ(200, old.result_int()) << old.body();
+  SchemaBuilder schema;
+  auto& field = schema.field("title_w");
+  field.parent = "_w";
+  field.common_grams = 1500;
+  schema.set(helper.collection());
   auto update = httpRequest(port(), http::verb::post, "/collections/main/_update",
       R"({"docs":[{"id":"fb-1","title_w":"alpha beta gamma","year_i":2001},)"
-      R"({"id":"fb-2","title_w":"beta"},{"id":"fb-3","title_w":"gamma delta","year_i":2003}],"commit":{}})");
+      R"({"id":"fb-3","title_w":"gamma delta"},{"id":"fb-4","year_i":2003}],"commit":{}})");
   ASSERT_EQ(200, update.result_int()) << update.body();
 
   auto indexOf = [](glz::generic_i64& root) -> glz::generic_i64* {
@@ -967,23 +976,38 @@ TEST_F(HttpApiTest, statsFieldBytes) {
   ASSERT_NE(nullptr, fields) << response.body();
   int64_t attributed = 0;
   glz::generic_i64* title = nullptr;
+  glz::generic_i64* pairs = nullptr;
   glz::generic_i64* year = nullptr;
   for (auto& field : *fields) {
     attributed += num(field, "bytes");
     auto* name = field["field"].get_if<std::string>();
     auto* type = field["type"].get_if<std::string>();
     ASSERT_TRUE(name != nullptr && type != nullptr) << response.body();
-    if (title == nullptr && name->starts_with("title_w") && *type == "text") title = &field;
+    if (*name == "title_w" && *type == "text") title = &field;
+    if (*name == "title_w__cgram_") pairs = &field;
     if (year == nullptr && name->starts_with("year_i") && num(field, "column_bytes") > 0) year = &field;
   }
   ASSERT_NE(nullptr, title) << response.body();
+  ASSERT_NE(nullptr, pairs) << response.body();
   ASSERT_NE(nullptr, year) << response.body();
   EXPECT_EQ(3, num(*title, "docs"));
-  EXPECT_EQ(4, num(*title, "terms"));
+  EXPECT_EQ(5, num(*title, "terms"));
   EXPECT_EQ(6, num(*title, "positions"));
+  EXPECT_EQ(2, num(*title, "segments"));
+  EXPECT_EQ(1, num(*pairs, "common_gram_segments"));
+  EXPECT_EQ(3, num(*pairs, "common_gram_pairs"));
+  EXPECT_EQ(4, num(*pairs, "common_gram_words"));
   for (const char* kind : {"terms_bytes", "postings_bytes", "positions_bytes", "norms_bytes"}) {
     EXPECT_GT(num(*title, kind), 0) << kind;
   }
+  auto titleBytes = num(*title, "terms_bytes") + num(*title, "term_index_bytes") + num(*title, "postings_bytes")
+      + num(*title, "positions_bytes") + num(*title, "norms_bytes") + num(*title, "docs_with_field_bytes");
+  EXPECT_EQ(titleBytes, num(*title, "bytes"));
+  EXPECT_GT(num(*title, "docs_with_field_bytes"), 0);
+  EXPECT_EQ(0, num(*pairs, "docs_with_field_bytes"));
+  EXPECT_EQ(0, num(*pairs, "norms_bytes"));
+  EXPECT_EQ(num(*pairs, "bytes"), num(*pairs, "terms_bytes") + num(*pairs, "term_index_bytes")
+      + num(*pairs, "postings_bytes") + num(*pairs, "positions_bytes"));
   EXPECT_EQ(2, num(*year, "docs"));
   EXPECT_GT(num(*year, "docs_with_field_bytes"), 0);
 

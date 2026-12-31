@@ -73,7 +73,6 @@ private:
   friend class SegmentCore;
   PostingsReader(SegmentCore& core, SpaceOrdinal space) : segmentCore(core), space(space) {}
   void initialize(int32_t maxDoc, int32_t count);
-  PackedTerm fieldName(int32_t ordinal) const noexcept;
   static size_t numFieldPages(int32_t count) noexcept {
     return ((size_t)count + FIELDS_PER_PAGE - 1) / FIELDS_PER_PAGE;
   }
@@ -89,6 +88,7 @@ public:
 
   SpaceOrdinal spaceOrdinal() const noexcept { return space; }
   int32_t numFields() const noexcept { return nFields; }
+  PackedTerm fieldName(int32_t ordinal) const noexcept;
   SegmentCore& core() const noexcept { return segmentCore; }
 
   // Immutable field records, decoded on first use and shared by all snapshots.

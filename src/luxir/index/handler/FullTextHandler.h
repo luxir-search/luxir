@@ -9,6 +9,7 @@
 
 #include "luxir/analysis/PositionCheckpoints.h"
 #include "luxir/analysis/TextTokenWalk.h"
+#include "luxir/index/CommonGramsBuilder.h"
 #include "luxir/index/DocStream.h"
 #include "luxir/index/Inverter.h"
 #include "luxir/index/NormsWriter.h"
@@ -268,7 +269,7 @@ public:
     auto preparedNorms = NormsWriter::prepare(inverter.pool, inverter.getPostingsWriter(),
                                               space, normBytes, docs,
                                               docsWithField, hasNorms);
-    {
+    auto writeWords = [&](auto candidates) {
       // Either reduce the resource for these, or share across different fields (in the same thread)
       TextWriter textWriter(inverter.getPostingsWriter());
       textWriter.startField(space, fieldInfo);
@@ -279,10 +280,27 @@ public:
         textWriter.startTerm(term);
         // push all the docs / positions for this term
         term.val().pushDocs(inverter.pool, textWriter);
-        textWriter.endTerm(term);
+        if constexpr (std::is_same_v<decltype(candidates), CommonGramCandidates*>) {
+          auto [frequency, total] = textWriter.endTerm<true>(term);
+          if (frequency) candidates->add((uint32_t)tnum, (std::string_view)term, frequency, total);
+        } else {
+          textWriter.endTerm(term);
+        }
       }
       fieldInfo.setPostings(textWriter.endField());
-    }
+    };
+    [&] {
+      if constexpr (std::is_same_v<TermPostings, DocFreqPosStream>) {
+        if (auto divisor = static_cast<const TextFieldType&>(*fieldType).commonGrams) {
+          CommonGramCandidates candidates(inverter, divisor);
+          writeWords(&candidates);
+          fieldInfo.setPresence(preparedNorms.presence);
+          flushCommonGrams(inverter, fieldInfo, preparedNorms.textView(), std::span(terms, sz), candidates);
+          return;
+        }
+      }
+      writeWords(nullptr);
+    }();
     termsHash.free();  // free up memory early.
 
     if constexpr (RecordEnds) {

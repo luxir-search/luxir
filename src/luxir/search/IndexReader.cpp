@@ -1584,9 +1584,8 @@ std::span<const IndexReader::RetrievableField> IndexReader::retrievableFields() 
       if (root.empty() || root[0] == '_') continue;
       auto* type = snapshot->schema->getFieldTypePtr(source.name);
       if (!type) continue;
-      // A plugin type's output is listed only when public and retrievable.
-      if (derived && type->isPluginOutput()
-          && (type->hiddenOutput() || (type->flags_ & FieldType::NOT_RETRIEVABLE))) {
+      // A generated field or plugin output is listed only when public and retrievable.
+      if (derived && (type->hiddenOutput() || (type->flags_ & FieldType::NOT_RETRIEVABLE))) {
         continue;
       }
       // Variants have no stored copy; only a primary's own source admits a root.
