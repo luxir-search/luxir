@@ -1330,7 +1330,8 @@ message FieldProximity {
 // a fuzzy word (r*, roc~) exceeds the server's limits on expansions. Wrong
 // settings fail it. An empty q, or one without any word, matches every document.
 // Named string filters try exact values, other letter case, then beginnings.
-// The first reading with a term anywhere in the index wins.
+// Beginnings are inferred only at the caret. Closed quotes allow other letter
+// case. The first reading with a term anywhere in the index wins.
 message InstantQuery {
   // The raw user input. A quote that is not closed yet is a phrase to the end,
   // and a '-' before a digit, before '.' and a digit, or before a plain word
@@ -2071,7 +2072,7 @@ message TypedValue {
     OPEN_END = 4;
     LEFT_OUT = 5;
     LIMITED = 6; // A limit refused an inferred expansion. The value stays exact.
-    NOT_FOUND = 7; // None of the readings found a term in the index.
+    NOT_FOUND = 7; // The readings found no term, or a finished number is outside the bounds.
   }
   int32 start = 1;
   int32 end = 2;

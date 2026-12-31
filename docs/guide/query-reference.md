@@ -1236,26 +1236,29 @@ always matches as a regular phrase.
 also open or close a phrase in any combination with each other or `"`.
 
 Filter qualifiers take exact values, ranges and explicit beginnings as in
-`simple_query`. For a bare or open-quoted string filter value, the query
-tries the exact value across the name's fields, then the same value in other
-letter case, then any value beginning with those letters in any case.
-`brand:ni` finds *Nike* and *Nikon* until the index has an exact `ni`. The
-choice asks the whole index, including terms outside the request's filters.
+`simple_query`. An implicit beginning is available only while the caret is in
+or directly after the value and uses the whole token. An explicit `*` works
+anywhere. For a string filter, the query tries the exact value across the
+name's fields, then the same value in other letter case, then, where a
+beginning is available, any value starting with those letters in any case.
+The choice asks the whole index, including terms outside the request's filters.
 A term in a retained segment can still decide the reading after its last
 document is deleted.
 ID fields take the typed letters for both the exact and beginning readings.
-A closed quote takes the exact value. An exclusion or `"prefix": false` can
-use other letter case for strings and turns off inferred beginnings. If an
+A closed quote can use other letter case, but allows neither an inferred
+beginning nor edits. An exclusion or `"prefix": false` also turns off inferred
+beginnings. Qualifier typo correction can still apply to finished bare values. If an
 implicit expansion reaches a server limit, the query uses the exact value
 and the list reports `limited`.
 The automatic string readings apply when the fields that can read the value
 are all indexed string or ID fields. Flattened keys use literal values.
 
-With `prefix` on, numeric filters read an INT, FLOAT, DOUBLE, or DECIMAL
+At the caret with `prefix` on, numeric filters read an INT, FLOAT, DOUBLE, or DECIMAL
 as typed when it falls within the field's bounds. If the bounds are unknown,
 a readable number also stays exact. Outside the bounds, it is a
 [numeric prefix](#prefix). A spelling accepted only as a prefix uses that
-reading too. A lone `-` or `.` at the caret leaves the value out.
+reading too. A finished number outside the bounds is reported as `not_found`.
+A lone `-` or `.` at the caret leaves the value out.
 An unfinished upper end below the least value can extend to the highest
 point of the prefix within the bounds, keeping its comparison.
 `price:100..5` searches from 100 up while the upper end is below 100.

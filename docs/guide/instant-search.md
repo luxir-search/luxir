@@ -183,7 +183,8 @@ type, with the same request:
   box by accident. Everything else works in every `instant_query`.
 - **A name can forgive or filter.** `actor` searches a text field, so `actor:har` completes and
   `actor:harison` is corrected. `genre` and `year` have `"filter": true`. With a string
-  field, `genre:thr` finds thrillers if there is no exact `thr` in any letter case.
+  field, `genre:thr` finds thrillers if there is no exact `thr` in any letter case
+  and the caret is in or directly after `thr`. Typing a space finishes the value.
   Use `genre:thr*` to ask for a beginning explicitly, or `year:1980..1989` for a range. Numbers and dates
   filter even if you leave out `"filter": true`. With years from 1982 to 2019,
   `year:19` finds the years in the 1900s. `year:1982` finds that exact year.
@@ -191,7 +192,8 @@ type, with the same request:
 - **What is meant exactly stays exact.** Closed quotes, exclusions and patterns
   such as `run*` are [never corrected](typo-tolerance.md#what-is-never-corrected).
   In a text phrase with an open quote, the last word can complete. An open quote
-  in a string filter holds one value. A name with `"typos": true` can find the
+  in a string filter holds one value. A closed string filter can still match
+  in another letter case. A name with `"typos": true` can find the
   closest string values if the typed value, other letter cases and beginnings
   find nothing.
 - **`+` keeps a word.** A list with few results goes on with films that lack a word.
@@ -623,11 +625,13 @@ POST /collections/films/_search
 
 While the caret is just after `blade year:` or `blade year:>`, the query leaves
 the year out. On a numeric filter, `price:-` or `price:.` at the caret
-also leaves the value out. When you type `price:19`, it matches 19 exactly
-within the field's bounds. Outside the bounds it matches values that start
-with 19. Type `price:19.5*` to ask for a prefix directly. The list's
+also leaves the value out. At the caret, `price:19` matches 19 exactly within
+the field's bounds. Outside the bounds it matches values that start with 19.
+Type `price:19.5*` to ask for a prefix directly. The list's
 [`typed_values`](searching.md#match-keys) tells the page when a value was
-left out, read as a beginning, or found in another letter case. A name that is
+left out, read as a beginning, or found in another letter case. If a value
+is `not_found` after a space, the page can offer `ni*` or show the value menu.
+A name that is
 not in `qualifiers` is a word like any
 other: `terminator: dark fate` finds the film. Conditions that no user may remove,
 such as a tenant or "in stock", belong into the

@@ -68,9 +68,10 @@ class SimpleQueryLowering {
     std::string_view text;
     Unit::RangeSyntax range{};
     std::string_view suffix{};
-    std::optional<SourceSpan> source = {};  // only bare and open-quoted values can still be typed
+    std::optional<SourceSpan> source = {};  // span of a value that can be reported
     std::string_view name{};          // the spelling in the input, if it names its own field
     bool excluded = false;
+    bool closedQuote = false;
   };
 
   struct ValueReading {
@@ -1299,6 +1300,14 @@ private:
     }
     auto phrase = [&]() -> Lowered {
       if (unit.text.empty()) return {};
+      if (unit.slopSuffix != Unit::Slop::NONE) {
+        auto nonText = std::ranges::find_if(read->fields, std::not_fn(isText));
+        if (nonText != read->fields.end()) {
+          warn("phrase_slop_inapplicable",
+               fmt::format("phrase slop does not apply to non-TEXT field '{}'; "
+                           "the quoted value remains an exact match", nonText->name));
+        }
+      }
       if (read->predicate) return {read->predicate, true};
       return quoted(*read, unit, scope.excluded, canGather);
     };
@@ -1439,11 +1448,6 @@ private:
         phrase.slop = unit.slop;
         phrase.analyzer = opts.analyzer;
         return asQuery(phrase);
-      }
-      if (!text && unit.slopSuffix != Unit::Slop::NONE) {
-        warn("phrase_slop_inapplicable",
-             fmt::format("phrase slop does not apply to non-TEXT field '{}'; "
-                         "the quoted value remains an exact match", f.name));
       }
       return asQuery(matchLeaf(f, value(read.literal(f)), api::Match_::Operator::AND));
     };
@@ -2028,11 +2032,12 @@ private:
     ParsedValue typed{kind, named || phrase ? unit.text : unit.token,
                       named ? unit.valueRange : unit.tokenRange, unit.suffix};
     bool rangeStar = unit.kind == Kind::PREFIX && typed.range.separator != Unit::RangeSyntax::NO_SEPARATOR;
-    if (unit.kind == Kind::WORD || rangeStar || (phrase && unit.openQuote)) {
+    if (unit.kind == Kind::WORD || rangeStar || phrase) {
       typed.source = phrase ? unit.quote : named || unit.head.empty() ? unit.value : unit.raw;
       if (rangeStar) typed.source->end = unit.raw.end;
       if (named) typed.name = unit.name();
     }
+    typed.closedQuote = phrase && !unit.openQuote;
     typed.excluded = scope.excluded || (unit.sign == Sign::PROHIBITED && (!unit.minusUnlessNamed || named));
     return typed;
   }
@@ -2048,9 +2053,13 @@ private:
     return values.size() - 1;
   }
 
+  bool atValue(const ParsedValue& typed) const {
+    return valueCaret && typed.source && !typed.closedQuote
+        && *valueCaret >= typed.source->start && *valueCaret <= typed.source->end;
+  }
+
   bool canOmit(const Binding& binding, const ParsedValue& typed) const {
-    return valueCaret && typed.source && *valueCaret >= typed.source->start && *valueCaret <= typed.source->end
-        && binding.filter && std::ranges::none_of(binding.fields, isText);
+    return atValue(typed) && binding.filter && std::ranges::none_of(binding.fields, isText);
   }
 
   std::optional<ValueReading> unreadableValue(const Binding& binding, const ParsedValue& typed) {
@@ -2063,7 +2072,7 @@ private:
   }
 
   bool mayComplete(const Binding& binding, const ParsedValue& typed) const {
-    return valueCaret && typed.source && binding.filter && !typed.excluded;
+    return atValue(typed) && binding.filter && !typed.excluded;
   }
 
   static bool caseable(const Field& field, std::string_view term) {
@@ -2095,8 +2104,8 @@ private:
 
   SimpleQueryNode stringReadings(const ValueReading& read, const ParsedValue& typed) {
     const Binding& binding = *read.binding;
-    bool mayCorrect = binding.typos && !binding.typos->corrections.off && !opts.excluded && !typed.excluded;
-    if ((!opts.searchBox && !mayCorrect) || !typed.source || !binding.filter || read.fields.empty()
+    bool enabled = binding.typos && !binding.typos->corrections.off && !opts.excluded && !typed.excluded;
+    if ((!opts.searchBox && !enabled) || !typed.source || !binding.filter || read.fields.empty()
         || !std::ranges::all_of(read.fields, [](const Field& f) {
           return f.valueWord() && f.type().indexed() && f.target->flatPrefix.empty();
         })) {
@@ -2113,10 +2122,11 @@ private:
     boost::container::small_vector<SimpleQueryReadings::NearestField, 8> nearest;
     auto path = commonPath(binding.fields);
     bool mayBegin = mayComplete(binding, typed);
+    bool mayCorrect = enabled && !typed.closedQuote;
     for (const auto& f : read.fields) {
       auto term = normalized(f, typed.text);
       bool canIgnoreCase = caseable(f, term);
-      if ((opts.searchBox || mayCorrect) && canIgnoreCase) caseless.push_back(f);
+      if (canIgnoreCase) caseless.push_back(f);
       if (mayBegin && f.prefix && f.type().supports(FieldType::PREFIX) && !term.empty()) {
         prefixes.push_back(f);
       }
@@ -2349,24 +2359,29 @@ private:
       read.year = calendarYear(typed.text);
     }
     auto numeric = complete ? NumericPrefix::parse(typed.text) : std::nullopt;
-    auto domain = numericDomains(numeric ? binding.fields : std::span<const Field>());
+    bool checkFinished = opts.searchBox && binding.filter && typed.source && !complete;
+    auto domain = numericDomains(numeric || checkFinished ? binding.fields : std::span<const Field>());
     boost::container::small_vector<const ResolvedFieldHandle*, 4> beginnings;
     boost::container::small_vector<Field, 8> selected;
     bool excluded = false;
     bool readable = false;
+    bool noExact = checkFinished;
     bool nonText = false;
     for (const Field& f : binding.fields) {
       auto text = read.literal(f);
       bool accepts;
-      if (numeric && numericPrefixField(f) && numeric->accepts(f.type())) {
+      bool mayBegin = numeric && numeric->accepts(f.type());
+      if ((mayBegin || checkFinished) && numericPrefixField(f)) {
         auto exact = numericValue(f, text);
-        auto limits = domain(f);
-        if (!exact || (limits && (exact->empty() || exact->lo < limits->lo || exact->lo > limits->hi))) {
-          beginnings.push_back(f.target);
-        }
-        accepts = true;
+        auto limits = exact && !exact->empty() ? domain(f) : std::nullopt;
+        bool outside = exact && (exact->empty()
+            || (limits && (exact->lo < limits->lo || exact->lo > limits->hi)));
+        if (mayBegin && (!exact || outside)) beginnings.push_back(f.target);
+        accepts = mayBegin || exact.has_value();
+        noExact &= !accepts || outside;
       } else {
         accepts = canScoreWords(f.target) || coercible(f.type(), text);
+        noExact &= !accepts;
       }
       readable |= accepts;
       nonText |= accepts && !isText(f);
@@ -2392,6 +2407,7 @@ private:
       }).q;
       return read;
     }
+    if (noExact && readable) report(binding, typed, ValueChange::NOT_FOUND);
     read.silent = saysNothing(binding, typed.kind, typed.text, nonText);
     if (!read.silent) read.predicate = stringReadings(read, typed);
     return read;

@@ -183,7 +183,8 @@ beginning of a value is enough for `instant_query`: `AB-12` finds both books tha
 such a number.
 
 A named string filter in `instant_query` tries the exact value, other letter
-case, and a beginning in that order. A named ID filter uses the typed case.
+case, and, at the caret, a beginning in that order. A named ID filter uses
+the typed case.
 
 ## When a word is not there at all
 

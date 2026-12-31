@@ -1176,6 +1176,9 @@ An open end marks just the upper end. A missing value has an empty span.
 For `other_case`, `values` lists the indexed spellings that the query searches.
 For `not_found`, no reading found a value in the index. A value found
 `as_typed` has no entry in this array.
+An `instant_query` infers a beginning only while the caret is in or directly
+after the filter value. If a space finishes a value and it is `not_found`,
+the page can offer an explicit beginning such as `ni*` or show `typed_facet`.
 
 Three numbers say how a result has the text of an
 [`instant_query`](query-reference.md#instant-query) or a
