@@ -24,6 +24,7 @@ private:
 
   void enter(const std::shared_ptr<IndexReader>* reader, std::string_view path) {
     fields.setPath(path);
+    fields.reader = reader ? reader->get() : nullptr;
     current = reader;
   }
 

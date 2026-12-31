@@ -17,6 +17,7 @@
 namespace luxir {
 
 class BoundValueProgram;
+class PluginValueFunction;
 struct BucketScalar;
 struct ValueNode;
 namespace api { struct Val; }
@@ -51,8 +52,8 @@ enum class ValueOpcode : uint8_t {
   DECAY,
 };
 
-// Decays take a value, origin, scale, offset, and decay.
-inline constexpr size_t VALUE_MAX_ARITY = 5;
+// Decays take a value, origin, scale, offset, decay, and the score of a missing value.
+inline constexpr size_t VALUE_MAX_ARITY = 6;
 
 struct ValueFunction {
   enum class DateUnit : uint8_t { UNSET, SHARED, RAW };
@@ -99,6 +100,9 @@ struct ValueFunction {
   bool pure = true;
   // Optional field-path component on the type declared by operand zero.
   std::string_view component = {};
+  // A plugin function's row (PluginValueFunctionRegistry); null for the
+  // language's own functions.
+  const PluginValueFunction* plugin = nullptr;
 
   std::array<bool, VALUE_MAX_ARITY> natureConversions(std::span<const ResolvedValue> args) const {
     std::array<bool, VALUE_MAX_ARITY> convert{};
@@ -141,7 +145,10 @@ public:
     const ValueFunction* function;
     int64_t bound;
   };
+  // The language's functions, then the plugins' (PluginValueFunctionRegistry).
   static const ValueFunction* find(std::string_view name);
+  // The language's functions only.
+  static const ValueFunction* findBuiltin(std::string_view name);
   using Entries = std::ranges::join_view<std::span<const std::span<const ValueFunction>>>;
   static Entries entries();
   static std::string arrayReducerNames();

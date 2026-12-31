@@ -10,6 +10,7 @@
 #include "AllQuery.h"
 #include "Query.h"
 #include "luxir/reader/DocsReader.h"
+#include "luxir/reader/SharedPartRound.h"
 #include "CatalogPredicates.h"
 
 namespace luxir {
@@ -51,6 +52,9 @@ public:
 
   class Weight;
 
+  void declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
+                    float multiplier) const override;
+
   Weight* createWeight(Context& context, int32_t flags,
                        float multiplier = 1.0f) override;
 
@@ -90,14 +94,7 @@ public:
 
     void fillWindowBits(std::span<uint64_t> words, int32_t min,
                         int32_t max) override {
-      if (min >= max) return;
-      int32_t doc = iterator.val();
-      if (doc < min) doc = iterator.advance(min);
-      while (doc < max) {
-        int32_t bit = doc - min;
-        words[(size_t)bit >> 6] |= 1ULL << (bit & 63);
-        doc = iterator.next();
-      }
+      iterator.fillWords(words, min, max);
     }
   };
 
@@ -105,6 +102,36 @@ public:
     ExistsQuery& query;
     IndexReader::FieldSegments segInfos;
     float constantScore;
+    // Cached base images only (null elsewhere): the docs bitmaps of the
+    // segments execution visits, read in one shared round.
+    IndexReader* cachedView = nullptr;
+    Context::ConsumerSegments cachedConsumers;
+    OnceFlag cachedBitmapsBound;
+
+    // Waits until the root's proof settles which segments execution visits,
+    // so a pruned segment reads nothing.
+    void bindCachedBitmaps() {
+      if (!cachedConsumers.settled()) return;
+      callOnce(cachedBitmapsBound, [this] {
+        if (auto* caller = currentReadFrame.caller) caller->check();
+        auto* scope = currentReadScope();
+        if (!scope) return;
+        try {
+          SharedPartRound round(*scope);
+          for (auto& segment : cachedView->segments()) {
+            if (!cachedConsumers.includes((size_t)segment.ord)) continue;
+            const auto* info = segmentInfo(segment);
+            if (!info || info->docsWithField == segment.maxDoc()) continue;
+            round.add(segment.postingsReader().core(), info->docsBitmap(), PartKind::DOCS_BITMAP);
+          }
+          if (round.finish()) skipCount(SkipStats::existsPartRounds);
+        } catch (const RequestInterrupted&) {
+          throw;
+        } catch (...) {
+          // Best effort: each scorer still reads its own bitmap on demand.
+        }
+      });
+    }
 
     const DecodedFieldRecord* segmentInfo(IndexReader::Segment& segment) const {
       return segInfos.at((size_t)segment.ord);
@@ -117,6 +144,10 @@ public:
           segInfos(context.topReader.field(query.getField())),
           constantScore(constantScore) {
       traits |= IS_CONSTANT_SCORING;
+      if (context.topReader.hasCachedBaseImages()) {
+        cachedView = &context.topReader;
+        cachedConsumers = context.consumers();
+      }
     }
 
     // Header totals include deleted docs, so a restricted segment needs iteration.
@@ -131,6 +162,20 @@ public:
       const DecodedFieldRecord& fieldInfo;
       float constantScore;
       bool needsScores;
+      // Every consumer may fill windows: the field is on every document, or a
+      // numeric range covering the column keeps the fill its column arms offer.
+      bool fillsWindows;
+
+      // Scored windows from fewer lead documents cost more to set up than
+      // seeking the presence set for each of them.
+      static constexpr int64_t SCORED_LEAD_DENSITY_INVERSE = 512;
+
+      bool offersWindows(const Query::PlanContext& context) const {
+        auto horizon = context.demand.horizon;
+        if (fillsWindows || isMembershipWindowUse(horizon)) return true;
+        return horizon != Query::ExecutionUse::PULL
+            && context.demand.candidates >= segment.maxDoc() / SCORED_LEAD_DENSITY_INVERSE;
+      }
 
       class Plan final : public Query::ScorerPlan {
         Supplier& supplier;
@@ -161,9 +206,10 @@ public:
 
     public:
       Supplier(IndexReader::Segment& segment, const DecodedFieldRecord& fieldInfo,
-               float constantScore, bool needsScores)
+               float constantScore, bool needsScores, bool fillsWindows = false)
           : segment(segment), fieldInfo(fieldInfo),
-            constantScore(constantScore), needsScores(needsScores) {}
+            constantScore(constantScore), needsScores(needsScores),
+            fillsWindows(fillsWindows || fieldInfo.docsWithField == segment.maxDoc()) {}
 
       int64_t cost() override { return fieldInfo.docsWithField; }
 
@@ -175,14 +221,11 @@ public:
 
       Query::ScorerShape describeScorer(
           const Query::PlanContext& buildContext) const override {
-        unused(buildContext);
         return {
           .matchState = Query::MatchState::NONEMPTY,
           .directKind = Query::DirectScorerKind::OTHER,
           .reportedTwoPhase = Query::ReportedTwoPhase::NO,
-          .windowFillClause = fieldInfo.docsWithField == segment.maxDoc()
-              ? Query::ClauseShape::DIRECT
-              : Query::ClauseShape::NONE,
+          .windowFillClause = offersWindows(buildContext) ? Query::ClauseShape::DIRECT : Query::ClauseShape::NONE,
           .termDisjunctionClause = Query::ClauseShape::NONE,
           .termConjunctionClause = Query::ClauseShape::NONE,
           .independentTerm =
@@ -222,6 +265,7 @@ public:
       unused(executionMode);
       const DecodedFieldRecord* info = segmentInfo(segment);
       if (!info) return nullptr;
+      if (cachedView) bindCachedBitmaps();
       return targetPool.make<Supplier>(segment, *info, constantScore, needsScores());
     }
 

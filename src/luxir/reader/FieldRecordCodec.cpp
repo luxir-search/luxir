@@ -5,6 +5,7 @@
 
 #include "CatalogIO.h"
 #include "IdFilter.h"
+#include "NormsLayout.h"
 #include "Space.h"
 #include "luxir/index/IndexFieldInfo.h"
 
@@ -66,16 +67,17 @@ struct StreamOptions {
 struct OrdOptions {
   static constexpr uint8_t PREDICTED = 1u << 0;
   static constexpr uint8_t DOC_INDEXED = 1u << 1;
+  static constexpr uint8_t RUNS = 1u << 2;
 };
 
 // A bytes column with variable values carries the end offsets slice.
 constexpr uint8_t HAS_END_OFFSETS = 1u << 0;
 // A vector column in an encoding other than f32 carries the encoding byte.
 constexpr uint8_t HAS_VECTOR_ENCODING = 1u << 1;
-// A dictionary bytes column carries its entry count, plain size and ordinals.
+// A vector column whose values were unit vectors when written.
+constexpr uint8_t WRITTEN_UNIT = 1u << 3;
+// A dictionary bytes column carries its entry count, plain size and ord column.
 constexpr uint8_t HAS_DICTIONARY = 1u << 2;
-// Sparse norm bytes are indexed by docs-with-field rank.
-constexpr uint8_t SPARSE_NORMS = 1u << 0;
 
 template <class Mode>
 Mode readMode(Reader& in, uint8_t value, const char* reason) {
@@ -130,8 +132,8 @@ Bounds readBounds(Reader& in, BoundsKind kind) {
           : in.readPackedTerm("upper dictionary endpoint outside record");
       return DictionaryBounds{lower, upper, lowerMode, upperMode};
     }
-    case BoundsKind::GEO: return GeoBounds{{in.readLittleEndian32(), in.readLittleEndian32()},
-                                          {in.readLittleEndian32(), in.readLittleEndian32()}};
+    case BoundsKind::GEO: return GeoBounds{{in.readLittleEndian<int32_t>(), in.readLittleEndian<int32_t>()},
+                                          {in.readLittleEndian<int32_t>(), in.readLittleEndian<int32_t>()}};
     case BoundsKind::INTERVAL: return IntervalBounds{readScalarBounds(in), readScalarBounds(in)};
   }
   std::unreachable();
@@ -220,6 +222,8 @@ void checkHeader(const Errors& errors, const FieldRecordHeader& header, int32_t 
     errors.invalid("nonphysical field type");
   }
   if (auto* reason = FieldType::typeParametersError(type, header.typeParameters)) errors.invalid(reason);
+  if (header.analysisFingerprint && !FieldRecordHeader::hasAnalysisFingerprint(type, flags))
+    errors.invalid("analysis fingerprint on incompatible field");
   if (flags & FieldType::SCHEMA_ROLES) errors.invalid("schema role in field flags");
   if (flags & ~FieldType::KNOWN_FLAGS) errors.invalid("unknown flags");
   if (type == FieldType::SPARSE_VECTOR && flags != SparseVectorFieldType::FLAGS) {
@@ -245,6 +249,9 @@ void checkHeader(const Errors& errors, const FieldRecordHeader& header, int32_t 
       || type != FieldType::VECTOR || !(flags & FieldType::MULTI_VALUED))) errors.invalid("reverse owners on non-multivalue vector");
   if (parts.has(FieldPart::FILTER) && (type != FieldType::ID || !parts.has(FieldPart::TERMS))) {
     errors.invalid("id filter without an id dictionary");
+  }
+  if (parts.has(FieldPart::FREQUENT_TERMS) && header.columnKind() != ColumnKind::VALUE_ENDS) {
+    errors.invalid("frequent terms without text value ends");
   }
 
   auto storage = FieldType::storage(type);
@@ -310,6 +317,7 @@ FieldRecordHeader readHeader(Reader& in) {
     auto terms = (int64_t)in.readVarUInt(INT64_MAX);
     auto df = terms + (int64_t)in.readVarUInt(INT64_MAX - terms);
     header.indexedTotals = {terms, df, df + (int64_t)in.readVarUInt(INT64_MAX - df)};
+    if (header.type == FieldType::TEXT) header.analysisFingerprint = in.readLittleEndian<uint64_t>();
   }
   if (state & HAS_BOUNDS) {
     auto kind = boundsKind(header.type, header.flags);
@@ -418,21 +426,46 @@ public:
     if (!NumColumnFormat::LeafMeta::validIndexSize(column.indexBytes, numValues)) io.invalid("numeric sketch size");
   }
 
+  void part(const Errors& io, const ValueEnds& column) {
+    if (column.bounds.min < ValueEnds::UNKNOWN || column.bounds.empty()
+        || column.bounds.max >= INT32_MAX
+        || (column.bounds.max == ValueEnds::UNKNOWN && header.numValues != header.docsWithField)) {
+      io.invalid("invalid text value end bounds");
+    }
+    part(io, column.number);
+    if (column.number.indexBytes != NumColumnFormat::LeafMeta::minimumIndexBytes(header.numValues)) {
+      io.invalid("unexpected numeric statistics for text value ends");
+    }
+  }
+
   void part(const Errors& io, const OrdColumn& column) {
-    if (column.mode > OrdMode::LAST || column.indexing > OrdIndexing::LAST) io.invalid("ordinal mode");
     if (header.parts.has(FieldPart::VALUE_RANKS) && column.indexing == OrdIndexing::DOC_ID) {
       io.invalid("doc-indexed ordinals with end-value ranks");
     }
-    auto width = OrdColumnFormat::width(header.indexedTotals.numTerms);
-    if (header.indexedTotals.numTerms > INT32_MAX) io.invalid("ordinal width");
-    auto count = OrdColumn::encodedCount(column.indexing, maxDoc, header.numValues);
-    auto direct = OrdColumnFormat::directBytes(count, width);
+    auto numTerms = (uint64_t)header.indexedTotals.numTerms;
+    ordColumn(io, column, OrdColumn::encodedCount(column.indexing, maxDoc, header.numValues), numTerms,
+              OrdColumn::minOrdinal(column.indexing, header.docsWithField == maxDoc),
+              OrdColumnFormat::directWidth(numTerms, 0));
+  }
+
+  // An ord column of `count` encoded values over ordinals minOrdinal..numTerms,
+  // whose PREDICTED or RUNS residuals take at most `predictedWidth` bits.
+  void ordColumn(const Errors& io, const OrdColumn& column, uint64_t count, uint64_t numTerms, uint32_t minOrdinal,
+                 uint8_t predictedWidth) {
+    if (column.mode > OrdMode::LAST || column.indexing > OrdIndexing::LAST) io.invalid("ordinal mode");
+    if (numTerms > INT32_MAX) io.invalid("ordinal width");
     auto values = column.values();
     if (column.mode == OrdMode::DIRECT) {
-      if (column.valuesBytes != direct) io.invalid("direct ordinal payload size");
+      if (column.valuesBytes != OrdColumnFormat::directBytes(count, OrdColumnFormat::directWidth(numTerms, minOrdinal))) {
+        io.invalid("direct ordinal payload size");
+      }
       extents.add(io, values);
     } else {
-      if (column.valuesBytes > direct) io.invalid("predicted ordinal payload size");
+      auto limit = column.mode == OrdMode::RUNS ? OrdColumnFormat::runsBytesBound(count, predictedWidth)
+                                                : OrdColumnFormat::directBytes(count, predictedWidth);
+      if (column.valuesBytes > limit) {
+        io.invalid(column.mode == OrdMode::RUNS ? "run ordinal payload size" : "predicted ordinal payload size");
+      }
       extents.check(io, values);
       extents.add(io, values, ordBlockMetadata(column, count));
     }
@@ -447,9 +480,12 @@ public:
       if (stride <= 0 || vcodec::dimsFromBytes((VectorEncoding)column.vectorEncoding, stride) <= 0) {
         io.invalid("vector stride is not a whole vector in the column's encoding");
       }
+      if (column.vectorWrittenUnit && column.vectorEncoding == (uint8_t)VectorEncoding::BIT) {
+        io.invalid("bit column recorded as unit vectors");
+      }
       if (column.dictionary()) io.invalid("dictionary-encoded vector column");
-    } else if (column.vectorEncoding) {
-      io.invalid("vector encoding on a non-vector column");
+    } else if (column.vectorEncoding || column.vectorWrittenUnit) {
+      io.invalid("vector options on a non-vector column");
     } else {
       auto strings = column.storedStrings(header.numValues);
       if (column.dictionary()) stringDictionary(io, column);
@@ -461,22 +497,16 @@ public:
     }
   }
 
-  // Entries are distinct, so there are at most as many as values. The ordinals
-  // hold one predicted block descriptor per block after a payload no larger
-  // than the directly packed ordinals.
+  // Entries are distinct, so there are at most as many as values. The
+  // ordinals are an ord column over the entries, PREDICTED and indexed by
+  // value rank: a payload of at most bit_width(entries - 1) bits per value,
+  // then one block descriptor per block.
   void stringDictionary(const Errors& io, const BytesColumn& column) {
     auto values = (uint64_t)header.numValues;
     if (column.entries > values) io.invalid("more dictionary entries than values");
-    if (column.entries == 1) {
-      if (column.ords) io.invalid("ordinals for a single dictionary entry");
-      return;
-    }
-    auto metadata = OrdColumnFormat::metadataBytes(values);
-    auto direct = OrdColumnFormat::directBytes(values, dictionaryOrdWidth(column.entries));
-    if (column.ords.bytes < metadata || column.ords.bytes - metadata > direct) {
-      io.invalid("dictionary ordinals size");
-    }
-    extents.add(io, column.ords);
+    const auto& ords = column.ords;
+    if (ords.mode != OrdMode::PREDICTED || ords.indexing != OrdIndexing::RANK) io.invalid("dictionary ordinal mode");
+    ordColumn(io, ords, values, column.entries, 1, OrdColumnFormat::predictedWidth(column.entries));
   }
 
   void part(const Errors& io, const Points& points) {
@@ -492,6 +522,10 @@ public:
     if (norms.mode > NormsMode::LAST) io.invalid("unknown norms mode");
     if (norms.mode == NormsMode::SPARSE && header.docsWithField == maxDoc) {
       io.invalid("sparse norms require a docs bitmap");
+    }
+    // The header and codes are checked against this size when read (NormsReader).
+    if (norms.mode == NormsMode::PACKED && norms.packedBytes <= NormsLayout::PACKED_HEADER_BYTES) {
+      io.invalid("packed norms shorter than their header");
     }
     extents.add(io, normsValues(norms, maxDoc, header.docsWithField));
   }
@@ -530,6 +564,14 @@ public:
       case FieldPart::FILTER:
         extents.add(io, slice);
         if (slice.bytes < IdFilter::HEADER_BYTES) io.invalid("id filter size");
+        break;
+      case FieldPart::FREQUENT_TERMS:
+        extents.add(io, slice);
+        if ((uint64_t)header.indexedTotals.numTerms > UINT32_MAX) io.invalid("frequent term ordinal range");
+        if (frequentTermLocalCutoff(header.docsWithField) == 1
+            && slice.bytes != (uint64_t)header.indexedTotals.numTerms) {
+          io.invalid("dense frequent term summary size");
+        }
         break;
       default: std::unreachable();
     }
@@ -658,23 +700,39 @@ void readPart(Reader& in, NumberColumn& column) {
   column.indexBytes = in.readVarUInt();
 }
 
-void writePart(Writer& out, const OrdColumn& column) {
-  out.writeByte((column.mode == OrdMode::PREDICTED ? OrdOptions::PREDICTED : 0)
-      | (column.indexing == OrdIndexing::DOC_ID ? OrdOptions::DOC_INDEXED : 0));
-  writeLocation(out, column.location);
-  if (column.mode == OrdMode::PREDICTED) out.writeVarUInt(column.valuesBytes);
+void writePart(Writer& out, const ValueEnds& column) {
+  writePart(out, column.number);
+  writeBounds(out, column.bounds);
 }
 
-void readOrdColumn(Reader& in, OrdColumn& column, const FieldRecordHeader& header, int32_t maxDoc) {
-  auto options = in.readOptions(OrdOptions::PREDICTED | OrdOptions::DOC_INDEXED);
-  column.mode = options & OrdOptions::PREDICTED ? OrdMode::PREDICTED : OrdMode::DIRECT;
+void readPart(Reader& in, ValueEnds& column) {
+  readPart(in, column.number);
+  column.bounds = readScalarBounds(in);
+}
+
+void writePart(Writer& out, const OrdColumn& column) {
+  out.writeByte((column.mode == OrdMode::PREDICTED ? OrdOptions::PREDICTED : 0)
+      | (column.mode == OrdMode::RUNS ? OrdOptions::RUNS : 0)
+      | (column.indexing == OrdIndexing::DOC_ID ? OrdOptions::DOC_INDEXED : 0));
+  writeLocation(out, column.location);
+  if (column.mode != OrdMode::DIRECT) out.writeVarUInt(column.valuesBytes);
+}
+
+// Reads an ord column of `numValues` values over ordinals up to `numTerms`;
+// `dense` when every doc has a value.
+void readOrdColumn(Reader& in, OrdColumn& column, int32_t maxDoc, int64_t numValues, uint64_t numTerms, bool dense) {
+  auto options = in.readOptions(OrdOptions::PREDICTED | OrdOptions::DOC_INDEXED | OrdOptions::RUNS);
+  if ((options & OrdOptions::PREDICTED) && (options & OrdOptions::RUNS)) in.invalid("ordinal mode");
+  column.mode = options & OrdOptions::PREDICTED ? OrdMode::PREDICTED
+      : options & OrdOptions::RUNS ? OrdMode::RUNS : OrdMode::DIRECT;
   column.indexing = options & OrdOptions::DOC_INDEXED ? OrdIndexing::DOC_ID : OrdIndexing::RANK;
   column.location = readLocation(in);
-  if (column.mode == OrdMode::PREDICTED) {
+  if (column.mode != OrdMode::DIRECT) {
     column.valuesBytes = in.readVarUInt();
   } else {
-    auto bytes = OrdColumnFormat::directBytes(OrdColumn::encodedCount(column.indexing, maxDoc, header.numValues),
-                                             OrdColumnFormat::width(header.indexedTotals.numTerms));
+    auto bytes = OrdColumnFormat::directBytes(OrdColumn::encodedCount(column.indexing, maxDoc, numValues),
+                                             OrdColumnFormat::directWidth(numTerms,
+                                                 OrdColumn::minOrdinal(column.indexing, dense)));
     if (bytes > seg_location::maxOffset()) in.invalid("direct ordinal payload exceeds the file offset limit");
     column.valuesBytes = (uint64_t)bytes;
   }
@@ -682,20 +740,22 @@ void readOrdColumn(Reader& in, OrdColumn& column, const FieldRecordHeader& heade
 
 void writePart(Writer& out, const BytesColumn& column) {
   out.writeByte((column.endOffsets ? HAS_END_OFFSETS : 0) | (column.vectorEncoding ? HAS_VECTOR_ENCODING : 0)
-      | (column.dictionary() ? HAS_DICTIONARY : 0));
+      | (column.dictionary() ? HAS_DICTIONARY : 0) | (column.vectorWrittenUnit ? WRITTEN_UNIT : 0));
   if (column.vectorEncoding) out.writeByte(column.vectorEncoding);
   writeSlice(out, column.values);
   if (column.endOffsets) writeSlice(out, column.endOffsets);
   if (column.dictionary()) {
     out.writeVarUInt(column.entries);
     out.writeVarUInt(column.valueBytes);
-    // A single entry needs no ordinals.
-    if (column.entries > 1) writeSlice(out, column.ords);
+    writePart(out, column.ords);
   }
 }
 
-void readPart(Reader& in, BytesColumn& column) {
-  auto options = in.readOptions(HAS_END_OFFSETS | HAS_VECTOR_ENCODING | HAS_DICTIONARY);
+// A dictionary's ordinals are an ord column over its entries; the record check
+// rejects all but PREDICTED and RANK.
+void readBytesColumn(Reader& in, BytesColumn& column, int32_t maxDoc, int64_t numValues) {
+  auto options = in.readOptions(HAS_END_OFFSETS | HAS_VECTOR_ENCODING | HAS_DICTIONARY | WRITTEN_UNIT);
+  column.vectorWrittenUnit = (options & WRITTEN_UNIT) != 0;
   if (options & HAS_VECTOR_ENCODING) {
     // f32 is recorded by leaving the byte out; the shared check validates the rest.
     column.vectorEncoding = in.readByte();
@@ -707,7 +767,7 @@ void readPart(Reader& in, BytesColumn& column) {
     column.entries = in.readVarUInt();
     if (!column.entries) in.invalid("empty string dictionary");
     column.valueBytes = in.readVarUInt();
-    if (column.entries > 1) column.ords = readSlice(in);
+    readOrdColumn(in, column.ords, maxDoc, numValues, column.entries, true);  // Every value has an entry.
   }
 }
 
@@ -724,13 +784,15 @@ void readPart(Reader& in, Points& points) {
 }
 
 void writePart(Writer& out, const Norms& norms) {
-  out.writeByte(norms.mode == NormsMode::SPARSE ? SPARSE_NORMS : 0);
+  out.writeByte((uint8_t)norms.mode);
   writeLocation(out, norms.location);
+  if (norms.mode == NormsMode::PACKED) out.writeVarUInt(norms.packedBytes);
 }
 
 void readPart(Reader& in, Norms& norms) {
-  norms.mode = in.readOptions(SPARSE_NORMS) & SPARSE_NORMS ? NormsMode::SPARSE : NormsMode::FLAT;
+  norms.mode = readMode<NormsMode>(in, in.readByte(), "unknown norms mode");
   norms.location = readLocation(in);
+  if (norms.mode == NormsMode::PACKED) norms.packedBytes = in.readVarUInt();
 }
 
 constexpr uint8_t SOURCE_BACKED_STORED = 0x80;
@@ -778,13 +840,14 @@ constexpr size_t descriptorBytes() {
 constexpr std::array partBytes{
     descriptorBytes<Terms>(), size_t(0), descriptorBytes<Points>(), descriptorBytes<Norms>(),
     descriptorBytes<Stored>(), descriptorBytes<Slice>(), descriptorBytes<Slice>(), descriptorBytes<Slice>(),
-    descriptorBytes<Slice>()
+    descriptorBytes<Slice>(), descriptorBytes<Slice>()
 };
 static_assert(partBytes.size() == NUM_PARTS);
 
 constexpr size_t columnBytes(ColumnKind kind) {
   switch (kind) {
     case ColumnKind::NUMBER: return descriptorBytes<NumberColumn>();
+    case ColumnKind::VALUE_ENDS: return descriptorBytes<ValueEnds>();
     case ColumnKind::ORD: return descriptorBytes<OrdColumn>();
     case ColumnKind::BYTES: return descriptorBytes<BytesColumn>();
     case ColumnKind::NONE: return 0;
@@ -808,7 +871,8 @@ static_assert([] {
   size_t bytes = sizeof(DecodedFieldRecord) + NUM_PARTS * sizeof(PartOffset) + MAX_ALIGN - 1
       + sizeof(IndexedTotals) + std::max({boundsBytes(BoundsKind::SCALAR), boundsBytes(BoundsKind::DICTIONARY),
                                         boundsBytes(BoundsKind::GEO), boundsBytes(BoundsKind::INTERVAL)})
-      + std::max({columnBytes(ColumnKind::NUMBER), columnBytes(ColumnKind::ORD), columnBytes(ColumnKind::BYTES)});
+      + std::max({columnBytes(ColumnKind::NUMBER), columnBytes(ColumnKind::ORD), columnBytes(ColumnKind::BYTES),
+                  columnBytes(ColumnKind::VALUE_ENDS)});
   for (auto size : partBytes) bytes += size;
   return bytes <= std::numeric_limits<PartOffset>::max();
 }());
@@ -864,6 +928,7 @@ void outputParts(Writer& out, const IndexFieldInfo& field, PartChecks* checks) {
   if (parts.has(FieldPart::COLUMN)) {
     switch (columnKind(header)) {
       case ColumnKind::NUMBER: outputPart(out, checks, field.number); break;
+      case ColumnKind::VALUE_ENDS: outputPart(out, checks, field.valueEnds); break;
       case ColumnKind::ORD: outputPart(out, checks, field.ord); break;
       case ColumnKind::BYTES: outputPart(out, checks, field.bytes); break;
       case ColumnKind::NONE: std::unreachable();
@@ -876,6 +941,8 @@ void outputParts(Writer& out, const IndexFieldInfo& field, PartChecks* checks) {
   if (parts.has(FieldPart::VALUE_RANKS)) outputSlice(out, checks, FieldPart::VALUE_RANKS, field.endValueRanks);
   if (parts.has(FieldPart::OWNERS)) outputSlice(out, checks, FieldPart::OWNERS, field.owners);
   if (parts.has(FieldPart::FILTER)) outputSlice(out, checks, FieldPart::FILTER, field.idFilter);
+  if (parts.has(FieldPart::FREQUENT_TERMS))
+    outputSlice(out, checks, FieldPart::FREQUENT_TERMS, field.frequentTerms);
 }
 
 } // namespace
@@ -903,6 +970,7 @@ void FieldRecordCodec::encode(OutputStream& stream, const IndexFieldInfo& fieldI
     out.writeVarUInt(numTerms);
     out.writeVarUInt(df - numTerms);
     out.writeVarUInt(ttf - df);
+    if (header.type == FieldType::TEXT) out.writeLittleEndian(header.analysisFingerprint);
   }
   if (hasBounds) {
     switch (boundsKind(header.type, header.flags)) {
@@ -923,6 +991,64 @@ FieldRecordHeader FieldRecordCodec::fieldHeader(std::span<const char> bytes, int
   checkHeader(in, header, maxDoc);
   if (consumed) *consumed = bytes.size() - in.remaining().size();
   return header;
+}
+
+struct FieldRecordLayoutBuilder {
+  static FieldRecordPtr build(const FieldRecordHeader& header, int32_t ordinal,
+                              const BlockLayout& layout, int32_t runCount, BoundsKind bounds) {
+    auto parts = header.parts;
+    auto totalsOffset = DecodedFieldRecord::totalsOffset(parts);
+    auto boundsOffset = DecodedFieldRecord::boundsOffset(parts, header.type, header.flags);
+    auto* base = (char*)::operator new(layout.allocationBytes(runCount));
+    FieldRecordPtr record(::new (base) DecodedFieldRecord(header, ordinal));
+
+    auto* table = ::new (base + sizeof(DecodedFieldRecord)) PartOffset[parts.size()];
+    for (auto offset : layout.offsets) {
+      if (offset) *table++ = offset;
+    }
+    if (header.flags & FieldType::INDEX_DOCS) ::new (base + totalsOffset) IndexedTotals(header.indexedTotals);
+    auto* boundsData = base + boundsOffset;
+    if (FieldRecordHeader::hasAnalysisFingerprint(header.type, header.flags))
+      ::new (boundsData - sizeof(uint64_t)) uint64_t(header.analysisFingerprint);
+    switch (bounds) {
+      case BoundsKind::SCALAR: ::new (boundsData) ScalarBounds(std::get<ScalarBounds>(header.bounds)); break;
+      case BoundsKind::DICTIONARY: ::new (boundsData) DictionaryBounds(std::get<DictionaryBounds>(header.bounds)); break;
+      case BoundsKind::GEO: ::new (boundsData) GeoBounds(std::get<GeoBounds>(header.bounds)); break;
+      case BoundsKind::INTERVAL: ::new (boundsData) IntervalBounds(std::get<IntervalBounds>(header.bounds)); break;
+      case BoundsKind::NONE: break;
+    }
+    return record;
+  }
+
+  static FieldRecordPtr valueEnds(PackedTerm name, const DecodedFieldRecord& source, FieldType::flag_type flags) {
+    auto* ends = source.valueEnds();
+    assert(ends);
+    FieldRecordHeader header;
+    header.name = name;
+    header.type = FieldType::INT;
+    header.flags = FieldType::COLUMN_STORED | FieldType::DERIVED
+        | (flags & (FieldType::MULTI_VALUED | FieldType::MULTI_ARRAY));
+    header.docsWithField = source.docsWithField;
+    header.numValues = source.numValues;
+    header.bounds = ends->bounds;
+    header.parts.add(FieldPart::COLUMN);
+    header.parts.set(FieldPart::DOCS, bool(source.docsBitmap()));
+    header.parts.set(FieldPart::VALUE_RANKS, bool(source.endValueRanks()));
+    auto offset = DecodedFieldRecord::boundsOffset(header.parts, header.type, header.flags);
+    BlockLayout layout(offset + sizeof(ScalarBounds), header.parts, ColumnKind::NUMBER);
+    auto record = build(header, -1, layout, 0, BoundsKind::SCALAR);
+    auto* base = reinterpret_cast<char*>(const_cast<DecodedFieldRecord*>(record.get()));
+    layout.place<NumberColumn>(base, FieldPart::COLUMN) = ends->number;
+    if (header.parts.has(FieldPart::DOCS)) layout.place<Slice>(base, FieldPart::DOCS) = source.docsBitmap();
+    if (header.parts.has(FieldPart::VALUE_RANKS))
+      layout.place<Slice>(base, FieldPart::VALUE_RANKS) = source.endValueRanks();
+    return record;
+  }
+};
+
+FieldRecordPtr FieldRecordCodec::projectValueEnds(PackedTerm name, const DecodedFieldRecord& source,
+                                                FieldType::flag_type flags) {
+  return FieldRecordLayoutBuilder::valueEnds(name, source, flags);
 }
 
 FieldRecordPtr FieldRecordCodec::decode(std::span<const char> bytes, int32_t maxDoc, FileSizes files, int32_t ordinal,
@@ -947,29 +1073,14 @@ FieldRecordPtr FieldRecordCodec::decode(std::span<const char> bytes, int32_t max
   auto kind = columnKind(header);
   auto bounds = std::holds_alternative<std::monostate>(header.bounds)
       ? BoundsKind::NONE : boundsKind(header.type, header.flags);
-  auto totalsOffset = DecodedFieldRecord::totalsOffset(parts);
-  auto boundsOffset = DecodedFieldRecord::boundsOffset(parts, header.flags);
+  auto boundsOffset = DecodedFieldRecord::boundsOffset(parts, header.type, header.flags);
   BlockLayout layout(boundsOffset + boundsBytes(bounds), parts, kind);
   static_assert(alignof(TermRun) <= MAX_ALIGN && std::is_trivially_destructible_v<TermRun>);
   static_assert((uint64_t)Postings::MAX_TERM_BLOCKS * sizeof(TermRun)
                 + std::numeric_limits<PartOffset>::max() <= UINT32_MAX);
   static_assert(std::is_trivially_destructible_v<DecodedFieldRecord>);
-  auto* base = (char*)::operator new(layout.allocationBytes(runCount));
-  FieldRecordPtr record(::new (base) DecodedFieldRecord(header, ordinal));
-
-  auto* table = ::new (base + sizeof(DecodedFieldRecord)) PartOffset[parts.size()];
-  for (auto offset : layout.offsets) {
-    if (offset) *table++ = offset;
-  }
-  if (header.flags & FieldType::INDEX_DOCS) ::new (base + totalsOffset) IndexedTotals(header.indexedTotals);
-  auto* boundsData = base + boundsOffset;
-  switch (bounds) {
-    case BoundsKind::SCALAR: ::new (boundsData) ScalarBounds(std::get<ScalarBounds>(header.bounds)); break;
-    case BoundsKind::DICTIONARY: ::new (boundsData) DictionaryBounds(std::get<DictionaryBounds>(header.bounds)); break;
-    case BoundsKind::GEO: ::new (boundsData) GeoBounds(std::get<GeoBounds>(header.bounds)); break;
-    case BoundsKind::INTERVAL: ::new (boundsData) IntervalBounds(std::get<IntervalBounds>(header.bounds)); break;
-    case BoundsKind::NONE: break;
-  }
+  auto record = FieldRecordLayoutBuilder::build(header, ordinal, layout, runCount, bounds);
+  auto* base = reinterpret_cast<char*>(const_cast<DecodedFieldRecord*>(record.get()));
 
   PartChecks checks(header, maxDoc, files);
   if (parts.has(FieldPart::TERMS)) {
@@ -982,15 +1093,22 @@ FieldRecordPtr FieldRecordCodec::decode(std::span<const char> bytes, int32_t max
       case ColumnKind::NUMBER:
         readCheckedPart(in, checks, layout.place<NumberColumn>(base, FieldPart::COLUMN));
         break;
+      case ColumnKind::VALUE_ENDS:
+        readCheckedPart(in, checks, layout.place<ValueEnds>(base, FieldPart::COLUMN));
+        break;
       case ColumnKind::ORD: {
         auto& column = layout.place<OrdColumn>(base, FieldPart::COLUMN);
-        readOrdColumn(in, column, header, maxDoc);
+        readOrdColumn(in, column, maxDoc, header.numValues, (uint64_t)header.indexedTotals.numTerms,
+                      header.docsWithField == maxDoc);
         checks.part(in, column);
         break;
       }
-      case ColumnKind::BYTES:
-        readCheckedPart(in, checks, layout.place<BytesColumn>(base, FieldPart::COLUMN));
+      case ColumnKind::BYTES: {
+        auto& column = layout.place<BytesColumn>(base, FieldPart::COLUMN);
+        readBytesColumn(in, column, maxDoc, header.numValues);
+        checks.part(in, column);
         break;
+      }
       case ColumnKind::NONE: std::unreachable();
     }
   }
@@ -1012,6 +1130,7 @@ FieldRecordPtr FieldRecordCodec::decode(std::span<const char> bytes, int32_t max
   if (parts.has(FieldPart::VALUE_RANKS)) read(FieldPart::VALUE_RANKS);
   if (parts.has(FieldPart::OWNERS)) read(FieldPart::OWNERS);
   if (parts.has(FieldPart::FILTER)) read(FieldPart::FILTER);
+  if (parts.has(FieldPart::FREQUENT_TERMS)) read(FieldPart::FREQUENT_TERMS);
   checks.finish(in);
   in.requireEnd();
   return record;
@@ -1025,7 +1144,7 @@ DecodedFieldRecord::DecodedFieldRecord(const FieldRecordHeader& header, int32_t 
 
 uint32_t DecodedFieldRecord::allocatedBytes() const noexcept {
   auto bounds = hasBounds ? boundsKind(type, flags) : BoundsKind::NONE;
-  BlockLayout layout(boundsOffset() + boundsBytes(bounds), parts, columnKind(type, flags));
+  BlockLayout layout(boundsOffset() + boundsBytes(bounds), parts, field_parts::columnKind(type, flags));
   const auto* dictionary = terms();
   return layout.allocationBytes(dictionary ? dictionary->runs.size() : 0);
 }

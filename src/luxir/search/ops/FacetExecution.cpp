@@ -103,7 +103,7 @@ void FacetBucketBlockExecutor::executeComplete(SearchOp::Calculator& parent,
                                       : std::span<const DomainHandle>(base);
         routed.emplace_back(plan, plan->variants.produceBucketDomains(
                                       reader, *plan->planning, inputs[bucket], resetBase, nullptr,
-                                      &parent.getOp().req, tracker,
+                                      &parent.getOp().record, tracker,
                                       binding->structuralFinish(parent.getOp().view, binding->inputConstraint())));
         found = std::prev(routed.end());
       }

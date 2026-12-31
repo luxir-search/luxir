@@ -2,12 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/search/ProtobufSearchParser.h"
+#include "luxir/search/MatchKeys.h"
+#include "luxir/search/NamedQueries.h"
+#include "luxir/search/Highlighter.h"
 
 #include "luxir/util/proto.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <ranges>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -17,6 +21,7 @@
 #include "luxir/api/RequestFlags.h"
 #include "luxir/search/SearchOpRegistry.h"
 #include "luxir/search/SearchRequest.h"
+#include "luxir/search/RowVectorReplay.h"
 #include "luxir/search/SearchEngine.h"
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/query/ParseContext.h"
@@ -24,6 +29,7 @@
 #include "luxir/search/ops/SearchOp.h"
 #include "luxir/search/ops/FacetOp.h"
 #include "luxir/search/ops/StrFacetOp.h"
+#include "luxir/search/ops/CompositeFacetOp.h"
 #include "luxir/search/ops/ExprStatsOp.h"
 #include "luxir/search/ops/FusionOp.h"
 #include "luxir/search/ops/TopDocsReq.h"
@@ -32,6 +38,7 @@
 #include "luxir/query/BoostQuery.h"
 #include "luxir/query/ConstantScoreQuery.h"
 #include "luxir/query/FittedTerms.h"
+#include "luxir/query/SimpleQueryLowering.h"
 #include "luxir/search/RangeFacetGrid.h"
 #include "luxir/query/BooleanQuery.h"
 #include "luxir/query/ForcePrepareQuery.h"
@@ -40,6 +47,8 @@
 
 #include "luxir/query/QueryBuilder.h"
 #include "luxir/query/QueryShape.h"
+#include "luxir/query/TypoQuery.h"
+#include "luxir/query/ExistsQuery.h"
 #include "luxir/query/KnnQuery.h"
 #include "luxir/schema/ValCoerce.h"
 #include "luxir/util/NumericUtils.h"
@@ -171,6 +180,42 @@ std::vector<FusionOp::Normalizer> resolveSourceNormalizers(
   return resolved;
 }
 
+// LinearFusion's validated combination and missing-source policy.
+struct LinearCombination {
+  FusionOp::Combination combination = FusionOp::Combination::SUM;
+  FusionOp::Missing missing = FusionOp::Missing::ZERO;
+  double missingValue = 0;
+};
+
+// missing_value belongs to missing VALUE, which requires it.
+LinearCombination resolveCombination(std::string_view fusionName,
+                                     const luxir::api::LinearFusion& linear) {
+  using Combination = FusionOp::Combination;
+  using Missing = FusionOp::Missing;
+  auto fail = [&](const std::string& msg) {
+    throw std::runtime_error(fusionPrefix(fusionName) + "linear" + msg);
+  };
+  LinearCombination resolved{linear.combination, linear.missing, 0};
+  if ((int)resolved.combination < (int)Combination::SUM
+      || (int)resolved.combination > (int)Combination::HARMONIC_MEAN) {
+    fail(" has unsupported combination " + std::to_string((int)resolved.combination));
+  }
+  if ((int)resolved.missing < (int)Missing::ZERO || (int)resolved.missing > (int)Missing::VALUE) {
+    fail(" has unsupported missing " + std::to_string((int)resolved.missing));
+  }
+  if (resolved.missing == Missing::VALUE) {
+    if (!linear.missing_value.has_value()) fail(": missing value requires missing_value");
+    resolved.missingValue = *linear.missing_value;
+    if (!std::isfinite(resolved.missingValue)
+        || std::abs(resolved.missingValue) > (double)std::numeric_limits<float>::max()) {
+      fail(": missing_value must be finite and within float range");
+    }
+  } else if (linear.missing_value.has_value()) {
+    fail(": missing_value applies only to missing value");
+  }
+  return resolved;
+}
+
 // Also used before ops are constructed: domains and selections belong to the
 // child's options even though its parent pointer does not exist yet.
 struct OpParseContext {
@@ -187,16 +232,22 @@ struct OpParseContext {
 
 struct SearchParserImpl {
   SearchRequest& req;
+  const std::span<ListStep* const> repeats;  // The lists of a later round; none in the first.
   ParseView parseView;
   OpParseContext options;
   TopDocsReq* firstQuery = nullptr;
-  NamedClauses namedClauses;
+  // Clause names: one scope per result list (a TopDocs, or a Fusion with its
+  // sources), and the request's for names outside any list.
+  NamedClauses requestNames;
+  NamedClauses* names = &requestNames;
+  std::unordered_map<const void*, const NamedClauses*> listNames;  // by TopDocs or Fusion
   size_t nonDefaultDomainVariants = 0;
   std::unordered_map<const api::SearchOp*, FacetParsePlan> preparedFacets;
   const CollapsePlan* enclosingCollapse = nullptr;
   const CollapsePlan* inheritedFacetMeasure = nullptr;
   std::span<ParsedFilter>* owningList = nullptr;
   std::string_view owningListChild;
+  bool inBucket = false;
   std::vector<std::shared_ptr<const FacetGroupPlan>> facetGroupPlans;
   // Root-level ops are depth 1. Ops nested past the configured cap are rejected
   // in addSubs, the single funnel for op recursion.
@@ -236,7 +287,7 @@ struct SearchParserImpl {
   using OpsMap = decltype(ReqProto::ops);
 
   void warnOnce(std::string_view code, const std::string& message) {
-    req.warnOnce(code, message);
+    req.record->warnOnce(code, message);
   }
 
   // Every search operation of the request counts against search.max_ops,
@@ -253,16 +304,16 @@ struct SearchParserImpl {
   // Applies search.max_result_window to one ranked list's requested page.
   // An explicit offset + limit past the window is rejected; limit -1 (all)
   // resolves to the rest of the window. The docs response format streams
-  // every match as an export, so it is exempt, bounded by the request memory
-  // breaker instead. Returns the limit to use (-1 still means all).
+  // every match as an export, and a get by id returns at most its ids, so
+  // both are exempt. Returns the limit to use (-1 still means all).
   int64_t windowLimit(std::string_view what, int64_t offset, int64_t limit) {
     int64_t window = req.searchConfig.max_result_window;
-    if (window <= 0 || req.proto.response_format == api::ResponseFormat::DOCS) return limit;
+    if (window <= 0 || req.getById || req.proto.response_format == api::ResponseFormat::DOCS) return limit;
     if (limit < 0 ? offset >= window : limit > window || offset > window - limit) {
       throw RequestError(std::format(
           "{}: offset {} + limit {} exceeds the result window of {} "
-          "(search.max_result_window); page with a smaller offset, or stream every "
-          "match with response_format docs", what, offset,
+          "(search.max_result_window); request a smaller page, or stream every "
+          "match over HTTP with format=docs", what, offset,
           limit < 0 ? std::string("-1 (all)") : std::to_string(limit), window),
           "result_window_exceeded");
     }
@@ -330,24 +381,136 @@ public:
 
   const std::shared_ptr<IndexReader>& view() const { return parseView.reader(); }
 
-  explicit SearchParserImpl(SearchRequest& req)
-    : req(req), parseView(*req.schema, req.resolvedFields, &req.reader, &req), maxOpDepth(req.searchConfig.max_op_depth) {
+  SearchParserImpl(SearchRequest& req, std::span<ListStep* const> repeats)
+    : req(req), repeats(repeats), parseView(*req.schema, req.resolvedFields, &req.reader, &req), maxOpDepth(req.searchConfig.max_op_depth) {
   }
 
-  // Every planning context of the request draws on one multi-term budget.
   Query::PlanningContext* createPlanningContext(std::string_view opName) {
     auto* planning = req.createPlanningContext(*view());
     planning->opName = opName;
     return planning;
   }
 
-  // All request parse paths share the operator rules and field resolver.
+  // A new name scope for one result list, the current one until restored.
+  NamedClauses& openNames(const void* list) {
+    auto* scope = luxir::arenaCreate<NamedClauses>(req.arena);
+    names = scope;
+    listNames[list] = scope;
+    return *scope;
+  }
+
+  // The clause of `scope` a row operation or matched_queries names, which
+  // must be part of the list's query or filters.
+  static const NamedClause& listClause(const NamedClauses& scope, std::string_view name,
+                                       std::string_view what) {
+    auto found = scope.find(name);
+    if (found == scope.end() || !found->second.inList) {
+      throw RequestError(std::string(what) + " '" + std::string(name)
+          + "': no clause of this list's query or filters has that name");
+    }
+    return found->second;
+  }
+
+  // The clauses `spec` asks one ranked list (its names `scope`) to report. A
+  // clause that consumes its domain is tested within the filters that list
+  // applies to it: `filters` of its own TopDocs and the fusion's `shared`.
+  template <class FiltersOf>
+  std::vector<NamedQueries::Clause> matchedClauses(const api::MatchedQueries& spec, const NamedClauses& scope,
+                                                   FiltersOf&& filtersOf,
+                                                   std::span<const ParsedFilter> shared) {
+    std::vector<std::pair<std::string_view, const NamedClause*>> selected;
+    if (spec.names.empty()) {
+      for (const auto& [name, clause] : scope) {
+        if (clause.inList && clause.path == view()->path()) selected.emplace_back(name, &clause);
+      }
+    } else {
+      for (std::string_view name : spec.names) {
+        const auto& clause = listClause(scope, name, "matched_queries");
+        if (clause.path != view()->path()) {
+          throw RequestError("matched_queries '" + std::string(name)
+              + "': the clause selects rows of another view ('" + clause.path + "')");
+        }
+        if (std::ranges::find(selected, name, &decltype(selected)::value_type::first) == selected.end()) {
+          selected.emplace_back(name, &clause);
+        }
+      }
+    }
+    std::vector<NamedQueries::Clause> out;
+    for (auto [name, clause] : selected) {
+      // A prohibited clause never matches a hit.
+      if (clause->prohibited) continue;
+      NamedQueries::Clause reported{name, clause->query, nullptr, 1.0f, std::nullopt};
+      if (logicalConsumesDomain(*clause->query)) {
+        // A filter is selected within the list's input domain, beside the
+        // other filters; a query clause within all of them.
+        std::vector<Query*> within;
+        if (!clause->inFilter) {
+          if (clause->list) for (const auto& filter : filtersOf(clause->list)) within.push_back(filter.query);
+          for (const auto& filter : shared) within.push_back(filter.query);
+        }
+        if (!within.empty()) {
+          std::array<Query*, 1> required{clause->query};
+          reported.query = req.requestPool.make<BooleanQuery>(
+              req.requestPool.copy_span(std::span<Query*>(required)), std::span<Query*>(), std::span<Query*>(),
+              req.requestPool.copy_span(std::span<Query*>(within)));
+        }
+        Query* leaf = clause->query;
+        for (;;) {
+          if (leaf->getKind() == QueryKind::BOOST) {
+            reported.boost *= ((BoostQuery*)leaf)->getBoost();
+            leaf = ((BoostQuery*)leaf)->getChild();
+          } else if (leaf->getKind() == QueryKind::CONSTANT_SCORE) {
+            auto* constant = (ConstantScoreQuery*)leaf;
+            if (!reported.constant) reported.constant = constant->getConstantScore() * reported.boost;
+            leaf = constant->getChild();
+          } else break;
+        }
+        if (leaf->getKind() == QueryKind::KNN) {
+          auto& knn = *(KnnQuery*)leaf;
+          if (!knn.selection) knn.selection = luxir::arenaCreate<KnnSelection>(req.arena);
+          reported.selection = knn.selection;
+        }
+      }
+      out.push_back(reported);
+    }
+    return out;
+  }
+
+  static void addDecorator(std::vector<HitDecoratorPlan>& decorators, std::string_view name,
+                           std::shared_ptr<HitDecorator> added) {
+    for (const auto& decorator : decorators) {
+      if (decorator.decorator->columnName() == added->columnName()) {
+        throw RequestError("a decorator already provides the " + std::string(added->columnName()) + " column");
+      }
+    }
+    decorators.push_back({name, std::move(added), {}});
+  }
+
+  static void addNamedQueries(std::vector<HitDecoratorPlan>& decorators,
+                              std::vector<NamedQueries::Clause> clauses, bool scores) {
+    if (!clauses.empty()) {
+      addDecorator(decorators, "matched_queries", std::make_shared<NamedQueries>(std::move(clauses), scores));
+    }
+  }
+
+  void addHighlight(std::vector<HitDecoratorPlan>& decorators, const api::Highlight& spec,
+                    Query::PlanningContext& planning, std::string_view name) {
+    auto parse = createParseContext(name);
+    parse.names = nullptr;
+    Query* query = nullptr;
+    if (spec.query) {
+      query = ProtobufQueryParser(parse).parse(*spec.query);
+      query->validateLogical(planning);
+    }
+    addDecorator(decorators, "highlight", makeHighlighter(req, parse.fields, spec, query));
+  }
+
   ParseContext createParseContext(std::string_view name) {
     ParseContext parseContext{req.requestPool, *req.schema, req.arena,
-        coerceContext(*req.timeZone), name, &req.warnings, &parseView, &req.engine.getNode()};
+        coerceContext(*req.timeZone), name, &req.record->warnings, &parseView, &req.engine.getNode()};
     parseContext.minLiteralPrefix = req.searchConfig.multiterm_min_prefix_length;
     parseContext.collapse = enclosingCollapse;
-    parseContext.names = &namedClauses;
+    parseContext.names = names;
     return parseContext;
   }
 
@@ -357,25 +520,49 @@ public:
   }
 
   RootOp* parse() {
+    // A later round plans the domains of its lists once more. The request has
+    // their charge and their report from the first, so these go into a record
+    // that nobody reads. What this work examines is counted nowhere: in each
+    // round at most what one request may.
+    if (!repeats.empty()) req.record = luxir::arenaCreate<OpRecord>(req.arena, req, std::string_view{}, nullptr);
+    auto parsed = scope_guard([&]() noexcept { req.record = req.records.front(); });
     req.flags = RequestFlags::resolve(0, req.proto.flags, req.proto.flags_set);
     options.flags = req.flags;
     RootOp& rootOp = *luxir::arenaCreate<RootOp>(req.arena, req);
     rootOp.parent = nullptr;
     rootOp.flags = options.flags;
 
+    OpsMap ops = req.proto.ops;
+    if (!repeats.empty()) {
+      auto again = req.requestPool.make_span<OpsMap::value_type>(repeats.size());
+      size_t n = 0;
+      for (const auto& entry : lastWins(ops)) {
+        if (stepsOf(entry.first)) again[n++] = {entry.first, *entry.second};
+      }
+      assert(n == again.size());
+      ops = OpsMap(again);
+    }
     auto parseContext = createParseContext("root");
-    ParsedDomains domains = parseChildDomains(req.proto.ops, parseContext);
+    ParsedDomains domains = parseChildDomains(ops, parseContext);
     if (!domains.empty()) {
       rootOp.planning = createPlanningContext("root");
       validateDomainQueries(domains, *rootOp.planning);
       rootOp.domainVariants.begin(0);
       addDomainVariants(
-          req.proto.ops, {}, domains, rootOp.planning,
+          ops, {}, domains, rootOp.planning,
           rootOp.domainVariants);
       req.addMaterializationStep(rootOp);
     }
-    addSubs(rootOp, req.proto.ops, 0, OpsPlacement::REQUEST_ROOT);
+    addSubs(rootOp, ops, 0, OpsPlacement::REQUEST_ROOT);
     return &rootOp;
+  }
+
+  // The steps of a list at the root of the request; null for an operation that
+  // is not in this round.
+  ListStep* stepsOf(std::string_view name) {
+    if (repeats.empty()) return req.requestPool.make<ListStep>(name);
+    auto found = std::ranges::find(repeats, name, &ListStep::name);
+    return found == repeats.end() ? nullptr : *found;
   }
 
   // Op names appear in path-based addressing and URL overlays, so they are
@@ -532,6 +719,7 @@ public:
               || name == "singleton" || name == "missing")) {
         throw RequestError("reserved bucket/group op name: " + std::string(name));
       }
+      if (placement == OpsPlacement::REQUEST_ROOT) req.record = &req.openRecord(name);
       SearchOp* sub;
       auto* nextList = entersList ? currentList : owningList;
       if (nextList && nextList->empty()) nextList = nullptr;
@@ -566,28 +754,35 @@ public:
     groupExprStats(currOp, placement, destination ? *destination : currOp.subOps);
   }
 
+  static bool upwardPath(std::string_view to) { return to == ".." || to.starts_with("../"); }
+
+  // The ancestor of the current view that `to` (.., ../.., ...) names; `what`
+  // names the request field in errors.
+  std::string ancestorPath(std::string_view to, std::string_view what) {
+    size_t levels = 0;
+    for (;;) {
+      auto slash = to.find('/');
+      if (to.substr(0, slash) != "..") {
+        throw RequestError(std::string(what)
+            + " requires .. at every upward step; sibling paths such as '../name' are reserved");
+      }
+      ++levels;
+      if (slash == std::string_view::npos) break;
+      to.remove_prefix(slash + 1);
+    }
+    std::string path(view()->path());
+    while (levels--) {
+      if (path.empty()) throw RequestError(std::string(what) + " cannot move above the root view");
+      auto dot = path.rfind('.');
+      path.resize(dot == std::string::npos ? 0 : dot);
+    }
+    return path;
+  }
+
   std::string domainPath(std::string_view to) {
     if (to == "/") return {};
     if (to.empty()) throw RequestError("domain.to requires a path, .., or /");
-    if (to == ".." || to.starts_with("../")) {
-      size_t levels = 0;
-      for (;;) {
-        auto slash = to.find('/');
-        if (to.substr(0, slash) != "..") {
-          throw RequestError("domain.to requires .. at every upward step; sibling paths such as '../name' are reserved");
-        }
-        ++levels;
-        if (slash == std::string_view::npos) break;
-        to.remove_prefix(slash + 1);
-      }
-      std::string path(view()->path());
-      while (levels--) {
-        if (path.empty()) throw RequestError("domain.to cannot move above the root view");
-        auto dot = path.rfind('.');
-        path.resize(dot == std::string::npos ? 0 : dot);
-      }
-      return path;
-    }
+    if (upwardPath(to)) return ancestorPath(to, "domain.to");
     if (to.find('/') != std::string_view::npos) {
       throw RequestError("domain.to uses dots to descend; '/' only separates .. steps or names the root view");
     }
@@ -601,6 +796,9 @@ public:
   SearchOp* parseOp(std::string_view name, const luxir::api::SearchOp& searchOp,
                     int depth, OpsPlacement placement) {
     countOp(name);
+    bool previousBucket = inBucket;
+    inBucket |= placement == OpsPlacement::FACET_BUCKET || placement == OpsPlacement::GROUP_BUCKET;
+    auto restoreBucket = scope_guard([&]() noexcept { inBucket = previousBucket; });
     auto inherited = options;
     options = inherited.child(searchOp, name);
     auto restoreOptions = scope_guard([&]() noexcept { options = inherited; });
@@ -612,8 +810,8 @@ public:
       inheritedFacetMeasure = previousMeasure;
       owningList = previousList;
     });
-    if (searchOp.domain && searchOp.domain->from_match) {
-      throw RequestError("domain.from_match '" + std::string(*searchOp.domain->from_match) + "' is only supported in row_ops");
+    if (searchOp.domain && searchOp.domain->replay) {
+      throw RequestError("domain.replay '" + std::string(*searchOp.domain->replay) + "' is only supported in row_ops");
     }
     InputDomainPlan* input = nullptr;
     std::optional<ParseView::Scope> viewScope;
@@ -663,8 +861,9 @@ public:
         // An explicit domain supplies external eligibility, as for nested lists.
         auto topDocsPlacement = depth == 1 && !searchOp.domain
             ? TopDocsPlacement::ROOT_OP : TopDocsPlacement::NESTED_OP;
-        auto* qr = parseTopDocs(name, topDocs, topDocsPlacement);
-        parseRowOps(*qr, topDocs, depth);
+        auto* qr = parseTopDocs(name, topDocs, topDocsPlacement, nullptr,
+            depth == 1 ? stepsOf(name) : nullptr);
+        parseRowOps(*qr, topDocs.row_ops, topDocs.fields, *listNames.at(&topDocs), depth);
         if (topDocs.collapse) {
           addSubs(*qr, topDocs.ops, depth, OpsPlacement::TOP_DOCS);
           // Keep the nearest collapse for explicit group units, while a
@@ -673,7 +872,7 @@ public:
           inheritedFacetMeasure = nullptr;
           addSubs(*qr, topDocs.collapse->ops, depth, OpsPlacement::GROUP_BUCKET,
                   &qr->groupOps);
-        } else {
+        } else if (qr->requirements.needExactDomain) {
           addSubs(*qr, topDocs.ops, depth, OpsPlacement::TOP_DOCS);
         }
         return qr;
@@ -692,7 +891,7 @@ public:
           facet = createFieldFacetReq(name, facetReq, placement);
         }
         auto* oldMeasure = inheritedFacetMeasure;
-        inheritedFacetMeasure = ((FieldFacetReq*)facet)->countDistinct;
+        inheritedFacetMeasure = facet->countDistinct;
         auto restore = scope_guard([&]() noexcept { inheritedFacetMeasure = oldMeasure; });
         addSubs(*facet, facetReq.ops, depth, OpsPlacement::FACET_BUCKET);
         return facet;
@@ -737,11 +936,20 @@ public:
         addSubs(*facet, facetReq.ops, depth, OpsPlacement::FACET_BUCKET);
         return facet;
       },
+      [&](const luxir::api::CompositeFacet& facetReq) -> SearchOp* {
+        FacetReq* facet = createCompositeFacetReq(name, facetReq);
+        auto* oldMeasure = inheritedFacetMeasure;
+        inheritedFacetMeasure = facet->countDistinct;
+        auto restore = scope_guard([&]() noexcept { inheritedFacetMeasure = oldMeasure; });
+        addSubs(*facet, facetReq.ops, depth, OpsPlacement::FACET_BUCKET);
+        return facet;
+      },
       [&](const luxir::api::ExprOp& exprOp) -> SearchOp* {
         AggregateExprOptions options{req.schema.get(), exprOp.vars, name};
         options.fieldResolver = &parseView.fields;
         options.view = &parseView;
         options.shareProducers = !disableAggregateSharingForTests;
+        options.memoryTracker = &req.memoryTracker;
         AggregateProgram* program =
             AggregateExprParser(options, req.arena).parse(exprOp.expr);
         auto fields = resolveAggregateFields(*program, req.requestPool, *view());
@@ -813,7 +1021,17 @@ public:
     using Missing = luxir::api::Collapse_::MissingPolicy;
     if (spec.missing != Missing::EXPAND && spec.missing != Missing::GROUP
         && spec.missing != Missing::DROP) throw RequestError("invalid collapse.missing");
-    if (spec.field.empty()) throw RequestError("collapse.field must not be empty");
+    if (spec.field.empty() && spec.owner.empty()) throw RequestError("collapse.field must not be empty");
+    std::string ownerPath;
+    if (!spec.owner.empty()) {
+      if (view()->path().empty()) {
+        throw RequestError("owner keys apply to the rows of a nested path (a domain.to child view)");
+      }
+      if (spec.owner != "/" && !upwardPath(spec.owner)) {
+        throw RequestError("owner must be \"/\" (the root document) or an ancestor path such as \"..\"");
+      }
+      if (spec.owner != "/") ownerPath = ancestorPath(spec.owner, "owner");
+    }
     auto* collapse = luxir::arenaCreate<CollapsePlan>(
         req.arena, *view(), spec.missing, getNumber);
     std::unordered_set<std::string> resolved;
@@ -850,6 +1068,7 @@ public:
     if (std::ranges::any_of(collapse->fields, &CollapsePlan::Field::ordinal)) {
       req.addMaterializationStep<&CollapsePlan::bindOrdinalMaps>(*collapse);
     }
+    if (!spec.owner.empty()) collapse->addOwnerKey(*req.pinView(ownerPath));
     return collapse;
   }
 
@@ -919,7 +1138,7 @@ public:
                                      context, termFilter.partition, termFilter.num_partitions));
     }
     QueryBuilder builder(req.requestPool, *req.schema, coerceContext(*req.timeZone),
-                         facetName, &req.warnings, &parseView.fields);
+                         facetName, &req.record->warnings, &parseView.fields);
     FacetTermFilterSpec spec;
     // Errors name the term_filter field they came from.
     auto within = [&](std::string_view name, auto&& build) {
@@ -934,20 +1153,22 @@ public:
     auto compile = [&](std::string_view pattern, bool positive) {
       TermPattern compiled = builder.compileRegexPattern(target, pattern);
       if (compiled.fittedPolicy && !(positive && compiled.fittedPrefix)) {
-        warnIfFittedTermsReachable(*view(), &req.warnings, req.requestPool,
+        warnIfFittedTermsReachable(*view(), &req.record->warnings, req.requestPool,
             target.physicalName, *compiled.fittedPolicy, [&] {
               return compiled.dfa.maxAcceptedLength() >= (int32_t)PackedTerm::MIN_FITTED_LEN;
             });
       }
       return compiled;
     };
-    auto normalize = [&](std::span<const std::string_view> values) {
-      std::vector<std::string> terms;
-      terms.reserve(values.size());
-      for (std::string_view value : values) {
-        terms.emplace_back(builder.normalizeLiteral(target, value, true));
-      }
-      return terms;
+    // A scalar or an array, coerced as selected values are. Unset for an
+    // empty array.
+    auto normalize = [&](const api::Val& value, std::string_view name)
+        -> std::optional<std::vector<std::string>> {
+      ValueSequence values(value, name, ValueSequence::NullError::MUST_NOT_BE_NULL);
+      if (values.empty()) return std::nullopt;
+      auto canonical = builder.canonicalizeFieldValues(target, values);
+      auto terms = canonical.empty() ? std::span<const std::string_view>{} : canonical.terms();
+      return std::vector<std::string>(terms.begin(), terms.end());
     };
     if (!termFilter.prefix.empty()) {
       spec.prefix = within("prefix", [&] {
@@ -962,13 +1183,212 @@ public:
         return compile(termFilter.exclude_regex, false);
       });
     }
-    if (!termFilter.include.empty()) {
-      spec.include = within("include", [&] { return normalize(termFilter.include); });
+    if (termFilter.include) {
+      spec.include = within("include", [&] { return normalize(*termFilter.include, "include"); });
     }
-    spec.exclude = within("exclude", [&] { return normalize(termFilter.exclude); });
+    if (termFilter.exclude) {
+      auto exclude = within("exclude", [&] { return normalize(*termFilter.exclude, "exclude"); });
+      if (exclude) spec.exclude = std::move(*exclude);
+    }
     spec.partition = termFilter.partition;
     spec.numPartitions = termFilter.num_partitions;
     return spec;
+  }
+
+  // FieldFacet.term_filter on a numeric, date, or boolean field: only the
+  // include and exclude lists, coerced as the field's query values.
+  template <typename Canonical>
+  FacetIntKeyFilter parseNumericTermFilter(std::string_view facetName,
+                                           const luxir::api::TermFilter& termFilter,
+                                           Canonical&& canonicalValues) {
+    std::string context = std::format("facet '{}': term_filter", facetName);
+    if (!termFilter.prefix.empty() || !termFilter.regex.empty()
+        || !termFilter.exclude_regex.empty() || termFilter.num_partitions != 0
+        || termFilter.partition != 0) {
+      throw RequestError(context + ": numeric fields accept only include and exclude");
+    }
+    auto values = [&](const api::Val& value, std::string_view name) -> std::optional<std::vector<int64_t>> {
+      std::string where = std::format("{} {}", context, name);
+      try {
+        ValueSequence sequence(value, where, ValueSequence::NullError::MUST_NOT_BE_NULL);
+        if (sequence.empty()) return std::nullopt;
+        auto canonical = canonicalValues(sequence);
+        auto numerics = canonical.empty() ? std::span<const int64_t>{} : canonical.numerics();
+        return std::vector<int64_t>(numerics.begin(), numerics.end());
+      } catch (const RequestError&) {
+        throw;
+      } catch (const std::runtime_error& e) {
+        throw RequestError(std::format("{}: {}", where, e.what()));
+      }
+    };
+    FacetIntKeyFilter filter;
+    // An empty include array is unset, so it cannot be used to match nothing.
+    if (termFilter.include) {
+      if (auto include = values(*termFilter.include, "include")) filter.keepOnly(std::move(*include));
+    }
+    if (termFilter.exclude) {
+      if (auto exclude = values(*termFilter.exclude, "exclude")) filter.drop(std::move(*exclude));
+    }
+    return filter;
+  }
+
+  // A composite histogram source's grid, as a RangeFacet with DATA bounds
+  // builds it: a fixed gap with its origin taken modulo the gap, a floating
+  // gap and origin, or a calendar gap from the civil epoch, in the source's
+  // zone.
+  RangeFacetGrid compositeGrid(const api::CompositeSource& spec, FieldType& fieldType,
+                               std::string_view field) {
+    auto type = fieldType.type();
+    if (type != FieldType::INT && type != FieldType::DATE && type != FieldType::FLOAT
+        && type != FieldType::DOUBLE) {
+      throw RequestError("a histogram needs an INT, DATE, FLOAT, or DOUBLE field");
+    }
+    bool calendar = std::holds_alternative<api::CalendarGap>(spec.gap_kind);
+    if (type != FieldType::DATE && (calendar || !spec.time_zone.empty())) {
+      throw RequestError("time_zone and calendar_gap are only valid for DATE fields");
+    }
+    if (calendar && spec.origin) throw RequestError("origin is not supported with calendar_gap");
+    // A local date buckets in the UTC civil calendar it is stored in.
+    TimeZone zone = TimeZone::utc();
+    if (type == FieldType::DATE && !DateFieldType::isLocal(fieldType)) {
+      if (spec.time_zone.empty()) {
+        if (!req.timeZone) throw RequestError(req.timeZoneError);
+        zone = *req.timeZone;
+      } else {
+        auto resolved = resolveTimeZone(spec.time_zone);
+        if (!resolved) throw RequestError(timeZoneResolutionError(spec.time_zone));
+        zone = *resolved;
+      }
+    }
+    if (calendar) {
+      const auto& gap = std::get<api::CalendarGap>(spec.gap_kind);
+      auto unit = calendarUnit(gap.unit);
+      if (gap.n <= 0 || !unit) {
+        throw RequestError("calendar_gap requires n > 0 and a DAY/WEEK/MONTH/QUARTER/YEAR unit");
+      }
+      return RangeFacetGrid::calendar(*unit, gap.n, zone, std::nullopt, DateFieldType::unitOf(fieldType));
+    }
+    const auto& gap = std::get<api::Val>(spec.gap_kind);
+    if (type == FieldType::FLOAT || type == FieldType::DOUBLE) {
+      auto number = [&](const api::Val& value, std::string_view name) {
+        double result = coerce::toDouble(value, field);
+        if (!std::isfinite(result)) throw RequestError(std::format("{} must be finite", name));
+        return result == 0.0 ? 0.0 : result;
+      };
+      double width = number(gap, "gap");
+      if (width <= 0) throw RequestError("gap must be > 0");
+      return RangeFacetGrid::floating(type, width, spec.origin ? number(*spec.origin, "origin") : 0.0);
+    }
+    CoerceContext context = coerceContext(zone);
+    __int128 width = fieldType.coerceGridValue(gap, field, "fixed gap", context);
+    if (width <= 0 || width > INT64_MAX) throw RequestError("gap must be > 0 and fit int64 in field units");
+    int64_t origin = spec.origin
+        ? (int64_t)(fieldType.coerceGridValue(*spec.origin, field, "origin", context) % width) : 0;
+    return RangeFacetGrid::fixed(type, (int64_t)width, origin, zone,
+        type == FieldType::DATE ? DateFieldType::unitOf(fieldType) : DateUnit::MILLIS);
+  }
+
+  // CompositeFacet: tuple buckets over single-valued columns, read as a
+  // collapse key (CompositeFacetReq).
+  FacetReq* createCompositeFacetReq(std::string_view facetName, const luxir::api::CompositeFacet& facetReq) {
+    auto fail = [&](std::string_view what) {
+      throw RequestError(std::format("facet '{}': {}", facetName, what));
+    };
+    // A composite facet counts documents. Group counts per tuple would need
+    // every (tuple, group) pair across segments, beyond the page-only memory
+    // bound, so an inherited group measure is an error rather than ignored.
+    using Unit = api::FieldFacet_::CountUnit;
+    if (facetReq.count_unit && *facetReq.count_unit != Unit::DOCS) {
+      fail(*facetReq.count_unit == Unit::GROUPS
+          ? "count_unit groups is not supported; a composite facet counts documents"
+          : "invalid count_unit");
+    }
+    if (!facetReq.count_unit && inheritedFacetMeasure != nullptr) {
+      fail("composite facets count documents; set count_unit: docs");
+    }
+    int64_t limit = facetReq.limit ? std::max<int64_t>(*facetReq.limit, -1) : 5;
+    int64_t minCount = facetReq.mincount.value_or(1);
+    if (minCount < 1) fail("mincount must be positive");
+    using Missing = luxir::api::Collapse_::MissingPolicy;
+    using Type = luxir::api::GroupComponent_::Type;
+    auto* plan = luxir::arenaCreate<CollapsePlan>(req.arena, *view(), Missing::GROUP, false);
+    std::vector<CompositeFacetReq::Source> sources;
+    std::vector<const ResolvedFieldHandle*> targets;
+    for (const auto& spec : facetReq.sources) {
+      std::string where = std::format("source '{}'", spec.field);
+      const auto& target = parseView.fields.resolveLocal(spec.field, OpClass::VALUE,
+          std::format("facet '{}'", facetName));
+      auto& type = *target.fieldType;
+      type.requireCapability(FieldType::FIELD_FACET, "field_facet", spec.field);
+      auto storage = FieldType::storage(type.type());
+      if (type.multiValued() || !type.hasColumn() || storage == FieldType::Storage::TEXT) {
+        fail(where + ": a composite source must be single-valued with a column");
+      }
+      if (storage == FieldType::Storage::TERMS && !type.indexed()) {
+        fail(where + ": a string source must be indexed");
+      }
+      CompositeFacetReq::Source source;
+      source.field = api::build::arenaStr(req.requestPool, target.physicalName);
+      source.type = type.type();
+      source.nature = type.valueNature();
+      source.descending = spec.order == api::SortSpec_::SortDir::DESC;
+      source.missingBucket = spec.missing_bucket;
+      if (!std::holds_alternative<std::monostate>(spec.gap_kind)) {
+        try {
+          source.grid = compositeGrid(spec, type, target.physicalName);
+        } catch (const RequestError& e) {
+          throw RequestError(std::format("facet '{}': {}: {}", facetName, where, e.what()), e.code);
+        }
+        source.floating = type.type() == FieldType::FLOAT || type.type() == FieldType::DOUBLE;
+        source.cached = source.floating || std::holds_alternative<api::CalendarGap>(spec.gap_kind)
+            || source.grid->timeZone().isIana();
+      } else if (spec.origin || !spec.time_zone.empty()) {
+        fail(where + ": origin and time_zone require gap or calendar_gap");
+      }
+      Type wireType = Type::INT;
+      if (type.type() == FieldType::STRING) wireType = Type::STRING;
+      else if (type.type() == FieldType::ID) wireType = Type::ID;
+      plan->fields.push_back({target.physicalName, wireType, storage, {},
+          view()->field(target.physicalName), type.valueNature()});
+      sources.push_back(source);
+      targets.push_back(&target);
+    }
+    if (sources.empty()) fail("sources must not be empty");
+
+    // after: one value per source, null for a missing key.
+    std::optional<std::vector<CompositeFacetReq::Bound>> after;
+    auto components = facetReq.after;
+    if (!components.empty()) {
+      std::string name = std::format("facet '{}': after", facetName);
+      if (components.size() != sources.size()) {
+        fail(std::format("after must hold one value per source ({}), not {}", sources.size(), components.size()));
+      }
+      after.emplace(sources.size());
+      QueryBuilder builder(req.requestPool, *req.schema, coerceContext(*req.timeZone),
+                           facetName, &req.record->warnings, &parseView.fields);
+      for (size_t i = 0; i < sources.size(); i++) {
+        if (coerce::isNull(components[i])) continue;
+        auto& bound = (*after)[i];
+        bound.present = true;
+        ValueSequence key(components.subspan(i, 1), name);
+        auto canonical = builder.canonicalizeFieldValues(*targets[i], key);
+        if (canonical.size() != 1) {
+          fail(std::format("after[{}] must be one value of field '{}'", i, sources[i].field));
+        }
+        if (plan->fields[i].ordinal()) {
+          bound.term = std::string(canonical.terms()[0]);
+        } else {
+          bound.value = canonical.numerics()[0];
+        }
+      }
+    }
+    if (std::ranges::any_of(plan->fields, &CollapsePlan::Field::ordinal)) {
+      req.addMaterializationStep<&CollapsePlan::bindOrdinalMaps>(*plan);
+    }
+    auto* facet = luxir::arenaCreate<CompositeFacetReq>(req.arena, req, view(), facetName,
+        limit, minCount, *plan, std::move(sources), std::move(after));
+    if (facet->after) req.addMaterializationStep<&CompositeFacetReq::bindAfter>(*facet);
+    return facet;
   }
 
   FacetReq* createFieldFacetReq(
@@ -996,9 +1416,45 @@ public:
     // results into the op ctors (see TopDocsReq's ctor comment).
     auto* ftype = target.fieldType;
     ftype->requireCapability(FieldType::FIELD_FACET, "field_facet", facetField);
-    if (facetReq.term_filter.has_value()) {
+    bool numericKeys = FieldType::storage(ftype->type()) == FieldType::Storage::INT64;
+    if (facetReq.term_filter.has_value() && !numericKeys) {
       ftype->requireCapability(FieldType::TERM_FILTER,
                                std::format("facet '{}': term_filter", facetName), facetField);
+    }
+    // One scalar or a list of values, coerced as the field's query values.
+    auto canonicalValues = [&](const ValueSequence& values) {
+      QueryBuilder builder(req.requestPool, *req.schema, coerceContext(*req.timeZone),
+                           facetName, &req.record->warnings, &parseView.fields);
+      return builder.canonicalizeFieldValues(target, values, true);
+    };
+    // FieldFacet.after: the start-after key of a page in value order. A TEXT
+    // field takes it as an indexed term, as its buckets report terms: an
+    // analysis chain that is not idempotent would move the start.
+    std::optional<CanonicalValueSet> after;
+    std::optional<std::string> afterTerm;
+    bool afterDescending = false;
+    if (facetReq.after.has_value()) {
+      std::string name = std::format("facet '{}': after", facetName);
+      if (facetReq.sort.empty() || facetReq.sort[0].expr != "val") {
+        throw RequestError(name + " requires sort to begin with val");
+      }
+      afterDescending = facetReq.sort[0].dir == api::SortSpec_::SortDir::DESC;
+      ValueSequence value(*facetReq.after, name, ValueSequence::NullError::MUST_NOT_BE_NULL);
+      if (value.size() != 1) throw RequestError(name + " must be a single value");
+      if (FieldType::storage(ftype->type()) == FieldType::Storage::TEXT) {
+        const auto* term = std::get_if<std::string_view>(&facetReq.after->kind);
+        if (term == nullptr) throw RequestError(name + " must be a string (an indexed term)");
+        afterTerm = std::string(*term);
+      } else {
+        after = canonicalValues(value);
+      }
+      // A value with no position in the field's order (no term after
+      // analysis, or several) cannot resume a page: ignoring it would hand a
+      // paging client the first page again.
+      if (after && after->size() != 1) {
+        throw RequestError(name + " must be one value of field '" + std::string(facetField)
+            + "'; it analyzes to " + std::to_string(after->size()) + " terms");
+      }
     }
 
     std::span<const int64_t> selectedInts;
@@ -1013,7 +1469,7 @@ public:
     if (preparedSelected == nullptr && !selectedValues.empty()) {
       CoerceContext selectionContext = coerceContext(*req.timeZone);
       QueryBuilder builder(req.requestPool, *req.schema,
-                           selectionContext, facetName, &req.warnings, &parseView.fields);
+                           selectionContext, facetName, &req.record->warnings, &parseView.fields);
       ownedSelected = builder.canonicalizeFieldValues(
           target, selectedValues, true);
       preparedSelected = &ownedSelected;
@@ -1035,8 +1491,17 @@ public:
         if (facetReq.mincount.has_value() && *facetReq.mincount < 1) {
           throw std::runtime_error("facet '" + std::string(facetName) + "': mincount < 1 (zero-count buckets) is not supported for numeric field facets");
         }
+        std::optional<FacetIntKeyFilter> keyFilter;
+        if (facetReq.term_filter.has_value()) {
+          keyFilter = parseNumericTermFilter(facetName, *facetReq.term_filter, canonicalValues);
+        }
+        if (after) {
+          if (!keyFilter) keyFilter.emplace();
+          keyFilter->startAfter(after->numerics()[0], afterDescending);
+        }
         facet = luxir::arenaCreate<IntFacetReq>(req.arena, req, view(), facetReq,
-            facetField, facetName, limit, minCount, missing, selectedInts);
+            facetField, facetName, limit, minCount, missing, selectedInts,
+            std::move(keyFilter));
         break;
       }
       case FieldType::Storage::TERMS: {
@@ -1057,13 +1522,42 @@ public:
               + std::string(facetField) + "' has no column (column: false); string facets "
               "read the column");
         }
+        bool flattened = !target.flatPrefix.empty();
+        if (flattened) {
+          // Distinct counts label their buckets apart from StrFacetOp, and a
+          // key path's missing would need the documents without its terms.
+          if (measure != nullptr) {
+            throw RequestError("facet '" + std::string(facetName)
+                + "': distinct counts are not supported on flattened fields");
+          }
+          if (missing && target.flatPrefix.size() > 1) {
+            throw RequestError("facet '" + std::string(facetName)
+                + "': missing is not supported on a flattened key path");
+          }
+        }
         std::optional<FacetTermFilterSpec> termFilter;
         if (facetReq.term_filter.has_value()) {
+          if (flattened && (!facetReq.term_filter->regex.empty()
+                            || !facetReq.term_filter->exclude_regex.empty())) {
+            throw RequestError("facet '" + std::string(facetName)
+                + "': term_filter regex and exclude_regex are not supported on flattened fields");
+          }
           termFilter = parseTermFilter(facetName, target, *facetReq.term_filter);
+        }
+        if (after) {
+          if (!termFilter) termFilter.emplace();
+          termFilter->after = std::string(after->terms()[0]);
+          termFilter->afterDescending = afterDescending;
+        }
+        // A flattened field's buckets are the terms below its key path (the
+        // bare values for the root); a term_filter prefix already carries it.
+        if (flattened) {
+          if (!termFilter) termFilter.emplace();
+          if (!termFilter->prefix) termFilter->prefix = target.flatPrefix;
         }
         auto* stringFacet = luxir::arenaCreate<StrFacetOp>(req.arena, req, view(), facetReq,
             facetField, facetName, limit, minCount, missing,
-            selectedStrings, std::move(termFilter));
+            selectedStrings, std::move(termFilter), target.flatPrefix.size());
         req.addMaterializationStep<&StrFacetOp::bindOrdinals>(*stringFacet);
         facet = stringFacet;
         break;
@@ -1071,7 +1565,8 @@ public:
       case FieldType::Storage::TEXT:
         if (measure != nullptr) throw RequestError("TEXT field_facet distinct counts are not supported yet");
         facet = luxir::arenaCreate<FullTextFacetReq>(req.arena, req, view(), facetReq,
-            facetField, facetName, limit, minCount, missing, selectedStrings);
+            facetField, facetName, limit, minCount, missing, selectedStrings,
+            std::move(afterTerm), afterDescending);
         break;
       default: ;
     }
@@ -1145,8 +1640,11 @@ public:
           + "': mincount must be >= 0");
     }
 
+    // A local date buckets in the UTC civil calendar it is stored in, so
+    // time_zone is ignored and DAY/WEEK gaps stay affine.
     TimeZone zone = TimeZone::utc();
-    if (fieldType->type() == FieldType::Type::DATE) {
+    if (fieldType->type() == FieldType::Type::DATE
+        && !DateFieldType::isLocal(*fieldType)) {
       if (facetReq.time_zone.empty()) {
         if (!req.timeZone) {
           throw std::runtime_error(req.timeZoneError);
@@ -1339,69 +1837,249 @@ public:
     return facet;
   }
 
+  static std::string_view sortModeName(api::SortSpec_::SortMode mode) {
+    using Mode = api::SortSpec_::SortMode;
+    switch (mode) {
+      case Mode::MIN: return "min";
+      case Mode::MAX: return "max";
+      case Mode::SUM: return "sum";
+      case Mode::AVG: return "avg";
+      case Mode::MEDIAN: return "median";
+      case Mode::MODE_UNSET: break;
+    }
+    return "";
+  }
+
+  // Parse `expr` wrapped in the reducer `reducer`, e.g. sum(prices_is).
+  ValueProgram* parseReduced(const ValueExprOptions& options, std::string_view reducer,
+                             std::string_view expr) {
+    size_t size = reducer.size() + expr.size() + 2;
+    auto text = req.requestPool.make_span<char>(size);
+    memcpy(text.data(), reducer.data(), reducer.size());
+    text[reducer.size()] = '(';
+    memcpy(text.data() + reducer.size() + 1, expr.data(), expr.size());
+    text[size - 1] = ')';
+    return ValueExprParser(options, req.arena).parse(std::string_view(text.data(), size));
+  }
+
+  // A sort clause's `missing`: "_first" or "_last" name an edge; anything
+  // else is a literal of the sort value's type (nullopt edge).
+  static std::optional<FieldComparator::MissingValue> missingEdge(const api::Val& missing) {
+    const auto* text = std::get_if<std::string_view>(&missing.kind);
+    if (text != nullptr && *text == "_first") return FieldComparator::MISSING_FIRST;
+    if (text != nullptr && *text == "_last") return FieldComparator::MISSING_LAST;
+    return std::nullopt;
+  }
+
   // Build the copyable sort plan. Schema lookups that may throw are resolved
   // here before the plan is passed to TopDocsReq.
-  SortPlan parseSorts(std::span<const luxir::api::SortSpec> sorts) {
+  //
+  // Elasticsearch sort options: `missing` places docs without a value at an
+  // edge or sorts them as a literal; `mode` picks the value of a multi-valued
+  // field (min/max stay on the column path; sum/avg/median reduce through
+  // the value-expression path, a bare field becoming e.g. sum(field)).
+  //
+  // `keys` are those of the list, where a sort may name them. What they leave
+  // tied is up to the score. With `keysFirst` a sort that names none gets them in
+  // front, if the list has an instant_query and no order of groups `byMetrics`.
+  SortPlan parseSorts(std::span<const luxir::api::SortSpec> sorts, MatchKeys* keys = nullptr, bool keysFirst = false,
+                      bool byMetrics = false) {
+    using Mode = api::SortSpec_::SortMode;
     SortPlan out;
     if (sorts.empty()) return out;
     out.useFieldSort = true;
     out.rankNeedsScores = false;
+    CoerceContext literalContext = coerceContext(*req.timeZone);
+    std::vector<std::string> texts;  // by clause
+    bool missingNamed = false;
+    std::optional<size_t> firstKey;  // the clause that reads the first one
+    auto keyValue = [&](MatchKey key) -> const PluginValueCall& {
+      missingNamed |= key == MatchKey::MISSING;
+      if (!firstKey) firstKey = out.clauses.size();
+      return keys->valueOf(key);
+    };
+    auto insertKey = [&](size_t at, MatchKey key) {
+      out.clauses.emplace(out.clauses.begin() + (ptrdiff_t)at, keys->orderBy(key), SortField::ASC);
+      texts.insert(texts.begin() + (ptrdiff_t)at, std::string(nameOf(key)) + " asc");
+    };
     for (const auto& sortSpec : sorts) {
       ValueExprOptions options{req.schema.get(), sortSpec.vars};
       options.fieldResolver = &parseView.fields;
       options.opName = "sort";
       options.view = &parseView;
+      options.fieldOp = OpClass::SORT;
+      // A plugin function call sorted on directly takes min and max as its
+      // mode (ValueCallMode), the pick FieldComparator::MultiPick makes for a
+      // column.
+      if (sortSpec.mode == Mode::MIN) options.pluginMode = ValueCallMode::MIN;
+      if (sortSpec.mode == Mode::MAX) options.pluginMode = ValueCallMode::MAX;
+      if (keys) options.matchKey = keyValue;
       ValueProgram* program = ValueExprParser(options, req.arena).parse(sortSpec.expr);
-      const ValueNode& root = program->root();
-      bool scoreRoot = root.kind == ValueNodeKind::SCORE;
+      const ValueNode* root = &program->root();
+      bool scoreRoot = root->kind == ValueNodeKind::SCORE;
       bool defaultDesc = sortSpec.dir == luxir::api::SortSpec_::SortDir::UNKNOWN
         && scoreRoot;
       SortField::SortOrder order =
         sortSpec.dir == luxir::api::SortSpec_::SortDir::DESC || defaultDesc
           ? SortField::DESC : SortField::ASC;
-      // TODO: expose per-sort missing=first/last/custom. Numerics substitute custom
-      // values directly; string comparators binary-search global terms at setup and
-      // use the matching ord or insertion point.
-      FieldComparator::MissingValue missing = FieldComparator::MISSING_LAST;
-      if (root.source && (valueArray(root.type) || root.type == ValueType::COLUMN_ONLY)) {
+      texts.push_back(std::format("{} {}", sortSpec.expr, order == SortField::DESC ? "desc" : "asc"));
+
+      if (root->source && (valueArray(root->type) || root->type == ValueType::COLUMN_ONLY)) {
         throw std::runtime_error(fmt::format(
             "sort expression '{}' reads descendant field '{}'; choose an explicit reducer such as {}",
-            sortSpec.expr, root.text, ValueFunctionRegistry::arrayReducerNames()));
+            sortSpec.expr, root->text, ValueFunctionRegistry::arrayReducerNames()));
       }
-      if (root.kind == ValueNodeKind::COLUMN) {
-        auto* fieldTypePtr = req.schema->physical(root.text);
-        out.clauses.emplace_back(SortField(root.text, *fieldTypePtr, order, missing));
-      } else if (root.kind == ValueNodeKind::SCORE) {
+
+      Mode mode = sortSpec.mode;
+      std::string_view modeName = sortModeName(mode);
+      bool reducing = mode == Mode::SUM || mode == Mode::AVG || mode == Mode::MEDIAN;
+      bool matchKey = root->function == &engineValueFunction();
+      if (reducing && root->plugin != nullptr && !matchKey) {
+        throw std::runtime_error(fmt::format(
+            "sort '{}': mode '{}' cannot reduce plugin function {}(), which picks one value; "
+            "use mode min or max", sortSpec.expr, modeName, root->text));
+      }
+      const api::Val* missing = sortSpec.missing.has_value() ? &*sortSpec.missing : nullptr;
+      std::optional<FieldComparator::MissingValue> edge =
+          missing != nullptr ? missingEdge(*missing) : FieldComparator::MISSING_LAST;
+      bool literal = missing != nullptr && !edge.has_value();
+
+      if (root->kind == ValueNodeKind::SCORE || root->kind == ValueNodeKind::DOCID || matchKey) {
+        if (mode != Mode::MODE_UNSET || missing != nullptr) {
+          throw std::runtime_error(fmt::format(
+              "sort '{}': mode and missing apply to field values; '{}' has exactly one "
+              "value per document", sortSpec.expr, sortSpec.expr));
+        }
+      }
+
+      // The bare field a clause sorts on, when it reduces through an
+      // expression: a literal then coerces to that field's column value.
+      FieldType* reducedField = nullptr;
+      if (root->kind == ValueNodeKind::COLUMN) {
+        auto* fieldType = req.schema->physical(root->text);
+        FieldType::Type type = fieldType->type();
+        if (reducing && !FieldType::isNumericColumn(type)) {
+          throw std::runtime_error(fmt::format(
+              "sort '{}': mode '{}' requires a numeric or date field; '{}' is not numeric",
+              sortSpec.expr, modeName, sortSpec.expr));
+        }
+        if (mode == Mode::SUM && type == FieldType::DATE) {
+          throw std::runtime_error(fmt::format(
+              "sort '{}': mode 'sum' cannot reduce DATE field '{}'",
+              sortSpec.expr, sortSpec.expr));
+        }
+        if (reducing && fieldType->multiValued()) {
+          reducedField = fieldType;
+          program = parseReduced(options, modeName, sortSpec.expr);
+          root = &program->root();
+        } else {
+          SortField field(root->text, *fieldType, order, edge.value_or(FieldComparator::MISSING_LAST));
+          if (mode == Mode::MIN) field.setPick(FieldComparator::MultiPick::MIN);
+          if (mode == Mode::MAX) field.setPick(FieldComparator::MultiPick::MAX);
+          if (literal) {
+            if (FieldType::isNumericColumn(type)) {
+              field.setMissingNumber(fieldType->coerceColInt64(*missing, root->text, literalContext));
+            } else {
+              char buf[coerce::TEXT_BUF_SIZE];
+              field.setMissingString(fieldType->coerceTerm(*missing, root->text, buf));
+            }
+          }
+          out.clauses.emplace_back(std::move(field));
+          continue;
+        }
+      } else if (mode != Mode::MODE_UNSET && valueArray(root->type)) {
+        program = parseReduced(options, modeName, sortSpec.expr);
+        root = &program->root();
+      }
+
+      if (root->kind == ValueNodeKind::SCORE) {
         out.clauses.emplace_back(SortClause::SCORE, order);
         out.rankNeedsScores = true;
-      } else if (root.kind == ValueNodeKind::DOCID) {
+      } else if (root->kind == ValueNodeKind::DOCID) {
         out.clauses.emplace_back(SortClause::DOC, order);
-      } else if (root.kind == ValueNodeKind::CONSTANT) {
+      } else if (matchKey) {
+        out.clauses.emplace_back(keys->orderBy(*matchKeyNamed(root->text)), order);
+      } else if (root->kind == ValueNodeKind::CONSTANT) {
         throw std::runtime_error(fmt::format(
             "sort expression '{}' reads as the numeric constant {}; to sort a numeric-looking "
             "field name, write col(\"{}\")",
-            sortSpec.expr, root.text, root.text));
+            sortSpec.expr, root->text, root->text));
       } else {
-        if (valueArray(root.type)) {
+        if (valueArray(root->type)) {
           throw std::runtime_error(fmt::format(
-              "sort expression '{}' produces a {}; choose an explicit reducer such as "
-              "{}",
-              sortSpec.expr, valueTypeName(root.type),
+              "sort expression '{}' produces a {}; set a sort mode or choose an explicit "
+              "reducer such as {}",
+              sortSpec.expr, valueTypeName(root->type),
               ValueFunctionRegistry::arrayReducerNames()));
         }
-        out.clauses.emplace_back(*program, order);
+        SortClause::ExprMissing exprMissing;
+        exprMissing.edge = edge.value_or(FieldComparator::MISSING_LAST);
+        if (literal) {
+          exprMissing.hasLiteral = true;
+          bool isDouble = root->type == ValueType::DOUBLE;
+          FieldType::Type reducedType =
+              reducedField != nullptr ? reducedField->type() : FieldType::NONE;
+          if (reducedField != nullptr && reducedType != FieldType::FLOAT
+              && reducedType != FieldType::DOUBLE) {
+            // The reducer reads the column's raw values (DATE units, DECIMAL
+            // scaled integers, BOOLEAN 0/1), so the literal takes that form.
+            int64_t raw = reducedField->coerceColInt64(*missing, sortSpec.expr, literalContext);
+            exprMissing.intValue = raw;
+            exprMissing.doubleValue = (double)raw;
+          } else if (root->nature != ValueNature::NUMBER) {
+            // DATE results are in the expression's unit and DECIMAL results
+            // are scaled integers, so a plain number would sort out of place.
+            throw std::runtime_error(fmt::format(
+                "sort '{}': a missing literal requires a plain numeric expression; '{}' "
+                "produces a {} value, use \"_first\" or \"_last\"",
+                sortSpec.expr, sortSpec.expr, valueNatureName(root->nature)));
+          } else if (isDouble) {
+            exprMissing.doubleValue = coerce::toDouble(*missing, sortSpec.expr);
+            if (!std::isfinite(exprMissing.doubleValue)) {
+              throw std::runtime_error(fmt::format(
+                  "sort '{}': missing value must be finite", sortSpec.expr));
+            }
+          } else {
+            exprMissing.intValue = coerce::toInt64(*missing, sortSpec.expr);
+          }
+        }
+        out.clauses.emplace_back(*program, order, exprMissing);
         out.rankNeedsScores |= program->needsScore;
       }
     }
 
-    bool scoreDesc = out.clauses[0].getKind() == SortClause::SCORE
-      && out.clauses[0].getOrder() == SortField::DESC;
+    const SortClause& leading = out.clauses[0];
+    bool scoreDesc = leading.getKind() == SortClause::SCORE && leading.getOrder() == SortField::DESC;
     bool canonicalScore = out.clauses.size() == 1 && scoreDesc;
     bool canonicalScoreDoc = out.clauses.size() == 2 && scoreDesc
       && out.clauses[1].getKind() == SortClause::DOC
       && out.clauses[1].getOrder() == SortField::ASC;
     // Explicit doc asc is the implicit tie for both documents and groups.
     if (canonicalScore || canonicalScoreDoc) out.useFieldSort = false;
+
+    bool named = firstKey.has_value();
+    if (named && !missingNamed && keys->hasMissing()) {
+      // One that lacks a word and has the others as typed is not better than one that
+      // has all with a correction.
+      insertKey(*firstKey, MatchKey::MISSING);
+    } else if (!named && keysFirst && out.useFieldSort && keys->comeFirst(byMetrics)) {
+      // Scores tell of corrections already.
+      bool byScore = leading.getKind() == SortClause::SCORE
+          || (leading.getKind() == SortClause::EXPR && leading.getValueProgram().needsScore);
+      if (!byScore) insertKey(0, MatchKey::TYPOS);
+      insertKey(0, MatchKey::MISSING);
+    }
+    if (out.clauses.back().getKind() == SortClause::MATCH) {
+      out.clauses.emplace_back(SortClause::SCORE, SortField::DESC);
+      texts.push_back("score desc");
+      out.rankNeedsScores = true;
+    }
+    if (texts.size() > sorts.size()) {
+      std::string all = "sort";
+      for (const auto& text : texts) all += (&text == &texts.front() ? " " : ", ") + text;
+      if (!named) all += "; name a match key to write another order";
+      keys->note(all);
+    }
     return out;
   }
 
@@ -1720,7 +2398,7 @@ public:
         if (selected.empty()) continue;
 
         QueryBuilder builder(req.requestPool, *req.schema,
-                             parseContext.coerceContext, key, &req.warnings, &parseView.fields);
+                             parseContext.coerceContext, key, &req.record->warnings, &parseView.fields);
         CanonicalValueSet canonical = builder.canonicalizeFieldValues(
             parseView.fields.resolveLocal(fieldProto->field, OpClass::VALUE), selected, true);
         FacetReq* facet = createFieldFacetReq(
@@ -1852,6 +2530,58 @@ public:
     return derived;
   }
 
+  bool facetChildrenOnly(const OpsMap& ops, int depth = 1) const {
+    if (depth >= maxOpDepth) return ops.empty();
+    for (const auto& [name, child] : ops) {
+      if (!std::visit([&](const auto& op) {
+        using Op = std::decay_t<decltype(op)>;
+        if constexpr (std::is_same_v<Op, api::FieldFacet> || std::is_same_v<Op, api::RangeFacet>
+            || std::is_same_v<Op, api::QueryFacet> || std::is_same_v<Op, api::CompositeFacet>) {
+          return facetChildrenOnly(op.ops, depth + 1);
+        }
+        return false;
+      }, child->kind)) return false;
+    }
+    return true;
+  }
+
+  Query* foldListFilters(Query* query, std::span<Query*> filters) {
+    if (filters.empty()) return query;
+    auto mandatory = req.requestPool.make_span<Query*>(1);
+    mandatory[0] = query;
+    return req.requestPool.make<BooleanQuery>(
+        mandatory, std::span<Query*>{}, std::span<Query*>{}, filters);
+  }
+
+  void classifySelections(const OpsMap& ops, std::span<ParsedFilter> filters, size_t explicitCount) {
+    for (size_t i = 0; i < filters.size(); ++i) {
+      filters[i].selection = i >= explicitCount || std::ranges::any_of(filters[i].exceptOps, [&](std::string_view key) {
+        const auto& kind = (**ops.find(key)).kind;
+        return std::holds_alternative<api::FieldFacet>(kind) || std::holds_alternative<api::RangeFacet>(kind)
+            || std::holds_alternative<api::QueryFacet>(kind) || std::holds_alternative<api::CompositeFacet>(kind);
+      });
+    }
+  }
+
+  TopDocsReq::StepDomain stepDomain(Query* query, std::span<ParsedFilter> filters,
+                                  const DomainVariantPlan& variants) {
+    auto selection = [&](size_t i) { return filters[i].selection; };
+    auto indexes = std::views::iota(size_t{0}, filters.size());
+    if (std::ranges::none_of(indexes, selection)) return {};
+    for (size_t v = 1; v < variants.variantCount(); ++v) {
+      // A facet can share its match set only if its route drops every selection
+      // and keeps every other filter, with no query reset or added predicates.
+      if (variants.frame(v) == DomainVariantPlan::Frame::INHERIT && variants.extraSources(v).empty()
+          && std::ranges::all_of(indexes, [&](size_t i) { return variants.includesFilter(v, i) != selection(i); })) {
+        return {.variant = v};
+      }
+    }
+    auto kept = req.requestPool.make_span<Query*>(filters.size());
+    size_t n = 0;
+    for (size_t i : indexes) if (!selection(i)) kept[n++] = filters[i].query;
+    return {.query = foldListFilters(query, kept.first(n))};
+  }
+
   std::span<ParsedFilter> appendDerivedFilters(
       std::span<ParsedFilter> explicitFilters,
       std::vector<ParsedFilter> derived) {
@@ -1887,21 +2617,45 @@ public:
     return query;
   }
 
-  void parseRowOps(TopDocsReq& owner, const api::TopDocs& list, int depth) {
-    if (list.row_ops.empty()) return;
-    if (list.collapse || list.diversify) throw RequestError("row_ops on collapsed or diversified lists are not supported yet");
+  // Row operations of a list (owner). replay names a clause of the list's
+  // query or filters (`scope`); a fusion's are those of its sources and its
+  // own filters.
+  void parseRowOps(SearchOp& owner, const decltype(api::TopDocs::row_ops)& rowOps,
+                   std::span<const std::string_view> fields,
+                   const NamedClauses& scope, int depth) {
+    if (rowOps.empty()) {
+      // Only ends need coverage validated even when there will be no hits.
+      for (auto field : fields) {
+        if (!field.contains("__")) continue;
+        auto leaf = field;
+        auto path = view()->path();
+        if (leaf.starts_with('/')) {
+          leaf.remove_prefix(1);
+          path = {};
+        }
+        while (leaf.starts_with("../") && !path.empty()) {
+          leaf.remove_prefix(3);
+          path = spaceParentPath(path);
+        }
+        if (leaf.contains('*') || dynamic_cast<ValueEndsFieldType*>(
+                req.schema->getFieldTypePtr(Schema::qualify(path, leaf)))) {
+          resolveReturnFields(req, *view(), std::span(&field, 1), {}, false, owner.decorators);
+        }
+      }
+      return;
+    }
     if (depth >= maxOpDepth) throw RequestError("row_ops exceeds the operation nesting limit");
     // Explicit names can be validated now. The emitter checks discovered fields
     // against the row operation's extra column when there are rows to return.
-    auto returned = resolveReturnFields(req, *view(), list.fields, {}, false);
-    for (auto& [name, wire] : lastWins(list.row_ops)) {
+    auto returned = resolveReturnFields(req, *view(), fields, {}, false, owner.decorators);
+    for (auto& [name, wire] : lastWins(rowOps)) {
       validateName(name, "row operation");
       if (name.starts_with('_')) throw RequestError("reserved row operation name '" + std::string(name) + "'");
+      for (const auto& decorator : owner.decorators) if (decorator.decorator->columnName() == name) {
+        throw RequestError("row operation '" + std::string(name) + "' conflicts with a decorator");
+      }
       for (const auto& field : returned) if (field.outputKey == name) {
         throw RequestError("row operation '" + std::string(name) + "' conflicts with a returned field");
-      }
-      for (const auto& decorator : owner.decorators) if (decorator->columnName() == name) {
-        throw RequestError("row operation '" + std::string(name) + "' conflicts with a decorator");
       }
       const auto& spec = **wire;
       auto* top = std::get_if<api::TopDocs>(&spec.kind);
@@ -1914,20 +2668,18 @@ public:
       auto restore = scope_guard([&]() noexcept { options = inherited; });
       std::string path(view()->path());
       Query* selectedRows = nullptr;
+      RowVectorReplay* replay = nullptr;
       if (spec.domain) {
         const auto& domain = *spec.domain;
         if (domain.query) throw RequestError("row operation '" + std::string(name) + "': domain.query is not supported yet");
         if (domain.apply_parent_filters) throw RequestError("row operation '" + std::string(name) + "': apply_parent_filters requires domain.query");
-        if (domain.from_match) {
-          auto clauseName = *domain.from_match;
-          auto found = namedClauses.find(clauseName);
+        if (domain.replay) {
+          auto clauseName = *domain.replay;
           auto fail = [&](std::string_view why) {
-            throw RequestError("domain.from_match '" + std::string(clauseName) + "': " + std::string(why));
+            throw RequestError("domain.replay '" + std::string(clauseName) + "': " + std::string(why));
           };
           if (domain.to) fail("cannot be combined with domain.to");
-          if (found == namedClauses.end()) fail("unknown clause name");
-          const auto& clause = found->second;
-          if (clause.list != &list) fail("the clause is not part of this list's query or filters");
+          const auto& clause = listClause(scope, clauseName, "domain.replay");
           if (clause.prohibited) fail("a prohibited clause has no matched rows");
           path = clause.path;
           selectedRows = descendantClause(clause.query, path);
@@ -1935,7 +2687,30 @@ public:
           if (path.empty() || path == base || (!base.empty() && !path.starts_with(std::string(base) + '.'))) {
             fail("the clause does not select descendant rows");
           }
-          if (logicalConsumesDomain(*selectedRows)) fail("kNN and other domain-consuming clauses cannot be replayed per row");
+          if (logicalConsumesDomain(*selectedRows)) {
+            // A kNN leaf, under boosts or a constant score, replays as the
+            // rows with a vector, scored exactly by RowVectorReplay.
+            float boost = 1.0f;
+            ConstantScoreQuery* constant = nullptr;
+            Query* leaf = selectedRows;
+            for (;;) {
+              if (leaf->getKind() == QueryKind::BOOST) {
+                boost *= ((BoostQuery*)leaf)->getBoost();
+                leaf = ((BoostQuery*)leaf)->getChild();
+              } else if (leaf->getKind() == QueryKind::CONSTANT_SCORE) {
+                constant = (ConstantScoreQuery*)leaf;
+                leaf = constant->getChild();
+              } else break;
+            }
+            if (leaf->getKind() != QueryKind::KNN) {
+              fail("a kNN inside a compound clause cannot be replayed per row; name the kNN clause itself");
+            }
+            replay = luxir::arenaCreate<RowVectorReplay>(req.arena, *(KnnQuery*)leaf, boost, constant == nullptr);
+            selectedRows = req.requestPool.make<ExistsQuery>(replay->field);
+            if (constant) {
+              selectedRows = req.requestPool.make<ConstantScoreQuery>(selectedRows, constant->getScoreProfile());
+            }
+          }
         } else if (domain.to) path = domainPath(*domain.to);
       }
       auto scope = parseView.scoped(path);
@@ -1952,6 +2727,7 @@ public:
       auto* row = parseTopDocs(name, *copy, TopDocsPlacement::ROW_OP, selectedRows);
       req.addMaterializationStep<&TopDocsReq::validateRowExecution>(*row);
       row->emptyRowFields = resolveReturnFields(req, *row->view, top->fields, {}, false);
+      row->vectorReplay = replay;
       row->parent = &owner;
       owner.rowOps.push_back(row);
     }
@@ -1960,12 +2736,40 @@ public:
   // Build a TopDocsReq from a TopDocs proto. Placement is semantic: ordinary
   // TopDocs can serve a canonical-root whole-reader fact, while a Fusion
   // source delivers candidates into a parent-owned domain.
+  // `list` has the step of the query to build; only a list at the root of the request has one.
   TopDocsReq* parseTopDocs(std::string_view name,
                            const luxir::api::TopDocs& topDocsReq,
-                           TopDocsPlacement placement, Query* selectedRows = nullptr) {
+                           TopDocsPlacement placement, Query* selectedRows = nullptr,
+                           ListStep* list = nullptr) {
     // Ordinary placements were counted by parseOp.
     if (placement == TopDocsPlacement::FUSION_SOURCE || placement == TopDocsPlacement::ROW_OP) {
       countOp(name);
+    }
+    TopDocsPins* pins = nullptr;
+    if (!topDocsReq.pins.empty()) {
+      std::string_view unsupported;
+      if (placement == TopDocsPlacement::FUSION_SOURCE) unsupported = "pins are not supported on fusion sources";
+      else if (placement == TopDocsPlacement::ROW_OP) unsupported = "pins are not supported on row_ops lists";
+      else if (inBucket) unsupported = "pins are not supported in buckets";
+      else if (topDocsReq.diversify) unsupported = "pins are not supported with diversify";
+      else if (topDocsReq.collapse) {
+        const auto& collapse = *topDocsReq.collapse;
+        if (!collapse.head_sort.empty()) unsupported = "pins are not supported with collapse.head_sort";
+        else if (!collapse.sort.empty()) unsupported = "pins are not supported with collapse.sort";
+        else if (collapse.get_count || !collapse.ops.empty())
+          unsupported = "pins are not supported with collapse member replay (get_count or ops)";
+      }
+      if (!unsupported.empty()) throw RequestError(std::format("top_docs '{}': {}", name, unsupported));
+      if (!req.pinPlans) req.pinPlans = arenaCreate<TopDocsPinPlans>(req.arena);
+      pins = req.pinPlans->get(req, topDocsReq, name);
+    }
+    if (topDocsReq.highlight) {
+      if (placement == TopDocsPlacement::FUSION_SOURCE) {
+        throw RequestError("fusion sources cannot highlight; put highlight on fusion");
+      }
+      if (placement == TopDocsPlacement::ROW_OP) {
+        throw RequestError("highlight is not supported on row_ops lists");
+      }
     }
     int64_t countLimit = topDocsReq.count_limit.value_or(0);
     if (countLimit < -2) {
@@ -1981,15 +2785,17 @@ public:
             || ((options.flags & RequestFlags::ESTIMATE_COUNT) != 0
                 && (!topDocsReq.count_limit.has_value() || countLimit > 0)));
     if (countLimit == -2 || (estimateCount && countLimit == 0)) countLimit = 1;
+    bool reportCount = countLimit != 0;
     // Place the Query in the requestPool since it uses things like string_view that directly reference
     // the request.
+    CollapsePlan* groupKeys = nullptr;
     DiversifyPlan* diversify = nullptr;
     if (topDocsReq.diversify) {
       auto keys = diversifyKeySpec(topDocsReq);
-      auto* resolved = resolveCollapse(keys,
+      groupKeys = resolveCollapse(keys,
           placement != TopDocsPlacement::FUSION_SOURCE && countLimit != 0);
       diversify = luxir::arenaCreate<DiversifyPlan>(req.arena,
-          *resolved, (size_t)*topDocsReq.diversify->max_per_key, req.memoryTracker);
+          *groupKeys, (size_t)*topDocsReq.diversify->max_per_key, req.memoryTracker);
     }
     CollapsePlan* collapse = nullptr;
     if (topDocsReq.collapse) {
@@ -2001,34 +2807,52 @@ public:
                 " require source finalization");
         }
       }
-      collapse = resolveCollapse(*topDocsReq.collapse,
+      collapse = groupKeys = resolveCollapse(*topDocsReq.collapse,
           placement != TopDocsPlacement::FUSION_SOURCE && countLimit != 0);
       enclosingCollapse = collapse;
       // Facets under a collapsed list count groups unless they say otherwise.
       inheritedFacetMeasure = collapse;
     }
+    // A fusion source shares the fusion's names.
+    auto* outerNames = names;
+    auto restoreNames = scope_guard([&]() noexcept { names = outerNames; });
+    if (placement != TopDocsPlacement::FUSION_SOURCE) openNames(&topDocsReq);
     auto parseContext = createParseContext(name);
     parseContext.list = &topDocsReq;
     ProtobufQueryParser parser(parseContext);
     // An absent query selects all documents: the domain is then whatever the
     // filters carve out (browse / filter-only search). Boolean normalization
     // eliminates the match-all when filters fold in beside it.
+    if (list) list->startParse();
+    std::vector<TypedBox> boxes;
+    parseContext.boxes = &boxes;
+    StepSlot steps = list ? StepSlot{.list = list, .required = true}
+        : StepSlot{.fixed = placement == TopDocsPlacement::FUSION_SOURCE
+              ? "the list is a source of a fusion" : "the list is not at the root of the request", .required = true};
+    auto& warnings = req.record->warnings;
+    size_t warned = warnings.size(), noted = req.resolvedFields ? req.resolvedFields->size() : 0;
     Query* query = topDocsReq.query.has_value()
-      ? parser.parse(*topDocsReq.query)
+      ? parser.parse(*topDocsReq.query, steps)
       : selectedRows ? selectedRows : req.requestPool.make<AllQuery>();
-    Query* resultQuery = topDocsReq.query || selectedRows ? query : nullptr;
-    // A minimum score turns the query's score into part of its membership,
-    // so the cut-off wraps the query before filters fold in beside it: every
-    // ranking, count, and ops-domain route below then sees the same matches.
-    if (topDocsReq.min_score.has_value()) {
-      if (!std::isfinite(*topDocsReq.min_score)) {
-        throw std::runtime_error(
-            "top_docs '" + std::string(name) + "': min_score must be finite");
-      }
-      query = req.requestPool.make<MinScoreQuery>(
-          query, *topDocsReq.min_score);
+    if (list && list->takers > 1) {
+      // Which of them would have to find more is not known, so each gets its
+      // fixed form, which need not be its step 0. Names, warnings and notes are
+      // all that a parse leaves behind; weights charge the budget.
+      assert(list->step == 0);
+      list->startParse();
+      names->clear();
+      boxes.clear();
+      warnings.resize(warned);
+      if (req.resolvedFields) req.resolvedFields->resize(noted);
+      query = parser.parse(*topDocsReq.query, {.fixed = "the list requires more than one query with steps", .required = true});
     }
-    Query* domainQuery = query;
+    parseContext.boxes = nullptr;
+    if (list) list->addsUp(scoresAdded(*query));
+    const auto* quote = list && list->openQuote.words ? &list->openQuote : nullptr;
+    auto* matchKeys = luxir::arenaCreate<MatchKeys>(req.arena, req, name, boxes);
+    if (placement == TopDocsPlacement::ROW_OP) refuseMatchKeys(topDocsReq.fields, "row_ops lists");
+    else if (placement != TopDocsPlacement::FUSION_SOURCE) matchKeys->useIn(topDocsReq.fields);
+    Query* resultQuery = topDocsReq.query || selectedRows ? query : nullptr;
     int64_t offset = topDocsReq.offset;
     if (offset < 0) {
       throw std::runtime_error(
@@ -2046,9 +2870,32 @@ public:
         && (placement == TopDocsPlacement::FUSION_SOURCE ? 0 : offset) + windowed < maxDoc;
     // Keep limit as the page size for request-shape decisions. Fusion source
     // offsets are response-shape fields and do not enlarge candidate pools.
-    int64_t topCount = limit;
+    int64_t pageEnd = limit;
     if (limit > 0 && placement != TopDocsPlacement::FUSION_SOURCE) {
-      topCount = offset >= maxDoc ? maxDoc : offset + std::min(limit, maxDoc - offset);
+      pageEnd = offset >= maxDoc ? maxDoc : offset + std::min(limit, maxDoc - offset);
+    }
+    // The keys are read by the documents of the list, and rows are lists of others.
+    bool takesKeys = placement != TopDocsPlacement::ROW_OP && placement != TopDocsPlacement::FUSION_SOURCE;
+    auto parsedSorts = parseSorts(topDocsReq.sort, takesKeys ? matchKeys : nullptr,
+        takesKeys && (topDocsReq.collapse || limit > 0),
+        topDocsReq.collapse && !topDocsReq.collapse->sort.empty());
+    std::optional<SortPlan> headSort;
+    if (topDocsReq.collapse && !topDocsReq.collapse->head_sort.empty()) {
+      headSort = parseSorts(topDocsReq.collapse->head_sort);
+    }
+
+    const int64_t rowsToKeep = pins ? TopDocsPins::rankingDepth(topDocsReq.pins, pageEnd, maxDoc) : pageEnd;
+    // The heap can also certify the step threshold. Materialization can drop
+    // that extra capacity when the ranking stream can tally matches directly.
+    // With no ranked rows, a count certifies it. Always-open gates need none.
+    int64_t topCount = rowsToKeep;
+    if (list && list->enough > 0) {
+      if (rowsToKeep > 0) {
+        topCount = std::max(rowsToKeep, std::min(list->enough, maxDoc));
+      } else if (countLimit == 0) {
+        countLimit = -1;
+        if (groupKeys) groupKeys->getNumber = true;
+      }
     }
 
     if (placement == TopDocsPlacement::FUSION_SOURCE) {
@@ -2067,8 +2914,10 @@ public:
         }
       }
     }
+    parseContext.inFilter = true;
     auto explicitFilters = parseFilters(
         parser, topDocsReq.filter, &topDocsReq.ops, "top_docs.filter");
+    parseContext.inFilter = false;
     if (selectedRows && topDocsReq.query) {
       auto all = req.requestPool.make_span<ParsedFilter>(explicitFilters.size() + 1);
       std::copy(explicitFilters.begin(), explicitFilters.end(), all.begin());
@@ -2080,7 +2929,7 @@ public:
         explicitFilters,
         prepareFacetSelections(
             topDocsReq, parseContext, parser,
-            specifiedLimit != 0 || countLimit != 0));
+            pins || specifiedLimit != 0 || countLimit != 0));
     ParsedDomains parsedDomains = parseChildDomains(topDocsReq.ops, parseContext);
 
     DomainVariantPlan domainVariants;
@@ -2096,30 +2945,83 @@ public:
           domainVariants);
     }
 
+    constexpr int64_t quoteDepth = ListStep::OpenQuote::DEPTH;
+    bool tryQuote = !pins && quote && placement == TopDocsPlacement::ROOT_OP && list->step == 0
+        && !list->triedOpenQuote && limit > 0
+        && countLimit <= quoteDepth && !collapse && !diversify
+        && !req.resolvedFields && !req.testForcePrepare && !routedFilters
+        && filters.size() == explicitFilters.size()
+        && !parsedSorts.useFieldSort && rowsToKeep <= quoteDepth && list->enough <= quoteDepth
+        && offset <= quoteDepth && offset < maxDoc
+        && (specifiedLimit < 0 || specifiedLimit <= quoteDepth - offset)
+        && !TopDocsReq::disableOpenQuoteTryForTests && !TopDocsReq::forgetFirstDocsForTests
+        && std::ranges::all_of(quote->analyzed->phrase, &TypedText::Phrase::unfinished)
+        && facetChildrenOnly(topDocsReq.ops) && topDocsReq.row_ops.empty()
+        && std::ranges::none_of(list->gates, [](const auto& gate) { return !gate.below; })
+        && (countLimit >= 0 || !topDocsReq.min_score);
+    bool exactQuoteTry = tryQuote && countLimit == -1;
+    auto withMinScore = [&](Query* child) -> Query* {
+      if (!topDocsReq.min_score) return child;
+      if (!std::isfinite(*topDocsReq.min_score)) {
+        throw std::runtime_error("top_docs '" + std::string(name) + "': min_score must be finite");
+      }
+      return req.requestPool.make<MinScoreQuery>(child, *topDocsReq.min_score);
+    };
+    query = withMinScore(tryQuote ? quote->words : query);
+    Query* domainQuery = query;
+    if (tryQuote) topCount = quoteDepth;
+    else if (list && list->confirmedQuoteRows) topCount = 0;
+
     // By default TopDocs filters are ordinary Boolean filter clauses, so one
     // query tree owns both matching and preparation. Keep the routed filter
     // metadata on TopDocsReq; the toggle preserves the former passive domain
     // path as the benchmark baseline.
     CollectionRequirements requirements{
-      .needRankedDocs = limit > 0,
-      .countLimit = countLimit,
-      .needExactDomain = !topDocsReq.ops.empty()
+      .needRankedDocs = topCount > 0,
+      .countLimit = tryQuote ? 0 : countLimit,
+      .needExactDomain = !exactQuoteTry && !topDocsReq.ops.empty()
     };
     bool countClauseDisabled =
         BooleanQuery::disableFilterClauseCountForTests
-        && limit == 0 && requirements.needsCount();
-    bool foldFilters = !routedFilters && !filters.empty()
+        && !requirements.needRankedDocs && requirements.needsCount();
+    bool stepSelections = list && list->enough > 0
+        && (routedFilterSyntax || filters.size() != explicitFilters.size());
+    if (pins || stepSelections) classifySelections(topDocsReq.ops, filters, explicitFilters.size());
+    bool hasSelections = pins && std::ranges::any_of(filters, &ParsedFilter::selection);
+    bool pinBypassesListFilters = pins && !filters.empty()
+        && std::ranges::any_of(topDocsReq.pins, [hasSelections](const auto& pin) {
+          return pin.ignore == api::Pin::Ignore::FILTERS
+              || (hasSelections && pin.ignore == api::Pin::Ignore::SELECTIONS);
+        });
+    bool foldFilters = !pinBypassesListFilters && !routedFilters && !filters.empty()
         && !disableTopDocsFilterFold
         && !countClauseDisabled;
+    if (foldFilters && requirements.needRankedDocs && topDocsReq.sort.empty()
+        && collapse == nullptr && diversify == nullptr && !estimateCount
+        && (requirements.needsCount() || requirements.needExactDomain)
+        && query->prefersExternalFiltersForTally()) {
+      foldFilters = false;
+    }
+    auto* planningContext = createPlanningContext(name);
+    auto visitFilterSources = [&](auto&& visit) {
+      for (const auto& filter : filters) {
+        for (size_t i = 0; i < filter.sourceCount(); i++) visit(*filter.source(i));
+      }
+    };
+    // Separate prepared filters give ranking and pins the same selection.
+    bool validatedFilters = pins && foldFilters;
+    if (validatedFilters) {
+      visitFilterSources([&](const Query& filter) {
+        filter.validateLogical(*planningContext);
+        if (filter.mayRequirePreparation() || logicalConsumesDomain(filter)) foldFilters = false;
+      });
+    }
     if (foldFilters) {
-      auto mandatory = req.requestPool.make_span<Query*>(1);
-      mandatory[0] = query;
       auto filterClauses = req.requestPool.make_span<Query*>(filters.size());
       for (size_t i = 0; i < filters.size(); i++) {
         filterClauses[i] = filters[i].query;
       }
-      query = req.requestPool.make<BooleanQuery>(
-        mandatory, std::span<Query*>{}, std::span<Query*>{}, filterClauses);
+      query = foldListFilters(query, filterClauses);
     }
     // The test-only wrapper must cover the complete effective query. This
     // also leaves the Boolean tree visible to normalization before wrapping.
@@ -2128,30 +3030,27 @@ public:
       domainQuery = req.requestPool.make<ForcePrepareQuery>(domainQuery);
     }
 
-    auto parsedSorts = parseSorts(topDocsReq.sort);
-    std::optional<SortPlan> headSort;
-    if (topDocsReq.collapse && !topDocsReq.collapse->head_sort.empty()) {
-      headSort = parseSorts(topDocsReq.collapse->head_sort);
+    Query* quoteCountQuery = nullptr;
+    if (tryQuote && estimateCount) {
+      auto clauses = req.requestPool.make_span<Query*>(filters.size());
+      std::ranges::transform(filters, clauses.begin(), &ParsedFilter::query);
+      quoteCountQuery = foldListFilters(withMinScore(resultQuery), clauses);
     }
-    auto* planningContext = createPlanningContext(name);
     // One unconditional serial pass validates the complete effective query,
     // including score decorations that an unscored Weight would not consume.
     // Folded filters are already children of query; passive filters remain
     // separate roots and must be visited explicitly.
     query->validateLogical(*planningContext);
+    if (quoteCountQuery) quoteCountQuery->validateLogical(*planningContext);
+    else if (tryQuote) resultQuery->validateLogical(*planningContext);
     if (domainQuery != query && req.testForcePrepare) {
       // The test-only domain product has its own ForcePrepareQuery root. Its
       // child is already in the effective tree, but the wrapper itself is a
       // separate createWeight root and must make the same explicit visit.
       domainQuery->validateLogical(*planningContext);
     }
-    if (!foldFilters) {
-      for (const auto& filter : filters) {
-        for (size_t i = 0; i < filter.sourceCount(); i++) {
-          filter.source(i)->validateLogical(*planningContext);
-        }
-      }
-    }
+    if (!foldFilters && !validatedFilters)
+      visitFilterSources([&](const Query& filter) { filter.validateLogical(*planningContext); });
     validateUnselectedQueryFacetQueries(
         topDocsReq.ops, *planningContext);
     validateDomainQueries(parsedDomains, *planningContext);
@@ -2163,6 +3062,11 @@ public:
       routedFilters = !domainVariants.empty();
     }
 
+    auto withoutSelections = stepSelections ? stepDomain(domainQuery, filters, domainVariants)
+                                            : TopDocsReq::StepDomain{};
+    if (withoutSelections.query && withoutSelections.query != query)
+      withoutSelections.query->validateLogical(*planningContext);
+
     // Flags for this request's main query. Filters inherit these after
     // buildFilterWeights clears NEED_SCORES.
     //
@@ -2173,9 +3077,10 @@ public:
     // iterators. Ranked requests need scores only when their normalized sort
     // plan consumes score (default ranking, SCORE, or a score-dependent EXPR).
     int32_t requestFlags = 0;
-    if (limit > 0 && (placement != TopDocsPlacement::ROW_OP || topDocsReq.query || selectedRows)
+    if (requirements.needRankedDocs && (placement != TopDocsPlacement::ROW_OP || topDocsReq.query || selectedRows)
         && (topDocsReq.get_scores || parsedSorts.rankNeedsScores
-            || (headSort && headSort->rankNeedsScores))) {
+            || (headSort && headSort->rankNeedsScores)
+            || (pins && std::ranges::contains(topDocsReq.fields, std::string_view("_score_"))))) {
       requestFlags |= Query::NEED_SCORES;
     }
     // Document cardinality is not a distinct-group count; collapse totals
@@ -2190,6 +3095,12 @@ public:
     // holds the competitive threshold at lowest until countLimit hits.
     bool boundedCount = exactCountTopKShape
         && placement == TopDocsPlacement::ROOT_OP && requirements.isBounded();
+    bool splitPositionalRanking = requirements.needRankedDocs
+        && (requirements.countLimit < 0 || requirements.needExactDomain)
+        && collapse == nullptr && diversify == nullptr && !parsedSorts.useFieldSort
+        && !topDocsReq.min_score && !estimateCount && !routedFilters
+        && !TypoQuery::exhaustiveProximityForTests
+        && topCount < maxDoc && query->hasPositionalPrices();
     // Competitive-score pruning requires a score-ranked heap. Sub-ops permit
     // pruning because a separate exhaustive windowed pass produces their
     // complete match domain and exact count before the ranking pass. Match-all
@@ -2205,40 +3116,83 @@ public:
     bool pureCountShape = placement != TopDocsPlacement::ROW_OP
         && collapse == nullptr && diversify == nullptr
         && !QueryPrep::disableWholeMembershipPlanForTests
-        && limit == 0 && requirements.needsCount()
+        && !requirements.needRankedDocs && requirements.needsCount()
         && !requirements.needExactDomain && !parsedSorts.useFieldSort
         && (foldFilters || filters.empty());
     auto* qr = luxir::arenaCreate<TopDocsReq>(
         req.arena, req, view(), name, topDocsReq, *planningContext,
         query, resultQuery, filters, std::move(domainVariants), requirements,
-        topCount, std::move(parsedSorts), collapse, diversify, std::move(headSort),
+        pageEnd, rowsToKeep, topCount, reportCount, list,
+        std::move(parsedSorts), collapse, diversify, std::move(headSort),
         scoreProfile, (requestFlags & Query::NEED_SCORES) != 0,
         TopDocsReq::Preparation{
             .domainQuery = domainQuery,
+            .withoutSelections = withoutSelections,
             .weightFlags = requestFlags & ~Query::NEED_SCORES,
             .placement = placement,
             .foldFilters = foldFilters,
             .routedFilters = routedFilters,
             .allowPruning = allowPruning,
             .exactCountTopKShape = exactCountTopKShape,
+            .splitPositionalRanking = splitPositionalRanking,
             .boundedCount = boundedCount,
             .pureCountShape = pureCountShape,
-            .estimateCount = estimateCount,
+            .estimateCount = estimateCount && !tryQuote,
+            .quoteCountQuery = quoteCountQuery,
         });
     qr->windowCapped = windowCapped;
+    qr->pins = pins;
+    matchKeys->plan(*planningContext);
+    qr->matchKeys = matchKeys;
+    if (tryQuote) {
+      qr->openQuote = quote->analyzed;
+      if (!list->record) list->record = &req.openRecord(name);
+      qr->quoteRun = list->record->addQueryProfile(name);
+    }
     req.addMaterializationStep(*qr);
-    if (placement != TopDocsPlacement::FUSION_SOURCE && !topDocsReq.decorate.empty()) {
-      DecoratorContext::QuerySource source{qr->resultQuery, qr->planning};
-      DecoratorContext dc{req, parseContext, {&source, 1}};
-      qr->decorators = HitDecoratorRegistry::global().make(topDocsReq.decorate, dc);
-      req.addMaterializationStep<&TopDocsReq::bindDecorators>(*qr);
-    } else if (placement == TopDocsPlacement::FUSION_SOURCE && !topDocsReq.decorate.empty()) {
+    if (list && list->any()) {
+      if (!tryQuote) qr->stepRun = list->record->addQueryProfile(name);
+      if (list->mayAdvance() && req.resolvedFields) {
+        std::string when;
+        for (const auto& gate : list->gates) {
+          if (!gate.mayOpen()) continue;
+          when += when.empty() ? " " : ", ";
+          when += gate.below ? std::format("for fewer than {} {}", *gate.below, collapse ? "groups" : "documents") : "always";
+          if (!gate.setting.empty()) when += std::format(" ({})", gate.setting);
+        }
+        req.resolvedFields->push_back(std::format("op {}: step {} of the query; the next one runs{}{}", name, list->step, when,
+            withoutSelections ? " without selections, or none with them" : ""));
+      }
+    }
+    if (placement != TopDocsPlacement::FUSION_SOURCE) {
+      if (!topDocsReq.decorate.empty()) {
+        DecoratorContext::QuerySource source{qr->resultQuery, qr->planning};
+        DecoratorContext dc{req, parseContext, {&source, 1}};
+        qr->decorators = HitDecoratorRegistry::global().make(topDocsReq.decorate, dc);
+      }
+      if (topDocsReq.matched_queries) {
+        addNamedQueries(qr->decorators,
+            matchedClauses(*topDocsReq.matched_queries, *names,
+                [&](const api::TopDocs*) { return std::span<const ParsedFilter>(filters); }, {}),
+            topDocsReq.matched_queries->scores);
+      }
+      if (topDocsReq.highlight) addHighlight(qr->decorators, *topDocsReq.highlight, qr->planning, name);
+      if (!qr->decorators.empty()) req.addMaterializationStep<&TopDocsReq::bindDecorators>(*qr);
+    } else if (!topDocsReq.decorate.empty()) {
       throw RequestError("fusion sources cannot decorate; put decorate on fusion");
     }
     if (firstQuery == nullptr) {
       firstQuery = qr;
     }
     return qr;
+  }
+
+  static void refuseMatchKeys(std::span<const std::string_view> fields, std::string_view where) {
+    for (auto field : fields) {
+      if (matchKeyNamed(field)) {
+        throw RequestError(std::format("fields '{}' is not available in {}. Use it in the sort or fields of a list.", field, where));
+      }
+    }
   }
 
   std::span<ParsedFilter> parseFilters(
@@ -2396,6 +3350,7 @@ public:
     if (offset < 0) {
       throw std::runtime_error(fusionPrefix(name) + "offset must be >= 0");
     }
+    refuseMatchKeys(fusionProto.fields, "a fusion");
     if (fusionProto.sources.empty()) {
       throw std::runtime_error(fusionPrefix(name) + "requires at least one source");
     }
@@ -2419,8 +3374,14 @@ public:
     for (const auto& entry : sourceEntries) sourceNames.push_back(entry.first);
     auto weights = resolveSourceWeights(name, fusionProto.weights, sourceNames);
     std::vector<FusionOp::Normalizer> normalizers;
+    LinearCombination combination;
     if (const auto* linear = std::get_if<luxir::api::LinearFusion>(&fusionProto.method)) {
       normalizers = resolveSourceNormalizers(name, *linear, sourceNames);
+      combination = resolveCombination(name, *linear);
+    }
+    if (fusionProto.explain_sources && fusionProto.row_ops.contains(FusionOp::SOURCES_COLUMN)) {
+      throw std::runtime_error(fusionPrefix(name) + "row_ops '"
+          + std::string(FusionOp::SOURCES_COLUMN) + "' conflicts with explain_sources");
     }
 
     // Build each source as a full TopDocsReq, wired to deliver its merged
@@ -2431,6 +3392,10 @@ public:
     // indirect), so srcProto is the message itself.  A zero-weight source is
     // disabled: it is neither parsed nor executed, so its documents never
     // reach the fused list, found, or the ops domain.
+    // The sources and the fusion filters share one name scope.
+    auto* outerNames = names;
+    auto restoreNames = scope_guard([&]() noexcept { names = outerNames; });
+    auto& fusionNames = openNames(&fusionProto);
     std::vector<TopDocsReq*> sources;
     std::vector<double> sourceWeights;
     std::vector<FusionOp::Normalizer> sourceNormalizers;
@@ -2465,8 +3430,11 @@ public:
 
     auto parseContext = createParseContext(name);
     ProtobufQueryParser parser(parseContext);
+    parseContext.fusionFilter = parseContext.inFilter = true;
     auto sharedFilters = parseFilters(
         parser, fusionProto.filter, nullptr, "fusion.filter");
+    parseContext.fusionFilter = parseContext.inFilter = false;
+    names = outerNames;
     for (const auto& filter : sharedFilters) {
       filter.query->validateLogical(sources.front()->planning);
     }
@@ -2485,6 +3453,9 @@ public:
       method, rrfK);
     req.addMaterializationStep(*fusion);
     fusion->sourceNormalizers = std::move(sourceNormalizers);
+    fusion->combination = combination.combination;
+    fusion->missing = combination.missing;
+    fusion->missingValue = combination.missingValue;
 
     fusion->collapse = collapse;
     fusion->windowCapped = windowCapped;
@@ -2498,8 +3469,23 @@ public:
       }
       DecoratorContext dc{req, parseContext, resultQueries};
       fusion->decorators = HitDecoratorRegistry::global().make(fusionProto.decorate, dc);
-      req.addMaterializationStep<&FusionOp::bindDecorators>(*fusion);
     }
+    if (fusionProto.matched_queries) {
+      auto filtersOf = [&](const api::TopDocs* list) {
+        auto source = std::ranges::find(fusion->sources, list, [](const TopDocsReq* source) {
+          return &source->topDocsProto;
+        });
+        assert(source != fusion->sources.end());
+        return std::span<const ParsedFilter>((*source)->filters);
+      };
+      addNamedQueries(fusion->decorators,
+          matchedClauses(*fusionProto.matched_queries, fusionNames, filtersOf, sharedFilters),
+          fusionProto.matched_queries->scores);
+    }
+    if (fusionProto.highlight) {
+      addHighlight(fusion->decorators, *fusionProto.highlight, fusion->sources.front()->planning, name);
+    }
+    if (!fusion->decorators.empty()) req.addMaterializationStep<&FusionOp::bindDecorators>(*fusion);
     fusion->diverseSources = std::ranges::any_of(fusion->sources,
         [](const TopDocsReq* source) { return source->collapse != nullptr || source->diversify != nullptr; });
 
@@ -2511,6 +3497,7 @@ public:
       src->parent = fusion;
     }
 
+    parseRowOps(*fusion, fusionProto.row_ops, fusionProto.fields, fusionNames, depth);
     addSubs(*fusion, fusionProto.ops, depth, OpsPlacement::FUSION);
     if (collapse) {
       inheritedFacetMeasure = nullptr;
@@ -2528,10 +3515,11 @@ ProtobufSearchParser::ProtobufSearchParser(SearchRequest& req) : req(req) {
 }
 
 RootOp* ProtobufSearchParser::parse() {
-  assert(req.stage == SearchRequest::Stage::INACTIVE);
-  req.stage = SearchRequest::Stage::LOGICAL;
-  req.logicalRoot = SearchParserImpl(req).parse();
-  return req.logicalRoot;
+  auto& round = req.round;
+  assert(round.stage == SearchRequest::Stage::INACTIVE);
+  round.stage = SearchRequest::Stage::LOGICAL;
+  round.logicalRoot = SearchParserImpl(req, round.lists).parse();
+  return round.logicalRoot;
 }
 
 } // luxir

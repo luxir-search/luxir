@@ -254,6 +254,8 @@ struct ReplicationFollower::Impl {
     // advertised: the source's current commit; serving: installed locally;
     // acknowledged: last serving commit the source accepted. Independent.
     std::optional<CommitId> advertised, serving, acknowledged;
+    // What the first catalog announced; `serving` must reach it before ready().
+    std::optional<CommitId> target;
     std::string error;
     bool busy = false, waiting = false, remove = false, unavailable = false, retiring = false;
     std::string seenBoot; // last boot advertising this incarnation or its selected name
@@ -304,7 +306,7 @@ struct ReplicationFollower::Impl {
   std::map<std::string, Mapping> mappings;
   bool mappingPending = false; // a pass was skipped while another ran; an idle worker runs it
   std::mutex mappingMutex;
-  bool connected = false, discovered = false;
+  bool connected = false, discovered = false, ready = false;
   uint64_t lastContact = 0;
   std::string boot, discoveryError;
   std::string cursor;
@@ -517,6 +519,7 @@ struct ReplicationFollower::Impl {
     std::lock_guard lock(mutex);
     if (boot != catalog.boot) for (auto& [key, state] : states) state.acknowledged.reset();
     boot = catalog.boot; cursor = catalog.cursor;
+    bool first = !discovered;
     connected = discovered = true; discoveryError.clear();
     std::map<std::string, Mapping> next;
     for (const auto& tenant : catalog.tenants) {
@@ -542,6 +545,7 @@ struct ReplicationFollower::Impl {
       if (state.name != name) state.acknowledged.reset();
       state.name = name; state.unavailable = !entry.available;
       observe(state, announced, true, boot);
+      if (first) state.target = state.advertised;
       state.replaceEmpty = replaceEmpty;
       if (!state.busy && state.serving && state.advertised == state.serving && state.acknowledged == state.serving) {
         state.error.clear(); state.failures = 0; state.retry = {};
@@ -1188,6 +1192,27 @@ void ReplicationFollower::repair(const CollectionId& id, const std::shared_ptr<C
   }
   impl->changed.notify_all();
 }
+bool ReplicationFollower::ready(std::string& pending) {
+  std::lock_guard lock(impl->mutex);
+  if (impl->ready) return true;
+  if (!impl->discovered) {
+    bool installed = std::ranges::any_of(impl->states, [](const auto& entry) { return entry.second.serving.has_value(); });
+    if (installed && !impl->discoveryError.empty()) return impl->ready = true;
+    pending = "the source catalog has not been read";
+    return false;
+  }
+  for (const auto& [key, state] : impl->states) {
+    // A collection the source no longer offers, or one that keeps failing,
+    // must not keep every follower of a source out of rotation.
+    if (!state.target || !state.advertised || state.unavailable || state.failures >= 3) continue;
+    if (state.serving && state.serving->incarnation == state.target->incarnation
+        && state.serving->index_gen >= state.target->index_gen) continue;
+    pending = state.name.label() + ": catching up with the source";
+    return false;
+  }
+  return impl->ready = true;
+}
+
 void ReplicationFollower::stats(api::ReplicationStatus& out, std::pmr::memory_resource& arena) {
   std::lock_guard lock(impl->mutex);
   auto str = [&](std::string_view value) { return api::build::arenaStr(arena, value); };

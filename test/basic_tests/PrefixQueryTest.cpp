@@ -6,7 +6,11 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <format>
 #include <limits>
+#include <map>
+#include <random>
+#include <ranges>
 
 #include "test/LuxirTest.h"
 #include "test/TestIndex.h"
@@ -452,7 +456,7 @@ TEST_F(PrefixQueryTest, lazyRoutingKeepsCountMaterialized) {
   }
 }
 
-TEST_F(PrefixQueryTest, lazyCrossoverRoutesHugeExpansionToHeap) {
+TEST_F(PrefixQueryTest, forcedCursorsTakeAnyNumberOfTerms) {
   TestIndex ti;
   TestField field(ti, "foo_w");
   field.startIndexing();
@@ -464,10 +468,8 @@ TEST_F(PrefixQueryTest, lazyCrossoverRoutesHugeExpansionToHeap) {
   ti.flush();
   field.startReading();
 
-  // Past the term cap AUTO routes to the heap scorer; every term here is a
-  // pulsed single-doc term, so full iteration drives the pulsed-heavy path
-  // to exhaustion.
-  for (ScorerMode mode : {ScorerMode::AUTO, ScorerMode::FORCE_WINDOWED}) {
+  // Every term is a pulsed single-doc term.
+  for (ScorerMode mode : {ScorerMode::FORCE_HEAP, ScorerMode::FORCE_WINDOWED}) {
     ScorerModeGuard guard(mode);
     MemPool pool;
     Query::Context context(pool, *ti.reader);
@@ -475,10 +477,9 @@ TEST_F(PrefixQueryTest, lazyCrossoverRoutesHugeExpansionToHeap) {
     auto* scorer = prefix.createWeight(
         context, Query::NEED_SCORES | Query::ALLOW_PRUNING)
         ->createScorer(pool, context.topReader.segments()[0]);
-    if (mode == ScorerMode::AUTO) {
+    if (mode == ScorerMode::FORCE_HEAP) {
       ASSERT_NE(dynamic_cast<UnionHeapScorer*>(scorer), nullptr);
     } else {
-      // The forced windowed arm has no term cap.
       ASSERT_NE(dynamic_cast<UnionLazyScorer*>(scorer), nullptr);
     }
     int32_t count = 0;
@@ -642,7 +643,7 @@ TEST_F(PrefixQueryE2ETest, stringField) {
 }
 
 // Docs a capped prefix query matches in one segment, in iteration order, plus
-// how many expanded terms the segment retained.
+// how many terms the expansion has.
 static std::pair<std::vector<int32_t>, size_t> cappedPrefixDocs(
     TestIndex& ti, std::string_view prefix, int32_t maxExpansions, int32_t flags) {
   MemPool pool;
@@ -656,7 +657,7 @@ static std::pair<std::vector<int32_t>, size_t> cappedPrefixDocs(
   for (int32_t d = scorer->next(); d != PostingsReader::END; d = scorer->next()) {
     docs.push_back(d);
   }
-  return {docs, weight->expansionMemoRetainedStatesForTests(segment)};
+  return {docs, weight->expansionTermCountForTests(segment)};
 }
 
 // max_expansions keeps the highest-docFreq terms (ties to the lower term) and
@@ -764,9 +765,9 @@ TEST_F(PrefixQueryTest, maxExpansionsAbove4096) {
   for (int32_t doc = 0; doc < 5001; doc++) field.add(doc, std::format("pre{:05}", doc));
   ti.flush();
   field.startReading();
-  auto [docs, retained] = cappedPrefixDocs(ti, "pre", 5000, Query::NEED_SCORES | Query::ALLOW_PRUNING);
+  auto [docs, terms] = cappedPrefixDocs(ti, "pre", 5000, Query::NEED_SCORES | Query::ALLOW_PRUNING);
   ASSERT_EQ(5000u, docs.size());
-  EXPECT_EQ(5000u, retained);
+  EXPECT_EQ(5000u, terms);
   for (int32_t doc = 0; doc < 5000; doc++) EXPECT_EQ(doc, docs[doc]);
 }
 
@@ -797,7 +798,42 @@ TEST_F(PrefixQueryTest, selectionMemoryGrowsWithMatchesAndIsReleased) {
       EXPECT_EQ(PostingsReader::END, scorer->next());
       EXPECT_GT(tracker.peak(), 0u);
       EXPECT_LE(tracker.peak(), ceiling);
+      weight->releaseSegmentState(segment);
     }
+    EXPECT_EQ(0u, tracker.bytes());
+  }
+}
+
+TEST_F(PrefixQueryTest, gatheredSetIsChargedBeforeItIsMade) {
+  constexpr int32_t maxDoc = 20000;
+  TestIndex ti;
+  TestField field(ti, "foo_w");
+  field.startIndexing();
+  for (int32_t doc = 0; doc < maxDoc; doc++) field.add(doc, "pre" + std::to_string(doc % 400));
+  ti.flush();
+  field.startReading();
+  size_t bytes = RAMBitDocSet::ramBytesForSize(maxDoc);
+  for (bool fits : {false, true}) {
+    MemPool pool;
+    RequestMemTracker tracker(fits ? bytes : bytes - 1);
+    google::protobuf::Arena arena;
+    auto* planning = luxir::arenaCreate<Query::PlanningContext>(
+        arena, pool, *ti.reader, Query::PlanningContext::Limits{}, nullptr,
+        FilterKeyContext{}, nullptr, &tracker);
+    PrefixQuery query("foo_w", "pre");
+    auto* weight = query.createWeight(*Query::Context::create(&arena, *planning), 0);
+    auto& segment = ti.reader->segments()[0];
+    if (!fits) {
+      EXPECT_THROW(weight->createScorer(pool, segment), ResourceExhaustedError);
+    } else {
+      auto* scorer = weight->createScorer(pool, segment);
+      int32_t matches = 0;
+      while (scorer->next() != PostingsReader::END) matches++;
+      EXPECT_EQ(maxDoc, matches);
+      EXPECT_EQ(bytes, tracker.bytes());
+      weight->releaseSegmentState(segment);
+    }
+    EXPECT_EQ(fits ? bytes : 0, tracker.peak());
     EXPECT_EQ(0u, tracker.bytes());
   }
 }
@@ -827,4 +863,332 @@ TEST_F(PrefixQueryTest, cappedSelectionSpillsToBitset) {
     EXPECT_FLOAT_EQ(1.0f, scorer->score());
   }
   EXPECT_EQ(PostingsReader::END, scorer->next());
+}
+
+// Whatever part a beginning plays in a request, it finds the set that another
+// request gathered, and the answers are those of a node without a cache.
+TEST(PrefixQueryCacheTest, everyRoleSharesOneSet) {
+  LuxirConfig cachedConfig;
+  LuxirConfig plainConfig;
+  plainConfig.queryCacheBytes = 0;
+  cachedConfig.index.parallel_update_chunk_docs = plainConfig.index.parallel_update_chunk_docs = 0;
+  LuxirNode cachedNode(cachedConfig);
+  LuxirNode plainNode(plainConfig);
+  CollectionHelper cached(cachedNode);
+  CollectionHelper plain(plainNode);
+  for (int32_t segment = 0; segment < 3; segment++) {
+    std::vector<Doc> docs;
+    std::vector<std::string> gone;
+    for (int32_t i = 0; i < 1200; i++) {
+      std::string id = std::format("d{}_{}", segment, i);
+      // The last segment has a word with "a" in every doc.
+      std::string body = segment == 2 ? "a0" : "x";
+      for (int32_t w = 1 + (int32_t) (random() % 6); w > 0; w--) {
+        body += std::format(" {}{}", "abc"[random() % 3], random() % (w == 1 ? 9 : 700));
+      }
+      if (segment == 1 && random() % 10 == 0) gone.push_back(id);
+      docs.push_back(flatdoc("id", id, "body_w", body, "cat_s", std::to_string(random() % 5)));
+    }
+    for (auto* helper : {&cached, &plain}) {
+      ASSERT_TRUE(helper->indexAll(docs, UpdateMessage::COMMIT).success);
+      if (!gone.empty()) {
+        ASSERT_TRUE(helper->deleteByIds(gone, UpdateMessage::COMMIT).success);
+      }
+    }
+  }
+
+  constexpr int ROLES = 9;
+  auto run = [&](LuxirNode& node, int role, std::string_view word) {
+    auto req = localReq(node.getSearchEngine());
+    auto& cur = req->collection("main").topDocs("q");
+    auto& mr = cur.mr();
+    auto prefix = qb::prefix(mr, "body_w", word);
+    auto lead = qb::match(mr, "body_w", "x");
+    switch (role % 3) {
+      case 0: cur.rawQuery() = role < 6 ? prefix
+          : qb::boolean(mr, {}, {prefix, qb::prefix(mr, "body_w", "c")}); break;
+      case 1: cur.rawQuery() = role < 6 ? qb::boolean(mr, {lead, prefix})
+          : qb::boolean(mr, {lead}, {}, {prefix}); break;
+      case 2: cur.rawQuery() = role < 6 ? qb::boolean(mr, {lead}, {prefix})
+          : qb::boolean(mr, {lead}, {}, {}, {prefix}); break;
+    }
+    cur.fields({"id"}).limit(20).getScores();
+    if (role >= 3) cur.countLimit();
+    if (role >= 3 && role < 6) cur.facet("f", "cat_s");
+    req->execute(false);
+    EXPECT_OK(req);
+    std::string json;
+    for (const auto* response : req->responses) {
+      for (const auto& [name, value] : response->proto.ops) EXPECT_TRUE(api::write_json(*value, json));
+    }
+    return json;
+  };
+  std::vector<std::pair<int, std::string>> requests;
+  for (int role = 0; role < ROLES; role++) {
+    for (auto word : {"a", "b1", "c", "nothing"}) requests.emplace_back(role, word);
+  }
+  for (int round = 0; round < 4; round++) {
+    std::shuffle(requests.begin(), requests.end(), std::mt19937((uint32_t) random()));
+    for (const auto& [role, word] : requests) {
+      EXPECT_EQ(run(plainNode, role, word), run(cachedNode, role, word)) << role << " " << word;
+    }
+  }
+  auto saved = SkipStats::enabled;
+  SkipStats::reset();
+  SkipStats::enabled = true;
+  for (const auto& [role, word] : requests) {
+    // The lists of these have no full block, so the first request that the
+    // cache knew left the whole set there.
+    if (word == "b1" || word == "c") run(cachedNode, role, word);
+  }
+  EXPECT_EQ(0, SkipStats::multitermExpansions);
+  SkipStats::enabled = saved;
+}
+
+// Once the cache knows a prefix, segments without any of its words are not
+// asked for them again.
+TEST(PrefixQueryCacheTest, segmentsWithoutWordsAreRemembered) {
+  LuxirNode node;
+  CollectionHelper helper(node);
+  for (int32_t segment = 0; segment < 3; segment++) {
+    ASSERT_TRUE(helper.indexAll({flatdoc("id", std::to_string(segment), "body_w", segment == 1 ? "a some z" : "a z")},
+                                UpdateMessage::COMMIT).success);
+  }
+  auto matches = [&](std::string_view word) {
+    auto req = localReq(node.getSearchEngine());
+    auto& cur = req->collection("main").topDocs("q");
+    cur.rawQuery() = qb::prefix(cur.mr(), "body_w", word);
+    req->execute(false);
+    EXPECT_OK(req);
+    return req->getDocs().size();
+  };
+  auto saved = SkipStats::enabled;
+  for (auto [word, count] : {std::pair("so", 1u), {"nothing", 0u}}) {
+    for (int i = 0; i < 3; i++) {
+      SkipStats::reset();
+      SkipStats::enabled = true;
+      EXPECT_EQ(count, matches(word));
+      SkipStats::enabled = saved;
+      EXPECT_EQ(i < 2 ? 3 : (int) count, SkipStats::multitermExpansions) << word << " " << i;
+    }
+  }
+}
+
+// A clause whose alternatives match nothing in the segment is read by windows
+// only if they hold enough of its matches.
+TEST(PrefixQueryCacheTest, fewMatchesOfTheOnlyLiveClauseArePulled) {
+  LuxirNode node;
+  CollectionHelper helper(node);
+  std::vector<Doc> docs;
+  for (int32_t i = 0; i < 20000; i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "body_w",
+                           i % 4000 == 0 ? "a rare z" : i % 10 == 0 ? "a often z" : "a z"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  std::optional<bool> pulled;
+  Signal::listen("topDocsCollector", [&](void* payload, void*, void*) -> void* {
+    pulled = static_cast<SkipStats::CollectorSelection*>(payload)->collector == SkipStats::Collector::PULL;
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("topDocsCollector"); });
+  // A prefix asked for again is known to match nothing.
+  std::string prefix = "n";
+  for (auto [word, count] : {std::pair("rare", 5), {"often", 1995}}) {
+    for (int64_t limit : {0, 10}) {
+      prefix += "o";
+      auto req = localReq(node.getSearchEngine());
+      auto& top = req->collection("main").topDocs("q");
+      top.rawQuery() = qb::boolean(top.mr(), {}, {qb::match(top.mr(), "body_w", word), qb::prefix(top.mr(), "body_w", prefix)});
+      top.limit(limit).countLimit();
+      SkipStatsGuard stats;
+      pulled.reset();
+      req->execute(false);
+      EXPECT_OK(req);
+      EXPECT_EQ(count, req->getMatchCount());
+      EXPECT_EQ(count == 5, pulled) << word << " " << limit;
+    }
+  }
+}
+
+// The domain of a facet over alternatives is not collected a doc at a time,
+// whichever way their scores combine and however many of them a segment has
+// words for, unless the segment has few matches.
+// An offer to the cache needs no request memory beyond the set itself, and
+// typed prefixes leave a filter's history alone.
+TEST_F(PrefixQueryTest, offersNeedNoMemoryAndPrefixesHaveTheirOwnHistory) {
+  constexpr int32_t maxDoc = 20000;
+  TestIndex ti;
+  TestField field(ti, "foo_w");
+  field.startIndexing();
+  for (int32_t doc = 0; doc < maxDoc; doc++) {
+    field.add(doc, (doc % 100 == 0 ? "few" : "many") + std::to_string(doc % 50));
+  }
+  ti.flush();
+  CommitSnapshotRegistry snapshots(ti.dir, {.maxBytes = 1 << 20, .minSegmentDocs = 0, .admissionHistorySize = 4});
+  snapshots.openLocalSnapshot();
+  auto reader = snapshots.readers.getReader();
+  auto& segment = reader->segments()[0];
+  size_t bitset = RAMBitDocSet::ramBytesForSize(maxDoc);
+
+  // One request for a prefix: the bitset it read, and whether the cache shares it.
+  auto request = [&](std::string_view text, size_t ceiling, auto&& check) {
+    MemPool pool;
+    RequestMemTracker tracker(ceiling);
+    google::protobuf::Arena arena;
+    auto* planning = luxir::arenaCreate<Query::PlanningContext>(
+        arena, pool, *reader, Query::PlanningContext::Limits{}, nullptr,
+        FilterKeyContext{.schemaGen = reader->schema()->gen_, .timeZone = {}}, nullptr, &tracker);
+    auto& context = *Query::Context::create(&arena, *planning);
+    PrefixQuery query("foo_w", text);
+    auto* weight = query.createWeight(context, 0);
+    auto* use = context.getFilterUse(query, FilterCache::AdmissionLane::EXPANSION);
+    // The accounting that charges what a request keeps in its use.
+    use->enableRoutedAccounting(0, tracker, "test");
+    auto* scorer = weight->createScorer(pool, segment);
+    auto resident = use->look(0);
+    check(scorer, resident ? resident->docSet() : nullptr);
+    EXPECT_LE(tracker.peak(), ceiling);
+    weight->releaseSegmentState(segment);
+    EXPECT_EQ(0u, tracker.bytes());
+  };
+  auto notKept = [](Query::Scorer*, DocSet* set) { EXPECT_EQ(nullptr, set); };
+  request("many", bitset, notKept);
+  request("many", bitset, [](Query::Scorer* scorer, DocSet* set) {
+    auto* eager = dynamic_cast<MultiTermQuery::Scorer*>(scorer);
+    ASSERT_NE(nullptr, eager);
+    ASSERT_NE(nullptr, set);
+    ASSERT_EQ(DocSet::BITSET, set->type);
+    EXPECT_EQ(eager->bitWordsForTests(), ((BitDocSet*) set)->bits().words);
+    EXPECT_EQ(maxDoc - maxDoc / 100, set->card());
+  });
+  // A small set is kept as an array when there is memory to make one.
+  request("few", bitset, notKept);
+  request("few", bitset, notKept);
+  request("few", 2 * bitset, [](Query::Scorer*, DocSet* set) {
+    ASSERT_NE(nullptr, set);
+    EXPECT_EQ(DocSet::ARRAY, set->type);
+    EXPECT_EQ(maxDoc / 100, set->card());
+  });
+
+  MemPool pool;
+  PrefixQuery filter("foo_w", "many1");
+  auto filterAdmitted = [&]() {
+    Query::Context context(pool, *reader, {}, nullptr,
+        FilterKeyContext{.schemaGen = reader->schema()->gen_, .timeZone = {}});
+    return context.getFilterUse(filter)->wasAdmitted();
+  };
+  EXPECT_FALSE(filterAdmitted());
+  for (int32_t i = 20; i < 40; i++) request("many" + std::to_string(i), bitset, [](Query::Scorer*, DocSet*) {});
+  EXPECT_TRUE(filterAdmitted());
+}
+
+TEST(PrefixQueryCacheTest, facetOverAlternativesIsNotPulled) {
+  CollectionHelper helper;
+  struct Row { size_t segment; std::string id, title, body; int cat; };
+  std::vector<Row> rows;
+  for (size_t segment = 0; segment < 4; segment++) {
+    std::vector<Doc> docs;
+    std::vector<std::string> gone;
+    for (int32_t i = 0; i < 9000; i++) {
+      Row row{segment, std::format("d{}_{}", segment, i), "x", "x", (int)(random() % 4)};
+      // No title begins with "a" in the second segment, and the third has no titles.
+      if (random() % 3 == 0) row.title += std::format(" {}{}", segment == 1 ? 'b' : "ab"[random() % 2], random() % 40);
+      for (auto w = random() % 4; w > 0; w--) row.body += std::format(" {}{}", "abc"[random() % 3], random() % 40);
+      if (segment == 2) row.title.clear();
+      docs.push_back(flatdoc("id", row.id, "body_w", row.body, "cat_s", std::to_string(row.cat)));
+      if (segment != 2) docs.back().push_back(flatdoc("title_w", row.title)[0]);
+      if (segment == 3 && random() % 10 == 0) gone.push_back(row.id);
+      else rows.push_back(std::move(row));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    if (!gone.empty()) {
+      ASSERT_TRUE(helper.deleteByIds(gone, UpdateMessage::COMMIT).success);
+    }
+  }
+
+  std::array<bool, 4> pulled{};
+  Signal::listen("topDocsCollector", [&](void* payload, void*, void*) -> void* {
+    const auto& selected = *static_cast<SkipStats::CollectorSelection*>(payload);
+    pulled.at((size_t)selected.segment) = selected.collector == SkipStats::Collector::PULL;
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("topDocsCollector"); });
+  struct Clause { bool title, prefix; std::string word; float boost; };
+  auto run = [&](const std::vector<Clause>& clauses, bool best, const std::string& filter, bool facet) {
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("main").topDocs("q");
+    std::pmr::vector<api::Query> alternatives(&top.mr());
+    for (const auto& clause : clauses) {
+      auto field = clause.title ? "title_w" : "body_w";
+      alternatives.push_back(qb::boost(top.mr(), clause.prefix ? qb::prefix(top.mr(), field, clause.word)
+                                                               : qb::match(top.mr(), field, clause.word), clause.boost));
+    }
+    top.rawQuery() = best ? qb::disMax(top.mr(), {alternatives[0], alternatives[1]}, 0.3f)
+                          : qb::boolean(top.mr(), {}, alternatives);
+    if (!filter.empty()) top.rawQuery() = qb::boolean(top.mr(), {top.rawQuery()}, {}, {}, {qb::match(top.mr(), "cat_s", filter)});
+    top.fields({"id"}).getScores().limit(10);
+    if (facet) top.countLimit().facet("f", "cat_s");
+    SkipStatsGuard stats;
+    req->execute(false);
+    EXPECT_OK(req);
+    return req;
+  };
+  auto page = [](const LocalReq& req) {
+    std::vector<std::pair<std::string, float>> page;
+    auto& columns = req.docList()->columns;
+    const auto* ids = columns.find("id");
+    if (ids == nullptr) return page;
+    auto& scores = std::get<api::ColFloat>(columns.find("_score_")->kind).v;
+    for (auto id : std::get<api::ColStr>(ids->kind).v) page.emplace_back(id, scores[page.size()]);
+    return page;
+  };
+  // Few matches are read once. The prefix has the lists of one word, and in
+  // these segments half as many docs as where every title begins with "b".
+  run({{true, false, "b1", 1}, {true, true, "b4", 1}}, true, "", true);
+  EXPECT_TRUE(pulled[0] && pulled[3]);
+  for (int round = 0; round < 60; round++) {
+    bool best = random() % 2 == 0;
+    std::string filter = random() % 2 == 0 ? "" : std::to_string(random() % 4);
+    std::vector<Clause> clauses;
+    for (auto n = best ? 2 : 2 + random() % 2; n > 0; n--) {
+      bool prefix = random() % 2 == 0;
+      std::string word(1, "abc"[random() % 3]);
+      if (!prefix || random() % 2 == 0) word += std::to_string(random() % 45);
+      clauses.push_back({random() % 2 == 0, prefix, word, (float)(1 + random() % 3)});
+    }
+    std::map<int, int64_t> cats;
+    std::array<int64_t, 4> matches{};
+    for (const auto& row : rows) {
+      if (!filter.empty() && filter != std::to_string(row.cat)) continue;
+      if (std::ranges::any_of(clauses, [&](const Clause& clause) {
+        for (auto word : std::views::split(clause.title ? row.title : row.body, ' ')) {
+          std::string_view w(word);
+          if (clause.prefix ? w.starts_with(clause.word) : w == clause.word) return true;
+        }
+        return false;
+      })) matches[row.segment]++, cats[row.cat]++;
+    }
+    std::string trace = best ? "dis_max" : "or";
+    for (const auto& c : clauses) trace += std::format(" {}:{}{}^{}", c.title ? "title" : "body", c.word, c.prefix ? "*" : "", c.boost);
+    if (!filter.empty()) trace += " filter " + filter;
+    SCOPED_TRACE(trace);
+    pulled = {};
+    auto counted = run(clauses, best, filter, true);
+    int64_t total = 0;
+    for (size_t segment = 0; segment < pulled.size(); segment++) {
+      total += matches[segment];
+      EXPECT_TRUE(!pulled[segment] || !filter.empty() || matches[segment] * BooleanQuery::kCountApartMinDensityInverse < 9000) << segment;
+    }
+    EXPECT_EQ(total, counted->getMatchCount());
+    const auto& ops = counted->docList()->ops;
+    std::vector<int64_t> counts, expected;
+    if (const auto* f = ops.find("f")) {
+      auto& found = std::get<api::FacetResult>((*f)->kind).counts;
+      counts.assign(found.begin(), found.end());
+    }
+    for (const auto& [cat, count] : cats) expected.push_back(count);
+    std::ranges::sort(expected, std::greater());
+    EXPECT_EQ(expected, counts);
+    EXPECT_EQ(page(*run(clauses, best, filter, false)), page(*counted));
+  }
 }

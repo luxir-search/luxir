@@ -184,11 +184,9 @@ public:
     return BKDRelation::CROSSES;
   }
 
-  bool matches(int32_t lat, int32_t lon) const {
-    if (lat < latMin || lat > latMax
-        || !geo::longitudeInRange(lon, lonMin, lonMax)) {
-      return false;
-    }
+  LUXIR_INLINE bool matches(int32_t lat, int32_t lon) const {
+    // One branch, since a point may miss the box by any side.
+    if (!((lat >= latMin) & (lat <= latMax) & geo::longitudeInRange(lon, lonMin, lonMax))) return false;
     return pointSortKey(geo::decodeLatitude(lat), geo::decodeLongitude(lon))
         <= sortKey;
   }
@@ -472,6 +470,11 @@ private:
   }
 };
 
+// Which leaves a reader of a cached image holds. ON_DEMAND opens only the
+// directory: a traversal then reads the leaves of leafRuns(), through the
+// reader withLeaves() returns. Direct images are addressed whole either way.
+enum class BKDLeaves : uint8_t { WHOLE, ON_DEMAND };
+
 template <class PointTraits>
 class BasicBKDReader {
 public:
@@ -494,6 +497,7 @@ public:
     Scalar min1;
     uint32_t bytes0;
     uint32_t bytes1;
+    const char* payload;  // The docids, then dimension 0, then dimension 1.
   };
 
   struct Point {
@@ -521,8 +525,24 @@ public:
     std::span<Unsigned> dim1;
   };
 
+  // Leaves [first, end) a relation keeps: accepted whole, or one it crosses.
+  struct LeafCells {
+    uint32_t first;
+    uint32_t end;
+    bool crosses;
+  };
+
+  // Leaves [first, end), read together. The caller keeps the bytes at data,
+  // the start of the first leaf, held while a reader uses them.
+  struct LeafRun {
+    uint32_t first;
+    uint32_t end;
+    const char* data = nullptr;
+  };
+
 private:
-  const char* points = nullptr;
+  const char* points = nullptr;  // Start of the encoded leaves, null when they are read on demand.
+  std::span<const LeafRun> runs;  // The held leaves of a reader without points, ascending.
   const char* innerNodeData = nullptr;
   const char* min0Data = nullptr;
   const char* max0Data = nullptr;
@@ -546,13 +566,23 @@ private:
     throw std::runtime_error(std::string("BKDReader: ") + reason);
   }
 
-  void init(std::span<const char> leaves, std::span<const char> directory,
+  LUXIR_INLINE const char* leafBytes(uint32_t leafIndex) const {
+    return points ? points + leafFP(leafIndex) : heldLeafBytes(leafIndex);
+  }
+
+  LUXIR_NOINLINE const char* heldLeafBytes(uint32_t leafIndex) const {
+    auto run = std::ranges::upper_bound(runs, leafIndex, {}, &LeafRun::first);
+    if (run == runs.begin() || leafIndex >= (--run)->end) throw std::logic_error("BKDReader: leaf is not held");
+    return run->data + (leafFP(leafIndex) - leafFP(run->first));
+  }
+
+  void init(const char* leaves, uint64_t leavesBytes, std::span<const char> directory,
             uint64_t directoryOffset) {
     static_assert(std::endian::native == std::endian::little);
-    if (leaves.empty()) invalid("points index is absent");
+    if (!leavesBytes) invalid("points index is absent");
     if (directory.size() < Writer::FIXED_HEADER_SIZE) invalid("truncated metadata header");
-    points = leaves.data();
-    metaOffset = leaves.size();
+    points = leaves;
+    metaOffset = leavesBytes;
     const char* meta = directory.data();
     auto header = load<typename Writer::FixedHeader>(meta);
     if (header.magic != Writer::MAGIC) invalid("bad magic");
@@ -590,7 +620,7 @@ private:
     if (Writer::directoryBytes(directoryOffset, leavesCount) != directory.size()) {
       invalid("truncated metadata arrays");
     }
-    byteSize = leaves.size() + directory.size();
+    byteSize = leavesBytes + directory.size();
     innerNodeData = meta + directoryOff;
     min0Data = innerNodeData + innerBytes;
     max0Data = min0Data + (uint64_t)leavesCount * sizeof(Scalar);
@@ -639,9 +669,8 @@ private:
     }
   }
 
-  void decodeDocids(uint32_t leafIndex, const LeafInfo& info,
-                    std::span<uint32_t> docs) const {
-    const char* payload = points + leafFP(leafIndex) + Writer::LEAF_HEADER_SIZE;
+  void decodeDocids(const LeafInfo& info, std::span<uint32_t> docs) const {
+    const char* payload = info.payload;
     if (info.docCodec == Writer::DOC_CONTIG) {
       for (uint32_t i = 0; i < info.count; i++) docs[i] = info.docBase + i;
     } else if (info.docCodec == Writer::DOC_FOR) {
@@ -675,11 +704,10 @@ private:
     }
   }
 
-  void decodeCoordinates(uint32_t leafIndex, const LeafInfo& info,
+  void decodeCoordinates(const LeafInfo& info,
                          std::span<Unsigned> dim0Residuals,
                          std::span<Unsigned> dim1Residuals) const {
-    const char* dim0Payload = points + leafFP(leafIndex)
-                           + Writer::LEAF_HEADER_SIZE + info.docBytes;
+    const char* dim0Payload = info.payload + info.docBytes;
     const char* dim1Payload = dim0Payload + info.bytes0;
     uint32_t dim0Read = CoordinateCodec::decode(
         dim0Payload, info.count, info.bits0, dim0Residuals);
@@ -691,10 +719,9 @@ private:
   }
 
   template <class EmitDoc, class EmitRun, class EmitWord>
-  void emitLeafDocids(uint32_t leafIndex, const LeafInfo& info,
-                      std::span<uint32_t> docScratch, EmitDoc& emitDoc,
+  void emitLeafDocids(const LeafInfo& info, std::span<uint32_t> docScratch, EmitDoc& emitDoc,
                       EmitRun& emitRun, EmitWord& emitWord) const {
-    const char* payload = points + leafFP(leafIndex) + Writer::LEAF_HEADER_SIZE;
+    const char* payload = info.payload;
     if (info.docCodec == Writer::DOC_CONTIG) {
       emitRun((int32_t)info.docBase, (int32_t)(info.docBase + info.count));
       return;
@@ -708,17 +735,116 @@ private:
       }
       return;
     }
-    decodeDocids(leafIndex, info, docScratch);
+    decodeDocids(info, docScratch);
     for (uint16_t i = 0; i < info.count; i++) emitDoc((int32_t)docScratch[i]);
   }
 
+  // Visits the cells a relation keeps, in leaf order: inside(firstLeaf, leaves)
+  // for subtrees it accepts whole, and leaf(index, tight) for each other leaf
+  // whose own bounds it does not miss, with their relation. Reads only the
+  // directory.
+  template <class Relation, class Inside, class Leaf>
+  void visitCells(Relation& relation, Inside inside, Leaf leaf) const {
+    auto visit = [&](auto&& self, uint32_t nodeId, uint32_t leaves,
+                     uint32_t firstLeaf, Scalar cell0Min,
+                     Scalar cell0Max, Scalar cell1Min,
+                     Scalar cell1Max) -> void {
+      BKDRelation relationToCell = relation.compare(
+          cell0Min, cell0Max, cell1Min, cell1Max);
+      if (relationToCell == BKDRelation::OUTSIDE) return;
+      if (relationToCell == BKDRelation::INSIDE) {
+        inside(firstLeaf, leaves);
+        return;
+      }
+      if (leaves != 1) {
+        InnerNode node = innerNode(nodeId);
+        uint32_t leftLeaves = numLeftLeaves(leaves);
+        if (node.splitDim == 0) {
+          self(self, nodeId * 2, leftLeaves, firstLeaf, cell0Min,
+               node.splitValue, cell1Min, cell1Max);
+          self(self, nodeId * 2 + 1, leaves - leftLeaves,
+               firstLeaf + leftLeaves, node.splitValue, cell0Max,
+               cell1Min, cell1Max);
+        } else {
+          self(self, nodeId * 2, leftLeaves, firstLeaf, cell0Min,
+               cell0Max, cell1Min, node.splitValue);
+          self(self, nodeId * 2 + 1, leaves - leftLeaves,
+               firstLeaf + leftLeaves, cell0Min, cell0Max,
+               node.splitValue, cell1Max);
+        }
+        return;
+      }
+
+      BKDRelation tight = relation.compare(
+          leafMin0(firstLeaf), leafMax0(firstLeaf),
+          leafMin1(firstLeaf), leafMax1(firstLeaf));
+      if (tight != BKDRelation::OUTSIDE) leaf(firstLeaf, tight);
+    };
+    visit(visit, 1, leavesCount, 0,
+          std::numeric_limits<Scalar>::min(), std::numeric_limits<Scalar>::max(),
+          std::numeric_limits<Scalar>::min(), std::numeric_limits<Scalar>::max());
+  }
+
+  void checkCountScratch(const Scratch& scratch) const {
+    if (scratch.dim0.size() < leafSizeMax || scratch.dim1.size() < leafSizeMax) {
+      throw std::invalid_argument("BKDReader: count scratch is too small");
+    }
+  }
+
+  void checkIntersectScratch(const Scratch& scratch) const {
+    if (scratch.docs.size() < leafSizeMax || scratch.dim0.size() < leafSizeMax
+        || scratch.dim1.size() < leafSizeMax) {
+      throw std::invalid_argument("BKDReader: intersect scratch is too small");
+    }
+  }
+
+  template <class Relation, class EmitDoc, class EmitRun, class EmitWord>
+  void emitCells(const LeafCells& cells, const Relation& relation, const Scratch& scratch,
+                 EmitDoc& emitDoc, EmitRun& emitRun, EmitWord& emitWord) const {
+    if (!cells.crosses) {
+      for (uint32_t leaf = cells.first; leaf < cells.end; leaf++) {
+        emitLeafDocids(leafInfo(leaf), scratch.docs, emitDoc, emitRun, emitWord);
+      }
+      return;
+    }
+    LeafInfo info = leafInfo(cells.first);
+    decodeDocids(info, scratch.docs);
+    decodeCoordinates(info, scratch.dim0, scratch.dim1);
+    for (uint16_t i = 0; i < info.count; i++) {
+      Scalar decoded0 = (Scalar)((Unsigned)info.min0 + scratch.dim0[i]);
+      Scalar decoded1 = (Scalar)((Unsigned)info.min1 + scratch.dim1[i]);
+      if (relation.matches(decoded0, decoded1)) {
+        emitDoc((int32_t)scratch.docs[i]);
+      }
+    }
+  }
+
+  template <class Relation>
+  uint64_t countLeaf(uint32_t leaf, const Relation& relation, const Scratch& scratch) const {
+    LeafInfo info = leafInfo(leaf);
+    decodeCoordinates(info, scratch.dim0, scratch.dim1);
+    // Counted in a local, which the compiler can keep in vector registers.
+    uint32_t matched = 0;
+    for (uint32_t i = 0, points = info.count; i < points; i++) {
+      Scalar decoded0 = (Scalar)((Unsigned)info.min0 + scratch.dim0[i]);
+      Scalar decoded1 = (Scalar)((Unsigned)info.min1 + scratch.dim1[i]);
+      matched += relation.matches(decoded0, decoded1);
+    }
+    return matched;
+  }
+
 public:
-  BasicBKDReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo) {
+  BasicBKDReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo,
+                 BKDLeaves read = BKDLeaves::WHOLE) {
     const auto* part = fieldInfo.points();
     if (!part) invalid("points index is absent");
     auto& core = reader.core();
     auto directory = fieldInfo.pointsDirectory();
-    init(core.slice(part->leaves(), PartKind::POINTS), core.slice(directory, PartKind::POINTS_INDEX), directory.location.offset());
+    const char* leaves = nullptr;
+    if (read == BKDLeaves::WHOLE || !core.isCached(part->leaves())) {
+      leaves = core.slice(part->leaves(), PartKind::POINTS).data();
+    }
+    init(leaves, part->leavesBytes, core.slice(directory, PartKind::POINTS_INDEX), directory.location.offset());
     auto count = fieldInfo.pointCount();
     if (leafCount() != fieldInfo.pointLeafCount() || maxPointsPerLeaf() != part->maxPointsPerLeaf
         || pointCount() != count) invalid("directory counts disagree with field record");
@@ -729,13 +855,48 @@ public:
     if (leavesOffset > size || leavesBytes > size - leavesOffset
         || directoryBytes > size - leavesOffset - leavesBytes) invalid("points slice is out of bounds");
     auto directoryOffset = leavesOffset + leavesBytes;
-    init({input.ptr(leavesOffset), leavesBytes}, {input.ptr(directoryOffset), directoryBytes}, directoryOffset);
+    init(input.ptr(leavesOffset), leavesBytes, {input.ptr(directoryOffset), directoryBytes}, directoryOffset);
   }
 
   uint64_t pointCount() const { return pointsCount; }
   uint32_t leafCount() const { return leavesCount; }
   uint16_t maxPointsPerLeaf() const { return leafSizeMax; }
   uint64_t sizeInBytes() const { return byteSize; }
+
+  // Whether leaves have to be bound (withLeaves) before they are read.
+  bool readsOnDemand() const { return points == nullptr; }
+
+  // This reader over the held runs, which outlive it.
+  BasicBKDReader withLeaves(std::span<const LeafRun> held) const {
+    BasicBKDReader bound = *this;
+    if (held.size() == 1 && held[0].first == 0 && held[0].end == leavesCount) bound.points = held[0].data;
+    else bound.runs = held;
+    return bound;
+  }
+
+  // The leaves intersect() reads for a relation that keeps these cells, or
+  // countIntersect() with crossingOnly, in ascending order. Leaves at most
+  // gapBytes apart share a run. All leaves are one run when these are most of
+  // the bytes, counting each further run as an eighth of them, or as the
+  // megabyte a source delivers in about the time of a request.
+  std::vector<LeafRun> leafRuns(std::span<const LeafCells> cells, bool crossingOnly, uint64_t gapBytes) const {
+    std::vector<LeafRun> result;
+    uint64_t bytes = 0;
+    for (const auto& [first, end, crosses] : cells) {
+      if (crossingOnly && !crosses) continue;
+      if (!result.empty() && leafFP(first) - leafFP(result.back().end) <= gapBytes) {
+        bytes += leafFP(end) - leafFP(result.back().end);
+        result.back().end = end;
+      } else {
+        bytes += leafFP(end) - leafFP(first);
+        result.push_back({first, end});
+      }
+    }
+    if (!result.empty()) bytes += (result.size() - 1) * std::min<uint64_t>(metaOffset / 8, 1 << 20);
+    // The cache too reads through gaps up to a quarter of what is asked for.
+    if (bytes >= metaOffset / 5 * 4) result.assign(1, {0, leavesCount});
+    return result;
+  }
 
   // Points in leaves [firstLeaf, firstLeaf + leaves). Every leaf but the
   // last is full (the writer's partition; validate() checks it), so the
@@ -763,22 +924,22 @@ public:
     return node;
   }
 
-  Scalar leafMin0(uint32_t leafIndex) const {
+  LUXIR_INLINE Scalar leafMin0(uint32_t leafIndex) const {
     if (leafIndex >= leavesCount) throw std::out_of_range("BKDReader: leaf index");
     return load<Scalar>(min0Data + (uint64_t)leafIndex * sizeof(Scalar));
   }
 
-  Scalar leafMax0(uint32_t leafIndex) const {
+  LUXIR_INLINE Scalar leafMax0(uint32_t leafIndex) const {
     if (leafIndex >= leavesCount) throw std::out_of_range("BKDReader: leaf index");
     return load<Scalar>(max0Data + (uint64_t)leafIndex * sizeof(Scalar));
   }
 
-  Scalar leafMin1(uint32_t leafIndex) const {
+  LUXIR_INLINE Scalar leafMin1(uint32_t leafIndex) const {
     if (leafIndex >= leavesCount) throw std::out_of_range("BKDReader: leaf index");
     return load<Scalar>(min1Data + (uint64_t)leafIndex * sizeof(Scalar));
   }
 
-  Scalar leafMax1(uint32_t leafIndex) const {
+  LUXIR_INLINE Scalar leafMax1(uint32_t leafIndex) const {
     if (leafIndex >= leavesCount) throw std::out_of_range("BKDReader: leaf index");
     return load<Scalar>(max1Data + (uint64_t)leafIndex * sizeof(Scalar));
   }
@@ -799,7 +960,8 @@ public:
         || end - start < Writer::LEAF_HEADER_SIZE) {
       invalid("invalid leaf slice");
     }
-    LeafHeader header = load<LeafHeader>(points + start);
+    const char* leaf = leafBytes(leafIndex);
+    LeafHeader header = load<LeafHeader>(leaf);
     uint64_t fixedPayload = (uint64_t)Writer::LEAF_HEADER_SIZE
                           + header.docBytes + header.bytes0;
     if (fixedPayload > end - start) invalid("leaf payload lengths exceed slice");
@@ -809,7 +971,7 @@ public:
     }
     return {header.count, header.docCodec, header.docBits, header.bits0,
             header.bits1, header.docBase, header.docBytes, header.min0,
-            header.min1, header.bytes0, (uint32_t)bytes1};
+            header.min1, header.bytes0, (uint32_t)bytes1, leaf + Writer::LEAF_HEADER_SIZE};
   }
 
   void validate() const {
@@ -838,7 +1000,7 @@ public:
       if (info.docBase > (uint32_t)std::numeric_limits<int32_t>::max()) {
         invalid("docBase exceeds int32");
       }
-      LeafHeader raw = load<LeafHeader>(points + start);
+      LeafHeader raw = load<LeafHeader>(leafBytes(i));
       if (raw.reserved != 0x1111 || raw.reserved2 != 0x11111111) {
         invalid("bad leaf reserved bytes");
       }
@@ -867,7 +1029,7 @@ public:
         if (info.docBytes == 0 || info.docBytes % sizeof(uint64_t) != 0) {
           invalid("invalid BITSET byte length");
         }
-        const char* payload = points + start + Writer::LEAF_HEADER_SIZE;
+        const char* payload = info.payload;
         uint32_t wordCount = info.docBytes / sizeof(uint64_t);
         uint64_t firstWord = load<uint64_t>(payload);
         uint32_t baseBit = info.docBase & 63;
@@ -906,12 +1068,12 @@ public:
       if (info.bytes0 != expected0Bytes || info.bytes1 != expected1Bytes) {
         invalid("invalid coordinate payload length");
       }
-      decodeDocids(i, info, docs);
+      decodeDocids(info, docs);
       for (uint16_t j = 1; j < info.count; j++) {
         if (docs[j] < docs[j - 1]) invalid("leaf docids are not ascending");
       }
       if (docs[0] != info.docBase) invalid("docBase is not the minimum docid");
-      decodeCoordinates(i, info, dim0, dim1);
+      decodeCoordinates(info, dim0, dim1);
       Scalar actualMin0 = std::numeric_limits<Scalar>::max();
       Scalar actualMax0 = std::numeric_limits<Scalar>::min();
       Scalar actualMin1 = std::numeric_limits<Scalar>::max();
@@ -943,8 +1105,8 @@ public:
     std::vector<uint32_t> docs(info.count);
     std::vector<Unsigned> dim0(info.count);
     std::vector<Unsigned> dim1(info.count);
-    decodeDocids(leafIndex, info, docs);
-    decodeCoordinates(leafIndex, info, dim0, dim1);
+    decodeDocids(info, docs);
+    decodeCoordinates(info, dim0, dim1);
     std::vector<Point> result(info.count);
     for (uint16_t i = 0; i < info.count; i++) {
       result[i] = {(Scalar)((Unsigned)info.min0 + dim0[i]),
@@ -967,178 +1129,75 @@ public:
   template <class Relation, class EmitDoc, class EmitRun, class EmitWord>
   void intersect(Relation&& relation, Scratch scratch, EmitDoc emitDoc,
                  EmitRun emitRun, EmitWord emitWord) const {
-    if (scratch.docs.size() < leafSizeMax || scratch.dim0.size() < leafSizeMax
-        || scratch.dim1.size() < leafSizeMax) {
-      throw std::invalid_argument("BKDReader: intersect scratch is too small");
-    }
+    checkIntersectScratch(scratch);
+    visitCells(relation, [&](uint32_t firstLeaf, uint32_t leaves) {
+      emitCells({firstLeaf, firstLeaf + leaves, false}, relation, scratch, emitDoc, emitRun, emitWord);
+    }, [&](uint32_t leaf, BKDRelation tight) {
+      emitCells({leaf, leaf + 1, tight == BKDRelation::CROSSES}, relation, scratch, emitDoc, emitRun, emitWord);
+    });
+  }
 
-    auto visit = [&](auto&& self, uint32_t nodeId, uint32_t leaves,
-                     uint32_t firstLeaf, Scalar cell0Min,
-                     Scalar cell0Max, Scalar cell1Min,
-                     Scalar cell1Max) -> void {
-      BKDRelation relationToCell = relation.compare(
-          cell0Min, cell0Max, cell1Min, cell1Max);
-      if (relationToCell == BKDRelation::OUTSIDE) return;
-      if (relationToCell == BKDRelation::INSIDE) {
-        for (uint32_t leaf = firstLeaf; leaf < firstLeaf + leaves; leaf++) {
-          LeafInfo info = leafInfo(leaf);
-          emitLeafDocids(leaf, info, scratch.docs, emitDoc, emitRun, emitWord);
-        }
-        return;
-      }
-      if (leaves != 1) {
-        InnerNode node = innerNode(nodeId);
-        uint32_t leftLeaves = numLeftLeaves(leaves);
-        if (node.splitDim == 0) {
-          self(self, nodeId * 2, leftLeaves, firstLeaf, cell0Min,
-               node.splitValue, cell1Min, cell1Max);
-          self(self, nodeId * 2 + 1, leaves - leftLeaves,
-               firstLeaf + leftLeaves, node.splitValue, cell0Max,
-               cell1Min, cell1Max);
-        } else {
-          self(self, nodeId * 2, leftLeaves, firstLeaf, cell0Min,
-               cell0Max, cell1Min, node.splitValue);
-          self(self, nodeId * 2 + 1, leaves - leftLeaves,
-               firstLeaf + leftLeaves, cell0Min, cell0Max,
-               node.splitValue, cell1Max);
-        }
-        return;
-      }
-
-      LeafInfo info = leafInfo(firstLeaf);
-      BKDRelation tight = relation.compare(
-          leafMin0(firstLeaf), leafMax0(firstLeaf),
-          leafMin1(firstLeaf), leafMax1(firstLeaf));
-      if (tight == BKDRelation::OUTSIDE) return;
-      if (tight == BKDRelation::INSIDE) {
-        emitLeafDocids(firstLeaf, info, scratch.docs, emitDoc, emitRun, emitWord);
-        return;
-      }
-      decodeDocids(firstLeaf, info, scratch.docs);
-      decodeCoordinates(firstLeaf, info, scratch.dim0, scratch.dim1);
-      for (uint16_t i = 0; i < info.count; i++) {
-        Scalar decoded0 = (Scalar)((Unsigned)info.min0 + scratch.dim0[i]);
-        Scalar decoded1 = (Scalar)((Unsigned)info.min1 + scratch.dim1[i]);
-        if (relation.matches(decoded0, decoded1)) {
-          emitDoc((int32_t)scratch.docs[i]);
-        }
-      }
-    };
-    visit(visit, 1, leavesCount, 0,
-          std::numeric_limits<Scalar>::min(), std::numeric_limits<Scalar>::max(),
-          std::numeric_limits<Scalar>::min(), std::numeric_limits<Scalar>::max());
+  // The same for a relation that keeps these cells, as estimateIntersect()
+  // reported them.
+  template <class Relation, class EmitDoc, class EmitRun, class EmitWord>
+  void intersect(std::span<const LeafCells> kept, const Relation& relation, Scratch scratch,
+                 EmitDoc emitDoc, EmitRun emitRun, EmitWord emitWord) const {
+    checkIntersectScratch(scratch);
+    for (const auto& cells : kept) emitCells(cells, relation, scratch, emitDoc, emitRun, emitWord);
   }
 
   template <class Relation>
   EstimateResult estimateIntersect(Relation&& relation) const {
+    return estimateIntersect(relation, [](const LeafCells&) {});
+  }
+
+  // Reads only the directory. Calls keep(cells) for the cells the relation
+  // keeps, in ascending order.
+  template <class Relation, class Keep>
+  EstimateResult estimateIntersect(Relation&& relation, Keep keep) const {
     uint64_t estimated = 0;
     uint64_t upper = 0;
     uint64_t crossing = 0;
-    auto visit = [&](auto&& self, uint32_t nodeId, uint32_t leaves,
-                     uint32_t firstLeaf, Scalar cell0Min,
-                     Scalar cell0Max, Scalar cell1Min,
-                     Scalar cell1Max) -> void {
-      BKDRelation relationToCell = relation.compare(
-          cell0Min, cell0Max, cell1Min, cell1Max);
-      if (relationToCell == BKDRelation::OUTSIDE) return;
-      if (relationToCell == BKDRelation::INSIDE) {
-        uint64_t points = leafRangePoints(firstLeaf, leaves);
-        estimated += points;
-        upper += points;
-        return;
-      }
-      if (leaves != 1) {
-        InnerNode node = innerNode(nodeId);
-        uint32_t leftLeaves = numLeftLeaves(leaves);
-        if (node.splitDim == 0) {
-          self(self, nodeId * 2, leftLeaves, firstLeaf, cell0Min,
-               node.splitValue, cell1Min, cell1Max);
-          self(self, nodeId * 2 + 1, leaves - leftLeaves,
-               firstLeaf + leftLeaves, node.splitValue, cell0Max,
-               cell1Min, cell1Max);
-        } else {
-          self(self, nodeId * 2, leftLeaves, firstLeaf, cell0Min,
-               cell0Max, cell1Min, node.splitValue);
-          self(self, nodeId * 2 + 1, leaves - leftLeaves,
-               firstLeaf + leftLeaves, cell0Min, cell0Max,
-               node.splitValue, cell1Max);
-        }
-        return;
-      }
-
-      LeafInfo info = leafInfo(firstLeaf);
-      BKDRelation tight = relation.compare(
-          leafMin0(firstLeaf), leafMax0(firstLeaf),
-          leafMin1(firstLeaf), leafMax1(firstLeaf));
+    visitCells(relation, [&](uint32_t firstLeaf, uint32_t leaves) {
+      uint64_t points = leafRangePoints(firstLeaf, leaves);
+      estimated += points;
+      upper += points;
+      keep(LeafCells{firstLeaf, firstLeaf + leaves, false});
+    }, [&](uint32_t leaf, BKDRelation tight) {
+      uint64_t points = leafRangePoints(leaf, 1);
+      upper += points;
+      keep(LeafCells{leaf, leaf + 1, tight == BKDRelation::CROSSES});
       if (tight == BKDRelation::INSIDE) {
-        estimated += info.count;
-        upper += info.count;
-      } else if (tight == BKDRelation::CROSSES) {
-        estimated += ((uint64_t)info.count + 1) / 2;
-        upper += info.count;
-        crossing += info.count;
+        estimated += points;
+      } else {
+        estimated += (points + 1) / 2;
+        crossing += points;
       }
-    };
-    visit(visit, 1, leavesCount, 0,
-          std::numeric_limits<Scalar>::min(), std::numeric_limits<Scalar>::max(),
-          std::numeric_limits<Scalar>::min(), std::numeric_limits<Scalar>::max());
+    });
     return {estimated, upper, crossing};
   }
 
   template <class Relation>
   CountResult countIntersect(Relation&& relation, Scratch scratch) const {
-    if (scratch.dim0.size() < leafSizeMax || scratch.dim1.size() < leafSizeMax) {
-      throw std::invalid_argument("BKDReader: count scratch is too small");
-    }
+    checkCountScratch(scratch);
     uint64_t count = 0;
-    auto visit = [&](auto&& self, uint32_t nodeId, uint32_t leaves,
-                     uint32_t firstLeaf, Scalar cell0Min,
-                     Scalar cell0Max, Scalar cell1Min,
-                     Scalar cell1Max) -> void {
-      BKDRelation relationToCell = relation.compare(
-          cell0Min, cell0Max, cell1Min, cell1Max);
-      if (relationToCell == BKDRelation::OUTSIDE) return;
-      if (relationToCell == BKDRelation::INSIDE) {
-        count += leafRangePoints(firstLeaf, leaves);
-        return;
-      }
-      if (leaves != 1) {
-        InnerNode node = innerNode(nodeId);
-        uint32_t leftLeaves = numLeftLeaves(leaves);
-        if (node.splitDim == 0) {
-          self(self, nodeId * 2, leftLeaves, firstLeaf, cell0Min,
-               node.splitValue, cell1Min, cell1Max);
-          self(self, nodeId * 2 + 1, leaves - leftLeaves,
-               firstLeaf + leftLeaves, node.splitValue, cell0Max,
-               cell1Min, cell1Max);
-        } else {
-          self(self, nodeId * 2, leftLeaves, firstLeaf, cell0Min,
-               cell0Max, cell1Min, node.splitValue);
-          self(self, nodeId * 2 + 1, leaves - leftLeaves,
-               firstLeaf + leftLeaves, cell0Min, cell0Max,
-               node.splitValue, cell1Max);
-        }
-        return;
-      }
-      LeafInfo info = leafInfo(firstLeaf);
-      BKDRelation tight = relation.compare(
-          leafMin0(firstLeaf), leafMax0(firstLeaf),
-          leafMin1(firstLeaf), leafMax1(firstLeaf));
-      if (tight == BKDRelation::OUTSIDE) return;
-      if (tight == BKDRelation::INSIDE) {
-        count += info.count;
-        return;
-      }
-      decodeCoordinates(firstLeaf, info, scratch.dim0, scratch.dim1);
-      for (uint16_t i = 0; i < info.count; i++) {
-        Scalar decoded0 = (Scalar)((Unsigned)info.min0 + scratch.dim0[i]);
-        Scalar decoded1 = (Scalar)((Unsigned)info.min1 + scratch.dim1[i]);
-        if (relation.matches(decoded0, decoded1)) count++;
-      }
-    };
-    visit(visit, 1, leavesCount, 0,
-          std::numeric_limits<Scalar>::min(), std::numeric_limits<Scalar>::max(),
-          std::numeric_limits<Scalar>::min(), std::numeric_limits<Scalar>::max());
+    visitCells(relation, [&](uint32_t firstLeaf, uint32_t leaves) {
+      count += leafRangePoints(firstLeaf, leaves);
+    }, [&](uint32_t leaf, BKDRelation tight) {
+      count += tight == BKDRelation::INSIDE ? leafRangePoints(leaf, 1) : countLeaf(leaf, relation, scratch);
+    });
+    return {count};
+  }
+
+  // The same for a relation that keeps these cells, as estimateIntersect()
+  // reported them.
+  template <class Relation>
+  CountResult countIntersect(std::span<const LeafCells> kept, const Relation& relation, Scratch scratch) const {
+    checkCountScratch(scratch);
+    uint64_t count = 0;
+    for (const auto& [first, end, crosses] : kept) {
+      count += crosses ? countLeaf(first, relation, scratch) : leafRangePoints(first, end - first);
+    }
     return {count};
   }
 };

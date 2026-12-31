@@ -9,6 +9,8 @@
 #include "test/QueryBuild.h"
 #include "test/TestUtils.h"
 #include "test/SchemaBuilder.h"
+#include "luxir/server/JsonRequest.h"
+#include "luxir/server/JsonResponse.h"
 #include "luxir/util/NumericUtils.h"
 #include "luxir/value/ValueExprParser.h"
 #include "luxir/search/FieldComparator.h"
@@ -393,6 +395,88 @@ TEST_F(MultiValuedNumericTest, floatingAndDateModesThroughMerge) {
         merge.commit(true, 1);
         ASSERT_TRUE(helper.submit(merge).success);
       }
+    }
+  }
+}
+
+TEST_F(MultiValuedNumericTest, scalarReadsKeepRankedSurvivors) {
+  for (bool sparse : {false, true}) {
+    SCOPED_TRACE(sparse);
+    std::unique_ptr<LuxirNode> cached;
+    if (sparse) {
+      LuxirConfig config;
+      config.store.backend = "ram";
+      config.store.layers = {"cache"};
+      config.store.options = {{"cache", {{"bytes", "32MiB"}}}};
+      config.node.id = "ranked-scalars";
+      config.server.http.port = 0;
+      cached = std::make_unique<LuxirNode>(config, LuxirNode::Mode::PULL);
+    }
+    CollectionHelper helper(cached ? *cached : *LuxirTest::luxirNode, "ranked_scalars");
+    helper.getIndexWriter()->setMergeFactor(1000);
+    auto schema = [&](std::string_view multi) {
+      std::pmr::monotonic_buffer_resource memory;
+      api::SchemaDef definition;
+      ASSERT_TRUE(api::read_json(definition, std::format(
+          R"({{"fields":{{"n":{{"type":"int","multi":{0}}},"twin_n":"int",
+             "s":{{"type":"string","multi":{0},"stored":false}},
+             "twin_s":{{"type":"string","stored":false}}}}}})", multi), memory));
+      helper.collection().updateSchema(definition, api::SchemaRequest_::Mode::SET);
+    };
+    schema("\"array\"");
+    CollectionHelper::UpdateBuilder add;
+    if (sparse) add.add(flatdoc("id", "missing", "tag_s", "v"));
+    for (std::string_view row : {
+        R"({"id":"dead","n":[99,100,101],"s":["p","q","r"]})",
+        R"({"id":"a","n":2,"twin_n":2,"s":"b","twin_s":"b","tag_s":"u"})",
+        R"({"id":"b","n":3,"twin_n":3,"s":"c","twin_s":"c","tag_s":"u"})",
+        R"({"id":"c","n":2,"twin_n":2,"s":"b","twin_s":"b","tag_s":"v"})",
+    }) add.addRaw([&](auto& doc, auto& mr) { ASSERT_TRUE(api::read_json(doc, row, mr)); });
+    ASSERT_TRUE(helper.submit(add.commit()).success);
+    schema("false");
+    ASSERT_TRUE(helper.deleteById("dead", UpdateMessage::COMMIT).success);
+    ASSERT_TRUE(helper.index(flatdoc("id", "d", "n", 5, "twin_n", 5, "s", "e", "twin_s", "e", "tag_s", "v"),
+                             UpdateMessage::COMMIT).success);
+
+    auto result = [&](std::string_view query, std::string_view name) {
+      auto req = localReq(helper.getSearchEngine());
+      parseQueryRequest(std::vformat(query, std::make_format_args(name)), req->rawRequest(), req->mr);
+      req->collection(helper.collection().getId().name).execute(1);
+      EXPECT_OK(req);
+      std::string result;
+      for (auto* response : req->responses) result += renderSearchResponseBody(response->proto);
+      std::string key = "\"" + std::string(name) + "\":";
+      for (size_t at = 0; (at = result.find(key, at)) != std::string::npos;) {
+        result.replace(at, key.size(), "\"v\":");
+        at += 4;
+      }
+      return result;
+    };
+    auto compare = [&](std::string_view query, std::string_view expected, std::string_view actual) {
+      auto twin = result(query, expected);
+      EXPECT_EQ(twin, result(query, actual)) << query;
+    };
+    for (bool merged : {false, true}) {
+      SCOPED_TRACE(merged);
+      if (merged) {
+        CollectionHelper::UpdateBuilder merge;
+        ASSERT_TRUE(helper.submit(merge.commit(true, 1)).success);
+      }
+      for (std::string_view query : {
+          R"({{"collapse":"{0}","fields":["id"]}})",
+          R"({{"sort":"{0} desc","fields":["id","{0}"],"limit":10}})",
+          R"({{"query":{{"match":{{"tag_s":"u"}}}},"fields":["id","{0}"]}})",
+          R"({{"limit":0,"ops":{{"f":{{"field_facet":{{"field":"{0}","missing":true,
+             "ops":{{"tags":{{"field_facet":{{"field":"tag_s"}}}}}}}}}}}}}})",
+      }) {
+        compare(query, "twin_n", "n");
+        compare(query, "twin_s", "s");
+      }
+      compare(R"j({{"limit":0,"ops":{{"f":{{"field_facet":{{"field":"tag_s",
+                  "ops":{{"a":"max({0})","b":"sum({0})"}}}}}}}}}})j", "twin_n", "n");
+      compare(R"j({{"limit":0,"ops":{{"f":{{"field_facet":{{"field":"tag_s",
+                  "ops":{{"a":"cardinality({0})","b":"sum(count({0}))"}}}}}}}}}})j", "twin_s", "s");
+      compare(R"j({{"sort":"mul({0},-1)","fields":["id"]}})j", "twin_n", "n");
     }
   }
 }

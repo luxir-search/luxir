@@ -95,7 +95,7 @@ TEST_F(RequestFlagsTest, numericLiteralUnitsInEveryDialectAndWireFormat) {
         fmt::format(R"({{"range":{{"field":"{}","gte":{},"lt":{}}}}})", field, value, value + tick),
         fmt::format(R"({{"any_of":{{"field":"{}","values":[{}]}}}})", field, value),
         fmt::format(R"({{"expr":"{}:{}"}})", field, value),
-        fmt::format(R"({{"simple_query":{{"q":"{}:{}","fields":["id"]}}}})", field, value),
+        fmt::format(R"({{"simple_query":{{"q":"{}:{}","fields":["id"],"qualifiers":["*"]}}}})", field, value),
         fmt::format(R"({{"match":{{"field":"{}","val":"1970-01-01T00:00:00.002Z"}}}})", field)};
     for (const auto& query : queries) for (bool binary : {false, true}) {
       SCOPED_TRACE(query);

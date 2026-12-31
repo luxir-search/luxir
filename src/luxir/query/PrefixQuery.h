@@ -19,7 +19,7 @@ namespace luxir {
 // A positive maxExpansions keeps only that many terms per segment, those with
 // the highest document frequency (see MultiTermQuery::maxExpansions). The kept
 // set depends only on the segment, so filter keys stay segment-stable.
-class PrefixQuery final : public MultiTermQuery {
+class PrefixQuery final : public MultiTermQuery, public TermPredicate {
   std::string_view prefix;
 
 public:
@@ -45,6 +45,7 @@ public:
   }
 
   std::string_view getPrefix() const { return prefix; }
+  bool accepts(std::string_view term) const override { return term.starts_with(prefix); }
 
   MatchState mayMatch(const CatalogSummaryView& view) const override {
     return proof::prefixMatch(view, field, prefix);
@@ -62,6 +63,9 @@ public:
 
   FilteredTermsEnum* createFilteredEnum(MemPool& pool, TermsEnum& te) override;
   bool scansDictionary() const override { return true; }
+
+protected:
+  void visitImpl(QueryVisitor& visitor, Context& context, float boost) const override;
 };
 
 } // namespace luxir

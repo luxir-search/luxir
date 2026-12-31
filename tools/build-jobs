@@ -5,10 +5,11 @@
 # Prints how many build jobs fit this machine: at most one per physical core
 # (within the CPUs and CPU quota available to this process) and at most one per
 # MB_PER_JOB megabytes of memory (within any cgroup limit).
-# Usage: tools/build-jobs MB_PER_JOB
+# --limits prints the two independent limits for the compiler launcher.
+# Usage: tools/build-jobs MB_PER_JOB | --limits
 set -euo pipefail
 if (( $# != 1 )); then
-  echo "Usage: $0 MB_PER_JOB" >&2
+  echo "Usage: $0 MB_PER_JOB | --limits" >&2
   exit 1
 fi
 per_job=$1
@@ -49,6 +50,11 @@ for limit_file in "${limits[@]}"; do
     fi
   fi
 done
+
+if [[ $per_job == --limits ]]; then
+  echo "$cores;$mem_mb"
+  exit 0
+fi
 
 jobs=$(( mem_mb / per_job ))
 (( jobs > cores )) && jobs=$cores

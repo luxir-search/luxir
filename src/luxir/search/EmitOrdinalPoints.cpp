@@ -33,7 +33,7 @@ static void loadIndexedPoints(SearchRequest& req, PostingsReader& postings, cons
                                              present, memory, output, batch, dictionary);
     }
   };
-  if (!points.predicted()) {
+  if (!points.hasBlockRecords()) {
     OrdColReader::Points::Cursor cursor(points, postings.core(), pins);
     load(cursor);
   } else {

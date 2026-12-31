@@ -174,7 +174,8 @@ class FSFile : public File {
     while (len > 0) {
       auto n = ::write(fd, data, len);
       if (n < 0) {
-        throw FileIOException("FSFile: write failed for: " + path.string() + ": " + strerror(errno));
+        int error = errno;
+        throw FileSystemIOError("FSFile: write failed for: " + path.string() + ": " + strerror(error), error);
       }
       if (n == 0) {
         throw FileIOException("FSFile: write returned zero for: " + path.string());
@@ -262,6 +263,7 @@ private:
   std::shared_ptr<ParentSync> parents;
   std::shared_ptr<FSReadContext> reads;  // One lazy I/O pool shared by the backend's directory views.
   ReadIdentity identity;
+  bool checkWriteback; // Private staging verifies the temp fd before installing its name.
 
   static PublicationVersion versionOf(int fd, std::span<const std::byte> bytes);
 
@@ -280,6 +282,12 @@ private:
   }
 
 public:
+  std::optional<uint64_t> availableBytes() const override {
+    std::error_code error;
+    auto space = std::filesystem::space(basePath_, error);
+    if (error || space.available == (uintmax_t)-1) return {};
+    return space.available;
+  }
   Capabilities capabilities() const override {
     return HARD_LINK | ATOMIC_RENAME | DURABLE_SYNC | MEMORY_MAPPED | (identity.backend == "shared_fs" ? REMOTE : 0);
   }
@@ -293,7 +301,7 @@ public:
   explicit FSDirectory(const std::filesystem::path& path, std::filesystem::path root = {},
                        std::shared_ptr<ParentSync> parents = std::make_shared<ParentSync>(),
                        std::filesystem::path publishTemps = {}, std::shared_ptr<FSReadContext> reads = {},
-                       ReadIdentity identity = {});
+                       ReadIdentity identity = {}, bool checkWriteback = false);
 
   void listFiles(std::vector<FileInfo>& target) override {
     if (!std::filesystem::exists(basePath_)) return;

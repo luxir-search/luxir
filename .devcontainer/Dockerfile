@@ -25,7 +25,8 @@ RUN curl -fL --retry 3 "https://s3.amazonaws.com/compiler-explorer/opt/gcc-${GCC
 ENV LUXIR_CONTAINER_TRIPLET=x64-linux-luxir-v2 LUXIR_CONTAINER_ASAN_TRIPLET=x64-linux-luxir-v2-asan LUXIR_CONTAINER_CPU=x86-64-v2
 
 # Compiler Explorer publishes no ARM64-hosted compiler; build the same release.
-# Like that x86-64 build, this one does not default to PIE.
+# Like that x86-64 build, this one does not default to PIE. profiledbootstrap
+# takes hours of CPU, but large files then compile in about 12% less time.
 FROM base AS gcc-arm64
 ARG GCC_VERSION=16.2.0
 # https://gcc.gnu.org/pub/gcc/releases/gcc-16.2.0/sha512.sum
@@ -39,13 +40,13 @@ RUN curl -fL --retry 3 "https://gcc.gnu.org/pub/gcc/releases/gcc-${GCC_VERSION}/
     && tar -xJf /tmp/gcc.tar.xz -C /tmp/gcc-src --strip-components=1 \
     && cd /tmp/gcc-build \
     && /tmp/gcc-src/configure --prefix=/opt/gcc-${GCC_VERSION} \
-      --enable-languages=c,c++ --disable-multilib --disable-bootstrap \
+      --enable-languages=c,c++ --disable-multilib \
       --enable-multiarch --enable-clocale=gnu --enable-libstdcxx-time=yes \
       --enable-linker-build-id --enable-lto --enable-plugins --enable-threads=posix \
       --with-linker-hash-style=gnu --enable-checking=release \
       --enable-libsanitizer --enable-libgomp --with-arch=armv8-a --with-tune=generic \
       --libdir=/opt/gcc-${GCC_VERSION}/lib64 \
-    && make -j"${BUILD_JOBS}" && make install-strip \
+    && make -j"${BUILD_JOBS}" profiledbootstrap && make install-strip \
     && test -f /opt/gcc-${GCC_VERSION}/lib64/libgomp.a \
     && rm -rf /tmp/gcc-src /tmp/gcc-build /tmp/gcc.tar.xz
 ENV LUXIR_CONTAINER_TRIPLET=arm64-linux-luxir-v8 LUXIR_CONTAINER_ASAN_TRIPLET=arm64-linux-luxir-v8-asan LUXIR_CONTAINER_CPU=armv8-a

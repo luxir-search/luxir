@@ -94,10 +94,10 @@ void setList(State& state, const float* centroid) {
   minMax(r, dims, low, high);
   float delta = (high - low) / state.maxCode;
   uint32_t sum = quantize(r, dims, low, 1.0f / delta, state.maxCode, state.quantized);
-  packPlanes<ChunkOps>(state);
   factors.c1 = 2 * delta * state.invSqrtDims;
   factors.c2 = 2 * low * state.invSqrtDims;
-  factors.c34 = state.invSqrtDims * (delta * (float)sum + (float)dims * low);
+  if constexpr (FUSED) factors.c34 = state.invSqrtDims * std::fma(delta, (float)sum, (float)dims * low);
+  else factors.c34 = state.invSqrtDims * (delta * (float)sum + (float)dims * low);
 }
 
 template <int QB>
@@ -141,9 +141,7 @@ LUXIR_NOINLINE void scoreBlock(const State& state, const uint8_t* codes, size_t 
                                size_t count, float* LUXIR_RESTRICT out) {
   const size_t binary = state.codeBytes;
   const ChunkOps ops(binary);
-  const auto& factors = state.factors;
-  const float c1 = factors.c1, c2 = factors.c2, c34 = factors.c34;
-  const float queryToCentroid = factors.queryToCentroidSqr, queryNorm = factors.queryNormSqr;
+  const rabitq::Factors f = state.factors;
   for (size_t i = 0; i < count; i++) {
     const uint8_t* code = codes + (Selected ? (size_t)rows[i] : i) * codeSize;
     // Filtered rows skip unevenly, out of the hardware prefetcher's reach.
@@ -159,9 +157,7 @@ LUXIR_NOINLINE void scoreBlock(const State& state, const uint8_t* codes, size_t 
     std::memcpy(&orMinusC, code + binary, sizeof(float));
     std::memcpy(&dpMultiplier, code + binary + sizeof(float), sizeof(float));
     // Through int64: unsigned 64-bit to float is slow without AVX-512.
-    float finalDot = c1 * (float)(int64_t)dot + c2 * (float)(int64_t)sum - c34;
-    float preDist = orMinusC + queryToCentroid - 2 * dpMultiplier * finalDot;
-    out[i] = IP ? -0.5f * (preDist - queryNorm) : preDist;
+    out[i] = estimate<IP>((float)(int64_t)dot, (float)(int64_t)sum, orMinusC, dpMultiplier, f);
   }
 }
 
@@ -184,4 +180,5 @@ void dispatch(const State& state, const uint8_t* codes, size_t codeSize, const u
   }
 }
 
-constexpr Kernels kernels = {LEVEL, CHUNK_BYTES, MASKED_CHUNKS, setList, counts, dispatch<false>, dispatch<true>};
+constexpr Kernels kernels = {LEVEL, CHUNK_BYTES, MASKED_CHUNKS, setList, packPlanes<ChunkOps>, counts,
+                             dispatch<false>, dispatch<true>};

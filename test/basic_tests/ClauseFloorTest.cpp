@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "luxir/query/BooleanWeight.h"
+#include "luxir/query/ConstantScoreQuery.h"
 #include "luxir/query/DisMaxQuery.h"
 #include "luxir/query/PhraseQuery.h"
 #include "luxir/query/TermQuery.h"
@@ -235,6 +236,23 @@ TEST_F(ClauseFloorTest, positionedHeapKeepsCompetitiveScore) {
         EXPECT_NEAR(score, scorer->score(), 1e-5f);
       }
     }
+  }
+}
+
+// Once the top hits tie at the largest total of the constant clause scores,
+// no doc can beat them: every clause is demoted and the scan ends instead of
+// visiting each match of the larger clause.
+TEST_F(ClauseFloorTest, constantScoresTiedAtMaximumEndScan) {
+  for (float high : {1.0f, 4.0f, 0.5f}) {
+    SCOPED_TRACE(high);
+    TermQuery keep("body_w", "keep"), req("body_w", "req");
+    ConstantScoreQuery low(&keep, 1.0f), big(&req, high);
+    Query* clauses[] = {&low, &big};
+    BooleanQuery sum({}, clauses, {}, {});
+    Result exhaustive = run(sum, false, false);
+    Result pruned = run(sum, false, true);
+    assertTopKEquivalent(exhaustive.hits, pruned.hits);
+    EXPECT_LT(pruned.visits, 100);
   }
 }
 

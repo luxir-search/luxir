@@ -10,9 +10,14 @@
 #include "luxir/search/FieldSortCollector.h"
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/reader/SkipStats.h"
+#include "luxir/server/JsonRequest.h"
+#include "luxir/query/MultiTermQuery.h"
 #include "luxir/query/QueryPrep.h"
+#include <chrono>
+#include <future>
 #include <set>
 #include <random>
+#include <thread>
 
 using namespace luxir;
 using namespace luxir::test;
@@ -303,6 +308,23 @@ TEST_F(CollapseTest, validationAndAbsentKeys) {
   auto req = run("empty_collapse", "*:*", R"("key_s")");
   EXPECT_EQ(0, req->docList()->found);
   EXPECT_EQ(0, req->docList()->found_docs);
+}
+
+// A document dropped for its missing key is not in the total, beside a facet either.
+TEST_F(CollapseTest, droppedDocumentsBesideAFacet) {
+  CollectionHelper helper;
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "key_s", "x", "all_s", "t"), flatdoc("id", "b", "all_s", "t")},
+                              UpdateMessage::COMMIT).success);
+  for (std::string_view ops : {"", R"(,"ops":{"all":{"field_facet":{"field":"all_s"}}})"}) {
+    auto req = localReq(helper.getSearchEngine());
+    std::string json = R"({"collection":"main","query":"all_s:t","get_scores":true,"count_limit":-1,
+        "collapse":{"field":"key_s","missing":"drop"})" + std::string(ops) + "}";
+    ASSERT_TRUE(api::read_json(req->rawRequest(), json, req->mr)) << json;
+    req->execute();
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(1, req->docList()->found);
+    EXPECT_EQ(1, req->docList()->found_docs);
+  }
 }
 
 TEST_F(CollapseTest, valueBindingAndCapabilities) {
@@ -1756,4 +1778,31 @@ TEST_F(CollapseTest, indexedStringArrayRanksSelectWinningMemberExtrema) {
       ASSERT_TRUE(helper.submit(update).success);
     }
   }
+}
+
+// The members of the groups are read again when the list is ready, while a facet may still
+// run in another thread.
+TEST_F(CollapseTest, membersBesideFacets) {
+  CollectionHelper helper;
+  helper.index(flatdoc("id", "a", "key_s", "x", "tag_s", "red", "other_s", "red"), UpdateMessage::NO_COMMIT);
+  helper.index(flatdoc("id", "b", "key_s", "x", "tag_s", "red", "other_s", "red"), UpdateMessage::COMMIT);
+  // The one facet, in the list's thread, waits until the other one has found its terms.
+  // That one then leaves the list some time.
+  std::promise<void> expanded;
+  Signal::listen("multiTermExpanded", [&](void* query, void*, void*) -> void* {
+    if (((MultiTermQuery*)query)->getField() == "other_s") {
+      EXPECT_EQ(std::future_status::ready, expanded.get_future().wait_for(std::chrono::seconds(20)));
+    } else {
+      expanded.set_value();
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    return nullptr;
+  });
+  auto cleaner = scope_guard([] { Signal::unlisten("multiTermExpanded"); });
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":{"all":true},"collapse":{"field":"key_s","get_count":true},"fields":["id"],"ops":{
+      "a":{"query_facet":{"buckets":{"all":"other_s:r*"}}},"b":{"query_facet":{"buckets":{"all":"tag_s:r*"}}}}})", req->rawRequest(), req->mr);
+  req->collection("main").execute(-1);
+  ASSERT_OK(req);
+  EXPECT_EQ(1, req->docList()->ops.at("b")->facetResult()->counts[0]);
 }

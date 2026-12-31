@@ -1259,6 +1259,34 @@ TEST_F(SchemaTest, identicalDefinitionsKeepIntroductionHistory) {
   EXPECT_EQ(next->introducedGen, reopened->introducedGen);
 }
 
+// A name that is no longer declared gets the definition of a template, however old that is.
+TEST_F(SchemaTest, droppedDeclarationHasTheTemplateSinceThen) {
+  constexpr std::string_view TEMPLATE = R"("templates":{"_t":{"type":"text","analyzer":"whitespace","variants":{"e":{"type":"text","analyzer":"english"}}}})";
+  auto binding = [](uint64_t gen) { return SchemaBinding(api::SchemaReference{"t0", "", {0, 0, gen, 1}}); };
+  auto define = [&](uint64_t gen, std::string_view fields, const Schema* previous) {
+    return schemaJson(std::format("{{{}{}}}", TEMPLATE, fields))->withHistory(binding(gen), previous);
+  };
+  auto declared = define(10, R"(,"fields":{"title_t":{"type":"text","analyzer":"english"},"same_t":{"parent":"_t"}})", nullptr);
+  auto dropped = define(11, "", declared.get());
+  auto later = define(12, "", dropped.get());
+  std::pmr::monotonic_buffer_resource arena;
+  auto reopened = Schema::fromStored(later->storedInfo(arena), binding(12));
+  auto again = define(13, R"(,"fields":{"title_t":{"parent":"_t"}})", reopened.get());
+  EXPECT_EQ(10u, declared->introduction("title_t"));
+  for (const auto& schema : {dropped, later, reopened, again}) {
+    for (auto name : {"title_t", "title_t__e"}) EXPECT_EQ(11u, schema->introduction(name)) << name << " in " << schema->gen_;
+    for (auto name : {"same_t", "same_t__e", "other_t", "other_t__e"}) EXPECT_EQ(10u, schema->introduction(name)) << name << " in " << schema->gen_;
+  }
+  EXPECT_EQ(14u, define(14, R"(,"fields":{"title_t":{"type":"text","analyzer":"english"}})", again.get())->introduction("title_t"));
+
+  // Without its parent, a name has no definition for a while.
+  auto items = define(20, R"(,"fields":{"items":"nested","items.title_t":{"type":"text","analyzer":"english"}})", nullptr);
+  auto none = define(21, "", items.get());
+  EXPECT_EQ(nullptr, none->getFieldTypePtr("items.title_t"));
+  reopened = Schema::fromStored(none->storedInfo(arena), binding(21));
+  EXPECT_EQ(22u, define(22, R"(,"fields":{"items":"nested"})", reopened.get())->introduction("items.title_t"));
+}
+
 TEST_F(SchemaTest, dateUnitsInheritanceAndWirePresence) {
   auto schema = schemaJson(R"({"templates":{
     "_ns":{"type":"date","unit":"ns"}, "_child":{"parent":"_ns"}
@@ -1451,7 +1479,7 @@ TEST_F(SchemaTest, indexOptionsAndNormsMapToPostingFlags) {
 }
 
 TEST_F(SchemaTest, indexOptionsAndNormsAreTextOnly) {
-  for (auto property : {R"("index_options":"docs")", R"("norms":false)", R"("stored_phrases":false)"}) {
+  for (auto property : {R"("index_options":"docs")", R"("norms":false)", R"("offsets":false)", R"("stored_phrases":false)"}) {
     for (auto type : {"string", "int", "date", "vector", "geo_point"}) {
       auto json = std::format(R"({{"fields":{{"bad":{{"type":"{}",{}}}}}}})", type, property);
       SCOPED_TRACE(json);
@@ -1466,6 +1494,16 @@ TEST_F(SchemaTest, indexOptionsAndNormsAreTextOnly) {
   b.field("bad").type = FieldClass::TEXT;
   b.field("bad").index_options = (api::FieldDef::IndexOptions) 7;
   EXPECT_THROW(b.build(), SchemaError);
+}
+
+TEST_F(SchemaTest, offsetsInherit) {
+  auto schema = schemaJson(R"({"templates":{"_text":{"type":"text","offsets":false}},
+    "fields":{"off":{"parent":"_text"},"on":{"parent":"_text","offsets":true},"default":"text"}})");
+  auto signatures = schema->signatures();
+  EXPECT_EQ("false", signatures.at("off").properties.at("offsets"));
+  EXPECT_EQ("true", signatures.at("on").properties.at("offsets"));
+  EXPECT_EQ("true", signatures.at("default").properties.at("offsets"));
+  EXPECT_EQ(schema->sourceDef_, schemaJson(authoredJson(*schema))->sourceDef_);
 }
 
 TEST_F(SchemaTest, storedPhrasesInheritAndAffectOnlyTheSchemaSignature) {
@@ -2151,8 +2189,9 @@ TEST_F(SchemaTest, variantPhysicalLengthsAndUnboundedSelfSelector) {
   EXPECT_EQ(127u, templ->resolveFor(dynamic + "__longest", OpClass::VALUE).physicalName.size());
   dynamic = "a" + dynamic;
   EXPECT_THROW(templ->resolveInput(dynamic), RequestError);
-  EXPECT_THROW(templ->resolveFor(dynamic + "__short", OpClass::VALUE), RequestError);
-  EXPECT_THROW(templ->getFieldTypePtr(dynamic), RequestError);
+  EXPECT_EQ(dynamic + "__short", templ->resolveFor(dynamic + "__short", OpClass::VALUE).physicalName);
+  EXPECT_THROW(templ->resolveFor(dynamic + "__longest", OpClass::VALUE), RequestError);
+  EXPECT_TRUE(templ->getFieldTypePtr(dynamic));
   SchemaBuilder b;
   std::string longRoot(127, 'x');
   b.field(longRoot).type = FieldClass::STRING;

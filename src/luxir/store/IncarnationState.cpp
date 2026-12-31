@@ -77,7 +77,9 @@ std::optional<IncarnationState> IncarnationState::claim(Directory& dir, const In
   return writeOnce(dir, std::move(next), Directory::PublishCondition::match(before.version));
 }
 
-std::exception_ptr IncarnationState::advance(Directory& dir, std::string_view tip) {
+IncarnationState::Advance IncarnationState::advance(Directory& dir, std::string_view tip,
+                                                      const std::function<void()>& lostOwner, bool resumed) {
+  outcomeUnknown = false;
   auto next = value;
   increment(next.rev);
   next.tip = tip;
@@ -106,7 +108,7 @@ std::exception_ptr IncarnationState::advance(Directory& dir, std::string_view ti
         applied = dir.publishFile("STATE", payload, condition);
         refused = !applied;
       } catch (const PublicationNotApplied&) {
-        if (rounds == 0) return std::current_exception();
+        if (rounds == 0 && !resumed) return {std::current_exception()};
         // An earlier attempt may still install the candidate.
         recordFailure("publish STATE");
       } catch (const PublicationNotDurable& e) {
@@ -131,18 +133,22 @@ std::exception_ptr IncarnationState::advance(Directory& dir, std::string_view ti
     try { publication = dir.readPublished("STATE"); }
     catch (...) { recordFailure("read STATE"); readFailed = true; }
     if (!readFailed) {
-      if (!publication) throw WriterSupersededError();
+      if (!publication) {
+        if (lostOwner) lostOwner();
+        throw WriterSupersededError();
+      }
       IncarnationState observed;
       try { observed = decode(std::move(*publication)); }
       catch (...) { recordFailure("decode STATE"); failClosed(); }
 
       bool sameOwner = observed.value.epoch == next.epoch && observed.value.owner == next.owner;
+      if (!sameOwner && lostOwner) lostOwner();
       if (observed.value.tip == next.tip) {
         try { durable(dir); }
         catch (...) { recordFailure("sync STATE"); failClosed(); }
         // A takeover can retain our tip. Keep our old fence in that case.
         if (sameOwner) *this = std::move(observed);
-        return {};
+        return {.notApplied = {}, .ownsState = sameOwner};
       }
       if (!sameOwner) throw WriterSupersededError();
       if (refused || observed.version != *condition.version) {
@@ -151,7 +157,12 @@ std::exception_ptr IncarnationState::advance(Directory& dir, std::string_view ti
     }
 
     auto delay = dir.publicationRetryDelay(rounds);
-    if (!delay) failClosed();
+    if (!delay) {
+      // Only an unknown outcome reaches here: every settling observation
+      // returned or threw above.
+      outcomeUnknown = true;
+      failClosed();
+    }
     LOG_WARN("STATE swap for '{}' entering recovery round {} after {} failed: {}",
         next.tip, rounds + 1, operation, failureMessage(lastFailure));
     if (delay->count() > 0) std::this_thread::sleep_for(*delay);

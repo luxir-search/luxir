@@ -45,7 +45,7 @@ protected:
     auto direct = std::make_shared<IndexReader>(*source, snapshot);
     auto counts = counters();
     StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
-    auto cached = std::make_shared<IndexReader>(directory, snapshot, nullptr, filters);
+    auto cached = std::make_shared<IndexReader>(directory, snapshot, nullptr, ReaderCaches{filters});
     if (filters) {
       EXPECT_TRUE(filters->onReaderPublished(*cached));
     }
@@ -112,7 +112,7 @@ Asks siblingAsks(IndexReader& direct, int firstDead, bool positioned) {
     auto& postings = segment.postingsReader();
     auto& core = postings.core();
     auto& field = *postings.fieldInfo(body);
-    EXPECT_EQ(field_parts::NormsMode::SPARSE, field.norms()->mode);
+    EXPECT_EQ(field_parts::NormsMode::CONSTANT, field.norms()->mode);
     addAsk(expected, core, field.normsValues(segment.maxDoc()), PartKind::NORMS);
     addAsk(expected, core, field.docsBitmap(), PartKind::DOCS_BITMAP);
     MemPool pool;
@@ -549,7 +549,7 @@ TEST_P(ConstrainedReadBaselineTest, SmallPageReadsHitChunksAndOrdinalPoints) {
     auto& postings = direct->segments().front().postingsReader();
     const auto& idField = *postings.fieldInfo("id");
     auto id = idField.ordColumn()->values();
-    uint64_t width = std::bit_width((uint64_t)idField.indexedTotals().numTerms);
+    uint64_t width = OrdColumnFormat::directWidth(idField.indexedTotals().numTerms, 1);  // Every doc has an id.
     auto* field = postings.fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
     auto stored = field->stored()->chunks();
     StoredFieldsReader oracle(postings, *field);

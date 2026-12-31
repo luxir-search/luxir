@@ -249,6 +249,36 @@ TEST_F(ChecksumVerifyTest, scrubFailsTheWriterAndTheFailureSurvivesRestart) {
   EXPECT_EQ(0u, count(dir, CorruptionMarker::kPrefix));
 }
 
+// A repaired collection serves again through reopen, without a restart. The
+// failed writer's accepted but unpublished update is dropped.
+TEST_F(ChecksumVerifyTest, reopenServesARepairedCollectionWithoutRestart) {
+  populate();
+  config.store.scrub_max_bytes_per_sec = 0;
+  LuxirNode node(config);
+  auto id = CollectionId::of("main");
+  auto dir = dirOf(node, "main");
+  {
+    CollectionHelper h(node, "main");
+    ASSERT_TRUE(h.index(flatdoc("id", "buffered")).success);
+  }
+  EXPECT_THROW(node.reopenCollection(id), CollectionExistsError); // healthy
+  auto damaged = corrupt(node, "main");
+  EXPECT_EQ(1u, node.getScrubber().scrub());
+  expectUnavailable(node, "main", damaged);
+  // Still damaged: the marker-named file is verified again and fails, leaving a placeholder.
+  EXPECT_ANY_THROW(node.reopenCollection(id));
+  expectUnavailable(node, "main", damaged);
+  EXPECT_FALSE(node.collections().get(id)->getShard());
+  EXPECT_EQ(1u, count(dir, CorruptionMarker::kPrefix));
+  flip(dir, damaged); // repaired
+  auto reopened = node.reopenCollection(id);
+  EXPECT_EQ(1, reopened->getReaderManager().getReader()->liveDocs());
+  EXPECT_EQ(0u, count(dir, CorruptionMarker::kPrefix));
+  CollectionHelper h(node, "main");
+  EXPECT_TRUE(h.index(flatdoc("id", "c"), UpdateMessage::COMMIT).success);
+  EXPECT_EQ(2, reopened->getReaderManager().getReader()->liveDocs());
+}
+
 // A snapshot open no longer reads live docs; the scrubber still checks the
 // file and fails the collection on a mismatch.
 TEST_F(ChecksumVerifyTest, scrubFlagsLiveDocsReadOnlyOnFirstUse) {

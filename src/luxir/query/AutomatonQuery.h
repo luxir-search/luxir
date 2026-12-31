@@ -26,7 +26,7 @@ public:
   ExactTermTermsEnum(TermsEnum& te, std::string_view term) : ScanTermsEnum(te), term(term) {}
 };
 
-class AutomatonQuery final : public MultiTermQuery {
+class AutomatonQuery final : public MultiTermQuery, public TermPredicate {
 public:
   enum class Kind { WILDCARD, REGEX, MATCH, PREFIX };
 
@@ -57,6 +57,7 @@ public:
         fittedPolicy(fittedPolicy) {}
 
   bool hasScoredRewrite() const { return automatonKind == Kind::MATCH && caseInsensitive; }
+  bool accepts(std::string_view term) const override { return dfa.matches(term); }
 
   bool equalsSameKind(const Query& other) const override {
     const auto& rhs = static_cast<const AutomatonQuery&>(other);
@@ -95,6 +96,13 @@ public:
     out.appendInt32(maxExpansions);
     unused(ctx);
     return FilterKeyScope::SEGMENT_STABLE;
+  }
+
+  // The literal every match starts with, or the only term that matches.
+  MatchState mayMatch(const CatalogSummaryView& view) const override {
+    if (classification == automaton::ByteDfaKind::SINGLE) return proof::termMatch(view, field, exactOrPrefix);
+    return proof::prefixMatch(view, field,
+                              classification == automaton::ByteDfaKind::NORMAL ? scanPlan.prefix : exactOrPrefix);
   }
 
   static constexpr float CASE_ALTERNATE_WEIGHT = 0.9f;

@@ -6,9 +6,13 @@
 #include <sstream>
 #include <thread>
 
+#include <CLI/CLI.hpp>
+
 #include "luxir/LuxirConfig.h"
+#include "luxir/server/LuxirError.h"
 #include "luxir/server/LuxirNode.h"
 #include "luxir/server/NodeSummary.h"
+#include "luxir/store/FileIOException.h"
 #include "luxir/util/log.h"
 #include "spdlog/sinks/callback_sink.h"
 #include "spdlog/sinks/ostream_sink.h"
@@ -70,6 +74,49 @@ TEST(LogTest, textFormatHasIsoTimestampAndSourceOnlyWhenKnown) {
   EXPECT_NE(line.find(" warning T"), std::string::npos) << line;
   EXPECT_NE(line.find(" LogTest.cpp:"), std::string::npos) << line;
   EXPECT_EQ(line.find(" : without source"), std::string::npos) << line;
+}
+
+TEST(LogTest, textFormatKeepsEveryRecordOnOneLine) {
+  std::string line;
+  {
+    CapturedLog log("text");
+    LOG_ERROR("request_id=a\nb message=bad\r\t\033\\path");
+    line = log.out.str();
+  }
+  EXPECT_EQ(1, std::count(line.begin(), line.end(), '\n')) << line;
+  EXPECT_NE(line.find("request_id=a\\nb message=bad\\r\\t\\x1b\\\\path"), std::string::npos) << line;
+}
+
+TEST(LogTest, internalStorageErrorIsLoggedAsErrorWithContext) {
+  std::string line;
+  ErrorHolder errors;
+  {
+    CapturedLog log("text");
+    LogLevelGuard level(spdlog::level::err);
+    errors.context = {"update", "tenant", "collection", "request"};
+    try { throw FileIOException("storage failure"); }
+    catch (const std::exception& e) { errors.setException(e); }
+    line = log.out.str();
+  }
+  EXPECT_TRUE(errors.errored());
+  EXPECT_EQ(ErrorKind::INTERNAL, errors.info().kind);
+  EXPECT_NE(line.find("storage failure"), std::string::npos) << line;
+  EXPECT_NE(line.find("tenant=tenant collection=collection request_id=request"), std::string::npos) << line;
+}
+
+TEST(LogTest, invalidLevelIsRejected) {
+  LuxirConfig config;
+  CLI::App app;
+  config.addOptions(app);
+  const char* argv[] = {"luxir", "--log-level", "typo"};
+  EXPECT_THROW(app.parse(3, argv), CLI::ValidationError);
+  config.log_level = "typo";
+  EXPECT_THROW(config.apply(), std::invalid_argument);
+}
+
+TEST(LogTest, allocationFailureIsNotBlamedOnTheRequest) {
+  auto info = classifyException(std::bad_alloc(), ErrorKind::INVALID_REQUEST);
+  EXPECT_EQ(ErrorKind::RESOURCE_EXHAUSTED, info.kind);
 }
 
 TEST(LogTest, unknownFormatIsRejected) {

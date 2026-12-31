@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <random>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -282,5 +283,26 @@ TEST(ScoreCompactTest, CompactByScoreNotLessThanThresholdMatchesReference) {
                                                         size, threshold);
       expectCompactResult(docs, scores, kept, expectedDocs, expectedScores);
     }
+  }
+}
+
+TEST(ScoreCompactTest, invertsRoundedAdditionAtTheCompetitiveTie) {
+  constexpr float infinity = std::numeric_limits<float>::infinity();
+  auto check = [&](float floor, float part) {
+    if (!std::isfinite(floor) || !std::isfinite(part) || floor == -std::numeric_limits<float>::max()) return;
+    float child = subtractScoreFloor(floor, part);
+    ASSERT_GE(child + part, floor) << floor << " " << part << " " << child;
+    ASSERT_LT(std::nextafter(child, -infinity) + part, floor) << floor << " " << part << " " << child;
+  };
+
+  std::mt19937 rng(389791);
+  for (int i = 0; i < 100000; ++i) {
+    auto part = std::bit_cast<float>((uint32_t)rng());
+    auto score = std::bit_cast<float>((uint32_t)rng());
+    check(score, part);
+    check(score + part, part);
+  }
+  for (float floor : {0.0f, -0.0f, std::numeric_limits<float>::denorm_min(), 1.0f, 4.0f}) {
+    for (float part : {-1e20f, -1.0f, 0.0f, 1.0f, 1e20f}) check(floor, part);
   }
 }

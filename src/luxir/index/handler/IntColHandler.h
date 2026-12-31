@@ -8,7 +8,8 @@
 #include "luxir/index/DocStream.h"
 #include "luxir/index/BKDWriter.h"
 #include "luxir/index/Inverter.h"
-#include "luxir/index/IntColWriter.h"
+#include "luxir/index/NumericTermsWriter.h"
+#include "luxir/index/handler/NumberColumnFlush.h"
 #include "luxir/index/PointsWriter.h"
 #include "luxir/schema/ValCoerce.h"
 #include "luxir/schema/RangeBounds.h"
@@ -62,25 +63,9 @@ inline WrittenTerms writeNumericPostings(PostingsWriter& postingsWriter,
                                          SpaceOrdinal space, const PostingsWriter::IndexFieldInfo& field,
                                  std::vector<FlushPoint>& points) {
   sortPointsByValueDocid(std::span<FlushPoint>(points));
-  TextWriter writer(postingsWriter);
-  writer.startField(space, field);
-  size_t begin = 0;
-  while (begin < points.size()) {
-    auto term = encodeNumericTerm(points[begin].value);
-    char packed[PackedTerm::getMemSize(8)];
-    PackedTerm::write(packed, term.data(), (uint32_t)term.size());
-    writer.startTerm(PackedTerm(packed));
-    size_t end = begin;
-    int32_t previousDoc = -1;
-    while (end < points.size() && points[end].value == points[begin].value) {
-      int32_t doc = points[end++].docid;
-      if (doc != previousDoc) writer.addDoc(doc, 1);
-      previousDoc = doc;
-    }
-    writer.endTerm(PackedTerm(packed));
-    begin = end;
-  }
-  return writer.endField();
+  NumericTermsWriter writer(postingsWriter, space, field);
+  for (const auto& point : points) writer.add(point.value, point.docid);
+  return writer.finish();
 }
 
 inline field_parts::Points writePoints(PostingsWriter& postingsWriter,
@@ -106,43 +91,6 @@ inline WrittenPoints writeGeoPoints(PostingsWriter& postingsWriter,
   return writer.write(points, postingsWriter, std::move(output));
 }
 
-inline WrittenNumberColumn writeNumberColumn(Inverter& inverter, LongStream& values,
-                                              PostingsWriter::IndexFieldInfo& fieldInfo, bool hasEndValueRanks) {
-  auto& postingsWriter = inverter.getPostingsWriter();
-  auto out = postingsWriter.getOutputStream();
-  bool numeric = FieldType::isNumericColumn(fieldInfo.header.type);
-  bool writesPoints = (fieldInfo.header.flags & FieldType::INDEX_RANGE) != 0;
-  IntColWriter writer(*out, fieldInfo.header, hasEndValueRanks);
-  auto writeAndFold = [&](auto& bounds, auto fold) {
-    values.visitValues(inverter.pool, [&](int64_t value) {
-      writer.addInt64(value);
-      fold(value);
-    });
-    fieldInfo.setBounds(bounds);
-  };
-  if (!writesPoints && fieldInfo.header.type == FieldType::GEO_POINT) {
-    field_parts::GeoBounds bounds;
-    writeAndFold(bounds, [&](int64_t value) {
-      bounds.include(geo::unpackLatitude(value), geo::unpackLongitude(value));
-    });
-  } else if (!writesPoints && fieldInfo.header.type == FieldType::INTERVAL) {
-    field_parts::IntervalBounds bounds;
-    bool low = true;
-    writeAndFold(bounds, [&](int64_t value) {
-      auto& axis = low ? bounds.low : bounds.high;
-      axis.include(value, value);
-      low = !low;
-    });
-    assert(low);
-  } else {
-    values.pushValues(inverter.pool, writer);
-  }
-
-  auto written = writer.finish(postingsWriter, std::move(out));
-  // Packed geo and interval values have axis bounds, supplied by the fold or BKD writer.
-  if (numeric && !written.bounds.empty()) fieldInfo.setBounds(written.bounds);
-  return written;
-}
 
 //
 // Info for one single valued column.
@@ -168,8 +116,9 @@ public:
   ~IntColHandler() override = default;
 
   void index(Inverter& inverter, const IndexVal& val) override {
-    // explicit null means "no value", same as an absent field
-    if (coerce::isNull(val)) return;
+    // explicit null means "no value", same as an absent field; a numeric
+    // variant under a non-numeric field sees an empty string here
+    if (coerce::isNull(val) || (fieldType->emptyStringIsMissing && coerce::isEmptyString(val))) return;
     indexSingle(inverter, fieldType->coerceColInt64(
         val, std::string_view(fieldName), inverter.coerceContext));
   }
@@ -181,8 +130,13 @@ public:
   }
 
   void indexSingle(Inverter& inverter, int64_t val) {
-    longStream.addVal(inverter.pool, val);
-    docs.addDoc(inverter.pool, inverter.getDoc());
+    try {
+      longStream.addVal(inverter.pool, val);
+      docs.addDoc(inverter.pool, inverter.getDoc());
+    } catch (...) {
+      inverter.fail(std::current_exception());
+      throw;
+    }
     numValues++;
   }
 
@@ -215,7 +169,7 @@ public:
       fieldInfo.setPostings(writeNumericPostings(postingsWriter, space, fieldInfo, points));
     }
 
-    auto column = writeNumberColumn(inverter, longStream, fieldInfo, false);
+    auto column = writeNumberColumn(inverter, longStream, fieldInfo, numValues, false);
 
     if (fieldType->rangeIndexed()) {
       if (fieldType->type() == FieldType::GEO_POINT) {
@@ -254,18 +208,15 @@ public:
 // retain source order and repeats. Multi-valued GEO_POINT uses array semantics.
 class MultiIntColHandler : public Inverter::IndexHandler {
   friend class Inverter;
-  LongStream longStream;
-  IntStream lengthStream;
+  NumberColumnRows rows;
   DocStream docs;
   std::vector<int64_t> docValues;  // per-doc scratch, reused across docs
-  int64_t numValues = 0;
   int32_t docsWithField = 0;
 
 public:
   MultiIntColHandler(Inverter& inverter, const std::string_view& fieldName,
                      const std::shared_ptr<FieldType>& fieldType, SpaceOrdinal space)
-    : IndexHandler(PackedTerm(inverter.pool, fieldName), fieldType, space), longStream(inverter.pool),
-      lengthStream(inverter.pool), docs(inverter.pool) {
+    : IndexHandler(PackedTerm(inverter.pool, fieldName), fieldType, space), rows(inverter.pool), docs(inverter.pool) {
   }
 
   ~MultiIntColHandler() override = default;
@@ -281,12 +232,13 @@ public:
       index(inverter, std::get<int64_t>(val.kind));
       return;
     }
-    if (coerce::isNull(val)) return;
+    if (coerce::isNull(val) || (fieldType->emptyStringIsMissing && coerce::isEmptyString(val))) return;
     // Validate/materialize before mutating any stream. A failed coercion may
     // retain scratch capacity, which still belongs to the inverter's budget.
     docValues.clear();
     auto account = scope_guard([&] { accountExtraRam(inverter, docValues.capacity() * sizeof(int64_t)); });
     bool wasArray = coerce::forEachElement(val, [&](const IndexVal& elem) {
+      if (fieldType->emptyStringIsMissing && coerce::isEmptyString(elem)) return;
       docValues.push_back(fieldType->coerceColInt64(
           elem, std::string_view(fieldName), inverter.coerceContext));
     });
@@ -324,11 +276,13 @@ public:
       std::ranges::sort(docValues);
       docValues.erase(std::unique(docValues.begin(), docValues.end()), docValues.end());
     }
-    for (int64_t val : docValues) longStream.addVal(inverter.pool, val);
-    int64_t n = (int64_t)docValues.size();
-    numValues += n;
-    docs.addDoc(inverter.pool, inverter.getDoc());
-    lengthStream.addVal(inverter.pool, n);
+    try {
+      rows.append(inverter.pool, docValues);
+      docs.addDoc(inverter.pool, inverter.getDoc());
+    } catch (...) {
+      inverter.fail(std::current_exception());
+      throw;
+    }
     docsWithField++;
   }
 
@@ -338,7 +292,7 @@ public:
 
   // TODO: make static and pass everything needed so it's composable
   void flushIntCol(Inverter& inverter) {
-    if (numValues == 0) {
+    if (rows.numValues == 0) {
       return;  // drop the field.
     }
     PostingsWriter& postingsWriter = inverter.getPostingsWriter();
@@ -354,30 +308,30 @@ public:
   void flushIntCol(Inverter& inverter, PostingsWriter::IndexFieldInfo& fieldInfo) {
     auto& pool = MemPool::threadLocal();
     PostingsWriter& postingsWriter = inverter.getPostingsWriter();
-    bool hasEndValueRanks = fieldInfo.header.type == FieldType::INTERVAL || numValues != docsWithField;
+    bool hasEndValueRanks = rows.needsRanks(docsWithField, fieldInfo.header.type);
 
     if (fieldType->indexed()) {
-      auto points = collectNumericPoints(inverter, longStream, docs, numValues, &lengthStream);
+      auto points = collectNumericPoints(inverter, rows.values, docs, rows.numValues, &rows.lengths);
       fieldInfo.setPostings(writeNumericPostings(postingsWriter, space, fieldInfo, points));
     }
 
-    auto column = writeNumberColumn(inverter, longStream, fieldInfo, hasEndValueRanks);
+    auto column = writeNumberColumn(inverter, rows.values, fieldInfo, rows.numValues, hasEndValueRanks);
 
     if (fieldType->rangeIndexed()) {
       if (fieldType->type() == FieldType::INTERVAL) {
         // Values alternate min, max; each doc holds length / 2 points.
         std::vector<BasicBKDWriter<BKDInt64Traits>::Point> points;
-        points.reserve((size_t)numValues / 2);
+        points.reserve((size_t)rows.numValues / 2);
         inverter.noteFlushWorkspace(points.capacity() * sizeof(BasicBKDWriter<BKDInt64Traits>::Point)
             + BasicBKDWriter<BKDInt64Traits>::workspaceBytes(points.capacity()));
         bool low = true;
         int64_t min = 0;
-        longStream.visitValues(inverter.pool, [&](int64_t value) {
+        rows.values.visitValues(inverter.pool, [&](int64_t value) {
           if (low) min = value;
           else points.push_back({min, value, 0});
           low = !low;
         });
-        IntStream::Reader lengths(lengthStream, inverter.pool);
+        IntStream::Reader lengths(rows.lengths, inverter.pool);
         size_t pointIndex = 0;
         docs.forEachDoc(inverter.pool, [&](int32_t docid) {
           assert(!lengths.eof());
@@ -394,14 +348,14 @@ public:
         fieldInfo.setBounds(written.bounds);
       } else if (fieldType->type() == FieldType::GEO_POINT) {
         std::vector<BKDWriter::Point> points;
-        points.reserve((size_t)numValues);
+        points.reserve((size_t)rows.numValues);
         inverter.noteFlushWorkspace(points.capacity() * sizeof(BKDWriter::Point)
             + BKDWriter::workspaceBytes(points.capacity()));
-        longStream.visitValues(inverter.pool, [&](int64_t value) {
+        rows.values.visitValues(inverter.pool, [&](int64_t value) {
           points.push_back({geo::unpackLatitude(value),
                             geo::unpackLongitude(value), 0});
         });
-        IntStream::Reader lengths(lengthStream, inverter.pool);
+        IntStream::Reader lengths(rows.lengths, inverter.pool);
         size_t pointIndex = 0;
         docs.forEachDoc(inverter.pool, [&](int32_t docid) {
           assert(!lengths.eof());
@@ -418,7 +372,7 @@ public:
         fieldInfo.setPoints(written.points);
         fieldInfo.setBounds(written.bounds);
       } else {
-        auto points = collectNumericPoints(inverter, longStream, docs, numValues, &lengthStream);
+        auto points = collectNumericPoints(inverter, rows.values, docs, rows.numValues, &rows.lengths);
         fieldInfo.setPoints(writePoints(postingsWriter, points));
       }
     }
@@ -426,20 +380,7 @@ public:
     auto presence = PresenceWriter::write(pool, postingsWriter, space, docsWithField,
         [&](auto&& accept) { docs.forEachDoc(inverter.pool, accept); });
 
-    field_parts::Slice endValueRanks;
-    if (hasEndValueRanks) {
-      auto guard = pool.rewindScopeGuard();
-      OutputStreamPtr out = postingsWriter.getOutputStream();
-      MonoWriter endValueRankWriter(pool, *out);
-      int64_t endValueRank = 0;
-
-      lengthStream.visitValues(inverter.pool, [&endValueRank, &endValueRankWriter](auto val) {
-        endValueRank += val;
-        endValueRankWriter.addInt64(endValueRank);
-      });
-
-      endValueRanks = endValueRankWriter.finish(postingsWriter, std::move(out));
-    }
+    auto endValueRanks = hasEndValueRanks ? writeEndValueRanks(inverter, rows.lengths, docsWithField) : field_parts::Slice{};
     fieldInfo.setColumn(WrittenColumn{column.column, column.numValues, presence, endValueRanks, {}, {}});
   }
 };

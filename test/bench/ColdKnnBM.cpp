@@ -2,18 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Cold kNN requests over a fresh range cache per iteration, fed by a counting
-// source behind a delayed source (LUXIR_BENCH_DELAY_US, LUXIR_BENCH_DELAY_CONCURRENCY,
-// as BM_ColdRequest). Every answer, cold and warm, must match the RAM image.
+// source behind a delayed source (LUXIR_BENCH_DELAY_US, LUXIR_BENCH_DELAY_CONCURRENCY and
+// LUXIR_BENCH_DELAY_MB_PER_S, as BM_ColdRequest). Every answer, cold and warm, must match the RAM image.
 //
 // Counters cover the request after the reader is open: calls/ops/bytes reach the
 // source, source_rounds counts cache submissions that issued source calls,
 // pinned_peak is the request's recorded pin peak and warm_calls are source calls
-// of a repeat on the same cache. Request bytes split into overlay_bytes (IVF
-// overlay files), vcol_bytes (the vector column's values) and other_bytes.
+// of a repeat on the same cache, whose median time is warm_ms. Request bytes split
+// into overlay_bytes (IVF overlay files), vcol_bytes (the vector column's values)
+// and other_bytes.
 // open_bytes and open_vcol_bytes are what opening the reader fetched.
 // LUXIR_BENCH_KNN_DOCS / _DIMS size each segment (50000 x 128; unit tests use
-// 1200 x 16), LUXIR_BENCH_KNN_CAP caps the cache (default ample) and
-// LUXIR_BENCH_KNN_CHUNK sets its chunk size (default 64 KiB).
+// 1200 x 16; ivf_deletes_small caps it at 5000, under the vector count that
+// gives a segment its minimum lists), LUXIR_BENCH_KNN_CAP caps the cache (default ample) and
+// LUXIR_BENCH_KNN_CHUNK sets its chunk size (default 64 KiB). LUXIR_BENCH_KNN_GAP
+// sets the cache's merge gap in bytes (cache.merge-gap-bytes, default 0).
+// LUXIR_BENCH_KNN_REFINE sets the kNN's refine_candidates (default 0, the engine's choice).
 
 #include "bench/luxir_bench.h"
 #include "luxir/index/VectorIndexBuilder.h"
@@ -43,13 +47,14 @@ constexpr const char* vectorField = "vec_v";
 constexpr const char* body = "body_w";
 constexpr const char* number = "number_i";
 
-enum class Shape { IVF_RABITQ, IVF_PQ, IVF_DELETES, IVF_FILTERED, FLAT_SMALL, HYBRID, RETURN_VECTOR };
-enum class Corpus { RABITQ, PQ, DELETES, FLAT };
+enum class Shape { IVF_RABITQ, IVF_PQ, IVF_DELETES, IVF_DELETES_SMALL, IVF_FILTERED, FLAT_SMALL, HYBRID, RETURN_VECTOR };
+enum class Corpus { RABITQ, PQ, DELETES, DELETES_SMALL, FLAT };
 
 Corpus corpusOf(Shape shape) {
   switch (shape) {
     case Shape::IVF_PQ: return Corpus::PQ;
     case Shape::IVF_DELETES: return Corpus::DELETES;
+    case Shape::IVF_DELETES_SMALL: return Corpus::DELETES_SMALL;
     case Shape::FLAT_SMALL: return Corpus::FLAT;
     default: return Corpus::RABITQ;
   }
@@ -73,7 +78,7 @@ void require(bool condition, std::string_view message) {
 }
 
 // One DelayingReadSource serves every file, so latency and the concurrency limit
-// apply across the source. Zero latency reads the RAM image inline.
+// apply across the source. With neither latency nor a bandwidth limit, reads hit the RAM image inline.
 struct Dispatch {
   class Mux final : public ReadSource {
     std::map<uint64_t, std::shared_ptr<ReadSource>> files;
@@ -145,7 +150,7 @@ public:
       files.emplace(entry.name, std::make_shared<CountingReadSource>(
           std::make_shared<DispatchedFile>(std::move(file), dispatch)));
     }
-    if (delay.latency.count()) dispatch->delayed = std::make_unique<DelayingReadSource>(dispatch->mux, delay);
+    if (delay.slows()) dispatch->delayed = std::make_unique<DelayingReadSource>(dispatch->mux, delay);
   }
   std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options = {}) override {
     auto entry = files.find(name);
@@ -186,16 +191,18 @@ public:
     return core->tryPin(ledger, file, extent, kind);
   }
   uint64_t dataCapacity() const noexcept override { return core->dataCapacity(); }
+  uint64_t readThroughBytes(cache::FileState& file) const noexcept override { return core->readThroughBytes(file); }
   cache::SubmitResult submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
       std::span<const cache::CacheRead> advisory, std::span<cache::CacheResult> results,
-      RequestControl* caller) noexcept override {
+      RequestControl* caller, const ReadContextPtr& context) noexcept override {
     uint64_t before = dispatch->calls.load();
-    auto result = core->submit(ledger, required, advisory, results, caller);
+    auto result = core->submit(ledger, required, advisory, results, caller, context);
     sourceRounds += dispatch->calls.load() != before;
     return result;
   }
   void adopt(cache::Ledger& parent, cache::Ledger& round) noexcept override { core->adopt(parent, round); }
   void release(cache::Ledger& ledger) noexcept override { core->release(ledger); }
+  void finishedReading(cache::FileState& file, ReadExtent extent) noexcept override { core->finishedReading(file, extent); }
 };
 
 class RoundDirectory final : public DelegatingDirectory {
@@ -222,6 +229,8 @@ Layout layout(Corpus corpus) {
   Layout result{unit_tests ? 1200 : (int)envNumber("LUXIR_BENCH_KNN_DOCS", "50000"),
                 unit_tests ? 16 : (int)envNumber("LUXIR_BENCH_KNN_DIMS", "128")};
   if (corpus == Corpus::FLAT) result.docs /= 10; // Below the IVF floors: the segment scans its column.
+  // Under segmentMinListMaxVectors: each segment probes its minimum lists.
+  if (corpus == Corpus::DELETES_SMALL) result.docs = std::min(result.docs, 5000);
   return result;
 }
 
@@ -261,7 +270,8 @@ void buildCorpus(CollectionHelper& helper, Corpus corpus, int segments) {
         auto words = std::format("common t{} t{}", rng() % 10, rng() % 10);
         batch.push_back(flatdoc("id", id, vectorField, randomVector((uint64_t)segment << 32 | (uint64_t)doc, dims),
                                 body, std::move(words), number, (int64_t)(rng() & 65535)));
-        if (corpus == Corpus::DELETES && doc % 5 == 0) deletes.push_back(std::move(id));
+        bool deleted = corpus == Corpus::DELETES || corpus == Corpus::DELETES_SMALL;
+        if (deleted && doc % 5 == 0) deletes.push_back(std::move(id));
       }
       auto result = helper.indexAll(batch);
       require(result.success && !result.total_errors, result.error_message);
@@ -293,7 +303,7 @@ LocalReqHandle request(SearchEngine& engine, const std::shared_ptr<IndexReader>&
   if (shape == Shape::RETURN_VECTOR) top.fields({"id", vectorField});
   else top.fields({"id"});
   auto query = randomVector(UINT64_MAX, dims);
-  auto knn = qb::knn(mr, vectorField, query, 10);
+  auto knn = qb::knn(mr, vectorField, query, 10, 0, false, (int)envNumber("LUXIR_BENCH_KNN_REFINE", "0"));
   if (shape == Shape::HYBRID) top.rawQuery() = qb::boolean(mr, {}, {qb::match(mr, body, "t3"), knn}, {}, {}, 1);
   else top.rawQuery() = knn;
   if (shape == Shape::IVF_FILTERED) {
@@ -335,7 +345,7 @@ struct Extent {
 };
 
 struct Sample {
-  double seconds = 0;
+  double seconds = 0, warmSeconds = 0;
   uint64_t calls = 0, ops = 0, bytes = 0, rounds = 0, pinned = 0, warmCalls = 0;
   uint64_t overlay = 0, column = 0, other = 0, openBytes = 0, openColumn = 0;
 };
@@ -343,6 +353,7 @@ struct Sample {
 void coldKnn(benchmark::State& state, Shape shape, int segments) {
   ReadDelay delay;
   delay.latency = std::chrono::microseconds(envNumber("LUXIR_BENCH_DELAY_US", "0"));
+  delay.bytesPerSecond = (uint64_t)envNumber("LUXIR_BENCH_DELAY_MB_PER_S", "0") * 1'000'000;
   delay.concurrency = envNumber("LUXIR_BENCH_DELAY_CONCURRENCY", "64");
   require(delay.concurrency > 0, "LUXIR_BENCH_DELAY_CONCURRENCY must be positive");
   auto corpus = corpusOf(shape);
@@ -389,6 +400,7 @@ void coldKnn(benchmark::State& state, Shape shape, int segments) {
   options.capacityBytes = env("LUXIR_BENCH_KNN_CAP").empty() ? 2 * indexBytes + (64ULL << 20)
                                                               : envNumber("LUXIR_BENCH_KNN_CAP", "");
   options.chunkBytes = envNumber("LUXIR_BENCH_KNN_CHUNK", "65536");
+  options.mergeGapBytes = envNumber("LUXIR_BENCH_KNN_GAP", "0");
   options.headroom = false; // Record pins, so pinned_peak is the request's own.
   options.reclaimReserveBytes = 0;
   // -2 runs inline; -1 fans segments out as the server does (source_rounds then counts per thread).
@@ -421,7 +433,9 @@ void coldKnn(benchmark::State& state, Shape shape, int segments) {
     }
     auto coldMark = counted->mark();
     auto warm = request(engine, reader, shape, dims);
+    auto warmStart = std::chrono::steady_clock::now();
     warm->execute(-2);
+    sample.warmSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - warmStart).count();
     require(answer(*warm, shape) == expected, "warm answer differs from the RAM image");
     auto warmMark = counted->mark();
     for (const auto& [file, after] : coldMark) {
@@ -454,8 +468,12 @@ void coldKnn(benchmark::State& state, Shape shape, int segments) {
     samples.push_back(sample);
   }
   if (samples.empty()) return;
-  std::ranges::sort(samples, {}, &Sample::seconds);
-  state.counters["median_ms"] = 500 * (samples[(samples.size() - 1) / 2].seconds + samples[samples.size() / 2].seconds);
+  auto medianMs = [&](double Sample::*field) {
+    std::ranges::sort(samples, {}, field);
+    return 500 * (samples[(samples.size() - 1) / 2].*field + samples[samples.size() / 2].*field);
+  };
+  state.counters["median_ms"] = medianMs(&Sample::seconds);
+  state.counters["warm_ms"] = medianMs(&Sample::warmSeconds);
   auto average = [&](uint64_t Sample::*field) {
     return std::accumulate(samples.begin(), samples.end(), 0.0,
         [field](double sum, const Sample& sample) { return sum + (double)(sample.*field); }) / (double)samples.size();
@@ -474,11 +492,13 @@ void coldKnn(benchmark::State& state, Shape shape, int segments) {
   state.counters["index_bytes"] = (double)indexBytes;
   state.counters["overlay_file_bytes"] = (double)overlayFileBytes;
   state.counters["vcol_file_bytes"] = (double)columnBytes;
+  if (delay.bytesPerSecond) state.counters["mb_per_s"] = (double)delay.bytesPerSecond / 1e6;
 }
 
 const bool registered = [] {
   const std::pair<const char*, Shape> shapes[] = {
       {"ivf_rabitq", Shape::IVF_RABITQ}, {"ivf_pq", Shape::IVF_PQ}, {"ivf_deletes", Shape::IVF_DELETES},
+      {"ivf_deletes_small", Shape::IVF_DELETES_SMALL},
       {"ivf_filtered", Shape::IVF_FILTERED}, {"flat_small", Shape::FLAT_SMALL},
       {"hybrid_term_knn", Shape::HYBRID}, {"return_vector", Shape::RETURN_VECTOR}};
   for (auto [name, shape] : shapes) {

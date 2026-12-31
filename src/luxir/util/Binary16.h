@@ -4,14 +4,18 @@
 #pragma once
 
 #include <bit>
+#include <cassert>
 #include <cstdint>
 #include <stdfloat>
 
 namespace luxir {
 
-// Positive finite weights use the binary16 bits as an ordered postings code.
+inline constexpr double MAX_BINARY16 = 65504.0;
+
+// Positive finite weights up to MAX_BINARY16 use the binary16 bits as an
+// ordered postings code. Values that would round to zero take the smallest code.
 inline uint16_t encodePositiveBinary16(double value) {
-  if (value > 65504.0) return 0x7bff;
+  assert(value > 0 && value <= MAX_BINARY16);
   uint16_t code = std::bit_cast<uint16_t>((std::float16_t) value);
   return code == 0 ? 0x0001 : code;
 }

@@ -174,6 +174,24 @@ TEST_F(OwnerKnnTest, exactMatchesDistinctOwnerModelAtEveryView) {
   }
 }
 
+// Owned families scan whole even at grains that split every other flat scan.
+TEST_F(OwnerKnnTest, ownedFlatScansDoNotSplitIntoRanges) {
+  generate(17);
+  SearchOverridesGuard guard(KnnQuery::scanTaskGrainVectors, KnnQuery::flatScanTaskGrainValues,
+                             KnnQuery::tuning.scanWindowBytes);
+  KnnQuery::scanTaskGrainVectors = 1;
+  KnnQuery::flatScanTaskGrainValues = 1;
+  KnnQuery::tuning.scanWindowBytes = 16;
+  int64_t ranges = KnnQuery::flatRangeUnitsForTests.load();
+  EXPECT_EQ(model("", false, 7, -1, false), hits(*search("", "items.v", 7)));
+  EXPECT_EQ(model("", true, 7, -1, false), hits(*search("", "items.parts.v", 7)));
+  EXPECT_EQ(model("items", true, 7, -1, false), hits(*search("items", "parts.v", 7)));
+  EXPECT_EQ(ranges, KnnQuery::flatRangeUnitsForTests.load());
+  // The same grains split a document-level scan of the children.
+  search("items", "v", 7);
+  EXPECT_GT(KnnQuery::flatRangeUnitsForTests.load(), ranges);
+}
+
 TEST_F(OwnerKnnTest, fullOwnerFilterUsesUnfilteredDescendantSearch) {
   ForceIvfGuard force;
   IvfTestGuard ivf(8);
@@ -356,10 +374,13 @@ TEST_F(OwnerKnnTest, resultViewIsIdentityAndNamedKnnKeepsItsPreciseError) {
     return std::move(out).finishStructural(scope, context);
   };
   EXPECT_NE(key(*root), key(*child));
+  // A named kNN replays per row; only a kNN buried in a compound clause cannot.
+  auto replayed = request(R"({"query":{"name":"v","knn":{"field":"items.v","query":[0,0,0,0],"k":2}},"row_ops":{"x":{"domain":{"replay":"v"},"top_docs":{"limit":2}}}})");
+  EXPECT_TRUE(replayed->ok());
   auto bad = localReq(helper.getSearchEngine());
-  ASSERT_TRUE(api::read_json(bad->rawRequest(), R"({"query":{"name":"v","knn":{"field":"items.v","query":[0,0,0,0],"k":2}},"row_ops":{"x":{"domain":{"from_match":"v"},"top_docs":{"limit":2}}}})", bad->mr));
+  ASSERT_TRUE(api::read_json(bad->rawRequest(), R"({"query":{"name":"v","to_parent":{"path":"items","query":{"boolean":{"required":[{"knn":{"field":"v","query":[0,0,0,0],"k":2}}],"filter":[{"exists":{"field":"v"}}]}}}},"row_ops":{"x":{"domain":{"replay":"v"},"top_docs":{"limit":2}}}})", bad->mr));
   bad->execute(1); EXPECT_FALSE(bad->ok());
-  EXPECT_NE(std::string::npos, bad->errorMsg().find("kNN and other domain-consuming clauses cannot be replayed per row"));
+  EXPECT_NE(std::string::npos, bad->errorMsg().find("a kNN inside a compound clause cannot be replayed per row"));
 }
 TEST_F(OwnerKnnTest, singleValuedAndSparseChildColumnsAndMissingPathsUseTheSameUnit) {
   schema(true);

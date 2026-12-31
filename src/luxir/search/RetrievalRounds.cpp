@@ -82,7 +82,6 @@ struct StoredProjection {
   PostingsReader& reader;
   const DecodedFieldRecord& field;
   std::span<const StoredReq> fields;
-  std::pmr::memory_resource& output;
   const StoredFieldsMetadata* metadata;
   const StoredReq* single = nullptr; // The sole requested member, when fid is nonnegative.
   int32_t fid = -1; // -1 for no matches, -2 for multiple.
@@ -109,16 +108,16 @@ struct StoredProjection {
                     RetrievalBatch& batch) const {
     auto* info = r.infos.at(segment);
     if (info && info->ordColumn() && info->endValueRanks()) {
-      withNatureOutput<std::string_view>(r.fieldType->valueNature(), flags, output,
+      withNatureOutput<std::string_view>(r.fieldType->valueNature(), flags, r.memory,
           [&] { return r.fieldType->name(); }, [&](auto conversion) {
         auto& postings = index.segments()[segment].postingsReader();
         batch.loadOrdinalArrays(postings, *info, rows, segDocs,
-            ordinalDestination<decltype(conversion)>(*r.fieldType, r.starget, r.mtarget, r.present, output), true);
+            ordinalDestination<decltype(conversion)>(*r.fieldType, r.target.starget, r.target.mtarget, r.target.present, r.memory), true);
       });
       return;
     }
     loadStrColForSegment(req, index, info, *r.fieldType, rows, segDocs,
-                         r.starget, r.mtarget, r.present, output, flags, &batch);
+                         r.target.starget, r.target.mtarget, r.target.present, r.memory, flags, &batch);
   }
 
   template <class Hits, class Visitor>
@@ -183,7 +182,7 @@ struct StoredProjection {
       for (size_t i = first; i < end; ++i) {
         auto hit = hits[i];
         chunk.readFieldById(hit.doc - route.firstDoc, fid, names.size(), scratch.values, [&](auto values) {
-          storeValuesInReq(r, hit.row, values, output);
+          storeValuesInReq(r, hit.row, values);
         });
       }
     } else {
@@ -191,7 +190,7 @@ struct StoredProjection {
         auto hit = hits[i];
         chunk.readDoc(hit.doc - route.firstDoc, names, scratch.values, [&](std::string_view name, auto values) {
           for (const auto& r : fields) {
-            if (r.fieldName == name) storeValuesInReq(r, hit.row, values, output);
+            if (r.fieldName == name) storeValuesInReq(r, hit.row, values);
           }
         });
       }
@@ -398,16 +397,23 @@ struct RetrievalBatch::OrdinalRun {
   };
 
   void decodeValues(RetrievalBatch& batch, const Input& input, ReadView bytes, KeySink& sink) const {
-    auto values = input.window.bind(bytes);
+    if (input.prediction) {
+      Points::BlockOrds ords(points, *input.prediction, input.window, bytes);
+      decodeHits(batch, input, sink, [&](uint32_t index) { return ords.ordAt(index % blockSize); });
+    } else {
+      auto values = input.window.bind(bytes);
+      decodeHits(batch, input, sink, [&](uint32_t index) { return points.directOrd(index, values); });
+    }
+  }
+
+  void decodeHits(RetrievalBatch& batch, const Input& input, KeySink& sink, auto&& ordAt) const {
     uint32_t lastIndex = UINT32_MAX;
     int32_t ord = 0;
     for (size_t i = input.first; i < input.end; ++i) {
       if (!((i - input.first) & 127)) batch.checkCancelled();
       auto hit = hits[i];
       if (hit.index != lastIndex) {
-        uint32_t rank = hit.index % blockSize;
-        ord = input.prediction ? points.predictedOrd(rank, *input.prediction, values.select64(rank))
-                               : points.directOrd(hit.index, values);
+        ord = ordAt(hit.index);
         lastIndex = hit.index;
       }
       if (ord) sink(hit, ord);
@@ -416,16 +422,16 @@ struct RetrievalBatch::OrdinalRun {
 
   void planValues(RetrievalBatch& batch) {
     if (hits.empty()) return;
-    if (points.predicted()) {
+    if (points.hasBlockRecords()) {
       recordFirst = 0;
       return;
     }
     uint32_t visited = 0;
     for (size_t i = 0; i < hits.size();) {
       if (!(visited++ & 127)) batch.checkCancelled();
-      auto input = planInput(i, std::nullopt, hits.size());
-      if (input.slice.bytes) inputs.push_back(input);
-      i = input.end;
+      // A 0-bit column (one term, no missing entries) reads no bytes.
+      inputs.push_back(planInput(i, std::nullopt, hits.size()));
+      i = inputs.back().end;
     }
   }
 
@@ -457,13 +463,13 @@ struct RetrievalBatch::OrdinalRun {
     prepareRecords(batch, &reads);
     for (size_t i = 0; i < inputs.size(); ++i) {
       if (!(i & 127)) batch.checkCancelled();
-      inputs[i].slot = reads.require(range(inputs[i]));
+      if (inputs[i].slice.bytes) inputs[i].slot = reads.require(range(inputs[i]));
     }
     if (!knownPresent || preload) return;
     auto data = field->terms()->dictionaryBlocks();
     auto offsets = field->termBlockOffsets();
     bool whole = demandWholeDictionary(data, offsets);
-    if (whole || offsets.bytes <= WHOLE_OFFSETS_BYTES) {
+    if (whole || wholeOffsets(*reader->core().getFile(offsets.location.filenum()), offsets)) {
       preload = std::make_unique<OrdinalPreload>(batch, *reader, *field, whole);
     }
   }
@@ -492,7 +498,9 @@ struct RetrievalBatch::OrdinalRun {
   void consume(RetrievalBatch& batch, const Frontier& reads, std::pmr::vector<Miss>& misses) {
     auto pool = MemPool::threadLocalPoolGuard();
     KeySink sink(*this, misses, pool.pool());
-    for (const auto& input : inputs) decodeValues(batch, input, reads.view(input.slot), sink);
+    for (const auto& input : inputs) {
+      decodeValues(batch, input, input.slice.bytes ? reads.view(input.slot) : ReadView(), sink);
+    }
     inputs.clear();
     if (!recordFirst) return;
     ReadScopeAccess pins(batch.req.readScope);
@@ -525,7 +533,7 @@ RetrievalBatch::OrdinalSource::OrdinalSource(RetrievalBatch& batch, PostingsRead
   auto& core = reader.core();
   auto values = column.values();
   auto& file = *core.getFile(values.location.filenum());
-  uint64_t records = column.mode == field_parts::OrdMode::PREDICTED ? OrdColumnFormat::metadataBytes(maxDoc) : 0;
+  uint64_t records = field_parts::ordBlockMetadata(column, (uint64_t)maxDoc).bytes;
   if (!core.isCached(values)) {
     whole = core.slice({values.location, values.bytes + records}, PartKind::COLUMN).data();
     return;
@@ -635,11 +643,11 @@ RetrievalBatch::~RetrievalBatch() = default;
 
 void RetrievalBatch::loadStored(IndexReader& index, size_t segment, const DecodedFieldRecord& field,
     std::span<const StoredReq> fields,
-    std::span<RowIndex> rows, std::span<const segdoc> segDocs, std::pmr::memory_resource& output, uint64_t flags) {
+    std::span<RowIndex> rows, std::span<const segdoc> segDocs, uint64_t flags) {
   auto& reader = index.segments()[segment].postingsReader();
   auto& core = reader.core();
   const auto& part = *field.stored();
-  StoredProjection projection{reader, field, fields, output, reader.openStoredMetadata(field, true)};
+  StoredProjection projection{reader, field, fields, reader.openStoredMetadata(field, true)};
   if (projection.metadata) {
     if (!projection.partition([&](const StoredReq& r) {
       projection.loadFallback(r, req, index, segment, rows, segDocs, flags, *this);
@@ -675,9 +683,9 @@ void RetrievalBatch::loadStored(IndexReader& index, size_t segment, const Decode
 
 void RetrievalBatch::deferLimitedStored(IndexReader& index, size_t segment, const DecodedFieldRecord& field,
     std::span<const StoredReq> fields, std::span<RowIndex> rows, std::span<const segdoc> segDocs,
-    std::pmr::memory_resource& output, uint64_t flags) {
+    uint64_t flags) {
   auto& reader = index.segments()[segment].postingsReader();
-  StoredRun run({reader, field, fields, output, nullptr}, index, segment, segDocs, flags, {}, &scratch);
+  StoredRun run({reader, field, fields, nullptr}, index, segment, segDocs, flags, {}, &scratch);
   run.hits.reserve(rows.size());
   for (auto row : rows) run.hits.push_back({segDocs[row].docId(), row});
   enqueueStored(std::move(run));
@@ -961,7 +969,10 @@ void RetrievalBatch::resolveFiniteOrdinals(std::pmr::vector<OrdinalRun>& points,
     };
     for (auto& sink : sinks) {
       for (const auto& record : sink.run.records) add(PointRead{&sink, &record});
-      for (const auto& value : sink.run.inputs) add(PointRead{&sink, &value});
+      for (const auto& value : sink.run.inputs) {
+        if (value.slice.bytes) add(PointRead{&sink, &value});
+        else sink.run.decodeValues(*this, value, {}, sink);  // A 0-bit column reads nothing.
+      }
     }
     for (const auto& item : tile.wave()) add(&item.window);
 
@@ -1274,7 +1285,7 @@ void RetrievalBatch::resolveSpills() {
       active += points.size();
       for (const auto& group : arrays) active += group.keys.size();
       bool whole = allowWhole && demandWholeDictionary(data, table);
-      bool wholeTable = allowWhole && table.bytes <= WHOLE_OFFSETS_BYTES;
+      bool wholeTable = allowWhole && wholeOffsets(offsetPart.whole().file(), table);
       if (whole && arrays.empty()) {
         wholeWork.push_back({{points, {}}, WholeRead(first, requestPins, pins, blockPart.whole(), offsetPart.whole())});
         continue;
@@ -1431,9 +1442,10 @@ void RetrievalBatch::resolveSpills() {
       ReadView tableView;
       for (const auto& item : entries) {
         if (!(routed++ & 127)) checkCancelled();
-        bool wholeOffsets = item.firstBit && item.bytes == table.bytes && table.bytes <= WHOLE_OFFSETS_BYTES;
-        auto view = wholeOffsets && !tableView.empty() ? tableView : checkedView(first.view(item.slot), item.bytes);
-        if (wholeOffsets) tableView = view;
+        bool wholeTable = item.firstBit && item.bytes == table.bytes &&
+                          wholeOffsets(*core.getFile(table.location.filenum()), table);
+        auto view = wholeTable && !tableView.empty() ? tableView : checkedView(first.view(item.slot), item.bytes);
+        if (wholeTable) tableView = view;
         continueBlock(terms, &borrow, item, view, blockPart, blocks);
       }
     });
@@ -1471,20 +1483,20 @@ void RetrievalBatch::resolveSpills() {
 
 void loadCachedStoredFields(SearchRequest& req, IndexReader& reader, IndexReader::FieldSegments infos,
                             const std::vector<StoredReq>& fields, std::span<const segdoc> segDocs, SegmentRuns runs,
-                            FieldLoaders* loaders, std::pmr::memory_resource& mr, uint64_t flags,
+                            FieldLoaders* loaders, uint64_t flags,
                             RetrievalBatch& retrieval) {
   // A pin-limited request takes every stored step through the rounds, so that what is
   // resident cannot change which pins are held together.
   bool limited = req.hasReadPinLimit();
-  addFieldLoader(loaders, runs, [&req, &reader, infos, &fields, segDocs, &mr, flags, &retrieval, limited](std::span<RowIndex> rows) {
+  addFieldLoader(loaders, runs, [&req, &reader, infos, &fields, segDocs, flags, &retrieval, limited](std::span<RowIndex> rows) {
     auto segment = segDocs[rows.front()].segment();
     auto* info = infos.at(segment);
     if (!info || !info->stored() || !reader.segments()[segment].segmentCore().isCached(info->stored()->chunks())) {
-      loadStoredFieldsForSegment(req, reader, segment, info, fields, rows, segDocs, mr, flags, &retrieval);
+      loadStoredFieldsForSegment(req, reader, segment, info, fields, rows, segDocs, flags, &retrieval);
     } else if (limited) {
-      retrieval.deferLimitedStored(reader, segment, *info, fields, rows, segDocs, mr, flags);
+      retrieval.deferLimitedStored(reader, segment, *info, fields, rows, segDocs, flags);
     } else {
-      retrieval.loadStored(reader, segment, *info, fields, rows, segDocs, mr, flags);
+      retrieval.loadStored(reader, segment, *info, fields, rows, segDocs, flags);
     }
   });
 }

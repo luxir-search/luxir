@@ -20,8 +20,17 @@ The data listener is one greater than the HTTP port: `9401` when HTTP uses
 `9400`. It serves `Indexer`, `Searcher` and `Admin/GetSchema`. The rest of
 `luxir.Admin` is on the admin listener, `9403` by default; the data listener
 answers it with `UNIMPLEMENTED`. Override the ports with `--server.grpc.port`
-and `--server.admin.grpc.port`. With `--tls.cert` both listeners require TLS;
-see [Security](security.md).
+and `--server.admin.grpc.port`. With `--tls.cert` every listener requires TLS.
+See [Security](security.md).
+
+Set `--server.search.grpc.port` to enable a search-only gRPC listener. It serves
+the full bidirectional `luxir.Searcher/Search` call and standard gRPC health
+probes. Other calls return `UNIMPLEMENTED`. Use it behind a proxy or gateway
+for clients that only need search. Callers who can connect can run any search
+on any collection. See [Security](security.md).
+
+The data listener can also listen on a Unix domain socket;
+see [Unix domain socket](operations.md#unix-domain-socket).
 
 ## Services
 
@@ -38,8 +47,9 @@ see [Security](security.md).
 | [`luxir.Admin/DeleteCollection`](../reference/protobuf.md#method-luxir.admin.deletecollection) | unary | Delete a collection and its stored data. |
 | [`luxir.Admin/Stats`](../reference/protobuf.md#method-luxir.admin.stats) | unary | Read node, tenant or collection statistics (the structured form of HTTP `_stats`). |
 
-The server also registers the standard gRPC health service, and descriptor
-reflection when started with `--server.grpc.reflection`. Luxir implements the application services through gRPC's generic
+The server also registers the standard gRPC health service. With
+`--server.grpc.reflection`, the data and admin listeners serve descriptor
+reflection. Luxir implements the application services through gRPC's generic
 byte transport, so the stock reflection plugin can resolve known symbols but
 does not currently enumerate those services in `ListServices`. Ask for a known
 symbol directly when using a reflection client.
@@ -90,10 +100,12 @@ One request contains:
 - `profile`: include instrumented per-segment execution details on the final
   response; string field facets are currently instrumented.
 - `max_parallel`: `0` (the default) adaptively uses idle cores after earning
-  work credit; `1` and `-2` run serially on an arena worker; `-1` publishes every
-  sibling regardless of credit and load. Other values are rejected. Every
-  gRPC search starts on an arena worker, keeping completion queues available
-  for other calls on the same HTTP/2 connection. The adaptive grain is
+  work credit; `1` and `-2` run serially; `-1` publishes every
+  sibling regardless of credit and load. Other values are rejected. No gRPC
+  search runs on the thread that receives it, which keeps completion queues
+  available for other calls on the same HTTP/2 connection. Cheap ones run at
+  once on a light thread; the others wait for a worker (see
+  [execution settings](operations.md#threads-and-streaming-backpressure)). The adaptive grain is
   `--search.fanout-grain-us` (default 50 us); `-1` pins `0` to serial execution.
   `--search.fanout-sibling-grain-us` sets the minimum share with only idle SMT
   siblings (default 1000 us); `-1` disables publication in that tier.
@@ -104,7 +116,11 @@ shares such a read still gets its bytes.
 
 Unlike HTTP, gRPC does not have the root `top_docs` shorthand. Populate the
 `ops` map explicitly. It also does not use HTTP's document-line
-`response_format=docs`; gRPC messages are already framed.
+`response_format=docs`; gRPC messages are already framed. That format is the
+export that ignores the [result window](searching.md#limits), so over gRPC
+`limit: -1` returns at most `search.max-result-window` rows (default `10000`),
+with a `result_window_capped` warning when it stops there. To read more in one
+list, the operator raises the window. `Get` is not bound by it.
 
 Returned documents default to `DocFormat.COLUMNS`. `DocList.row_count` is the
 authoritative number of rows. Each dense column has that many slots and its
@@ -152,6 +168,15 @@ queueing, and sending the response.
 Send documents through the repeated `docs` row maps. Row maps use the field
 coercion, update, and commit semantics described in [Indexing](indexing.md).
 
+A stream has at most `--indexing.max-inflight-batches` updates (default: the
+worker count plus two) admitted and not yet answered, and reads a further
+message only while the node's update admission has room. Otherwise the server
+stops reading until updates complete, and the client's writes back up through
+HTTP/2 flow control; a stream is never failed for load. A unary `Update` past
+the node's limit instead fails with `RESOURCE_EXHAUSTED` and code
+`too_many_updates`; retry it after a short backoff. See
+[Update admission](operations.md#update-admission).
+
 ## Message size
 
 Each received message, a unary request or one message of a stream, is
@@ -162,6 +187,20 @@ sizes, and nothing in it is applied. Batch documents so each `UpdateRequest`
 stays below the limit, or send many messages over `Indexer.UpdateStream`;
 there is no limit on the number of messages in a stream. See
 [Operating Luxir](operations.md#indexing-memory-and-request-limits).
+
+## Request ids
+
+A client can name a call with the `x-request-id` metadata header. Every
+method accepts it, including the administration methods whose messages have
+no `request_id` field. The server keeps at most 128 bytes of printable ASCII
+from it, dropping spaces, quotes, backslashes and any other byte, and logs the
+result as `request_id` on the call's failure lines, its slow-search line and
+its in-flight entry.
+
+A message's own `request_id` wins. A `SearchRequest`, `GetRequest`,
+`UpdateRequest` or `DeleteRequest` that leaves `request_id` empty takes the
+header's value instead, so its responses echo that value too. On a stream,
+each message without its own `request_id` takes the call's header value.
 
 ## Errors
 
@@ -185,6 +224,17 @@ collection cannot be resolved. Responses already accepted are still delivered
 before that status. The kinds, codes, and their meanings are
 transport-independent; see [HTTP API conventions](http-api.md#errors) for the
 table.
+
+Under memory pressure (see
+[Memory pressure admission](operations.md#memory-pressure-admission)) a
+unary `Update`, the first message of an `UpdateStream`, and at hard pressure
+any later message of one, end the call with `RESOURCE_EXHAUSTED` and code
+`memory_pressure`; nothing in that message is applied, and earlier stream
+acknowledgements are delivered first. A refused search reports the same
+error in-band in `SearchResponse.error` (kind `RESOURCE_EXHAUSTED`), as does
+a search that would pass the node-wide query memory ceiling
+(`node_request_memory_exceeded`). Both codes are transient: retry with
+backoff.
 
 ## Packed request flags
 
@@ -226,9 +276,14 @@ becomes, which is the message a generated client should build.
 
 ## Transport and deployment boundary
 
-The gRPC ports bind `127.0.0.1` unless `--server.host` and
-`--server.admin.host` say otherwise; data and administration services are on
-separate ports. TLS and mutual TLS are supported (see [Security](security.md)).
+The server caps the calls one client connection may have open at once
+(`--server.grpc.max-concurrent-streams`, default 1024) and the memory gRPC's
+own buffers may use (`--server.grpc.resource-quota-mb`); see
+[Update admission](operations.md#update-admission).
+
+The gRPC ports bind `127.0.0.1` unless `--server.host`, `--server.admin.host` or
+`--server.search.host` say otherwise. Data and administration services are on
+separate ports. See [Security](security.md) for TLS and mutual TLS settings.
 There is no authentication, authorization, or request tenancy layer. Put it
 behind the same network boundary as the HTTP ports; see
 [Operating Luxir](operations.md).

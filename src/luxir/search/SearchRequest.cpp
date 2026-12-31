@@ -7,7 +7,6 @@
 #include "luxir/reader/SkipStats.h"
 #include "luxir/store/ReadScopeBinding.h"
 
-#include <algorithm>
 #include <cassert>
 
 #include "SearchEngine.h"
@@ -15,6 +14,8 @@
 #include "luxir/api/build.h"
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/search/ops/SearchOp.h"
+#include "luxir/util/ErrorLog.h"
+#include "luxir/util/Signal.h"
 #include "luxir/util/log.h"
 
 namespace luxir {
@@ -47,7 +48,7 @@ OwnershipRelation& SearchRequest::ownershipRelation(IndexReader& many, IndexRead
   auto found = state.relations.find(key);
   if (found != state.relations.end()) return *found->second;
   auto* relation = arenaCreate<OwnershipRelation>(arena, many, one, memoryTracker);
-  if (stage == Stage::LOGICAL) {
+  if (round.stage == Stage::LOGICAL) {
     addMaterializationStep<&OwnershipRelation::bindMappers>(*relation);
   } else {
     // Standalone query planning has no logical op tree or step list to run.
@@ -66,17 +67,21 @@ Query::PlanningContext* SearchRequest::createPlanningContext(IndexReader& view) 
     scoped = &scopedStates->find(pinned->path())->second;
   }
   Query::PlanningContext::Limits limits;
-  limits.multiTermBudget = &multiTermBudget;
-  auto* planning = arenaCreate<Query::PlanningContext>(arena, requestPool, view, limits, &warnings,
-      FilterKeyContext{.schemaGen = schema->gen_, .timeZone = proto.time_zone},
-      scoped ? scoped->uses : filterUses, &memoryTracker, proto.profile ? this : nullptr);
+  limits.multiTermBudget = &record->budget;
+  auto* planning = arenaCreate<Query::PlanningContext>(arena, requestPool, view, limits, &record->warnings,
+      FilterKeyContext{.schemaGen = schema->gen_, .timeZone = proto.time_zone,
+                       .limitedScans = searchConfig.multiterm_max_terms_examined > 0},
+      scoped ? scoped->uses : filterUses, &memoryTracker, proto.profile ? record : nullptr);
   planning->pruning = pruning;
+  planning->requestTermHeads = &similarTerms;
+  planning->requestWordRows = &wordRows;
+  planning->requestColumnCodes = &columnCodes;
   planning->proofNotes = resolvedFields;
   planning->sharedTermFacts = scoped ? &scoped->termFacts : &termFacts;
   planning->termReadCheckpoint = {this, checkTermRead};
-  planning->termReadBatch = &termReadBatch;
+  planning->termReadBatch = &round.termReadBatch;
 #ifndef NDEBUG
-  planning->requestStage = &stage;
+  planning->requestStage = &round.stage;
 #endif
   return planning;
 }
@@ -88,18 +93,18 @@ void SearchRequest::checkTermRead(void* request) {
 }
 
 void SearchRequest::addMaterializationStep(SearchOp& op) {
-  assert(stage == Stage::LOGICAL);
+  assert(round.stage == Stage::LOGICAL);
   static constexpr MaterializationActions actions{
     [](void* object) { static_cast<SearchOp*>(object)->materialize(); },
     [](void* object, SourceSelectionTiming timing) { static_cast<SearchOp*>(object)->selectSources(timing); },
     [](void* object, ReadDeclarer& reads) { static_cast<SearchOp*>(object)->declareReads(reads); },
   };
-  materializationSteps.push_back({&op, &actions});
+  round.materializationSteps.push_back({&op, &actions});
 }
 
 void SearchRequest::materialize() {
-  assert(stage == Stage::LOGICAL && logicalRoot != nullptr);
-  stage = Stage::MATERIALIZING;
+  assert(round.stage == Stage::LOGICAL && round.logicalRoot != nullptr);
+  round.stage = Stage::MATERIALIZING;
   auto flags = reader->readFlags();
   if ((flags & IndexReader::LIVE_ADVICE_PENDING) && reader->path().empty()) {
     checkTermRead(this);
@@ -107,28 +112,28 @@ void SearchRequest::materialize() {
   }
   if (flags & IndexReader::BASE) materializeCached();
   else runMaterializationSteps(false);
-  stage = Stage::MATERIALIZED;
+  round.stage = Stage::MATERIALIZED;
 }
 
 void SearchRequest::materializeCached() {
   assert(currentReadScope() == &readScope);
   checkTermRead(this);
   skipCount(SkipStats::termSourceSelectionSweeps);
-  for (const auto& step : materializationSteps) {
+  for (const auto& step : round.materializationSteps) {
     checkTermRead(this);
     if (step.actions->select) step.actions->select(step.owner, SourceSelectionTiming::EARLY);
   }
-  termReadBatch.owner = this;
-  termReadBatch.onMiss = [](void* request, const TermReadBatch::Demand& initiating) {
+  round.termReadBatch.owner = this;
+  round.termReadBatch.onMiss = [](void* request, const TermReadBatch::Demand& initiating) {
     static_cast<SearchRequest*>(request)->resolveRemainingTermReads(initiating);
   };
-  auto disarm = scope_guard([&] { termReadBatch.onMiss = nullptr; });
+  auto disarm = scope_guard([&] { round.termReadBatch.onMiss = nullptr; });
   runMaterializationSteps(true);
 }
 
 void SearchRequest::runMaterializationSteps([[maybe_unused]] bool cachedBase) {
-  for (; materializationCursor < materializationSteps.size(); ++materializationCursor) {
-    const auto& step = materializationSteps[materializationCursor];
+  for (; round.materializationCursor < round.materializationSteps.size(); ++round.materializationCursor) {
+    const auto& step = round.materializationSteps[round.materializationCursor];
 #ifndef NDEBUG
     if (Query::verifyReadDeclarationsForTests) {
       std::optional<ReadVerification> local;
@@ -150,19 +155,19 @@ void SearchRequest::runMaterializationSteps([[maybe_unused]] bool cachedBase) {
 }
 
 void SearchRequest::resolveRemainingTermReads(const TermReadBatch::Demand& initiating) {
-  assert(currentReadScope() == &readScope && !termReadBatch.onMiss);
+  assert(currentReadScope() == &readScope && !round.termReadBatch.onMiss);
   TermReadResolver::Checkpoint checkpoint{this, checkTermRead};
   checkpoint();
   RequestMemResource projectionMemory(memoryTracker, "term reads", "term read projection");
   ReadDeclarer reads(&projectionMemory);
   {
 #ifndef NDEBUG
-    termReadBatch.projecting = true;
-    auto reset = scope_guard([&] { termReadBatch.projecting = false; });
+    round.termReadBatch.projecting = true;
+    auto reset = scope_guard([&] { round.termReadBatch.projecting = false; });
 #endif
-    for (size_t i = materializationCursor; i < materializationSteps.size(); ++i) {
+    for (size_t i = round.materializationCursor; i < round.materializationSteps.size(); ++i) {
       checkpoint();
-      const auto& step = materializationSteps[i];
+      const auto& step = round.materializationSteps[i];
       if (step.actions->declare) {
         skipCount(SkipStats::termReadProjections);
         step.actions->declare(step.owner, reads);
@@ -179,12 +184,34 @@ void SearchRequest::resolveRemainingTermReads(const TermReadBatch::Demand& initi
   TermReadResolver::resolveDeclared(readScope, {caches.data(), caches.size()}, checkpoint, &initiating, &reads);
 }
 
-// One profile op for the request and one run per calculator that actually skips.
-void SearchRequest::recordPrunedSegment(ExecutionProfileRun*& run, IndexReader::Segment& segment,
-                                        std::vector<std::string> details) {
-  std::lock_guard lock(mutex);
-  if (!pruningProfile) pruningProfile = addExecutionProfileOp("pruning");
-  if (!run) run = addExecutionProfileRun(pruningProfile);
+OpRecord::OpRecord(SearchRequest& req, std::string_view name, MultiTermBudget* whole)
+    : req(req), name(name), budget(req.multiTermBudget.getLimits(), whole) {}
+
+ExecutionProfileOpState* OpRecord::addExecutionProfileOp(std::string_view name) {
+  if (!req.proto.profile) return nullptr;
+  std::lock_guard lock(req.mutex);
+  return profileOps.emplace_back(std::make_unique<ExecutionProfileOpState>(name)).get();
+}
+
+ExecutionProfileRun* OpRecord::addExecutionProfileRun(ExecutionProfileOpState* opState) {
+  if (opState == nullptr) return nullptr;
+  auto run = std::make_unique<ExecutionProfileRun>(req.reader->segments().size());
+  std::lock_guard lock(opState->mutex);
+  return opState->runs.emplace_back(std::move(run)).get();
+}
+
+void OpRecord::warnOnce(std::string_view code, std::string_view message) {
+  std::lock_guard lock(req.mutex);
+  for (const api::Warning& warning : warnings) {
+    if (warning.code == code && warning.message == message) return;
+  }
+  warnings.push_back({build::arenaStr(req.requestPool, code), build::arenaStr(req.requestPool, message)});
+}
+
+void OpRecord::recordPrunedSegment(ExecutionProfileRun*& run, IndexReader::Segment& segment,
+                                   std::vector<std::string> details) {
+  std::lock_guard lock(req.mutex);
+  if (!run) run = pruned.emplace_back(std::make_unique<ExecutionProfileRun>(req.reader->segments().size())).get();
   auto& piece = run->pieces[(size_t)segment.ord];
   piece.wire.kind = "segment";
   piece.wire.segment = segment.ord;
@@ -229,7 +256,8 @@ SearchRequest::SearchRequest(SearchEngine& engine, const ReqProto& proto,
     : engine(engine), searchConfig(engine.searchConfig()),
       memoryTracker(forcedRequestMemoryMaxBytes != 0
                         ? forcedRequestMemoryMaxBytes
-                        : (size_t)std::max<int64_t>(searchConfig.request_memory_max_bytes, 0)),
+                        : searchConfig.request_memory_max_bytes,
+                    &engine.nodeRequestMemory()),
       multiTermBudget(MultiTermLimits{
           .maxExpansions = searchConfig.multiterm_max_expansions,
           .maxTermsExamined = searchConfig.multiterm_max_terms_examined,
@@ -237,13 +265,27 @@ SearchRequest::SearchRequest(SearchEngine& engine, const ReqProto& proto,
       }),
       pruning(std::make_shared<QueryPruning>()),
       proto(proto), arena(arena),
+      adviceBudget(searchConfig.read_ahead_max_bytes),
       readPins(engine.requestPinBytes()),
-      readScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins)),
+      readContext(std::make_shared<ReadContext>()),
+      readScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins), readContext,
+                &adviceBudget, &readOwner, &readCounts),
       dateMathNowEpochMillis(
           forcedDateMathNowEpochMillis.value_or(currentEpochMillis())),
       startTime(startTime),
       timeZone(resolveTimeZone(proto.time_zone)) {
   if (!timeZone) timeZoneError = timeZoneResolutionError(proto.time_zone);
+}
+
+OpRecord& SearchRequest::openRecord(std::string_view name) {
+  auto* opened = arenaCreate<OpRecord>(arena, *this, name, &multiTermBudget);
+  if (round.lists.empty()) return *records.emplace_back(opened);
+  // The first of that name. The one that the steps of the list share stays.
+  auto last = std::ranges::find(records, name, &OpRecord::name);
+  assert(last != records.end());
+  (*last)->budget.refund();
+  *last = opened;
+  return *opened;
 }
 
 // A dispatched search that never sent its final response was abandoned.
@@ -289,7 +331,7 @@ void SearchRequest::logIfSlow(std::chrono::steady_clock::time_point end) {
                "outcome={} segments={} max_parallel={} ops=[{}] warnings={} request={}",
                tenant, proto.collection, proto.request_id, logs::millis(nanos), logs::millis(queuedNanos),
                error ? std::string(error->code) : std::string("ok"), reader ? reader->segments().size() : 0,
-               maxParallel, ops, warnings.size(), source);
+               maxParallel, ops, lastResponse->proto.warnings.size(), source);
 }
 
 void SearchRequest::replyCallback(SearchResponse& response) {
@@ -303,13 +345,16 @@ void SearchRequest::replyCallback(SearchResponse& response) {
   }
 }
 
-void SearchRequest::warnOnce(std::string_view code, std::string_view message) {
-  std::lock_guard<std::mutex> lock(mutex);
-  for (const api::Warning& warning : warnings) {
-    if (warning.code == code && warning.message == message) return;
+std::vector<api::Warning> SearchRequest::warnings(std::optional<std::string_view> op) const {
+  std::vector<api::Warning> out;
+  for (const auto* record : records) {
+    if (op && record != records.front() && record->name != *op) continue;
+    for (const auto& warning : record->warnings) {
+      auto same = [&](const auto& other) { return other.code == warning.code && other.message == warning.message; };
+      if (std::ranges::none_of(out, same)) out.push_back(warning);
+    }
   }
-  warnings.push_back({build::arenaStr(requestPool, code),
-                      build::arenaStr(requestPool, message)});
+  return out;
 }
 
 void SearchRequest::settleFilterUses(bool completed) noexcept {
@@ -319,47 +364,135 @@ void SearchRequest::settleFilterUses(bool completed) noexcept {
   }
 }
 
-void SearchRequest::maybeSendFinal(bool endingStream) {
-  bool send;
-  {
-    std::lock_guard<std::mutex> lock(mutex);
-    if (endingStream) {
-      assert(activeStreams > 0);
-      activeStreams--;
-    } else {
-      finalReady = true;
-    }
-    send = finalReady && activeStreams == 0 && !finalSent;
-    if (send) {
-      finalSent = true;
-      // A failed request reports no op results.  setError cleared them, but an
-      // emitter still running at that point may have re-created its target
-      // since; this is the last point under the mutex before the send.
-      if (lastResponse->proto.error.has_value()) lastResponse->proto.ops = {};
+SearchRequest::Next SearchRequest::partEnded(bool stream) {
+  std::lock_guard<std::mutex> lock(mutex);
+  if (stream) {
+    assert(activeStreams > 0);
+    activeStreams--;
+  } else {
+    bodyEnded = true;
+  }
+  if (!bodyEnded || activeStreams > 0 || finalSent) return Next::WAIT;
+  bool failed = lastResponse->proto.error.has_value();
+  if (!repeats.empty() && !failed) {
+    bodyEnded = false;
+    return Next::ROUND;
+  }
+  finalSent = true;
+  // A failed request reports no op results.  setError cleared them, but an
+  // emitter still running at that point may have re-created its target since.
+  if (failed) lastResponse->proto.ops = {};
+  return Next::FINISH;
+}
+
+void SearchRequest::streamEnded() {
+  auto next = partEnded(true);
+  if (next == Next::FINISH) finish();
+  else if (next == Next::ROUND) engine.enqueueRounds(*this);
+}
+
+bool SearchRequest::bodyDone() {
+  auto next = partEnded(false);
+  if (next == Next::FINISH) finish();
+  return next == Next::ROUND;
+}
+
+void SearchRequest::beginRound() {
+  round = Round();
+  round.lists = std::exchange(repeats, {});
+  // The end of a paused stream continues the request on another thread.
+  filterUses->adopt();
+  if (termFacts) termFacts->adopt();
+  if (scopedStates) {
+    for (auto& [path, state] : *scopedStates) {
+      state.uses->adopt();
+      if (state.termFacts) state.termFacts->adopt();
     }
   }
-  if (send) {
-    settleFilterUses(!lastResponse->proto.error.has_value() && !control.stopRequested());
-    // The only clock read at the end of a request: no other thread touches
-    // lastResponse once finalSent is decided.
-    auto end = std::chrono::steady_clock::now();
-    lastResponse->proto.took_us = microsSince(startTime, end);
-    if (!warnings.empty()) engine.metrics().add(MetricCounter::SEARCH_WARNINGS);
-    if (counting) {
-      const auto& error = lastResponse->proto.error;
-      auto outcome = !error ? MetricOutcome::OK
-          : error->code == "request_cancelled" ? MetricOutcome::CANCELLED : MetricOutcome::ERROR;
-      count(outcome, end);
+  // Nobody else reads these slots now. The client gets the final response from
+  // finish() alone. The tasks of the last round were joined before bodyDone(),
+  // and its streams were through with the response before streamEnded(). Each
+  // took the mutex in partEnded() then, and the last to do so starts this round.
+  for (const auto* list : round.lists) {
+    *build::opsSlot(lastResponse->proto.ops, proto.ops.size(), list->name, lastResponse->mr) = {};
+  }
+}
+
+void SearchRequest::completeFinalResponse() noexcept {
+  auto& response = lastResponse->proto;
+  try {
+    Signal::emit("searchFinalize");
+    fillExecutionProfile(*lastResponse);
+    // Declared degradations ride on the final response (streaming responses
+    // with more=true do not carry them).
+    if (auto all = warnings(); !all.empty()) {
+      engine.metrics().add(MetricCounter::SEARCH_WARNINGS);
+      std::ranges::copy(all, build::allocArray(response.warnings, all.size(), lastResponse->mr));
     }
-    logIfSlow(end);
-    // Log lines are formatted now but written after the reply: a log write
-    // can block on a contended disk, and the client must not wait on it.
-    // reply() may delete *this*, so the lines move to a local first.
-    logs::DeferredLog afterReply;
+  } catch (...) {
+    logCurrentException({"search.finish", tenant, proto.collection, proto.request_id});
+    // This error needs no allocation.
+    if (!response.error) response.error = api::Error{
+        .fields = {}, .code = "internal", .message = "failed to complete search response", .kind = api::Error::Kind::INTERNAL};
+    response.ops = {};
+  }
+}
+
+void SearchRequest::finish() {
+  // Log lines are formatted before the reply but written after it: a log write
+  // can block on a contended disk, and the client must not wait on it.
+  // reply() may delete *this*, so the lines move to a local first.
+  logs::DeferredLog afterReply;
+  try {
+    prepareReply();
     deferredLogs.moveTo(afterReply);
-    inflight.phase(InflightPhase::REPLYING);
-    reply(*lastResponse);  // may delete *this*; nothing after this call
+    Signal::emit("searchReply");
+  } catch (...) {
+    failDelivery();  // may delete *this*
+    return;
   }
+  reply(*lastResponse);  // may delete *this*; nothing after this call
+}
+
+void SearchRequest::prepareReply() {
+  completeFinalResponse();
+  settleFilterUses(!lastResponse->proto.error.has_value() && !control.stopRequested());
+  // The only clock read at the end of a request.
+  auto end = std::chrono::steady_clock::now();
+  lastResponse->proto.took_us = microsSince(startTime, end);
+  // Every task and stream has ended: the read counts are final.
+  uint64_t readRounds = readCounts.rounds.load(std::memory_order_relaxed);
+  uint64_t readRanges = readCounts.ranges.load(std::memory_order_relaxed);
+  uint64_t readBytes = readCounts.bytes.load(std::memory_order_relaxed);
+  // Readahead still in flight may add to these later; the reply does not wait for it.
+  uint64_t sourceRequests = readContext->requests.load(std::memory_order_relaxed);
+  uint64_t sourceBytes = readContext->bytes.load(std::memory_order_relaxed);
+  if (auto& profile = lastResponse->proto.profile) {
+    profile->source_requests = sourceRequests;
+    profile->source_bytes = sourceBytes;
+    profile->read_rounds = readRounds;
+    profile->read_ranges = readRanges;
+    profile->read_bytes = readBytes;
+  }
+  if (sourceRequests) {
+    auto& metrics = engine.metrics();
+    metrics.add(MetricCounter::SEARCH_SOURCE_REQUESTS, sourceRequests);
+    metrics.add(MetricCounter::SEARCH_SOURCE_BYTES, sourceBytes);
+  }
+  if (readRounds) {
+    auto& metrics = engine.metrics();
+    metrics.add(MetricCounter::SEARCH_READ_ROUNDS, readRounds);
+    metrics.add(MetricCounter::SEARCH_READ_RANGES, readRanges);
+    metrics.add(MetricCounter::SEARCH_READ_BYTES, readBytes);
+  }
+  if (counting) {
+    const auto& error = lastResponse->proto.error;
+    auto outcome = !error ? MetricOutcome::OK
+        : error->code == "request_cancelled" ? MetricOutcome::CANCELLED : MetricOutcome::ERROR;
+    count(outcome, end);
+  }
+  logIfSlow(end);
+  inflight.phase(InflightPhase::REPLYING);
 }
 
 static ErrorInfo failureInfo(const RequestControl& control, ErrorKind fallback,

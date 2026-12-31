@@ -5,7 +5,7 @@
 #include <array>
 #include <expected>
 #include <memory_resource>
-#include <unordered_map>
+#include <vector>
 
 #include "InputFile.h"
 #include "ReadScope.h"
@@ -33,6 +33,7 @@ class ReadScopeAccess {
   static ReadView fill(ReadScope& scope, Entry& owner, InputFile& file, ReadExtent extent, PartKind kind);
   Entry* enrolledOwner(const InputFile& file) {
     if (!lastOwner || lastOwner->core != file.imageCore) {
+      if (scope.lent && scope.lent->core == file.imageCore) return lastOwner = scope.lent;
       auto* state = scope.impl.load(std::memory_order_acquire);
       if ((uintptr_t)state <= 2) return nullptr;
       auto* entry = state->find(file.imageCore);
@@ -175,10 +176,19 @@ public:
 
   // Estimate a batch against the ceiling without promising entitlement.
   class PinAdmission {
-    std::pmr::unordered_multimap<const void*, ProtectedRange> ranges;
+    struct Run { uint64_t first, past; };
+    // The union of a file's ranges: ascending runs with a gap between any two.
+    struct FileRuns {
+      const void* file;
+      std::pmr::vector<Run> runs;
+    };
+    std::pmr::vector<FileRuns> files; // By address.
+    size_t recent = 0; // The file last looked up: a batch's ranges cluster by file.
     uint64_t remaining;
   public:
-    PinAdmission(uint64_t ceiling, std::pmr::memory_resource* memory) : ranges(memory), remaining(ceiling) {}
+    PinAdmission(uint64_t ceiling, std::pmr::memory_resource* memory) : files(memory), remaining(ceiling) {}
+    // False, with nothing changed, when the range's uncovered part does not fit.
+    // Constant time when a file's ranges come in ascending order.
     bool add(const ReadRange& range);
   };
 
@@ -192,19 +202,24 @@ public:
     return scope.scopeRole == ReadRole::REQUEST && scope.account && scope.account->allowsResidentRead();
   }
   uint64_t pinCeiling() const noexcept { return scope.account ? scope.account->pinCeiling() : UINT64_MAX; }
+  uint64_t pinnedBytes() const noexcept { return scope.account ? scope.account->pinnedBytes() : 0; }
   static void check(InputFile& file, ReadExtent extent, PartKind kind) { file.checkRead(extent, kind); }
   static void check(InputFile& file, uint64_t offset, uint64_t bytes, PartKind kind);
   static void checkPart(InputFile& file, ReadExtent extent, PartKind kind) {
     if (extent.length()) check(file, extent, kind);
   }
   static Entry& owner(ReadScope& scope, InputFile& file) {
+    if (scope.lent && scope.lent->core == file.imageCore) return *scope.lent;
     return ensure(scope, file.imageCore).get(scope.scopeRole, scope.account, file.imageCore);
   }
   // The caller already checked each logical part, including each kind of an adjacent run.
   [[gnu::always_inline]] static inline std::optional<ReadView> tryChecked(
       Entry& owner, InputFile& file, ReadExtent extent, PartKind kind) {
-    if (file.pinImage && owner.pin) {
-      if (auto view = cache::tryPinInline(*owner.pin, *file.pinImage, extent)) return view;
+    if (auto* image = file.pinImage) {
+      if (owner.residentNodes) [[likely]] return cache::tryPinResident(owner.residentNodes, *image, extent);
+      if (owner.pin) {
+        if (auto view = cache::tryPinInline(*owner.pin, *image, extent)) return view;
+      }
     }
     return owner.tryPin(*file.imageState, extent, kind);
   }

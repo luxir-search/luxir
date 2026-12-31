@@ -33,17 +33,8 @@ Slice ordBlockMetadata(const OrdColumn& column, uint64_t count) {
   return {column.location.addOffset(column.valuesBytes), OrdColumnFormat::metadataBytes(count)};
 }
 
-Slice BytesColumn::ordValues(int64_t numValues) const {
-  if (!ords) return {};
-  auto metadata = OrdColumnFormat::metadataBytes((uint64_t)numValues);
-  assert(ords.bytes >= metadata);
-  return ords.subSlice(0, ords.bytes - metadata);
-}
-
 Slice ordBlockMetadata(const BytesColumn& column, int64_t numValues) {
-  if (!column.ords) return {};
-  auto payload = column.ordValues(numValues).bytes;
-  return column.ords.subSlice(payload, column.ords.bytes - payload);
+  return column.dictionary() ? ordBlockMetadata(column.ords, (uint64_t)numValues) : Slice{};
 }
 
 int32_t bytesStride(const BytesColumn& column, int64_t numValues) noexcept {

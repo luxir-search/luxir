@@ -713,6 +713,16 @@ TEST_F(ReplicationHttpTest, createWaitCountsActiveSubscribedFollowers) {
   auto followed = create("followed");
   EXPECT_EQ(1, followed["replicas"]["wanted"].get<double>());
   EXPECT_EQ("timed_out", followed["replicas"]["outcome"].get<std::string>());
+  // Only the first schema write creates the collection. The follower still
+  // serves main alone when the second write asks for all serving replicas.
+  for (int wanted : {1, 0}) {
+    auto response = httpRequest(server->getPort(), http::verb::post,
+        "/collections/new_schema/_schema?wait_for_replicas=all&wait_for_replicas_timeout_ms=0", "{}");
+    ASSERT_EQ(200, response.result_int()) << response.body();
+    Json result;
+    ASSERT_FALSE(glz::read_json(result, response.body()));
+    EXPECT_EQ(wanted, result["replicas"]["wanted"].get<double>());
+  }
   auto rejected = httpRequest(server->getPort(), http::verb::post, "/collections/_create",
       R"({"name":"rejected","wait_for_replicas":{}})");
   EXPECT_EQ(400, rejected.result_int()) << rejected.body();

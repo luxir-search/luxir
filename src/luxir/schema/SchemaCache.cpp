@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "SchemaCache.h"
+#include "luxir/query/Synonyms.h"
 #include "luxir/store/Manifest.h"
 
 namespace luxir {
@@ -22,11 +23,30 @@ std::shared_ptr<Schema> SchemaCache::remember(const Key& key, std::shared_ptr<Sc
     StorageCharge charge;
   };
   auto bytes = schema->estimatedBytes();
-  auto held = std::make_shared<Held>(schema, StorageCharge(memory->child(schema->binding.scope), bytes));
+  auto tenant = memory->child(schema->binding.scope);
+  for (auto& [name, set] : schema->synonymSets) {
+    auto content = std::pair(schema->binding.scope, set->identity());
+    auto [it, end] = synonymSets.equal_range(content);
+    while (it != end) {
+      if (auto cached = it->second.lock()) {
+        if (cached == set || cached->sameEntries(*set)) {
+          set = std::move(cached);
+          break;
+        }
+        ++it;
+      } else it = synonymSets.erase(it);
+    }
+    if (it == end) {
+      set->account(tenant);
+      synonymSets.emplace_hint(end, std::move(content), set);
+    }
+  }
+  auto held = std::make_shared<Held>(schema, StorageCharge(tenant, bytes));
   auto result = std::shared_ptr<Schema>(held, schema.get());
   entries[key] = result;
   if (++additions >= std::max((size_t)64, entries.size())) {
     std::erase_if(entries, [](const auto& e) { return e.second.expired(); });
+    std::erase_if(synonymSets, [](const auto& e) { return e.second.expired(); });
     additions = 0;
   }
   return result;

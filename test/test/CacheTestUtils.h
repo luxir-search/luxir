@@ -18,10 +18,15 @@ inline uint64_t minCacheChunk() {
   return page;
 }
 
-// For tests whose expected reads depend on index data laid out across 4 KiB
-// chunks; hosts with 4 KiB pages still run them.
+// Whether expected reads derived for index data laid out across 4 KiB chunks
+// hold here. A larger chunk can bring a part in with an earlier read, so tests
+// that still answer correctly check their read and round counts only when true.
+inline bool fourKiBCacheChunks() { return minCacheChunk() == 4096; }
+
+// For tests whose expected reads depend on 4 KiB chunks throughout; hosts with
+// 4 KiB pages still run them.
 #define SKIP_UNLESS_4K_CACHE_CHUNKS() \
-  if (::luxir::test::minCacheChunk() != 4096) GTEST_SKIP() << "expected reads are derived for 4 KiB cache chunks"
+  if (!::luxir::test::fourKiBCacheChunks()) GTEST_SKIP() << "expected reads are derived for 4 KiB cache chunks"
 
 inline bool waitForCache(auto&& predicate) {
   auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);

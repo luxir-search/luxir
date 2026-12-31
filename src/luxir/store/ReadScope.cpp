@@ -2,14 +2,28 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ReadScopeAccess.h"
 #include "ReadScopeBinding.h"
+#include "RequestControl.h"
 #include "CacheRound.h"
 #include "InputFile.h"
 #include "StorageReadError.h"
 #include "cache/CachedInputFile.h"
 #include "cache/PinPath.h"
 #include "luxir/util/Signal.h"
+#include <algorithm>
+#include <functional>
+#include <string_view>
+#include <oneapi/tbb/task_group.h>
 
 namespace luxir {
+
+void pollReadRequest() {
+  auto* control = currentReadFrame.caller;
+  if (control) control->check();
+  if (oneapi::tbb::is_current_task_group_canceling()) {
+    if (control) control->taskCancelled();
+    throw RequestInterrupted(RequestControl::StopReason::SCHEDULER_CANCELLED);
+  }
+}
 
 ReadScopeAccess::Entry& ReadScopeAccess::create(ReadScope& scope, const std::shared_ptr<cache::CacheCore>& core) {
   using Impl = cache::ScopeOwner;
@@ -29,7 +43,8 @@ ReadScopeAccess::Entry& ReadScopeAccess::create(ReadScope& scope, const std::sha
     } else if (result) return *result;
     else if (scope.impl.compare_exchange_weak(result, creating(), std::memory_order_acquire)) {
       try {
-        result = core->admit(core, scope.scopeRole, scope.account);
+        result = scope.ownerStorage ? core->admitInto(core, scope.scopeRole, scope.account, *scope.ownerStorage)
+                                    : core->admit(core, scope.scopeRole, scope.account);
         publish(result);
         return *result;
       } catch (...) {
@@ -40,14 +55,37 @@ ReadScopeAccess::Entry& ReadScopeAccess::create(ReadScope& scope, const std::sha
   }
 }
 
-ReadScope::ReadScope(Role role, std::shared_ptr<PinAccount> account) : scopeRole(role), account(std::move(account)) {}
-ReadScope::~ReadScope() noexcept { delete impl.load(std::memory_order_relaxed); }
+ReadScope::ReadScope(Role role, std::shared_ptr<PinAccount> account, ReadContextPtr context, AdviceBudget* adviceBudget,
+                     ReadOwnerStorage* ownerStorage, ReadCounts* counts)
+    : scopeRole(role), account(std::move(account)), readContext(std::move(context)), adviceBudget(adviceBudget),
+      ownerStorage(ownerStorage), counts(counts) {}
+ReadScope::ReadScope(Stage, const ReadScope& request)
+    : ReadScope(request.scopeRole, request.account, request.readContext, request.adviceBudget, nullptr,
+                request.counts) {
+  auto* held = request.impl.load(std::memory_order_acquire);
+  if ((uintptr_t)held > 2 && held->headroom()) lent = held;
+}
+ReadScope::~ReadScope() noexcept {
+  auto* owned = impl.load(std::memory_order_relaxed);
+  if (ownerStorage && (void*)owned == ownerStorage->bytes) owned->~ScopeOwner();
+  else delete owned;
+}
+
+bool ReadScope::takeAdvice(uint64_t bytes) const noexcept {
+  auto* budget = adviceBudget;
+  // An operation opened under a request charges that request's budget.
+  if (!budget) {
+    if (auto* ambient = currentReadScope()) budget = ambient->adviceBudget;
+  }
+  return !budget || budget->take(bytes);
+}
 
 const char* ReadScope::protection() const {
   auto* state = impl.load(std::memory_order_acquire);
   // Request profiles are read after joined work, not during first-entry publication.
   assert((uintptr_t)state != 1 && (uintptr_t)state != 2);
-  return state ? state->protection() : "none";
+  if (!lent) return state ? state->protection() : "none";
+  return !state || std::string_view(state->protection()) == "headroom" ? "headroom" : "mixed";
 }
 
 // Reports a typed probe after either pin path returns.
@@ -133,25 +171,37 @@ std::optional<ReadScopeAccess::ProtectedRange> ReadScopeAccess::protectedRange(c
 bool ReadScopeAccess::PinAdmission::add(const ReadRange& range) {
   auto extent = protectedRange(range);
   if (!extent || !extent->file) return true;
-  auto [first, end] = ranges.equal_range(extent->file);
-  uint64_t charge = extent->past - extent->first;
-  for (auto it = first; it != end; ++it) {
-    auto start = std::max(extent->first, it->second.first);
-    auto past = std::min(extent->past, it->second.past);
-    if (start < past) charge -= past - start;
-  }
-  if (charge > remaining) return false;
-  remaining -= charge;
-  for (auto it = first; it != end;) {
-    if (extent->past < it->second.first || extent->first > it->second.past) {
-      ++it;
-    } else {
-      extent->first = std::min(extent->first, it->second.first);
-      extent->past = std::max(extent->past, it->second.past);
-      it = ranges.erase(it);
+  Run added{extent->first, extent->past};
+  uint64_t charge = added.past - added.first;
+  if (recent == files.size() || files[recent].file != extent->file) {
+    recent = (size_t)(std::ranges::lower_bound(files, extent->file, std::less<const void*>(), &FileRuns::file) - files.begin());
+    if (recent == files.size() || files[recent].file != extent->file) {
+      if (charge > remaining) return false;
+      files.insert(files.begin() + (ptrdiff_t)recent, {extent->file, {{added}, files.get_allocator()}});
+      remaining -= charge;
+      return true;
     }
   }
-  ranges.emplace(extent->file, *extent);
+  auto& runs = files[recent].runs;
+  // The runs [from, to) overlap or touch the range and become one run with it.
+  auto from = runs.end();
+  if (runs.back().past >= added.first) {
+    from = runs.back().first <= added.first ? runs.end() - 1
+        : std::ranges::partition_point(runs, [&](const Run& run) { return run.past < added.first; });
+  }
+  auto to = from;
+  for (; to != runs.end() && to->first <= extent->past; ++to) {
+    charge -= std::min(extent->past, to->past) - std::max(extent->first, to->first);
+    added.first = std::min(added.first, to->first);
+    added.past = std::max(added.past, to->past);
+  }
+  if (charge > remaining) return false;
+  if (from == to) runs.insert(from, added);
+  else {
+    *from = added;
+    runs.erase(from + 1, to);
+  }
+  remaining -= charge;
   return true;
 }
 
@@ -275,8 +325,10 @@ ReadView ReadScope::pin(ReadRange range) {
 ReadView ReadScopeAccess::fill(ReadScope& scope, Entry& owner, InputFile& file, ReadExtent extent, PartKind kind) {
   auto* caller = currentReadFrame.caller;
   if (caller) caller->check();
-  cache::Round round(owner.core, owner.getLedger(scope.scopeRole, scope.account), scope.scopeRole, scope.account, caller);
+  cache::Round round(owner.core, owner.getLedger(scope.scopeRole, scope.account), scope.scopeRole, scope.account, caller,
+                     scope.readContext);
   auto slot = round.require({file.imageState, extent, kind});
+  if (scope.counts) scope.counts->count(1, extent.length());
   round.submit();
   round.wait();
   if (!round.ok(slot)) std::rethrow_exception(round.error(slot));

@@ -34,6 +34,9 @@ MonoReader MonoReader::openEndValueRanks(PostingsReader& reader, const DecodedFi
   return ranks;
 }
 
+// Monotonic columns are FOR only: NumericPointBlock::monotonic rejects the
+// other block kinds before the extent check reads the descriptor as a FOR
+// frame.
 void MonoReader::checkBlock(int64_t block, SegmentReadContext context) const {
   NumericPointBlock::monotonic(values.blockInfo(block), values.valuesInBlock(block), values.payloadBytes(), context);
 }

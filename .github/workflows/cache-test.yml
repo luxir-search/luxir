@@ -1,0 +1,41 @@
+name: Cache tests
+
+on:
+  pull_request:
+    paths:
+      - 'src/luxir/store/**'
+      - 'test/cache/**'
+      - 'test/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'tools/dev-container'
+      - 'tools/benchmarks/deps-key.py'
+      - '.github/workflows/cache-test.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  cache:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: reviewed-deps
+          persist-credentials: false
+      - name: Build and run the cache suite
+        run: |
+          key=$(python3 reviewed-deps/tools/benchmarks/deps-key.py reviewed-deps)
+          LUXIR_DEV_IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/luxir-dev:$key-amd64"
+          export LUXIR_DEV_IMAGE
+          docker pull "$LUXIR_DEV_IMAGE"
+          tools/dev-container sh -ec '
+            cmake -S test/cache -B build/cache-pr -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+              -DCMAKE_PREFIX_PATH="/opt/vcpkg/installed/$LUXIR_CONTAINER_TRIPLET"
+            cmake --build build/cache-pr --parallel "$(nproc)" --target cache_core_test cache_core_bench
+            ctest --test-dir build/cache-pr --output-on-failure
+          '

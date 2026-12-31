@@ -95,10 +95,10 @@ inline bool arrayElements(std::string_view body, size_t& i, std::vector<std::str
   }
 }
 
-// Walks the update object whose '{' is at body[i].  `wrapper` names a key whose
+// Walks the update object whose '{' is at body[i], leaving i past its '}'.  `wrapper` names a key whose
 // object value is the update object itself (an NDJSON {"_update_": {...}}
 // record); empty when body is the update object.
-inline bool updateDocSpans(std::string_view body, size_t i, std::string_view wrapper,
+inline bool updateDocSpans(std::string_view body, size_t& i, std::string_view wrapper,
                            std::vector<std::string_view>& spans) {
   if (i >= body.size() || body[i] != '{') return false;
   i++;
@@ -106,7 +106,7 @@ inline bool updateDocSpans(std::string_view body, size_t i, std::string_view wra
   for (;;) {
     skipSpace(body, i);
     if (i >= body.size()) return false;
-    if (body[i] == '}') return true;
+    if (body[i] == '}') { i++; return true; }
     if (body[i] == ',') { i++; continue; }
     if (body[i] != '"') return false;
     size_t keyStart = i + 1;

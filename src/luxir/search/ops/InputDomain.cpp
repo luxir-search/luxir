@@ -52,7 +52,7 @@ void SearchOp::Calculator::acceptAll(FanoutScope* tg, std::span<const DomainHand
   }
   auto reset = input->applyParentFilters ? mapped : structuralDomains();
   auto variants = input->variants.produceBucketDomains(*op.view, *input->planning, mapped, reset,
-      tg, &op.req, op.req.memoryTracker, structuralFinish());
+      tg, &op.record, op.req.memoryTracker, structuralFinish());
   size_t variant = input->variants.variantForChild(op.name);
   for (size_t segment = 0; segment < mapped.size(); segment++) mapped[segment] = std::move(variants[segment][variant]);
   calcAll(tg, mapped);

@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include <bit>
 #include "luxir/store/StorageRegistry.h"
 
 #include <stdexcept>
@@ -107,6 +108,20 @@ S3Options readS3Options(const ParamReader& params) {
   options.region = params.getString("region", options.region);
   options.bucket = params.getString("bucket");
   options.pathStyle = params.getBool("path-style", options.pathStyle);
+  options.caFile = params.getString("ca-file");
+  auto credentials = params.getString("credentials", "env");
+  if (credentials == "container") options.credentials = S3CredentialSource::CONTAINER;
+  else if (credentials == "imds") options.credentials = S3CredentialSource::IMDS;
+  else if (credentials == "web-identity") options.credentials = S3CredentialSource::WEB_IDENTITY;
+  else if (credentials != "env") params.fail("credentials", "must be env, container, imds or web-identity");
+  // A complete key is PREFIX/t/TENANT/i/INCARNATION/FILE. A tenant name takes up to 255 bytes and an incarnation
+  // id 11, and 255 more are kept for the file name. A longer file name is refused when its request is made.
+  constexpr size_t maxPrefixBytes = s3MaxKeyBytes - (1 + 2 + 255 + 3 + 11 + 1 + 255);
+  auto prefix = params.getString("prefix");
+  if (prefix.size() - prefix.ends_with('/') > maxPrefixBytes) {
+    params.fail("prefix", "must be at most " + std::to_string(maxPrefixBytes) + " bytes: S3 limits a complete key to " +
+                              std::to_string(s3MaxKeyBytes) + " UTF-8 bytes");
+  }
   auto positive = [&](std::string_view key, int64_t fallback) {
     auto value = params.getInt(key, fallback);
     if (value <= 0 || value > INT32_MAX) params.fail(key, "must be a positive 32-bit integer");
@@ -119,6 +134,7 @@ S3Options readS3Options(const ParamReader& params) {
   options.timeout = std::chrono::milliseconds(positive("timeout-ms", options.timeout.count()));
   options.stallTimeout = std::chrono::seconds(positive("stall-timeout-s", options.stallTimeout.count()));
   options.connectTimeout = std::chrono::milliseconds(positive("connect-timeout-ms", options.connectTimeout.count()));
+  validateS3Options(options);
   return options;
 }
 
@@ -127,8 +143,15 @@ void registerBuiltinStorage(StorageRegistry& registry) {
     auto bytes = ctx.params.getBytes("bytes", 0);
     auto pins = ctx.params.getBytes("request-pin-bytes", 0);
     if (!bytes) ctx.params.fail("bytes", "must be positive (required when the cache layer is enabled)");
+    auto gap = ctx.params.getBytes("merge-gap-bytes", 0);
+    if (gap > (1ULL << 30)) ctx.params.fail("merge-gap-bytes", "must be at most 1GiB");
+    // The upper bound: kNN list rounds count their budget in 64KiB chunks.
+    auto chunk = ctx.params.getBytes("chunk-bytes", 64 << 10);
+    if (!std::has_single_bit(chunk) || chunk < 4096 || chunk > (64 << 10)) {
+      ctx.params.fail("chunk-bytes", "must be a power of two from 4KiB to 64KiB");
+    }
     return std::make_unique<CacheDirFactory>(std::move(inner), bytes, pins,
-        ctx.params.getBool("headroom", true), ctx.params.getBytes("headroom-reserve-bytes", 0));
+        ctx.params.getBool("headroom", true), ctx.params.getBytes("headroom-reserve-bytes", 0), gap, chunk);
   });
   registry.addBackend("ram", [](const StorageContext& ctx) -> std::unique_ptr<DirectoryFactory> {
     if (ctx.config.read_only) {
@@ -144,8 +167,22 @@ void registerBuiltinStorage(StorageRegistry& registry) {
   });
   registry.addBackend("s3", [](const StorageContext& ctx) {
     auto options = readS3Options(ctx.params);
+    bool write = ctx.params.getBool("write", false);
+    if (write && (ctx.config.read_only || !ctx.config.replication.source.empty() || ctx.config.bucket_sync.enabled())) {
+      throw std::invalid_argument("direct object writing cannot be combined with read-only, following, or bucket sync");
+    }
+    if (write && (ctx.config.node.id.empty() || ctx.config.node.random)) {
+      throw std::invalid_argument("direct object writing requires a stable node.id");
+    }
     auto store = std::make_shared<S3ObjectStore>(std::move(options));
-    return std::make_unique<ObjectDirFactory>(store, "s3", store->nameSpace(), std::string(ctx.params.getString("prefix")));
+    auto prefix = std::string(ctx.params.getString("prefix"));
+    if (!write) return std::make_unique<ObjectDirFactory>(store, "s3", store->nameSpace(), std::move(prefix));
+    auto age = ctx.params.getInt("upload-max-age-ms", defaultObjectUploadMaxAge.count());
+    if (age <= 0 || age > INT32_MAX) ctx.params.fail("upload-max-age-ms", "must be a positive 32-bit integer");
+    return std::make_unique<ObjectDirFactory>(store, "s3", store->nameSpace(), std::move(prefix),
+        ObjectDirFactory::defaultMaxWholeBytes, ObjectAccess::WRITE, std::stop_token(), ctx.config.store.data_dir,
+        ctx.params.getBytes("merge-tail-bytes", defaultObjectMergeTailBytes), std::chrono::milliseconds(age),
+        ctx.params.getBytes("merge-stage-bytes", 0));
   });
   registry.addBackend("shared_fs", [](const StorageContext& ctx) -> std::unique_ptr<DirectoryFactory> {
     if (!ctx.config.replication.source.empty()) throw std::invalid_argument("shared_fs cannot run as a follower");

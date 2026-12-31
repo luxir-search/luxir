@@ -3,12 +3,20 @@
 
 #include "luxir/server/ReplicationSource.h"
 #include "CommitWaits.h"
+#include "luxir/util/BackgroundGate.h"
 #include "LuxirNode.h"
+#include "luxir/search/WordRows.h"
+#include "luxir/search/ColumnCodes.h"
 #include "BucketSyncer.h"
 #include "ReplicationFollower.h"
 #include "Scrubber.h"
 #include "Stats.h"
+#include "UpdateSubmission.h"
+#include "luxir/api/build.h"
+#include "luxir/api/luxir_types.hpp"
+#include <format>
 #include "luxir/plugin/Plugin.h"
+#include "luxir/util/ApiError.h"
 #include "luxir/util/DateTime.h"
 #include "luxir/util/Uuid.h"
 #include "luxir/util/log.h"
@@ -21,11 +29,17 @@ namespace luxir {
 
 void PluginNodeStates::create(LuxirNode& node, const PluginRegistry& plugins) {
   if (!states.empty()) throw std::logic_error("plugin node states have already been created");
-  states.reserve(plugins.plugins().size());
+  {
+    std::unique_lock lock(mutex);
+    states.reserve(plugins.plugins().size());
+  }
   try {
     for (const auto& plugin : plugins.plugins()) {
-      states.emplace_back(plugin->info().name, nullptr);
-      states.back().second = plugin->createNodeState(node);
+      // Constructed unlisted: its hooks are asked once it is complete.
+      auto state = plugin->createNodeState(node);
+      std::unique_lock lock(mutex);
+      states.emplace_back(plugin->info().name, std::move(state));
+      listed.store(states.size(), std::memory_order_release);
     }
   } catch (...) {
     clear();
@@ -34,25 +48,73 @@ void PluginNodeStates::create(LuxirNode& node, const PluginRegistry& plugins) {
 }
 
 void PluginNodeStates::clear() noexcept {
-  while (!states.empty()) {
-    states.back().second.reset();
-    states.pop_back();
+  while (true) {
+    std::unique_ptr<PluginNodeState> state;
+    {
+      // Unlisted once no hook call holds the list, then destroyed outside the
+      // lock: its threads may still submit updates the remaining states check.
+      std::unique_lock lock(mutex);
+      if (states.empty()) return;
+      state = std::move(states.back().second);
+      states.pop_back();
+      listed.store(states.size(), std::memory_order_release);
+    }
+    state.reset();
   }
 }
 
+bool PluginNodeStates::empty() const { return listed.load(std::memory_order_acquire) == 0; }
+
 PluginNodeState* PluginNodeStates::find(std::string_view name) const {
+  std::shared_lock lock(mutex);
   for (const auto& [key, state] : states) {
     if (key == name) return state.get();
   }
   return nullptr;
 }
 
+bool PluginNodeStates::checkWriterPrecondition(const CollectionId& id, std::string_view precondition) const {
+  if (empty()) return false;
+  std::shared_lock lock(mutex);
+  for (const auto& [key, state] : states) {
+    if (state && state->checkWriterPrecondition(id, precondition)) return true;
+  }
+  return false;
+}
+
+void PluginNodeStates::checkUpdate(const CollectionId& id) const {
+  if (empty()) return;
+  std::shared_lock lock(mutex);
+  for (const auto& [key, state] : states) {
+    if (state) state->checkUpdate(id);
+  }
+}
+
+void LuxirNode::checkWriterPrecondition(const CollectionId& id, std::string_view precondition) const {
+  if (precondition.empty()) return;
+  if (!pluginStates.checkWriterPrecondition(id, precondition)) {
+    // Nothing here can tell whether it holds: admitting the request could
+    // apply it on a writer the caller did not mean.
+    throw ApiError(ErrorKind::FAILED_PRECONDITION, "writer_precondition_unchecked",
+                   "no plugin on this node checks the writer precondition of collection '" + id.label() + "'");
+  }
+}
+
 // One arena slot per thread that enters the task arena from outside: each
-// HTTP shard the configured server runs, plus the embedding (main or test)
-// thread.  gRPC threads never enter: they enqueue their work.
-static int reservedArenaSlots(const LuxirConfig& config) {
+// HTTP shard of the configured listeners (the admin one has a single shard), plus
+// the embedding (main or test) thread, and each light thread of the search
+// scheduler (as many as workers).
+// gRPC threads never enter: they enqueue their work.
+static int lightSearchThreads(const LuxirConfig& config, int workers) {
+  return config.search.cheap_max_us > 0 ? workers : 0;
+}
+static int reservedArenaSlots(const LuxirConfig& config, int workers) {
   const auto& server = config.server;
-  return (server.http.enabled ? server.http.resolveThreads() : 0) + 1;
+  int shards = 0;
+  if (server.http.enabled) {
+    shards = server.http.resolveThreads() * (server.search.http_port ? 2 : 1) + (server.admin.combined ? 0 : 1);
+  }
+  return shards + 1 + lightSearchThreads(config, workers);
 }
 
 // TBB's global pool lends at most max_allowed_parallelism - 1 workers to all
@@ -152,20 +214,29 @@ public:
 LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<ObjectStore> bucketTransport)
   : config(std::move(config)), mode(mode), clock(std::move(clock)), workers(std::max(1, this->config.server.resolveWorkers())),
     controlThreads(std::max(1, this->config.server.control_threads)),
-    reservedSlots(reservedArenaSlots(this->config)),
+    pluginControlThreads(std::max(1, this->config.server.plugin_control_threads)),
+    reservedSlots(reservedArenaSlots(this->config, workers)),
+    arenaEntrants(1 + lightSearchThreads(this->config, workers)),
     taskArena(workers + reservedSlots, reservedSlots,
               oneapi::tbb::task_arena::priority::normal, oneapi::tbb::task_arena::leave_policy::fast),
-    indexArena(workers + 1 + controlThreads, 1 + controlThreads, oneapi::tbb::task_arena::priority::low) {
+    indexArena(workers + 1 + controlThreads + pluginControlThreads, 1 + controlThreads + pluginControlThreads,
+               oneapi::tbb::task_arena::priority::low),
+    wordRows(std::make_shared<WordRowsCache>(indexArena, metrics)),
+    columnCodes(std::make_shared<ColumnCodesCache>(indexArena, metrics)) {
   if (this->config.node.id.empty()) this->config.node.id = defaultNodeId(this->config.server, this->config.node.random);
   this->config.node.validate();
   if (!this->config.read_only) lifetime = newUuid();
   ensureWorkerPool(workers + 1);
+  // Process-wide, like the worker pool: the last node constructed sets it.
+  BackgroundGate::configure(this->config.index.resolveBackgroundThreads(workers));
   control = std::make_unique<ControlExecutor>(controlThreads);
+  pluginControl = std::make_unique<ControlExecutor>(pluginControlThreads, 0, "luxir_pctl_");
   if (following() && this->config.read_only) throw std::invalid_argument("replication.source cannot be combined with read-only");
   // A config assembled in code (tests, embedding) has not been through
   // normalize(), so resolve the RAM sentinels here too - before the writers
   // opened below take a pointer to the budget.
   this->config.resolveRamBudgets();
+  this->config.server.validate();
   auto& replicationConfig = this->config.replication;
   replicationConfig.validate();
   replication = std::make_shared<ReplicationSource>(std::chrono::milliseconds(
@@ -181,8 +252,14 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<O
   auto nodeEvents = std::make_shared<NodeCollectionEvents>(replication, commitWaits);
   events = nodeEvents;
   indexRamBudget.setTotalBytes(this->config.index.max_ram_mb * 1024 * 1024);
+  termHeads->setMaxBytes((size_t)this->config.search.fuzzy_tables_max_bytes);
+  wordRows->setMaxBytes((size_t)this->config.search.word_rows_max_bytes);
+  columnCodes->setMaxBytes((size_t)this->config.search.column_codes_max_bytes);
+  updateAdmission.setLimits(this->config.ingest.max_inflight_updates, this->config.ingest.max_inflight_update_bytes);
+  submissionGate = std::make_shared<UpdateSubmissionGate>(this);
   preWarmTimeZoneDatabase();
-  collections_ = std::make_unique<Collections>(this->config, lifetime, *events, indexRamBudget, indexArena, metrics, this->clock);
+  collections_ = std::make_unique<Collections>(this->config, lifetime, *events, indexRamBudget, indexArena,
+                                               termHeads, wordRows, columnCodes, metrics, this->clock);
   {
     // The storage owns the directory now (write lock), so no other process
     // shares the request file.
@@ -230,26 +307,55 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<O
     }
   }
   searchEngine = std::make_unique<SearchEngine>(*this);
+  memoryPressure = std::make_unique<MemoryPressure>(this->config.server, indexRamBudget,
+                                                    this->config.index.max_ram_mb * 1024 * 1024);
   scrubber = std::make_unique<Scrubber>(*this);
   if (mode == Mode::SERVE) scrubber->start();
   if (follower && mode == Mode::SERVE) follower->start();
   pluginStates.create(*this, PluginRegistry::global());
-  collections_->startRefresh(*control, mode == Mode::SERVE);
-  if (bucketSyncer) bucketSyncer->start();
-  if (mode == Mode::SERVE) inflightRegistry->served();
+  // The writers ask the plugin states' update gate through Collections. A
+  // node without plugin states installs nothing: its writers pay one flag
+  // load per update request.
+  if (!pluginStates.empty()) {
+    collections_->setUpdateGate([this](const CollectionId& id) { pluginStates.checkUpdate(id); });
+  }
+  try {
+    collections_->startRefresh(*control, mode == Mode::SERVE);
+    if (bucketSyncer) bucketSyncer->start();
+    if (mode == Mode::SERVE) inflightRegistry->served();
+  } catch (...) {
+    // No destructor runs: the states go before the writers that ask the gate.
+    collections_->setUpdateGate(nullptr);
+    throw;
+  }
 }
 
 LuxirNode::~LuxirNode() {
+  memoryPressure.reset();
   if (bucketSyncer) bucketSyncer->stop();
   // Complete pending waits while they can still enqueue replies. A control
   // task registering a wait during the drain gets an immediate cancellation.
   commitWaits->close();
+  // Construction can fail before there is one.
+  if (searchEngine) searchEngine->stopScheduling();
   // Drain before tearing down the node state used by queued control work.
+  // Plugin routes first: one may still queue engine control work.
+  pluginControl->stop();
   collections_->stopRefresh();
   control->stop();
+  // The writers outlive the plugin states (members below): detach the gate
+  // first. This returns once no writer is inside a gate call.
+  collections_->setUpdateGate(nullptr);
   pluginStates.clear();
+  {
+    const std::unique_lock lock(submissionGate->mutex);
+    submissionGate->node = nullptr;
+  }
   scrubber->stop();
   if (follower) follower->stop();
+  termHeads->stop();
+  wordRows->stop();
+  columnCodes->stop();
   // The data directory lock goes with the members below.
   inflightRegistry->markClean();
 }
@@ -294,6 +400,18 @@ std::shared_ptr<Collection> LuxirNode::getOrCreateCollection(const CollectionId&
   return checkLoaded(collections_->getOrCreate(id, config.ingest.auto_create_collection));
 }
 
+LuxirNode::SchemaPublication LuxirNode::updateSchema(const CollectionId& id, const api::SchemaDef& def,
+    api::SchemaRequest_::Mode mode, std::optional<uint64_t> expectedGeneration) {
+  if (readOnly()) throw ReadOnlyError("cannot update schemas on a read-only node");
+  // The gate may refuse a request before its target is resolved or created.
+  checkUpdate(id);
+  auto [collection, snapshot] = collections_->getOrCreateWriter(id,
+      !expectedGeneration && !following() && config.ingest.auto_create_collection, {&def, mode});
+  if (snapshot) return {id, std::move(snapshot), true};
+  snapshot = checkLoaded(collection)->updateSchema(def, mode, expectedGeneration);
+  return {collection->getId(), std::move(snapshot), false};
+}
+
 std::shared_ptr<Collection> LuxirNode::createCollection(const CollectionId& id, const api::SchemaDef* schema) {
   if (following()) throw ReadOnlyError("cannot create collections on a follower");
   return collections_->create(id, schema);
@@ -307,18 +425,59 @@ void LuxirNode::swapCollections(const CollectionId& a, const CollectionId& b) {
   if (following() || config.read_only) throw ReadOnlyError("cannot swap collections on a read-only node or follower");
   collections_->swap(a, b);
 }
+std::vector<Collections::SplitPart> LuxirNode::splitCollection(const CollectionId& from, std::span<const CollectionId> to,
+                                                              std::string_view key) {
+  if (following() || config.read_only) throw ReadOnlyError("cannot split collections on a read-only node or follower");
+  return collections_->split(from, to, key);
+}
+
+api::SplitCollectionResponse LuxirNode::splitCollection(const api::SplitCollectionRequest& request, std::pmr::memory_resource& mr) {
+  auto from = adminTarget(request.tenant, request.from);
+  if (!request.to.empty() && request.parts != 0) throw RequestError("split takes either `to` or `parts`, not both");
+  std::vector<CollectionId> to;
+  for (auto name : request.to) to.push_back(adminTarget(request.tenant, name));
+  if (request.to.empty()) {
+    if (request.parts > Collections::kMaxSplitParts) throw RequestError(std::format("a split needs 2 to {} parts", Collections::kMaxSplitParts));
+    for (uint32_t i = 0; i < request.parts; i++) to.push_back(adminTarget(request.tenant, std::format("{}_{}", request.from, i)));
+  }
+  auto parts = splitCollection(from, to, request.key);
+  api::SplitCollectionResponse response{request.from, {}};
+  auto* out = api::build::allocArray(response.parts, parts.size(), mr);
+  for (size_t i = 0; i < parts.size(); i++) {
+    out[i] = {parts[i].docs, api::build::arenaStr(mr, parts[i].id.name), parts[i].segments};
+  }
+  return response;
+}
 
 void LuxirNode::deleteCollection(const CollectionId& id) {
   if (follower) follower->deleteOrphan(id);
   else collections_->remove(id);
 }
 
-void LuxirNode::detachCollection(const CollectionId& id, std::string_view target) {
-  collections_->detach(id, target);
+void LuxirNode::detachCollection(const CollectionId& id, std::string_view target, bool discard) {
+  collections_->detach(id, target, discard);
+}
+
+void LuxirNode::closeCollection(const CollectionId& id, bool discard) {
+  collections_->close(id, discard);
 }
 
 std::shared_ptr<Collection> LuxirNode::attachCollection(const CollectionId& id, bool force) {
   return collections_->attach(id, force);
+}
+
+std::shared_ptr<Collection> LuxirNode::attachCollection(const CollectionId& id, Collections::Role role, bool force) {
+  return collections_->attach(id, role, force);
+}
+
+std::shared_ptr<Collection> LuxirNode::reopenCollection(const CollectionId& id) {
+  if (following()) throw ReadOnlyError("a follower node repairs its collections by syncing them");
+  return collections_->reopen(id);
+}
+
+void LuxirNode::demoteCollection(const CollectionId& id) {
+  if (following()) throw ReadOnlyError("a follower node has no writers to demote");
+  collections_->demote(id);
 }
 
 } // namespace luxir

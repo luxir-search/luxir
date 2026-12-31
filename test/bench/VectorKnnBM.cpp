@@ -3,16 +3,19 @@
 
 #include "test/TestReadScope.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -423,6 +426,53 @@ void BM_VectorKnnFlatDomain(benchmark::State& state) {
   state.counters["vectors_scored"] = (double)stats.vectorsScored.load();
   state.counters["nDocs"] = nDocs;
   state.counters["dims"] = dims;
+}
+
+// Exact kNN over one flat segment. mode is the max_parallel sent: 1 serial,
+// 0 adaptive, -1 every unit; mode 2 is -1 with the segment left as one scan
+// unit. The fingerprint pins identical results across the modes.
+void BM_VectorKnnExactFlat(benchmark::State& state) {
+  int64_t nDocs = luxir::unit_tests ? LuxirTest::scaleTestWork(1024) : state.range(0);
+  int32_t dims = luxir::unit_tests ? 16 : (int32_t)state.range(1);
+  int mode = (int)state.range(2);
+  CollectionHelper helper("main");
+  static std::pair<int64_t, int32_t> built{0, 0};
+  if (std::exchange(built, std::pair{nDocs, dims}) != std::pair{nDocs, dims}) {
+    helper.clear();
+    installVectorBenchSchema(helper.collection(), dims);
+    indexVectorBatch(helper, 0, nDocs, dims, 1, false);
+    helper.commit();
+  }
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  if (reader->segments().size() != 1) { state.SkipWithError("expected one flat segment"); return; }
+  SearchOverridesGuard saved(KnnQuery::scanTaskGrainVectors, KnnQuery::flatScanTaskGrainValues);
+  if (luxir::unit_tests) {
+    KnnQuery::scanTaskGrainVectors = 64;
+    KnnQuery::flatScanTaskGrainValues = 64;
+  }
+  auto query = makeQueryVector(dims);
+  auto run = [&](int32_t maxParallel) {
+    auto* req = makeKnnBenchReq(helper.getSearchEngine(), "bench_v", query, 10, 0, 0, /*exact=*/true);
+    req->execute(maxParallel);
+    std::string error;
+    uint64_t fp = 0;
+    bool ok = fingerprint(*req, fp, error);
+    req->done();
+    if (!ok) throw std::runtime_error(error);
+    return fp;
+  };
+  uint64_t expected = run(1);
+  if (run(0) != expected || run(-1) != expected) {
+    state.SkipWithError("exact flat fingerprint differs across modes");
+    return;
+  }
+  if (mode == 2) KnnQuery::flatScanTaskGrainValues = KnnQuery::scanTaskGrainVectors = std::numeric_limits<int64_t>::max() / 4;
+  int32_t maxParallel = mode == 2 ? -1 : mode;
+  for (auto _ : state) benchmark::DoNotOptimize(run(maxParallel));
+  state.counters["nDocs"] = (double)nDocs;
+  state.counters["dims"] = dims;
+  state.counters["mode"] = mode;
+  state.counters["rate"] = benchmark::Counter((double)state.iterations(), benchmark::Counter::kIsRate);
 }
 
 // ---------------------------------------------------------------------------
@@ -1022,7 +1072,9 @@ void BM_VectorEncodingExact(benchmark::State& state) {
 // rest) leading rows are indexed into LUXIR_VECTOR_SEGMENTS (default 4)
 // segments under LUXIR_VECTOR_METRIC (l2, ip, cosine; default cosine).
 // LUXIR_FORCE_FAISS_RABITQ, when set, uses FAISS's RaBitQ distance computer
-// instead of RaBitQScorer, to compare both kernels with one binary. Per
+// instead of RaBitQScorer, to compare both kernels with one binary.
+// LUXIR_RABITQ_ROW_KERNEL, when set, scores 1-bit lists with RaBitQScorer's
+// row kernel only, ignoring their block layout; results must not change. Per
 // codec it reports the aux build time (train + encode + write over every
 // segment), overlay bytes per vector, recall@10 against the exact path, and
 // serial single-query latency.  Instances are grouped by codec so the built
@@ -1200,8 +1252,12 @@ void BM_VectorKnnFiltered(benchmark::State& state) {
     builtCodec = codec;
   }
   SearchOverridesGuard saved(KnnQuery::tuning.filteredCoverageAlpha, KnnQuery::statsForTests, KnnQuery::tuning.routing, KnnQuery::tuning.selector, KnnQuery::tuning.completion,
-                             KnnQuery::forceFaissRaBitQ);
+                             KnnQuery::forceFaissRaBitQ, KnnQuery::rowRaBitQKernel,
+                             RaBitQScorer::blockMinRowsOverride);
   KnnQuery::forceFaissRaBitQ = std::getenv("LUXIR_FORCE_FAISS_RABITQ") != nullptr;
+  KnnQuery::rowRaBitQKernel = std::getenv("LUXIR_RABITQ_ROW_KERNEL") != nullptr;
+  if (const char* minRows = std::getenv("LUXIR_RABITQ_BLOCK_MIN_ROWS"))
+    RaBitQScorer::blockMinRowsOverride = (size_t)std::max(0, std::atoi(minRows));
   KnnQuery::tuning.routing = (KnnQuery::Routing)state.range(4);
   KnnQuery::tuning.selector = (KnnPlanner::Selector)state.range(5);
   KnnQuery::tuning.completion = (KnnQuery::Completion)state.range(6);
@@ -1271,6 +1327,8 @@ void BM_VectorKnnFiltered(benchmark::State& state) {
   state.counters["work_depthEntries"] = stats.work.depthEntries / queries;
   state.counters["work_pqScores"] = stats.work.pqScores / queries;
   state.counters["work_oneBitScores"] = stats.work.oneBitScores / queries;
+  state.counters["work_blockRows"] = stats.work.blockRows / queries;
+  state.counters["work_blockScores"] = stats.work.blockScores / queries;
   state.counters["work_extraBitScores"] = stats.work.extraBitScores / queries;
   state.counters["work_gateRejections"] = stats.work.gateRejections / queries;
   state.counters["work_exactVectors"] = stats.work.exactVectors / queries;
@@ -1322,11 +1380,103 @@ void BM_VectorKnnFiltered(benchmark::State& state) {
   state.counters["dims"] = data.dims;
 }
 
+// The filtered-scan cost of one 32-row block with `rows` selected rows,
+// scored by the row kernel from the row codes (arm 0) or whole by the block
+// kernel (arm 1), through the block lists' entry point, by the row kernel
+// called directly as on row lists (arm 2), or as the threshold of
+// RaBitQScorer::blockMinRows picks (arm 3), at `dims` dimensions. The scan walks lists of 704 rows in
+// random order, 256 rows (8 blocks) per call as the IVF scan does, over
+// `megabytes` of row codes (and as many of blocks): 512 is far beyond the
+// last-level cache, 1 stays in L2. The crossover per dimension count sets
+// RaBitQScorer::blockMinRows.
+void BM_RaBitQBlockDensity(benchmark::State& state) {
+  const auto dims = (int32_t)state.range(0);
+  const auto selectedRows = (size_t)state.range(1);
+  const bool blockArm = state.range(2) == 1, directArm = state.range(2) == 2, measuredArm = state.range(2) == 3;
+  const auto megabytes = (size_t)state.range(3);
+  constexpr size_t ROWS = RaBitQBlockLayout::ROWS, CHUNK = RaBitQScorer::BLOCK_ROWS, LIST_ROWS = 704;
+  RaBitQBlockLayout layout((size_t)dims);
+  const size_t codeSize = layout.codeBytes + 2 * sizeof(float);
+  // Instances are grouped by corpus, so consecutive ones reuse it.
+  static struct Corpus {
+    int32_t dims = 0;
+    size_t megabytes = 0, lists = 0;
+    std::vector<uint8_t> codes, packed;
+  } corpus;
+  std::mt19937_64 rng(42);
+  if (corpus.dims != dims || corpus.megabytes != megabytes) {
+    corpus = {};
+    corpus.dims = dims;
+    corpus.megabytes = megabytes;
+    corpus.lists = std::max<size_t>(1, (megabytes << 20) / (LIST_ROWS * codeSize));
+    const size_t n = corpus.lists * LIST_ROWS, blocks = n / ROWS;
+    corpus.codes.resize(n * codeSize);
+    for (size_t r = 0; r < n; r++) {
+      uint8_t* code = corpus.codes.data() + r * codeSize;
+      for (size_t b = 0; b < layout.codeBytes; b += 8) {
+        uint64_t bits = rng();
+        std::memcpy(code + b, &bits, std::min<size_t>(8, layout.codeBytes - b));
+      }
+      float factors[2] = {1.0f + (float)(r % 1000) / 1000, 0.5f + (float)(r % 997) / 2000};
+      std::memcpy(code + layout.codeBytes, factors, sizeof(factors));
+    }
+    corpus.packed.resize(blocks * layout.bytes);
+    for (size_t b = 0; b < blocks; b++)
+      layout.pack(corpus.codes.data() + b * ROWS * codeSize, codeSize, ROWS, corpus.packed.data() + b * layout.bytes);
+  }
+  const size_t lists = corpus.lists;
+  const uint8_t* codes = corpus.codes.data();
+  const uint8_t* packed = corpus.packed.data();
+  std::vector<float> query((size_t)dims), centroid((size_t)dims);
+  for (auto& v : query) v = (float)(rng() % 2001) / 1000 - 1;
+  RaBitQScorer scorer(dims, 4, false, query.data(), RaBitQScorer::Level::BEST, true);
+  scorer.setList(centroid.data(), RaBitQScorer::LAZY);
+  SearchOverridesGuard saved(RaBitQScorer::blockMinRowsOverride);
+  RaBitQScorer::blockMinRowsOverride = measuredArm ? 0 : blockArm ? 1 : ROWS + 1;
+  // Selection patterns: `selectedRows` distinct rows per block.
+  constexpr size_t PATTERNS = 64;
+  std::vector<std::array<uint16_t, CHUNK>> patterns(PATTERNS);
+  for (auto& pattern : patterns) {
+    size_t at = 0;
+    for (size_t b = 0; b < CHUNK / ROWS; b++) {
+      std::array<uint16_t, ROWS> order;
+      for (size_t j = 0; j < ROWS; j++) order[j] = (uint16_t)j;
+      std::shuffle(order.begin(), order.end(), rng);
+      std::sort(order.begin(), order.begin() + (long)selectedRows);
+      for (size_t j = 0; j < selectedRows; j++) pattern[at++] = (uint16_t)(b * ROWS + order[j]);
+    }
+  }
+  std::array<uint16_t, CHUNK / ROWS + 1> starts;
+  for (size_t b = 0; b < starts.size(); b++) starts[b] = (uint16_t)(b * selectedRows);
+  std::vector<uint32_t> listOrder(lists);
+  for (size_t i = 0; i < lists; i++) listOrder[i] = (uint32_t)i;
+  std::shuffle(listOrder.begin(), listOrder.end(), rng);
+  alignas(64) float out[CHUNK];
+  size_t list = 0, begin = 0, pattern = 0, chunks = 0;
+  float sink = 0;
+  for (auto _ : state) {
+    size_t row = (size_t)listOrder[list] * LIST_ROWS + begin;
+    size_t count = std::min(CHUNK, LIST_ROWS - begin) / ROWS * selectedRows;
+    if (directArm) scorer.score(codes + row * codeSize, codeSize, patterns[pattern].data(), count, out);
+    else scorer.score(codes + row * codeSize, codeSize, packed + row / ROWS * layout.bytes,
+                      patterns[pattern].data(), starts.data(), count / selectedRows, out);
+    sink += out[0];
+    chunks += count / selectedRows;
+    pattern = (pattern + 1) % PATTERNS;
+    if ((begin += CHUNK) >= LIST_ROWS) { begin = 0; list = (list + 1) % lists; }
+  }
+  benchmark::DoNotOptimize(sink);
+  // real_time / blocks is the cost of one block.
+  state.counters["blocks"] = (double)chunks / (double)std::max<int64_t>(1, state.iterations());
+  state.counters["working_set_mb"] = (double)(corpus.codes.size() + (blockArm ? corpus.packed.size() : 0)) / (1 << 20);
+}
+
 void BM_VectorAnnDataset(benchmark::State& state) {
   luxir::test::TestReadScope reads;
   ForceIvfGuard forceIvf;
-  SearchOverridesGuard savedKernel(KnnQuery::forceFaissRaBitQ);
+  SearchOverridesGuard savedKernel(KnnQuery::forceFaissRaBitQ, KnnQuery::rowRaBitQKernel);
   KnnQuery::forceFaissRaBitQ = std::getenv("LUXIR_FORCE_FAISS_RABITQ") != nullptr;
+  KnnQuery::rowRaBitQKernel = std::getenv("LUXIR_RABITQ_ROW_KERNEL") != nullptr;
   const VectorDataset* ds = VectorDataset::get();
   if (skipBenchIfDataMissing(state, ds != nullptr, "LUXIR_VECTOR_DATASET")) return;
   int32_t codec = (int32_t)state.range(0);
@@ -1445,6 +1595,7 @@ void BM_VectorAnnDataset(benchmark::State& state) {
   double queryCount = (double)ds->nQueries;
   state.counters["list_setups"] = stats.lists.load() / queryCount;
   state.counters["one_bit_scores"] = stats.oneBitScores.load() / queryCount;
+  state.counters["block_rows"] = (double)stats.work.blockRows / queryCount;
   state.counters["terminal_reads"] = stats.terminalReads.load() / queryCount;
   state.counters["results_digest"] = (double)(resultsDigest & (((uint64_t)1 << 48) - 1));
   state.counters["recall"] = recallSum / (double)ds->nQueries;
@@ -1460,7 +1611,140 @@ void BM_VectorAnnDataset(benchmark::State& state) {
   state.counters["rate"] = benchmark::Counter(state.iterations(), benchmark::Counter::kIsRate);
 }
 
+// Segment layout cost on a real corpus under production routing: the corpus
+// (LUXIR_VECTOR_DATASET, as for BM_VectorAnnDataset) is indexed into the
+// log-merge shape LUXIR_VECTOR_SHAPE (CollectionHelper::calcSegSizes,
+// factor 10, largest tier first; "1" is one segment, "1999" a top segment
+// with three full tiers below it) with merges off and the production build
+// and routing policy. Reports CPU per query (process CPU, so pool workers
+// count), recall@10 against exact, and the per-query exact/IVF work split.
+// LUXIR_VECTOR_NPROBE pins the effort (0 = default). Args: max_parallel and
+// Tuning::segmentMinListScale in hundredths.
+void BM_VectorKnnLayout(benchmark::State& state) {
+  luxir::test::TestReadScope reads;
+  const VectorDataset* ds = VectorDataset::get();
+  if (skipBenchIfDataMissing(state, ds != nullptr, "LUXIR_VECTOR_DATASET")) return;
+  int32_t maxParallel = (int32_t)state.range(0);
+  int32_t nprobe = std::getenv("LUXIR_VECTOR_NPROBE") ? std::atoi(std::getenv("LUXIR_VECTOR_NPROBE")) : 0;
+  constexpr int32_t k = 10;
+  std::string shape = std::getenv("LUXIR_VECTOR_SHAPE") ? std::getenv("LUXIR_VECTOR_SHAPE") : "1";
+  int32_t codec = std::getenv("LUXIR_VECTOR_CODEC") ? std::atoi(std::getenv("LUXIR_VECTOR_CODEC")) : RABITQ1;
+
+  // Built once per process and never destroyed: static destruction after
+  // the node's pools are gone hangs the process at exit.
+  static CollectionHelper* helper = nullptr;
+  static std::vector<int32_t> docsPerSeg;
+  static std::vector<std::vector<std::string>> truth;
+  static double buildSecs = 0;
+  static int32_t overlaySegs = 0;
+  // Build-floor experiments: LUXIR_RABITQ_FLOOR and LUXIR_IVF_SCAN_COST_FLOOR
+  // override the overlay training floor and the N * dims build threshold.
+  SearchOverridesGuard<int64_t, int64_t> floors{
+      VectorIndexBuilder::ivfRaBitQMinTrainingVectors, VectorIndexBuilder::ivfBuildThresholdScanCost};
+  SearchOverridesGuard<double> minLists{KnnQuery::tuning.segmentMinListScale};
+  KnnQuery::tuning.segmentMinListScale = (double)state.range(1) / 100;
+  if (const char* v = std::getenv("LUXIR_RABITQ_FLOOR")) VectorIndexBuilder::ivfRaBitQMinTrainingVectors = std::atoll(v);
+  if (const char* v = std::getenv("LUXIR_IVF_SCAN_COST_FLOOR")) VectorIndexBuilder::ivfBuildThresholdScanCost = std::atoll(v);
+  if (!helper) {
+    helper = new CollectionHelper("main");
+    helper->getIndexWriter()->setMergeFactor(100000);
+    installVectorBenchSchema(helper->collection(), ds->dims, ds->metric, codec);
+    CollectionHelper::calcSegSizes(ds->nBase, 10, shape, docsPerSeg);
+    auto start = std::chrono::steady_clock::now();
+    int64_t row = 0;
+    std::vector<Doc> docs;
+    for (int32_t segDocs : docsPerSeg) {
+      for (int32_t i = 0; i < segDocs; i++, row++) {
+        docs.push_back(flatdoc("id", "d" + std::to_string(row), "bench_v", ds->row(row)));
+        if (docs.size() == 512) { helper->indexAll(docs); docs.clear(); }
+      }
+      if (!docs.empty()) { helper->indexAll(docs); docs.clear(); }
+      helper->commit({"vec.bench_v"});
+    }
+    buildSecs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    for (const auto& seg : helper->getIndexWriter()->stats(true).segmentStats)
+      overlaySegs += seg.overlays.empty() ? 0 : 1;
+    for (int32_t q = 0; q < ds->nQueries; q++) {
+      auto* req = makeKnnBenchReq(helper->getSearchEngine(), "bench_v", ds->query(q), k, 0, 0, true);
+      req->execute(false);
+      std::vector<std::string> ids;
+      std::string error;
+      bool ok = responseIds(*req, ids, error);
+      req->done();
+      if (!ok) { state.SkipWithError(error.c_str()); return; }
+      truth.push_back(std::move(ids));
+    }
+  }
+
+  std::vector<std::vector<float>> queries;
+  for (int32_t q = 0; q < ds->nQueries; q++) queries.push_back(ds->query(q));
+  KnnQuery::Stats stats;
+  double recallSum = 0;
+  {
+    SearchOverridesGuard<KnnQuery::Stats*> statsGuard(KnnQuery::statsForTests);
+    KnnQuery::statsForTests = &stats;
+    for (int32_t q = 0; q < ds->nQueries; q++) {
+      auto* req = makeKnnBenchReq(helper->getSearchEngine(), "bench_v", queries[(size_t)q], k, nprobe);
+      req->execute(maxParallel);
+      std::vector<std::string> ids;
+      std::string error;
+      bool ok = responseIds(*req, ids, error);
+      req->done();
+      if (!ok) { state.SkipWithError(error.c_str()); return; }
+      int32_t hits = 0;
+      for (const auto& id : ids) hits += std::ranges::count(truth[(size_t)q], id) > 0 ? 1 : 0;
+      recallSum += (double)hits / (double)truth[(size_t)q].size();
+    }
+  }
+
+  auto cpuNow = []() {
+    timespec ts;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec / 1e3;
+  };
+  int32_t queryOrd = 0;
+  std::vector<double> latencies;
+  double cpuStart = cpuNow();
+  for (auto _ : state) {
+    auto queryStart = std::chrono::steady_clock::now();
+    auto* req = makeKnnBenchReq(helper->getSearchEngine(), "bench_v", queries[(size_t)queryOrd], k, nprobe);
+    req->execute(maxParallel);
+    std::vector<std::string> ids;
+    std::string error;
+    bool ok = responseIds(*req, ids, error);
+    req->done();
+    if (!ok) { state.SkipWithError(error.c_str()); break; }
+    queryOrd = (queryOrd + 1) % ds->nQueries;
+    benchmark::DoNotOptimize(ids);
+    latencies.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - queryStart).count());
+  }
+  double cpuUs = cpuNow() - cpuStart;
+
+  if (!latencies.empty()) {
+    state.counters["cpu_us"] = cpuUs / (double)latencies.size();
+    std::ranges::sort(latencies);
+    state.counters["p50_us"] = latencies[latencies.size() / 2];
+  }
+  double nq = (double)ds->nQueries;
+  state.counters["recall"] = recallSum / nq;
+  state.counters["segments"] = (double)docsPerSeg.size();
+  state.counters["smallest"] = docsPerSeg.empty() ? 0 : (double)docsPerSeg.back();
+  state.counters["overlaySegs"] = (double)overlaySegs;
+  state.counters["exact_vecs"] = (double)stats.vectorsScored.load() / nq;
+  state.counters["codes"] = (double)stats.oneBitScores.load() / nq;
+  state.counters["lists"] = (double)stats.lists.load() / nq;
+  state.counters["terminal_reads"] = (double)stats.terminalReads.load() / nq;
+  state.counters["coarse_dims"] = (double)stats.work.coarseDims / nq;
+  state.counters["ivf_segs"] = (double)stats.plannedIvf.load() / nq;
+  state.counters["exact_segs"] = (double)stats.plannedExact.load() / nq;
+  state.counters["buildSecs"] = buildSecs;
+}
+
 }  // namespace
+
+TUNING_BENCHMARK(BM_VectorKnnLayout)->ArgNames({"maxp", "minlist"})
+    ->Args({1, 0})->Args({1, 50})->Args({0, 50})->Args({-1, 50})
+    ->UseRealTime()->MinTime(2.0);
 
 // Real-corpus codec comparison (see BM_VectorAnnDataset); needs
 // LUXIR_VECTOR_DATASET, so it is a measurement-only benchmark.
@@ -1478,6 +1762,13 @@ TUNING_BENCHMARK(BM_VectorAnnDataset)->ArgNames({"codec", "nprobe", "cand"})
       datasetSweep(b, PQ);
       datasetSweep(b, PQ_D8);
     })->UseRealTime()->MinTime(2.0);
+
+TUNING_BENCHMARK(BM_RaBitQBlockDensity)->ArgNames({"dims", "rows", "arm", "mb"})
+    ->Apply([](benchmark::Benchmark* b) {
+      for (int64_t mb : {512, 1}) for (int64_t dims : {128, 384, 768, 960, 1536})
+        for (int64_t rows : {1, 2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32})
+          for (int64_t arm : {0, 1, 2, 3}) b->Args({dims, rows, arm, mb});
+    })->UseRealTime();
 
 // Plain BENCHMARK: manual time is incompatible with the UseRealTime() that
 // LUXIR_BENCHMARK appends.
@@ -1545,6 +1836,13 @@ LUXIR_BENCHMARK(BM_VectorKnnFlatDomain)->ArgNames({"shape", "basis_points", "arm
     ->Apply([](benchmark::Benchmark* b) {
       for (int shape : {0, 1, 2}) for (int density : {1, 10, 100, 1000, 5000, 10000})
         for (int arm : {0, 1}) b->Args({shape, density, arm});
+    });
+
+LUXIR_BENCHMARK(BM_VectorKnnExactFlat)->ArgNames({"nDocs", "dims", "mode"})
+    ->Apply([](benchmark::Benchmark* b) {
+      // At least two flatScanTaskGrainValues ranges at either width.
+      for (auto [nDocs, dims] : {std::pair{200'000, 128}, std::pair{100'000, 1024}})
+        for (int mode : {1, 0, -1, 2}) b->Args({nDocs, dims, mode});
     });
 
 LUXIR_BENCHMARK_CAPTURE(BM_VectorKnn, single_column, false, false)->Arg(50'000);

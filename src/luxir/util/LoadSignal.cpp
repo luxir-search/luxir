@@ -186,6 +186,11 @@ void LoadRegistry::Registration::sample() {
   if (temporary) end(false);
 }
 
+LoadClass LoadRegistry::look() {
+  auto& owner = local();
+  return classify(owner.registry.snapshot(owner.getOrClaim())[1], owner.registry.topology);
+}
+
 FanoutBudget LoadRegistry::fanoutBudget(uint64_t grainNs) {
   auto& owner = local();
   auto& registry = owner.registry;

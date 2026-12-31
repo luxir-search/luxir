@@ -14,7 +14,7 @@
 using namespace luxir;
 using namespace luxir::test;
 
-// Node-configured bounds on one request's work and memory (SearchConfig).
+// Node-configured bounds on the shape of one request (SearchConfig).
 class RequestLimitsTest : public LuxirTest {
 protected:
   static constexpr int DOCS = 8;
@@ -42,30 +42,11 @@ protected:
   }
 };
 
-TEST_F(RequestLimitsTest, defaultsBoundEveryRequest) {
-  LuxirConfig config;
-  EXPECT_EQ(10000, config.search.max_result_window);
-  EXPECT_EQ(65536, config.search.max_facet_buckets);
-  EXPECT_EQ(1000, config.search.max_ops);
-  EXPECT_EQ(10000, config.search.multiterm_max_expansions);
-  EXPECT_GT(config.search.multiterm_max_terms_examined, 0);
-  EXPECT_GT(config.search.multiterm_max_postings, 0);
-
-  // The breaker is an eighth of the node budget, with a floor, and a fixed
-  // ceiling when the node budget is unlimited. An explicit value is kept.
-  auto resolved = [](int64_t nodeMb, int64_t explicitBytes = -1) {
-    LuxirConfig c;
-    c.max_ram_mb = nodeMb;
-    c.search.request_memory_max_bytes = explicitBytes;
-    c.resolveRamBudgets();
-    return c.search.request_memory_max_bytes;
-  };
-  EXPECT_EQ(2048LL << 20, resolved(16384));
-  EXPECT_EQ(SearchConfig::REQUEST_MEMORY_MIN_AUTO_BYTES, resolved(1024));
-  EXPECT_EQ(SearchConfig::REQUEST_MEMORY_UNLIMITED_NODE_BYTES, resolved(0));
-  EXPECT_EQ(0, resolved(16384, 0));
-  EXPECT_EQ(12345, resolved(16384, 12345));
-  EXPECT_GT(luxirNode->getConfig().search.request_memory_max_bytes, 0);
+TEST_F(RequestLimitsTest, shapeCapsAreOnByDefault) {
+  SearchConfig search;
+  EXPECT_EQ(10000, search.max_result_window);
+  EXPECT_EQ(65536, search.max_facet_buckets);
+  EXPECT_EQ(1000, search.max_ops);
 }
 
 TEST_F(RequestLimitsTest, resultWindowRejectsDeepPagesAndCapsAll) {
@@ -111,6 +92,36 @@ TEST_F(RequestLimitsTest, resultWindowRejectsDeepPagesAndCapsAll) {
   ASSERT_TRUE(exported->ok()) << exported->errorMsg();
   EXPECT_EQ(2u, exported->getDocs().size());
   EXPECT_FALSE(exported->hasWarning("result_window_capped"));
+}
+
+// Every kind of list that limit -1 cuts at the window says so, and a list that
+// ends before it does not.
+TEST_F(RequestLimitsTest, windowWarningFollowsThePage) {
+  LuxirConfig config;
+  config.search.max_result_window = 3;
+  LuxirNode node(config);
+  CollectionHelper helper(node);
+  indexDocs(helper);
+
+  struct Case { const char* list; size_t rows; };
+  for (const auto& [list, rows] : {
+           Case{R"("collapse":{"field":"tag_s"})", 3},
+           Case{R"("collapse":{"field":"tag_s","sort":["max(n_i) desc"]})", 3},
+           Case{R"("query":"n_i:[0 TO 1]","collapse":{"field":"tag_s","sort":["max(n_i) desc"]})", 2},
+           Case{R"("diversify":{"field":"tag_s","max_per_key":1})", 3},
+           // Two matches and a pinned document fill the window, two matches do not.
+           Case{R"("query":"n_i:[0 TO 1]","pins":[{"id":"d7"}])", 3},
+           Case{R"("query":"n_i:[0 TO 1]","pins":[{"id":"d1"}])", 2}}) {
+    auto request = run(helper, R"({"ops":{"q":{"top_docs":{"limit":-1,)" + std::string(list) + "}}}}");
+    ASSERT_TRUE(request->ok()) << list << ": " << request->errorMsg();
+    EXPECT_EQ(rows, request->getDocs().size()) << list;
+    EXPECT_EQ(rows == 3, request->hasWarning("result_window_capped")) << list;
+  }
+  auto fused = run(helper, R"({"ops":{"f":{"fusion":{"rrf":{},"limit":-1,"collapse":{"field":"tag_s"},
+      "sources":{"a":{"limit":3},"b":{"limit":3,"sort":"n_i desc"}}}}}})");
+  ASSERT_TRUE(fused->ok()) << fused->errorMsg();
+  EXPECT_EQ(3u, fused->getDocs("f").size());
+  EXPECT_TRUE(fused->hasWarning("result_window_capped"));
 }
 
 TEST_F(RequestLimitsTest, facetBucketCapRejectsLargeLimitsAndAll) {
@@ -159,26 +170,5 @@ TEST_F(RequestLimitsTest, maxOpsCountsEveryNestingLevel) {
     auto rejected = run(helper, body);
     EXPECT_EQ(ErrorKind::INVALID_REQUEST, rejected->errorKind()) << body;
     EXPECT_EQ("too_many_ops", rejected->errorCode()) << rejected->errorMsg();
-  }
-}
-
-TEST_F(RequestLimitsTest, topDocsHeapsAndSortSlotsChargeTheBreaker) {
-  LuxirConfig config;
-  config.search.max_result_window = 0;
-  config.search.request_memory_max_bytes = 16 * 1024;
-  LuxirNode node(config);
-  CollectionHelper helper(node);
-  indexDocs(helper, 2000);
-
-  for (const char* sort : {"", R"(,"sort":"n_i desc")"}) {
-    auto shallow = run(helper, R"({"ops":{"q":{"top_docs":{"limit":10)" + std::string(sort) + "}}}}");
-    ASSERT_TRUE(shallow->ok()) << shallow->errorMsg();
-    EXPECT_EQ(10u, shallow->getDocs().size());
-
-    auto deep = run(helper, R"({"ops":{"q":{"top_docs":{"limit":-1)" + std::string(sort) + "}}}}");
-    EXPECT_EQ(ErrorKind::RESOURCE_EXHAUSTED, deep->errorKind()) << sort;
-    EXPECT_EQ("request_memory_exceeded", deep->errorCode()) << deep->errorMsg();
-    EXPECT_NE(std::string::npos, deep->errorMsg().find("'top docs heap'")) << deep->errorMsg();
-    EXPECT_NE(std::string::npos, deep->errorMsg().find("top_docs 'q'")) << deep->errorMsg();
   }
 }

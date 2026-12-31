@@ -19,6 +19,7 @@
 #include "test/GrpcClient.h"
 #include "test/LocalReq.h"
 #include "test/RamObjectStore.h"
+#include "test/BucketTestUtils.h"
 
 #include <cstdlib>
 #include <future>
@@ -33,6 +34,7 @@ namespace luxir::test {
 namespace {
 
 using namespace std::chrono_literals;
+using namespace bucket_test;
 using Mode = LuxirNode::Mode;
 using Outcome = ObjectStore::Outcome;
 
@@ -45,99 +47,6 @@ const bool registered = [] {
   return true;
 }();
 
-std::string env(const char* key) {
-  auto* value = std::getenv(key);
-  return value ? value : "";
-}
-
-struct Temp {
-  std::filesystem::path path = std::filesystem::temp_directory_path() / ("luxir-bucket-sync-" + newUuid());
-  ~Temp() { std::filesystem::remove_all(path); }
-};
-
-bool poll(auto&& predicate, std::chrono::seconds timeout = 12s) {
-  auto deadline = std::chrono::steady_clock::now() + timeout;
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (predicate()) return true;
-    std::this_thread::sleep_for(5ms);
-  }
-  return predicate();
-}
-
-struct CleanupTime {
-  std::shared_ptr<std::atomic<int64_t>> ms = std::make_shared<std::atomic<int64_t>>(0);
-
-  LuxirNode::Now clock() const {
-    return [elapsed = ms, start = LuxirNode::Clock::now()] { return start + std::chrono::milliseconds(elapsed->load()); };
-  }
-  void advance(int64_t by) { *ms += by; }
-};
-
-S3Options testS3Options() {
-  S3Options options;
-  options.endpoint = env("LUXIR_TEST_S3_ENDPOINT");
-  options.bucket = env("LUXIR_TEST_S3_BUCKET");
-  options.pathStyle = true;
-  if (auto region = env("AWS_REGION"); !region.empty()) options.region = region;
-  return options;
-}
-
-bool versityConfigured() {
-  return !env("LUXIR_TEST_S3_ENDPOINT").empty() && !env("LUXIR_TEST_S3_BUCKET").empty() &&
-         !env("AWS_ACCESS_KEY_ID").empty() && !env("AWS_SECRET_ACCESS_KEY").empty();
-}
-
-LuxirConfig writerConfig(const std::filesystem::path& path, std::string prefix, bool s3, int64_t interval = 0) {
-  LuxirConfig config;
-  config.store.backend = "fs";
-  config.store.data_dir = path;
-  config.bucket_sync.interval_ms = interval;
-  config.bucket_sync.options = {{"bucket", "fixture"}, {"prefix", std::move(prefix)}};
-  if (s3) {
-    auto options = testS3Options();
-    config.bucket_sync.options["bucket"] = options.bucket;
-    config.bucket_sync.options["endpoint"] = options.endpoint;
-    config.bucket_sync.options["region"] = options.region;
-    config.bucket_sync.options["path-style"] = "true";
-  }
-  return config;
-}
-
-LuxirConfig readerConfig(const LuxirConfig& writer, bool s3) {
-  LuxirConfig config;
-  config.read_only = true;
-  config.store.backend = s3 ? "s3" : "bucket_sync_ram";
-  config.store.layers = {"cache"};
-  config.store.options["cache"]["bytes"] = "32MiB";
-  if (s3) config.store.options["s3"] = writer.bucket_sync.options;
-  else config.store.options["bucket_sync_ram"]["prefix"] = writer.bucket_sync.options.at("prefix");
-  return config;
-}
-
-bool inSync(LuxirNode& node) {
-  return poll([&] { return node.getBucketSyncer()->status().state == "in sync"; });
-}
-
-std::vector<std::pair<std::string, std::string>> searchRows(LuxirNode& node) {
-  auto req = localReq(node.getSearchEngine());
-  req->collection("main").topDocs("q").matchQuery("text_w", "needle").fields({"id", "title_s"}).limit(-1);
-  req->execute(-2);
-  EXPECT_TRUE(req->ok()) << req->errorMsg();
-  std::vector<std::pair<std::string, std::string>> rows;
-  for (const auto& doc : req->getAllDocs()) {
-    auto* id = find(doc, "id");
-    auto* title = find(doc, "title_s");
-    if (id && title) rows.emplace_back(std::get<std::string>(*id), std::get<std::string>(*title));
-  }
-  std::ranges::sort(rows);
-  return rows;
-}
-
-bool add(LuxirNode& node, std::string id) {
-  return CollectionHelper(node).index(flatdoc("id", id, "text_w", "needle thread", "title_s", "stored " + id),
-                                      UpdateMessage::COMMIT).success;
-}
-
 int run(std::vector<std::string> args) {
   std::vector<char*> argv;
   for (auto& arg : args) argv.push_back(arg.data());
@@ -146,27 +55,11 @@ int run(std::vector<std::string> args) {
   return luxir_main((int)argv.size(), argv.data(), addConfiguredPlugins);
 }
 
-std::vector<std::string> objects(ObjectStore& store, std::string_view prefix) {
-  std::vector<std::string> result;
-  std::optional<std::string> token;
-  do {
-    auto page = store.list(prefix, 0, token);
-    for (auto& object : page.objects) result.push_back(std::move(object.key));
-    token = std::move(page.next);
-  } while (token);
-  return result;
-}
-
-void clean(ObjectStore& store, std::string_view prefix) {
-  try { for (const auto& object : objects(store, prefix)) store.remove(object); }
-  catch (const std::exception& error) { ADD_FAILURE() << error.what(); }
-}
-
 class BucketSyncerTest : public testing::TestWithParam<bool> {};
 
 TEST_P(BucketSyncerTest, ReaderTracksStoredFieldsAcrossMerge) {
   bool s3 = GetParam();
-  if (s3 && !versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (s3 && !versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   Temp dir;
   auto prefix = "luxir-sync-" + newUuid() + '/';
   auto config = writerConfig(dir.path, prefix, s3);
@@ -192,12 +85,16 @@ TEST_P(BucketSyncerTest, ReaderTracksStoredFieldsAcrossMerge) {
   ASSERT_EQ(1u, searchRows(reader).size());
   auto old = reader.getCollection("main")->getShard()->getSnapshots().snapshot();
   auto tree = prefix + "t/t0/i/" + old->id.incarnation + '/';
+  std::pmr::monotonic_buffer_resource arena;
+  api::StatsResponse writerBefore, readerBefore;
+  gatherStats(writer, {}, writerBefore, arena);
+  gatherStats(reader, {}, readerBefore, arena);
   time.advance(3); // The first transfer pin can expire once the writer has moved on.
   ASSERT_TRUE(add(writer, "two"));
   ASSERT_TRUE(CollectionHelper(writer).indexAll({}, UpdateMessage::COMMIT, 1).success);
   ASSERT_TRUE(inSync(writer)) << writer.getBucketSyncer()->status().error;
-  ASSERT_TRUE(poll([&] { return authorized.load(); }));
-  time.advance(99);
+  ASSERT_TRUE(time.advanceUntil([&] { return authorized.load(); }));
+  time.advance(90);
   EXPECT_TRUE(backend->probe(tree + old->manifestName()));
   for (const auto& file : old->files) {
     auto observed = backend->getWhole(tree + file.name, file.size);
@@ -205,15 +102,53 @@ TEST_P(BucketSyncerTest, ReaderTracksStoredFieldsAcrossMerge) {
     EXPECT_EQ(file.size, observed->bytes.size());
   }
   EXPECT_EQ(1u, searchRows(reader).size());
-  time.advance(1);
-  ASSERT_TRUE(poll([&] { return !backend->probe(tree + old->manifestName()); }));
+  ASSERT_TRUE(time.advanceUntil([&] { return !backend->probe(tree + old->manifestName()); }));
   reader.collections().refreshSharedStorage(reader.getControlExecutor()).get();
   EXPECT_EQ(searchRows(writer), searchRows(reader));
   EXPECT_EQ(2u, searchRows(reader).size());
   EXPECT_EQ(1u, reader.getCollection("main")->getReaderManager().getReader()->segments().size());
-  std::pmr::monotonic_buffer_resource arena;
-  api::StatsResponse stats;
+  api::StatsResponse stats, readerStats;
+  auto syncBefore = writer.getBucketSyncer()->s3Stats();
   gatherStats(writer, {}, stats, arena);
+  auto syncAfter = writer.getBucketSyncer()->s3Stats();
+  gatherStats(reader, {}, readerStats, arena);
+  if (s3) {
+    // The separate client used for probes above must contribute nothing to the node's count.
+    ASSERT_TRUE(syncBefore && syncAfter && stats.s3);
+    EXPECT_LE(syncBefore->requests, stats.s3->requests);
+    EXPECT_LE(stats.s3->requests, syncAfter->requests);
+  }
+  auto checkS3 = [&](LuxirNode& node, const api::StatsResponse& before, const api::StatsResponse& after,
+                     std::string_view role) {
+    std::string json;
+    ASSERT_TRUE(api::write_json(after, json));
+    api::StatsResponse parsed;
+    ASSERT_TRUE(api::read_json(parsed, json, arena));
+    auto metrics = renderPrometheus(after);
+    api::StatsResponse scoped;
+    gatherStats(node, {.collection = "main", .tenant = {}}, scoped, arena);
+    EXPECT_FALSE(scoped.s3);
+    EXPECT_FALSE(renderPrometheus(scoped).contains("luxir_s3_"));
+    if (!s3) {
+      EXPECT_FALSE(before.s3);
+      EXPECT_FALSE(after.s3);
+      EXPECT_FALSE(parsed.s3);
+      EXPECT_FALSE(metrics.contains("luxir_s3_"));
+      return;
+    }
+    ASSERT_TRUE(before.s3 && after.s3 && parsed.s3);
+    EXPECT_GT(after.s3->requests, before.s3->requests);
+    EXPECT_GT(after.s3->attempts, 0u);
+    EXPECT_EQ(role, parsed.s3->role);
+    EXPECT_EQ(after.s3->requests, parsed.s3->requests);
+    EXPECT_FALSE(parsed.s3->credential_seconds);
+    EXPECT_TRUE(metrics.contains(std::format("luxir_s3_requests_total{{role=\"{}\"}} {}\n", role, after.s3->requests)));
+    EXPECT_TRUE(metrics.contains("# TYPE luxir_s3_requests_total counter\n"));
+    EXPECT_TRUE(metrics.contains("# TYPE luxir_s3_credential_waiters gauge\n"));
+    EXPECT_FALSE(metrics.contains("luxir_s3_credential_seconds"));
+  };
+  checkS3(writer, writerBefore, stats, "bucket_sync");
+  checkS3(reader, readerBefore, readerStats, "storage");
   ASSERT_TRUE(stats.bucket_sync);
   EXPECT_EQ("in sync", stats.bucket_sync->state);
   EXPECT_EQ(stats.bucket_sync->local_generation, stats.bucket_sync->bucket_generation);
@@ -321,7 +256,7 @@ TEST(BucketSyncerRecovery, AppliedControlWritesWithLostReplies) {
     auto slash = attempt.key.rfind('/');
     auto name = slash == std::string_view::npos ? attempt.key : attempt.key.substr(slash + 1);
     std::string stage;
-    if (name == "BUCKET_SYNC") stage = "reservation";
+    if (name == ObjectDirFactory::writerReservation) stage = "reservation";
     else if (name == "CATALOG") stage = attempt.condition.version ? "activate" : "catalog";
     else if (name == "STATE") stage = attempt.condition.version ? "swap" : "initial state";
     else if (name.starts_with(Manifest::kPrefix)) stage = "manifest";
@@ -707,7 +642,7 @@ TEST_F(BucketWaitTest, ReaderLooksForAFloorBeforeItsNextPoll) {
 }
 
 TEST(BucketWaitVersity, ColdReaderAdmitsTheConfirmedCommit) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   Temp dir;
   auto prefix = "luxir-bucket-wait-" + newUuid() + '/';
   auto config = writerConfig(dir.path, prefix, true, 600'000);
@@ -1378,7 +1313,7 @@ TEST_F(BucketCatalogTest, SourceFileReturnsAcrossTheMergeGap) {
   clock = time.clock();
   config.bucket_sync.retention_ms = 100;
   open();
-  ASSERT_TRUE(inSync(*writer));
+  ASSERT_TRUE(inSync(*writer)) << writer->getBucketSyncer()->status().state;
   CollectionHelper helper(*writer);
   auto iw = helper.getIndexWriter();
   auto tip = snapshot("main");
@@ -1486,7 +1421,7 @@ TEST_P(BucketCleanupFileRace, AbandonedFilesRequireTheWinningState) {
     ASSERT_TRUE(poll([&] { return swapping.load(); }));
   } else {
     ASSERT_TRUE(inSync(*writer));
-    ASSERT_TRUE(poll([&] { return authorized.load(); }));
+    ASSERT_TRUE(time.advanceUntil([&] { return authorized.load(); }));
   }
   auto clone = config;
   clone.store.data_dir = backup.path;
@@ -1503,8 +1438,7 @@ TEST_P(BucketCleanupFileRace, AbandonedFilesRequireTheWinningState) {
     ASSERT_TRUE(poll([&] { return copy.getBucketSyncer()->status().state == "stopped"; }));
     EXPECT_NE(copy.getBucketSyncer()->status().error.find("STATE differs"), std::string::npos);
     EXPECT_TRUE(ram->probe(abandoned));
-    time.advance(100);
-    EXPECT_TRUE(poll([&] { return !ram->probe(abandoned); }));
+    EXPECT_TRUE(time.advanceUntil([&] { return !ram->probe(abandoned); }));
   }
 }
 INSTANTIATE_TEST_SUITE_P(Owners, BucketCleanupFileRace, testing::Bool(),
@@ -1683,7 +1617,13 @@ TEST_F(BucketCatalogTest, SmallCollectionsPublishWhileMultipartFileLanesAreStall
   writer = std::make_unique<LuxirNode>(local, Mode::PULL);
   {
     CollectionHelper bulk(*writer, "bulk");
-    std::string payload(9 << 20, ' ');
+    SchemaBuilder schema;
+    auto& field = schema.field("payload");
+    field.type = luxir::api::FieldDef::FieldClass::TEXT;
+    field.index = luxir::api::FieldDef::IndexMode::NONE;
+    field.stored = true;
+    schema.set(bulk.collection());
+    std::string payload(11 << 20, ' ');  // over 8 MiB when compressed
     uint32_t state = 314159;
     for (auto& c : payload) {
       state ^= state << 13;
@@ -1692,7 +1632,7 @@ TEST_F(BucketCatalogTest, SmallCollectionsPublishWhileMultipartFileLanesAreStall
       c = (char)(' ' + state % 95);
     }
     for (int i = 0; i < 8; ++i) {
-      ASSERT_TRUE(bulk.index(flatdoc("id", std::to_string(i), "body_t", payload), UpdateMessage::COMMIT).success);
+      ASSERT_TRUE(bulk.index(flatdoc("id", std::to_string(i), "payload", payload), UpdateMessage::COMMIT).success);
     }
   }
   ASSERT_GE(std::ranges::count_if(snapshot("bulk")->files, [](const auto& f) { return f.size > (8 << 20); }), 8);
@@ -2063,7 +2003,7 @@ TEST(BucketSyncCrashWorker, RunToCheckpoint) {
 }
 
 TEST(BucketSyncerRecovery, VersityRestartsFromDurableCheckpoints) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   auto backend = std::make_shared<S3ObjectStore>(testS3Options());
   std::string program = "/proc/self/exe";
   std::string filter = "--gtest_filter=BucketSyncCrashWorker.RunToCheckpoint";

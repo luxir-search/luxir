@@ -83,7 +83,12 @@ struct RetrievalBatch::NumericRun {
           auto sub = block.window(input.rank(from) % blockSize, input.rank(to - 1) % blockSize + 1);
           return Values{run, block, sub, from, to, part.subrange(sub.offset - window.offset, sub.bytes)};
         };
-        return std::array{subwindow(first, boundary), subwindow(boundary, end)};
+        auto halves = std::array{subwindow(first, boundary), subwindow(boundary, end)};
+        // A half that keeps this window's bytes would be refused as it was.
+        for (const auto& half : halves) {
+          if (!block.narrows(half.window, window)) return {};
+        }
+        return halves;
       });
     }
 
@@ -185,7 +190,7 @@ void RetrievalBatch::DeleteNumeric::operator()(NumericState* state) const noexce
 
 bool RetrievalBatch::cachedNumericPoints(PostingsReader& reader, const DecodedFieldRecord& field) {
   const auto* number = field.numberColumn();
-  return FieldType::isNumericColumn(field.type) && !(field.flags & FieldType::MULTI_VALUED) &&
+  return FieldType::isInt64Column(field.type) && !(field.flags & FieldType::MULTI_VALUED) &&
       number && field.docsWithField == field.numValues && field.numValues == reader.maxDoc() &&
       !field.docsBitmap() && !field.endValueRanks() && reader.core().isCached(number->index());
 }
