@@ -314,6 +314,11 @@ TEST(ObjectStoreTest, BoundedWholeGetAndPagedListing) {
   EXPECT_EQ("b", files[1].name);
   EXPECT_EQ("z", files[2].name);
   EXPECT_EQ((Counts{0, 0, 2, 0}), counts(store->takeRequests()));
+  view->listPrefix("z", files);  // appends, and asks the store for no other name
+  ASSERT_EQ(4u, files.size());
+  EXPECT_EQ("z", files[3].name);
+  EXPECT_EQ(4u, files[3].size);
+  EXPECT_EQ((Counts{0, 0, 1, 0}), counts(store->takeRequests()));
   EXPECT_THROW(view->readPublished("a"), ObjectStoreError);
   auto object = store->getWhole("test/a", 4);
   ASSERT_TRUE(object);

@@ -147,8 +147,13 @@ static std::shared_ptr<Schema> compileSchemaChange(const api::SchemaDef& def, ap
   return schema;
 }
 
-std::shared_ptr<const CommitSnapshot> Collection::updateSchema(const api::SchemaDef& def, api::SchemaRequest_::Mode mode) {
+std::shared_ptr<const CommitSnapshot> Collection::updateSchema(const api::SchemaDef& def, api::SchemaRequest_::Mode mode,
+                                                               std::optional<uint64_t> expectedGeneration) {
   return shard->requireIndexWriter()->updateSchema([&](const Schema* current) {
+    if (expectedGeneration && current->gen_ != *expectedGeneration) {
+      throw ApiError(ErrorKind::FAILED_PRECONDITION, kSchemaGenerationConflict,
+                     std::format("Expected schema generation {}, current generation is {}", *expectedGeneration, current->gen_));
+    }
     return compileSchemaChange(def, mode, current);
   }, /*request=*/true);
 }
@@ -889,8 +894,8 @@ Collections::WriterInitialization Collections::initWriter(const CollectionId& na
     auto& manifest = opened.manifest;
     if (!manifest.bytes) throw std::runtime_error("catalog selects an empty index directory");
     if (startup) {
-      const auto& listing = manifest.listingOf(*col->shard->dir);
-      observed = CorruptionMarker::read(*col->shard->dir, listing);
+      auto& dir = *col->shard->dir;
+      observed = manifest.avoidListing(dir) ? CorruptionMarker::read(dir) : CorruptionMarker::read(dir, manifest.listingOf(dir));
       arena.execute([&] { verifyFiles(*col->shard->dir, Manifest::files(manifest.bytes), verifyOnOpen, observed.suspects); });
     }
   }

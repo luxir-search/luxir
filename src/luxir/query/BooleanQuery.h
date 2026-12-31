@@ -987,15 +987,6 @@ public:
   static constexpr int64_t kLoneMinWindowMatches = 4;
   static constexpr int64_t kLoneMinPrunedWindowMatches = 2;
 
-  static bool filterDensityBelow(int64_t cost, int32_t maxDoc,
-                                 int64_t densityInverse) noexcept {
-    assert(cost >= 0);
-    assert(maxDoc >= 0);
-    assert(densityInverse > 0);
-    return maxDoc > 0
-        && cost <= ((int64_t) maxDoc - 1) / densityInverse;
-  }
-
   BooleanQuery(std::span<Query*> mandatory, std::span<Query*> optional, std::span<Query*> prohibited,
                std::span<Query*> filter, int minShouldMatch = 0)
           : Query(QueryKind::BOOLEAN), mandatory(mandatory), optional(optional),

@@ -54,8 +54,8 @@ void TopDocsReq::fillDiversifyResponse(CalcBase& calc, MergeableCollector& data)
         calc.onlyInFinalResponse() ? DocEmission::FINAL_RESPONSE : DocEmission::STREAM,
         {}, false, false, extra, decorators, &sortPlan);
   };
-  if (data.useFieldSort) calc.withPage(data, *data.diverseFieldCollector, emit);
-  else calc.withPage(data, *data.diverseScoreCollector, emit);
+  if (data.useFieldSort) calc.withRankedRows(data, *data.diverseFieldCollector, emit);
+  else calc.withRankedRows(data, *data.diverseScoreCollector, emit);
 }
 
 } // namespace luxir

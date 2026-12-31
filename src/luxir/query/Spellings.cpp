@@ -17,6 +17,7 @@
 #include <tuple>
 #include <vector>
 
+#include <boost/container/small_vector.hpp>
 #include <uni_algo/prop.h>
 
 #include "DigitEdits.h"
@@ -273,9 +274,10 @@ class PairCount {
                                    RequestMemTracker& tracker) {
     if (phrase) {
       DocSetBuilder docs(half.segment->maxDoc());
-      auto* scorer = phrase->createScorer(*pool, *half.segment);
-      for (auto [from, to] : ranges) {
-        for (int32_t doc = from; (doc = scorer->advanceWindow(doc, to)) < to; doc++) docs.add(doc);
+      if (auto* scorer = phrase->createScorer(*pool, *half.segment)) {
+        for (auto [from, to] : ranges) {
+          for (int32_t doc = from; (doc = scorer->advanceWindow(doc, to)) < to; doc++) docs.add(doc);
+        }
       }
       return docs.build();
     }
@@ -430,16 +432,15 @@ public:
   // Of whole words. Narrows down what most() and the evidence can be, before a sample is read.
   // Chance is known of two words only.
   void open(Query::Context& context, const Spelling& split, std::string_view field) {
-    phrase = &split.phrase(context, field);
     docs = 0;
     CachedFieldInfo& info = *context.getCachedFieldInfo(field);
     const auto row = split.row();
-    std::array<CachedTermInfo*, Spelling::Row::MAX> infos = {};
-    const auto words = std::span(infos).first(row.count);
+    boost::container::small_vector<CachedTermInfo*, 3> words(row.size());
     for (size_t i = 0; i < words.size(); i++) {
-      words[i] = context.getCachedTerminfo(info, row.words[i], TERM_STATS | TERM_DOCS);
+      words[i] = context.getCachedTerminfo(info, row.term(i), TERM_STATS | TERM_DOCS);
       if (!words[i]) return;  // an overlay of every segment rules it out
     }
+    phrase = &split.phrase(context, field);
     if (words.size() == 2) {
       const auto& first = words[0]->termStats;
       const auto& second = words[1]->termStats;
@@ -571,7 +572,12 @@ class ChosenWord final : public FilterCache::Fact {
       assert(s.prefixes.empty() && s.wholeDocFreq.empty() && !s.beside.any());
       s.term = text(s.term);
       s.second = text(s.second);
-      s.middle = text(s.middle);
+      if (!s.inner.empty()) {
+        std::vector<std::string_view> inner(s.inner.begin(), s.inner.end());
+        for (auto& term : inner) term = text(term);
+        s.inner = take(std::span<const std::string_view>(inner));
+      }
+      s.positions = take(s.positions);
       s.docFreq = take(s.docFreq);
       s.unseen = take(s.unseen);
       for (size_t f = 0; f < s.counted.size(); f++) {
@@ -929,12 +935,14 @@ class Chooser {
     return false;
   }
 
+  template <bool Synonym = false>
   Spelling lookUp(size_t group, std::string_view term, bool value, bool requireLive = true,
                   Spellings::TermPresence* presence = nullptr) {
     auto raw = scratch.make_span_zeroed<int64_t>(this->typed.fields.size());
     auto lower = presence ? scratch.make_span_zeroed<int64_t>(raw.size()) : std::span<int64_t>();
     bool witness = !hasDeletes || !requireLive;
     for (Dictionary& d : groups[group].dictionaries) {
+      if constexpr (Synonym) if (!typed.synonyms->enabled[d.field]) continue;
       if (!(d.words || value) || !d.terms->seek(term)) continue;
       int32_t df = d.terms->docFreq();
       raw[d.field] += df;
@@ -948,6 +956,111 @@ class Chooser {
     }
     if (!witness) result.count = 0;
     return result;
+  }
+
+  std::span<const Spellings::SynonymOffer> findSynonyms() {
+    std::vector<Spellings::SynonymOffer> offers;
+    for (const auto& target : typed.synonyms->targets) {
+      pollReadRequest();
+      auto restore = scratch.rewindScopeGuard();
+      auto& dictionaries = groups[(size_t)target.group].dictionaries;
+      const bool explain = !target.entryLabel.empty() && context.planningContext().proofNotes;
+      std::string from, to;
+      if (explain) {
+        for (auto term : target.source) {
+          if (!from.empty()) from += ' ';
+          from += term;
+        }
+        for (size_t i = 0; i < target.target.size(); ++i) {
+          if (i > 0) to += ' ';
+          to += target.target[i];
+          if (!target.positions.empty()) to += std::format("@{}", target.positions[i]);
+        }
+      }
+      static constexpr std::string_view none = " (no live document)";
+      auto report = [&](size_t f, std::string_view status) {
+        if (typed.fields[f].group != target.group || !typed.synonyms->enabled[f]) return;
+        note("instant_query synonyms: {} for '{}' at [{}..{}) in '{}': '{}'{}", target.entryLabel, from,
+             target.first, target.end, typed.fields[f].name, to, status);
+      };
+      // Configured terms are exact seeks, as for the typed words.
+      Spelling s = lookUp<true>((size_t)target.group, target.target.front(), true);
+      if (s.count == 0) {
+        if (explain) for (size_t f = 0; f < typed.fields.size(); ++f) report(f, none);
+        continue;
+      }
+      s.kind = Spelling::Kind::SYNONYM;
+      s.synonymSource = target.source;
+      s.discount = (float)(target.weight * typed.rules.factors.synonyms);
+      if (target.target.size() == 1) {
+        if (explain) {
+          for (size_t f = 0; f < typed.fields.size(); ++f) {
+            bool present = s.docFreq[f] > 0 && std::ranges::any_of(dictionaries, [&](Dictionary& d) {
+              return d.field == f && d.terms->seek(s.term)
+                  && context.hasLivePosting(d.segment, d.record, *d.terms, d.deletes);
+            });
+            report(f, present ? "" : none);
+          }
+        }
+        s.docFreq = pool.copy_span(s.docFreq);
+      } else {
+        s.second = target.target.back();
+        s.inner = target.target.subspan(1, target.target.size() - 2);
+        s.positions = target.positions;
+        auto freq = pool.make_span_zeroed<int64_t>(typed.fields.size());
+        auto unseen = pool.make_span_zeroed<bool>(typed.fields.size());
+        auto counted = pool.make_span_zeroed<CountedSplit>(typed.fields.size());
+        for (size_t f = 0; f < freq.size(); ++f) {
+          // A field without positions cannot verify a phrase. Other fields can
+          // still supply the target.
+          if (s.docFreq[f] == 0 || std::ranges::none_of(dictionaries, [&](const Dictionary& d) {
+                return d.field == f && FieldType::hasPositions(d.record.flags);
+              })) {
+            if (explain) report(f, none);
+            continue;
+          }
+          int64_t parts = 16 * splitParts();
+          PairCount count(scratch, s.docFreq[f], parts, false);
+          count.readSample(context, s, typed.fields[f].name, parts, nullptr);
+          if (explain) {
+            report(f, count.least() > 0 ? "" : count.most() == 0 ? none
+                : " (not seen in the sample: the typed word may still be corrected)");
+          }
+          if (count.most() == 0) continue;
+          freq[f] = count.estimate();
+          unseen[f] = freq[f] == 0;
+          counted[f] = count.counted(context, nullptr);
+        }
+        if (std::ranges::none_of(counted, [](const auto& field) { return !field.upper.empty(); })) continue;
+        s.docFreq = freq;
+        s.unseen = unseen;
+        s.counted = counted;
+        s.count = most(freq);
+      }
+      offers.push_back({target.first, target.end, s});
+    }
+    return pool.copy_span(std::span(offers));
+  }
+
+  // Edges already group together alternatives over one interval. Keep that
+  // invariant for the one-place counting and scoring paths as well.
+  void mergeSynonyms(std::vector<Edge>& edges, std::span<const Spellings::SynonymOffer> offers) {
+    auto key = [](int32_t first, int32_t end) { return std::pair(end, end - first); };
+    auto same = [&](const auto& a, const auto& b) { return a.first == b.first && a.end == b.end; };
+    std::vector<Edge> merged;
+    auto edge = edges.begin();
+    for (auto here : offers | std::views::chunk_by(same)) {
+      auto where = key(here.front().first, here.front().end);
+      while (edge != edges.end() && key(edge->first, edge->end()) < where) merged.push_back(*edge++);
+      auto& to = merged.emplace_back(edge != edges.end() && key(edge->first, edge->end()) == where
+          ? *edge++ : Edge{.first = here.front().first, .places = where.second});
+      auto spellings = pool.make_span<Spelling>(to.spellings.size() + here.size());
+      auto tail = std::ranges::copy(to.spellings, spellings.begin()).out;
+      std::ranges::transform(here, tail, &Spellings::SynonymOffer::spelling);
+      to.spellings = spellings;
+    }
+    merged.append_range(std::ranges::subrange(edge, edges.end()));
+    edges = std::move(merged);
   }
 
   // Pairs share their evidence wherever the analysis offers the same halves.
@@ -1654,7 +1767,7 @@ class Chooser {
       auto counted = pool.make_span_zeroed<CountedSplit>(rarest.size());
       Spelling row{.term = letters.front(), .second = letters.back(), .group = word->group,
                    .kind = Spelling::Kind::SPLIT, .from = Reading::SPACING, .spacing = 1};
-      if (letters.size() == 3) row.middle = letters[1];
+      if (letters.size() == 3) row.inner = pool.copy_span(std::span(letters).subspan(1, 1));
       row.atCaret = word->unfinished && !completionLimited;
       row.docFreq = docFreq;
       all.push_back({row, rarest, docFreq, counted, pool.make_span_zeroed<bool>(rarest.size()), pool.make<const Spellings::Initials::Beside*>(nullptr)});
@@ -1727,8 +1840,8 @@ class Chooser {
     auto& query = of.row.query(context, field);
     CachedFieldInfo& info = *context.getCachedFieldInfo(field);
     const auto row = of.row.row();
-    std::array<CachedTermInfo*, Spelling::Row::MAX> letters = {};
-    for (size_t i = 0; i < row.count; i++) letters[i] = context.getCachedTerminfo(info, row.words[i], TERM_STATS | TERM_DOCS);
+    boost::container::small_vector<CachedTermInfo*, 3> letters(row.size());
+    for (size_t i = 0; i < row.size(); i++) letters[i] = context.getCachedTerminfo(info, row.term(i), TERM_STATS | TERM_DOCS);
     KeptDocs found(context, pool.make_span_zeroed<int32_t>(context.numSegments()));
     auto* use = found.use(query);
     Query::Weight* weight = nullptr;
@@ -1737,7 +1850,7 @@ class Chooser {
     for (auto& segment : context.topReader.segments()) {
       const auto ord = (size_t)segment.ord;
       int32_t lead = segment.maxDoc();
-      for (size_t i = 0; i < row.count; i++) lead = std::min(lead, letters[i] ? letters[i]->docFreq(segment.ord) : 0);
+      for (const auto* letter : letters) lead = std::min(lead, letter ? letter->docFreq(segment.ord) : 0);
       found.upper[ord] = lead;
       if (lead == 0) continue;
       if (auto* before = of.counted[f].docs(segment.ord)) {
@@ -2076,7 +2189,7 @@ public:
   }
 
   Edge edge(std::span<const Word* const> words, std::span<const Spelling> literal,
-            std::span<std::array<Spellings::Presence, 2>> present, const Edge* earlier) {
+            std::span<std::array<Spellings::Presence, 2>> present, const Edge* earlier, bool protectedSource) {
     auto guard = scratch.rewindScopeGuard();
     const Word& first = *words.front();
     Edge edge{.first = first.first, .places = first.places};
@@ -2107,7 +2220,7 @@ public:
       return count[point].stated.lower;
     }));
     bool absent = fits(0);
-    bool free = absent && typed.rules.replaceMissing;
+    bool free = absent && typed.rules.replaceMissing && !protectedSource;
     if (earlier && free) return *earlier;
     Reading spaced = free ? Reading::TYPED : Reading::SPACING;
     Reading corrected = free ? Reading::TYPED : Reading::CORRECTED;
@@ -2336,6 +2449,19 @@ public:
     std::ranges::stable_sort(words, {}, [&](const Word* word) { return std::pair(placesOf(word), word->group); });
     auto byEdge = words | std::views::chunk_by([&](auto* a, auto* b) { return placesOf(a) == placesOf(b); });
 
+    auto offers = earlier ? earlier->synonyms : typed.synonyms ? findSynonyms() : std::span<const Spellings::SynonymOffer>{};
+    std::set<std::pair<int32_t, int32_t>> protectedSources;
+    for (const auto& offer : offers) {
+      // A term offer has a live witness. For a phrase, only a live hit in
+      // the sample gives it a positive count; unsampled matches can still score.
+      if (offer.spelling.count > 0 && offer.spelling.synonymSource.size() == 1) {
+        protectedSources.emplace(offer.first, offer.end);
+      }
+    }
+    auto protectedSource = [&](int32_t first, int32_t end) {
+      return !protectedSources.empty() && protectedSources.contains({first, end});
+    };
+
     auto present = earlier ? earlier->present : pool.make_span_zeroed<std::array<Spellings::Presence, 2>>(typed.places.size());
     std::vector<Spelling> literal;
     std::vector<Kept> kept;
@@ -2345,7 +2471,8 @@ public:
       std::vector<std::array<std::vector<MultiTermQuery*>, 2>> prefixes(frequencies.empty() ? 0 : present.size());
       std::vector<std::array<std::vector<Spellings::TermPresence*>, 2>> terms(hasDeletes ? present.size() : 0);
       for (auto same : byEdge) {
-        const auto& known = kept.emplace_back(recall(std::span(same), false));
+        const auto& one = *same.front();
+        const auto& known = kept.emplace_back(protectedSource(one.first, one.end()) ? Kept{} : recall(std::span(same), false));
         for (size_t i = 0; i < same.size(); i++) {
           const Word* word = same[i];
           bool completes = word->unfinished && !completionLimited;
@@ -2396,11 +2523,12 @@ public:
     }
 
     // A repeated word uses the same dictionary work and allowance.
-    std::map<std::tuple<std::vector<Word>, std::vector<Link>, int64_t, int64_t, int32_t>, size_t> chosen;
+    std::map<std::tuple<std::vector<Word>, std::vector<Link>, int64_t, int64_t, int32_t, bool>, size_t> chosen;
     std::vector<Edge> edges;
     size_t at = 0;
     for (auto same : byEdge) {
       const Word& one = *same.front();
+      bool protectedHere = protectedSource(one.first, one.end());
       int64_t count = 0;
       Spellings::Bounds stated;
       int32_t withBeginning = -1;
@@ -2417,16 +2545,16 @@ public:
         anywhere.back().first = 0;
       }
       auto [repeated, fresh] = chosen.try_emplace(
-          {std::move(anywhere), std::ranges::to<std::vector>(links(one)), stated.lower, stated.upper, withBeginning}, edges.size());
+          {std::move(anywhere), std::ranges::to<std::vector>(links(one)), stated.lower, stated.upper, withBeginning, protectedHere}, edges.size());
       const Edge* before = earlier ? &earlier->ofWords[edges.size()] : nullptr;
       if (fresh) {
         // A word that is nowhere has all its corrections in the first step.
         const bool settled = count == 0 && typed.rules.replaceMissing;
-        const auto known = !earlier ? kept[edges.size()] : settled ? Kept{} : recall(std::span(same), true);
+        const auto known = !earlier ? kept[edges.size()] : settled || protectedHere ? Kept{} : recall(std::span(same), true);
         if (known.chosen) edges.push_back(known.chosen->open(context, before));
         else {
           edges.push_back(edge(std::span(same), earlier ? std::span<const Spelling>{}
-              : std::span<const Spelling>(literal).subspan(at, same.size()), present, before));
+              : std::span<const Spelling>(literal).subspan(at, same.size()), present, before, protectedHere));
           if (known.use && known.use->takesFact()) {
             std::vector<Spellings::Known> bounds;
             if (!earlier) for (auto* word : std::span(found).subspan(at, same.size())) bounds.push_back(*word);
@@ -2457,15 +2585,19 @@ public:
       const auto texts = inText(words, edges);
       auto byPlace = texts | std::views::chunk_by([](const auto& a, const auto& b) { return a.edge == b.edge; });
       // A row beside a correction costs no more than that does.
-      if (typed.rules.likelyFree) for (auto here : byPlace) freeLikely(here, edges[here.front().edge]);
+      if (typed.rules.likelyFree) for (auto here : byPlace) {
+        auto& edge = edges[here.front().edge];
+        if (!protectedSource(edge.first, edge.end())) freeLikely(here, edge);
+      }
       for (auto here : byPlace) addRows(here, edges, edges[here.front().edge]);
       for (const InText& at : texts) {
         if (at.word->places == 1 && typed.places[(size_t)at.word->first].between) addNeighbors(at, edges, edges[at.edge]);
       }
     }
+    if (!offers.empty()) mergeSynonyms(edges, offers);
     if (SkipStats::enabled) SkipStats::typoTermsExamined += examined.total;
     return *pool.make<Spellings>(Spellings{.edges = pool.copy_span(std::span(edges)), .ofWords = ofWords, .present = present,
-                                           .completionLimited = completionLimited});
+                                           .completionLimited = completionLimited, .synonyms = offers});
   }
 
 };
@@ -2498,18 +2630,32 @@ std::vector<std::string_view> TypedWords::casedLetters(std::string_view word) {
 }
 
 Spelling::Slots Spelling::slots(MemPool& pool) const {
-  Row row = this->row();
-  Slots slots;
-  if (!beside.before.empty()) slots.words[slots.count++] = beside.before;
-  for (auto& word : pool.copy_span(std::span(row.words).first(row.count))) slots.words[slots.count++] = {&word, 1};
-  if (!beside.behind.empty()) slots.words[slots.count++] = beside.behind;
-  return slots;
+  const auto row = this->row();
+  size_t count = phraseTerms() ? row.size() : 0;
+  bool before = !beside.before.empty(), behind = !beside.behind.empty();
+  auto words = pool.make_span<std::span<const std::string_view>>(count + before + behind);
+  if (before) words.front() = beside.before;
+  auto terms = pool.make_span<std::string_view>(count);
+  for (size_t i = 0; i < count; ++i) {
+    terms[i] = row.term(i);
+    words[i + before] = terms.subspan(i, 1);
+  }
+  if (behind) words.back() = beside.behind;
+  static constexpr int32_t consecutive[]{0, 1, 2, 3};
+  if (row.positions.empty() && words.size() <= std::size(consecutive)) {
+    return {words, std::span(consecutive).first(words.size())};
+  }
+  if (!before && !behind && !row.positions.empty()) return {words, row.positions};
+  auto positions = pool.make_span<int32_t>(words.size());
+  if (before) positions.front() = 0;
+  for (size_t i = 0; i < count; ++i) positions[i + before] = row.position(i) + before;
+  if (behind) positions.back() = count > 0 ? row.width() + before + 1 : before;
+  return {words, positions};
 }
 
 Query& Spelling::query(Query::Context& context, std::string_view field) const {
   auto& pool = context.pool;
-  auto words = pool.copy_span(slots(pool).all());
-  auto positions = std::span(Slots::POSITIONS).first(words.size());
+  auto [words, positions] = slots(pool);
   PhraseQuery* made;
   if (std::ranges::any_of(words, [](auto slot) { return slot.size() > 1; })) made = pool.make<PhraseQuery>(pool, field, words, positions);
   else {
@@ -2534,6 +2680,7 @@ bool SpellingChoice::isFor(const TypedWords& words) const {
   before.rules.loosest = words.rules.loosest;
   before.rules.likelyFree = words.rules.likelyFree;
   return before.rules == words.rules && std::ranges::equal(before.groupCorrections, words.groupCorrections)
+      && before.sameSynonyms(words)
       && std::ranges::equal(before.fields, words.fields) && std::ranges::equal(before.words, words.words)
       && std::ranges::equal(before.places, words.places, [](const auto& a, const auto& b) {
         return a.next == b.next && a.between == b.between;

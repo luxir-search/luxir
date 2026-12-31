@@ -1462,7 +1462,7 @@ TEST_F(RangeFilterTest, ProbePreparationDoesNotFillAndObserversRestore) {
   WindowFilter filter(pool, scorers, true);
   int64_t verified = 0;
   NumericVerificationObserver outer([&](int32_t) { verified++; });
-  EXPECT_GT(filter.prepare(0, 128), 0);
+  EXPECT_TRUE(filter.prepare(0, 128));
   if constexpr (NumericVerificationObserver::enabled) { EXPECT_EQ(0, verified); }
   {
     NumericVerificationObserver inner([](int32_t) { FAIL() << "empty mask verified"; });

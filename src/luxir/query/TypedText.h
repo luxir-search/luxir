@@ -11,6 +11,7 @@
 
 #include "luxir/query/FieldResolver.h"
 #include "luxir/query/Spellings.h"
+#include "luxir/query/Synonyms.h"
 
 namespace luxir {
 
@@ -38,7 +39,7 @@ struct TypedText {
     bool unfinished = false;
   };
 
-  // What a unit has become. Without a place, no text field has a word for it.
+  // What a unit has become in the shared places.
   struct Result {
     int32_t first = 0;
     int32_t places = 0;
@@ -58,6 +59,7 @@ struct TypedText {
   std::span<const Result> units;
   const TypedLayout* layout = nullptr;
   std::span<const Phrase> phrase = {};  // by analysis group, for the strict unit
+  std::span<const SynonymMatch> synonymMatches = {};
 };
 
 struct FieldTypoPolicy {
@@ -80,12 +82,14 @@ struct FieldTypoOptions {
 // optionalBetween has words that may be missing between their neighbors.
 // quoted is the ordinal of the one unit that uses strict words.
 // named analyzes text instead of the analyzers of the fields, if there is one.
+// With synonyms, also match sources against the original words of each group.
 // The result is in the arena.
 TypedText readTypedText(std::span<const TypedText::Unit> units, std::span<const ResolvedWeightedField> fields,
                         const Analyzer* named, FieldResolver& resolver, std::pmr::memory_resource& arena,
                         std::span<const TypedText::Source> source = {},
                         std::span<const std::string_view> noEditWords = {}, bool noEditAtCaret = false,
                         bool spacing = true, const FieldTypoOptions* fieldDefaults = nullptr,
-                        std::span<const std::string_view> optionalBetween = {}, std::optional<size_t> quoted = {});
+                        std::span<const std::string_view> optionalBetween = {}, std::optional<size_t> quoted = {},
+                        const Synonyms* synonyms = nullptr);
 
 } // namespace luxir

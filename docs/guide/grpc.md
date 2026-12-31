@@ -20,8 +20,17 @@ The data listener is one greater than the HTTP port: `9401` when HTTP uses
 `9400`. It serves `Indexer`, `Searcher` and `Admin/GetSchema`. The rest of
 `luxir.Admin` is on the admin listener, `9403` by default; the data listener
 answers it with `UNIMPLEMENTED`. Override the ports with `--server.grpc.port`
-and `--server.admin.grpc.port`. With `--tls.cert` both listeners require TLS;
-see [Security](security.md).
+and `--server.admin.grpc.port`. With `--tls.cert` every listener requires TLS.
+See [Security](security.md).
+
+Set `--server.search.grpc.port` to enable a search-only gRPC listener. It serves
+the full bidirectional `luxir.Searcher/Search` call and standard gRPC health
+probes. Other calls return `UNIMPLEMENTED`. Use it behind a proxy or gateway
+for clients that only need search. Callers who can connect can run any search
+on any collection. See [Security](security.md).
+
+The data listener can also listen on a Unix domain socket;
+see [Unix domain socket](operations.md#unix-domain-socket).
 
 ## Services
 
@@ -38,8 +47,9 @@ see [Security](security.md).
 | [`luxir.Admin/DeleteCollection`](../reference/protobuf.md#method-luxir.admin.deletecollection) | unary | Delete a collection and its stored data. |
 | [`luxir.Admin/Stats`](../reference/protobuf.md#method-luxir.admin.stats) | unary | Read node, tenant or collection statistics (the structured form of HTTP `_stats`). |
 
-The server also registers the standard gRPC health service, and descriptor
-reflection when started with `--server.grpc.reflection`. Luxir implements the application services through gRPC's generic
+The server also registers the standard gRPC health service. With
+`--server.grpc.reflection`, the data and admin listeners serve descriptor
+reflection. Luxir implements the application services through gRPC's generic
 byte transport, so the stock reflection plugin can resolve known symbols but
 does not currently enumerate those services in `ListServices`. Ask for a known
 symbol directly when using a reflection client.
@@ -267,9 +277,9 @@ The server caps the calls one client connection may have open at once
 own buffers may use (`--server.grpc.resource-quota-mb`); see
 [Update admission](operations.md#update-admission).
 
-The gRPC ports bind `127.0.0.1` unless `--server.host` and
-`--server.admin.host` say otherwise; data and administration services are on
-separate ports. TLS and mutual TLS are supported (see [Security](security.md)).
+The gRPC ports bind `127.0.0.1` unless `--server.host`, `--server.admin.host` or
+`--server.search.host` say otherwise. Data and administration services are on
+separate ports. See [Security](security.md) for TLS and mutual TLS settings.
 There is no authentication, authorization, or request tenancy layer. Put it
 behind the same network boundary as the HTTP ports; see
 [Operating Luxir](operations.md).

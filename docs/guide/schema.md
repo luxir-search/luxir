@@ -422,6 +422,56 @@ POST /collections/catalog/_search
 An explicit definition overrides a template for that field. You can also
 define every field individually if the field names are known in advance.
 
+## Synonym sets
+
+Store named sets in the collection schema to reuse them in
+[instant searches](typo-tolerance.md#synonyms). A set does nothing until a
+search names it. Each set holds the same entries you can write inline.
+
+```http
+POST /collections/furniture/_schema?mode=set
+
+{
+  "synonyms": {
+    "products": [
+      ["couch","sofa"],
+      {"from":"ceiling lamp","to":"ceiling light","weight":0.7}
+    ]
+  }
+}
+```
+
+If you indexed the furniture in the [synonyms example](typo-tolerance.md#synonyms),
+try the stored set alongside an inline entry.
+
+```http
+POST /collections/furniture/_search
+
+{
+  "query": {"instant_query": {
+    "q":"couch",
+    "fields":["title_t"],
+    "synonyms":["products",["desk","writing table"]]
+  }},
+  "fields":["id"]
+}
+```
+
+The search uses the set from its schema snapshot. Use `"synonyms":"products"`
+when the search needs just one set. Unknown names are errors. Write the entries
+of a set directly in its array. A set cannot name another set.
+
+`mode=set` replaces each named set in the body and keeps the others. An empty
+array keeps the name with no entries. To remove a name, fetch the authored
+schema, omit the name, and write it back with `mode=replace_all`. The authored
+and resolved views both show the entries.
+
+Use `expected_generation` on a schema write to protect against concurrent
+changes. Get the `generation` from the last schema write or from
+`GET /collections/furniture/_schema?view=resolved`. If it is `42`, pass
+`?expected_generation=42`. A write against a different generation returns
+HTTP 409. In gRPC, both GetSchema and SetSchema return `generation`.
+
 ## Define fields
 
 Use `POST` to define fields. The default, `mode=set`, sets each named

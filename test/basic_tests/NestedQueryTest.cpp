@@ -336,6 +336,31 @@ TEST_F(NestedQueryTest, multiMatchStaysWithinAViewOrCombinesPerFieldJoins) {
   EXPECT_NE(std::string::npos, invalid->errorMsg().find("mixes nested paths"));
 }
 
+TEST_F(NestedQueryTest, valueSynonymsRequireOnePathRegardlessOfInput) {
+  for (auto [query, valid] : {
+      std::pair{R"({"q":"red","prefix":false,"fields":["root_only","items.color"]})", true},
+      {R"({"q":"red","prefix":false,"fields":["root_only","items.color"],"synonyms":[]})", true},
+      {R"({"q":"red","prefix":false,"fields":[{"field":"root_only","synonyms":false},
+          {"field":"items.color","synonyms":false}],"synonyms":[["red","blue"]]})", true},
+      {R"({"q":"red","prefix":false,"fields":["root_only","items.color"],"synonyms":[["red","blue"]]})", false},
+      {R"({"q":"root","prefix":false,"fields":[{"field":"root_only","synonyms":false},"items.color"],
+          "synonyms":[["red","blue"]]})", false},
+      {R"({"q":"","prefix":false,"fields":["root_only","items.color"],"synonyms":[["red","blue"]]})", false}}) {
+    SCOPED_TRACE(query);
+    auto req = localReq(helper.getSearchEngine());
+    std::string json = std::string(R"({"instant_query":)") + query + '}';
+    ASSERT_TRUE(api::read_json(req->topDocs().countLimit().limit(0).rawQuery(), json, req->mr));
+    req->execute(1);
+    if (valid) {
+      ASSERT_OK(req);
+      EXPECT_EQ(3, req->getMatchCount());
+    } else {
+      EXPECT_FALSE(req->ok());
+      EXPECT_TRUE(req->errorMsg().contains("mixes nested paths"));
+    }
+  }
+}
+
 TEST_F(NestedQueryTest, nestedExistsCountsFamiliesAndHonorsRootDeletes) {
   EXPECT_EQ(5, count("items:*")); EXPECT_EQ(3, count("items.parts:*"));
   EXPECT_EQ(0, count("empty_nested:*"));

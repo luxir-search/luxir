@@ -563,7 +563,7 @@ void expectSame(const Oracle::Unit& expected, const Spellings::Edge& actual, Rea
         : e.kind == Oracle::Kind::SPLIT ? Spelling::Kind::SPLIT
         : e.kind == Oracle::Kind::MARK ? Spelling::Kind::MARK : Spelling::Kind::CORRECTION;
     auto at = std::ranges::find_if(actual.spellings, [&](const Spelling& s) {
-      return s.term == e.word && s.second == e.second && s.kind == kind && s.middle.empty() == (e.letters.size() < 3)
+      return s.term == e.word && s.second == e.second && s.kind == kind && s.inner.empty() == (e.letters.size() < 3)
           && std::ranges::is_permutation(e.neighborFirst ? s.beside.before : s.beside.behind, e.neighbors)
           && (e.neighborFirst ? s.beside.behind : s.beside.before).empty()
           && s.begun == e.beginning && (e.neighbors.empty() || (int)s.from == (int)e.from);
@@ -666,9 +666,11 @@ void expectSame(IndexReader& reader, const TypedWords& typed, const Spellings& e
       const auto& [t, sameDocs] = right[j];
       SCOPED_TRACE(s.term);
       EXPECT_TRUE(s.beside == t.beside);
-      EXPECT_EQ(std::tie(s.term, s.second, s.middle, s.group, s.kind, s.from, s.edits,
+      EXPECT_TRUE(std::ranges::equal(s.inner, t.inner));
+      EXPECT_TRUE(std::ranges::equal(s.positions, t.positions));
+      EXPECT_EQ(std::tie(s.term, s.second, s.group, s.kind, s.from, s.edits,
                          s.spacing, s.atCaret, s.discount),
-                std::tie(t.term, t.second, t.middle, t.group, t.kind, t.from, t.edits,
+                std::tie(t.term, t.second, t.group, t.kind, t.from, t.edits,
                          t.spacing, t.atCaret, t.discount));
       EXPECT_EQ(docs, sameDocs);
       if (std::ranges::equal(s.docFreq, t.docFreq)) {
@@ -695,7 +697,7 @@ struct SpellingSteps {
 
   SpellingSteps(IndexReader& reader, int64_t limit = 0) : reader(reader), budget({.maxTermsExamined = limit}) {}
 
-  const Spellings& next(TypedWords typed, bool share = true) {
+  const Spellings& next(TypedWords typed, bool share = true, std::vector<std::string>* notes = nullptr) {
     if (step == 0) {
       typed.rules.loosest = std::min(typed.rules.loosest, Reading::SPACING);
       typed.rules.likelyFree = false;
@@ -704,6 +706,7 @@ struct SpellingSteps {
     MultiTermBudget other(budget.getLimits());
     std::vector<api::Warning> reported;
     Query::Context context(pool, reader, share ? &other : &budget, &reported, {}, uses);
+    context.planningContext().proofNotes = notes;
     uses = context.filterUses;
     const auto& chosen = query->spellings(context);
     EXPECT_EQ(0, other.termsExamined());
@@ -2299,6 +2302,7 @@ void TypoToleranceTest::checkScorers(const Oracle::Query& q, const Oracle::Rules
   std::mt19937 rng((uint32_t)this->rng());
   Oracle oracle(docs, q, limits);
   Typed typed(q, limits);
+  typed.words.rules.splitSample = 1 << 20;  // samples have tests of their own, the reference counts every document
   std::optional<Geometry> geometry;
   if (q.closeness > 0.0f) geometry.emplace(q, typed.written);
   std::vector<api::FieldProximity> settings;
@@ -4428,7 +4432,7 @@ TEST_F(TypoToleranceTest, rowsOfLetters) {
             beside += s.beside.any();
             besideFree += s.from == Reading::SPACING && q.places.back().word == "lewim" && std::ranges::contains(s.beside.behind, std::string_view("lewin"));
             alone += s.kind == Spelling::Kind::SPLIT && q.places.size() == 1;
-            anywhere += !s.middle.empty() && !s.beside.any() && q.places.size() > 1;
+            anywhere += !s.inner.empty() && !s.beside.any() && q.places.size() > 1;
           }
         }
       }
@@ -5478,6 +5482,7 @@ TEST_F(TypoToleranceTest, requests) {
       q.omissions = 0;
       Oracle oracle(docs, q, rules());
       Typed typed(q, rules());
+      typed.words.rules.splitSample = 1 << 20;  // as in checkScorers
       TypoQuery query(typed.words, q.tie, q.minMatch, q.omissions);
       numbered.push_back(&query);
       std::vector<std::optional<Oracle::Match>> matches;
@@ -5570,6 +5575,400 @@ TEST_F(TypoToleranceTest, requests) {
       }
     }
     numbered.clear();
+  }
+}
+
+TEST_F(TypoToleranceTest, randomSynonymPaths) {
+  constexpr std::string_view vocabulary[]{"couch", "sofa", "bench", "desk", "lamp", "seat", "stand", "chair", "x", "y"};
+  auto word = [&] { return std::string(vocabulary[rng() % std::size(vocabulary)]); };
+  struct Pattern {
+    std::string text;
+    Oracle::Value value;
+  };
+  std::array<Pattern, 12> patterns;
+  for (size_t i = 0; i < patterns.size(); ++i) {
+    auto& [text, value] = patterns[i];
+    if (i % 3 == 0) text = "the ";
+    int32_t position = 0;
+    for (size_t n = 0; n < i / 2 + 1; ++n) {
+      if (n > 0) {
+        bool gap = i % 2 && (n == 1 || rng() % 3 == 0);
+        text += gap ? " of " : " ";
+        position += gap;
+      }
+      value.push_back({word(), position++});
+      text += value.back().text;
+    }
+    if (i % 4 == 0) text += " of";
+  }
+  docs.resize(3300);
+  for (auto& doc : docs) {
+    doc.deleted = rng() % 13 == 0;
+    for (auto field : {"title_w", "body_w"}) {
+      if (rng() % 7 == 0) continue;
+      auto& values = doc.fields[field];
+      for (size_t n = 1 + rng() % 2; n > 0; --n) {
+        auto& value = values.emplace_back();
+        if (rng() % 2 == 0) {
+          value = patterns[rng() % patterns.size()].value;
+          if (rng() % 5 == 0) std::swap(value.front().text, value.back().text);
+          if (rng() % 5 == 0) {
+            for (size_t i = 0; i < value.size(); ++i) value[i].position = (int32_t)i;
+          }
+        }
+        for (size_t k = 1 + rng() % 4; k > 0; --k) {
+          value.push_back({word(), value.empty() ? 0 : value.back().position + 1});
+        }
+      }
+    }
+  }
+  ASSERT_NO_FATAL_FAILURE(indexProximityScorers(1100));
+  // indexDocs supplies this STRING field independently of the text values.
+  for (size_t d = 0; d < docs.size(); ++d) docs[d].fields["cat_s"] = {{{d % 3 == 0 ? "x" : "y", 0}}};
+  SearchOverridesGuard guard(TypoQuery::checkDropsForTests);
+  TypoQuery::checkDropsForTests = true;
+  auto jsonList = [](const std::vector<std::string>& sides) {
+    std::string json = "[";
+    for (const auto& side : sides) {
+      if (json.size() > 1) json += ',';
+      json += std::format("\"{}\"", side);
+    }
+    return json + ']';
+  };
+  auto rulesJson = [&](std::span<const Oracle::SynonymEntry> entries, std::string json = "[") {
+    for (const auto& entry : entries) {
+      if (json.size() > 1) json += ',';
+      if (entry.to.empty()) json += jsonList(entry.from);
+      else json += std::format(R"({{"from":{},"to":{},"weight":{}}})",
+                               jsonList(entry.from), jsonList(entry.to), entry.weight);
+    }
+    return json + ']';
+  };
+  for (bool cache : {false, true}) {
+    setFilterCache(cache ? FilterCacheConfig{.minSegmentDocs = 0, .admissionThreshold = 1}
+                         : FilterCacheConfig{.maxBytes = 0});
+    for (int trial = 0; trial < 6; ++trial) {
+      bool caret = trial % 2 == 0;
+      bool proximity = trial % 3 != 0;
+      bool bodySynonyms = trial % 2 != 0;
+      bool values = trial % 3 == 2;
+      Oracle::Query q{.fields = {{.name = "title_w", .synonymStops = {"the", "of"}},
+                                {.name = "body_w", .synonyms = bodySynonyms, .synonymStops = {"the", "of"}}},
+                      .loosest = Oracle::Reading::TYPED, .replaceMissing = false};
+      if (values) q.fields.push_back({.name = "cat_s", .value = true, .positions = false});
+      q.factors.synonyms = 0.75f;
+      if (proximity) proximityFields(q);
+      std::string text;
+      for (int32_t n = 1 + (int32_t)(rng() % 4); (int32_t)q.places.size() < n;) {
+        auto& p = q.places.emplace_back(Oracle::Place{.word = word(), .position = (int32_t)q.places.size()});
+        if (!text.empty()) text += ' ';
+        text += p.word;
+      }
+      q.places.back().unfinished = caret;
+      std::array<std::vector<Oracle::SynonymEntry>, 2> entries;
+      for (size_t choice = 0; choice < entries.size(); ++choice) {
+        auto& set = entries[choice];
+        for (size_t i = 0; i < 4; ++i) {
+          size_t start = rng() % q.places.size();
+          size_t sourceWords = std::min(q.places.size() - start, 1 + (size_t)(rng() % 3));
+          std::string source = q.places[start].word;
+          for (size_t p = 1; p < sourceWords; ++p) source += " " + q.places[start + p].word;
+          auto target = i == 0 ? patterns[(size_t)trial * 2 + choice].text
+                               : patterns[rng() % patterns.size()].text;
+          if (i == 0) set.push_back({{source, target}});
+          else set.push_back({{source}, {target, word()}, (double)i * 0.25});
+        }
+        set.push_back(set.back());
+        set.back().weight = 1.0;
+      }
+      std::pmr::monotonic_buffer_resource arena;
+      api::SchemaDef schema;
+      ASSERT_TRUE(api::read_json(schema, std::format(R"({{"synonyms":{{"a0":{},"a1":{},"b0":{},"b1":{}}}}})",
+          rulesJson(std::span(entries[0]).first(1)), rulesJson(std::span(entries[1]).first(1)),
+          rulesJson(std::span(entries[0]).subspan(1, 2)), rulesJson(std::span(entries[1]).subspan(1, 2))), arena));
+      helper.collection().updateSchema(schema, api::SchemaRequest_::Mode::SET);
+      std::array<std::vector<std::pair<int32_t, float>>, 2> ranked;
+      for (size_t i = 0; i < entries.size(); ++i) {
+        q.synonyms = entries[i];
+        Oracle oracle(docs, q);
+        for (const auto& match : oracle.ranked()) ranked[i].emplace_back(match.doc, match.score);
+      }
+      for (size_t repeat = 0; repeat < 6; ++repeat) {
+        size_t choice = repeat % 2;
+        std::string rules = repeat < 2 ? rulesJson(entries[choice]) : rulesJson(std::span(entries[choice]).subspan(3),
+            std::format(R"(["a{}","b{}")", choice, choice));
+        std::string instant = std::format(R"({{"instant_query":{{"q":"{}","fields":["title_w^1",
+          {{"field":"body_w","weight":1,"synonyms":{}}}{}],"typos":false,"spacing":false,"relax":false,
+          "prefix":{},"proximity":{},"factors":{{"synonyms":0.75}},"synonyms":{}}}}})",
+          text, bodySynonyms, values ? R"(,"cat_s^1")" : "", caret, proximity, rules);
+        SCOPED_TRACE(instant);
+        const auto& expected = ranked[choice];
+        auto req = localReq(helper.getSearchEngine());
+        parseQueryRequest(std::format(R"({{"query":{},"limit":15,"count_limit":-1,"get_scores":true,
+          "fields":["id","_missing_","_typos_","_spacing_"]}})", instant), req->rawRequest(), req->mr);
+        req->collection("main").execute(repeat % 2 == 0);
+        ASSERT_OK(req);
+        ASSERT_EQ((int64_t)expected.size(), req->getMatchCount());
+        const auto& hits = *req->docList();
+        ASSERT_EQ(std::min<size_t>(15, expected.size()), (size_t)hits.row_count);
+        if (hits.row_count != 0) {
+          auto ids = std::get<api::ColStr>(hits.columns.at("id").kind).v;
+          auto scores = std::get<api::ColFloat>(hits.columns.at("_score_").kind).v;
+          for (size_t h = 0; h < ids.size(); ++h) {
+            EXPECT_EQ(std::to_string(expected[h].first), ids[h]);
+            EXPECT_FLOAT_EQ(expected[h].second, scores[h]);
+            EXPECT_EQ(Oracle::Count{}, countOf(hits, h));
+          }
+        }
+        auto filter = localReq(helper.getSearchEngine());
+        parseQueryRequest(std::format(R"({{"query":"*:*","filter":[{}],"limit":1,"count_limit":-1}})", instant),
+                          filter->rawRequest(), filter->mr);
+        filter->collection("main").execute(false);
+        ASSERT_OK(filter);
+        EXPECT_EQ((int64_t)expected.size(), filter->getMatchCount());
+      }
+    }
+  }
+}
+
+TEST_F(TypoToleranceTest, unusedSynonymTargetsAndUnknownSets) {
+  docs = {{.fields = {{"title_w", {{{"couch", 0}}}}}}};
+  indexProximityScorers(1);
+  auto query = [&](std::string_view rules) {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"couch","fields":["title_w"],
+      "synonyms":{}}}}},"count_limit":-1}})", rules), req->rawRequest(), req->mr);
+    req->collection("main").execute(false);
+    return req;
+  };
+  for (auto target : {"word word word word", "state of art"}) {
+    auto req = query(std::format(R"([{{"from":"couch","to":"{}"}}])", target));
+    ASSERT_OK(req);
+    EXPECT_EQ(1, req->getMatchCount());
+  }
+  auto unknown = query(R"(["furniture"])");
+  EXPECT_FALSE(unknown->ok());
+  EXPECT_TRUE(unknown->errorMsg().contains("instant_query: unknown synonym set 'furniture'"));
+  ASSERT_OK(query("[]"));
+}
+
+TEST_F(TypoToleranceTest, synonymPhrasesKeepTheirGapAndLinkFromTheirEnds) {
+  auto add = [&](std::initializer_list<Oracle::Token> words) {
+    docs.push_back({.fields = {{"title_w", {Oracle::Value(words)}}}});
+  };
+  add({{"usa", 0}, {"map", 1}});
+  add({{"united", 0}, {"states", 1}, {"america", 3}, {"map", 4}});
+  add({{"u.s.a.", 0}, {"map", 1}});
+  add({{"united", 0}, {"states", 1}, {"america", 2}, {"map", 3}});
+  add({{"states", 0}, {"united", 1}, {"america", 3}, {"map", 4}});
+  add({{"united", 0}, {"states", 1}, {"america", 3}, {"desk", 4}, {"lamp", 5}, {"chair", 6}});
+  add({{"usa", 0}});
+  add({{"united", 0}, {"states", 1}, {"america", 3}, {"map", 5}});
+  ASSERT_NO_FATAL_FAILURE(indexProximityScorers(2));
+  SearchOverridesGuard guard(TypoQuery::checkDropsForTests, ClosenessSource::routeForTests);
+  TypoQuery::checkDropsForTests = true;
+  auto run = [&](std::string_view text, bool prefix, bool repairs,
+                 std::string_view entries = R"([["usa","united states of america","u.s.a."]])") {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"{}","fields":["title_w"],
+      "prefix":{},"proximity":true,"typos":{},"spacing":{},"relax":false,
+      "synonyms":{}}}}},
+      "count_limit":-1,"limit":10,"get_scores":true,"fields":["id"]}})", text, prefix, repairs, repairs, entries),
+                      req->rawRequest(), req->mr);
+    req->collection("main").execute(false);
+    return req;
+  };
+  for (auto route : {ClosenessSource::Route::CURSORS, ClosenessSource::Route::ROWS}) {
+    ClosenessSource::routeForTests = route;
+    for (bool prefix : {false, true}) {
+      for (auto text : {"usa", "u.s.a.", "united states of america", "usa map"}) {
+        SCOPED_TRACE(text);
+        auto req = run(text, prefix, false);
+        ASSERT_OK(req);
+        auto ids = std::get<api::ColStr>(req->docList()->columns.at("id").kind).v;
+        for (auto id : {"0", "1", "2"}) EXPECT_TRUE(std::ranges::contains(ids, id));
+        if (std::string_view(text) != "united states of america") {
+          EXPECT_FALSE(std::ranges::contains(ids, std::string_view("3")));
+          EXPECT_FALSE(std::ranges::contains(ids, std::string_view("4")));
+        }
+        if (std::string_view(text) == "usa map") {
+          EXPECT_EQ(4, req->getMatchCount());
+          auto scores = std::get<api::ColFloat>(req->docList()->columns.at("_score_").kind).v;
+          auto adjacent = std::ranges::find(ids, std::string_view("1")), separated = std::ranges::find(ids, std::string_view("7"));
+          ASSERT_NE(ids.end(), adjacent);
+          ASSERT_NE(ids.end(), separated);
+          EXPECT_GT(scores[(size_t)(adjacent - ids.begin())], scores[(size_t)(separated - ids.begin())]);
+        }
+      }
+    }
+  }
+  auto mixed = run("usa desklamp chiar", false, true);
+  ASSERT_OK(mixed);
+  ASSERT_EQ(1, mixed->getMatchCount());
+  EXPECT_EQ("5", std::get<api::ColStr>(mixed->docList()->columns.at("id").kind).v.front());
+
+  auto bothGaps = run("usa map", false, false, R"([{"from":"usa","to":["united states america","united states of america"]}])");
+  ASSERT_OK(bothGaps);
+  auto ids = std::get<api::ColStr>(bothGaps->docList()->columns.at("id").kind).v;
+  EXPECT_TRUE(std::ranges::contains(ids, std::string_view("1")));
+  EXPECT_TRUE(std::ranges::contains(ids, std::string_view("3")));
+  EXPECT_FALSE(std::ranges::contains(ids, std::string_view("4")));
+}
+
+TEST_F(TypoToleranceTest, synonymPhraseAcrossValuesEarnsNoCloseness) {
+  std::string phrase = "new";
+  for (int i = 0; i < TextPosition::GAP; ++i) phrase += " of";
+  phrase += " york";
+  ASSERT_NO_FATAL_FAILURE(proximitySchema());
+  auto across = flatdoc("id", "across");
+  across.push_back({"title_w", std::vector<std::string>{"new", "york map"}});
+  auto within = flatdoc("id", "within");
+  within.push_back({"title_w", std::vector<std::string>{phrase + " map"}});
+  ASSERT_TRUE(helper.indexAll({across, within}, UpdateMessage::COMMIT).success);
+
+  auto& cache = luxirNode->getWordRows();
+  auto restore = scope_guard([&, limit = cache.limit()] { cache.setMaxBytes(limit); });
+  cache.setMaxBytes(8 << 20);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto* tables = reader->wordRows();
+  tables->prime(reader->path(), "title_w");
+  tables->opened(*reader);
+  cache.waitIdle();
+
+  auto run = [&](std::string_view proximity) {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"metro map","fields":["title_w"],
+        "prefix":false,"typos":false,"spacing":false,"relax":false,"proximity":{},
+        "synonyms":[{{"from":"metro","to":"{}"}}]}}}},
+        "count_limit":-1,"get_scores":true,"sort":"id asc","fields":["id"]}})", proximity, phrase),
+        req->rawRequest(), req->mr);
+    req->collection("main").execute(false);
+    return req;
+  };
+  auto base = run("false");
+  ASSERT_OK(base);
+  ASSERT_EQ(2, base->getMatchCount());
+  auto baseScores = std::get<api::ColFloat>(base->docList()->columns.at("_score_").kind).v;
+  SearchOverridesGuard guard(ClosenessSource::routeForTests);
+  for (auto route : {ClosenessSource::Route::CURSORS, ClosenessSource::Route::ROWS}) {
+    ClosenessSource::routeForTests = route;
+    auto before = cache.stats().lookupsWith;
+    auto req = run(R"({"start":0,"whole":0})");
+    ASSERT_OK(req);
+    ASSERT_EQ(2, req->getMatchCount());
+    auto scores = std::get<api::ColFloat>(req->docList()->columns.at("_score_").kind).v;
+    EXPECT_FLOAT_EQ(baseScores[0], scores[0]);
+    EXPECT_GT(scores[1], baseScores[1]);
+    if (route == ClosenessSource::Route::ROWS) {
+      EXPECT_GT(cache.stats().lookupsWith, before);
+    }
+  }
+}
+
+TEST_F(TypoToleranceTest, longSynonymTargetsInTextAndValues) {
+  LuxirConfig config;
+  config.search.multiterm_max_terms_examined = 1;
+  LuxirNode node(config);
+  CollectionHelper limited(node, "limited");
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef def;
+  ASSERT_TRUE(api::read_json(def, R"({"fields":{
+    "positioned":"text", "literal":"string", "unpositioned":{"type":"text","index_options":"freqs","endpos":false}
+  }})", arena));
+  limited.collection().updateSchema(def, api::SchemaRequest_::Mode::SET);
+  ASSERT_TRUE(limited.indexAll({flatdoc("id", "pos", "positioned", "united states of america"),
+                                flatdoc("id", "value", "literal", "united states of america"),
+                                flatdoc("id", "no_pos", "unpositioned", "united states of america")},
+                              UpdateMessage::COMMIT).success);
+  SearchOverridesGuard guard(TypoQuery::checkDropsForTests);
+  TypoQuery::checkDropsForTests = true;
+  auto req = localReq(limited.getSearchEngine());
+  parseQueryRequest(R"({"query":{"instant_query":{"q":"usa","fields":["positioned","literal","unpositioned"],
+    "prefix":false,"typos":false,"spacing":false,"proximity":false,"synonyms":[["usa","united states of america"]]}},
+    "count_limit":-1,"fields":["id"]})", req->rawRequest(), req->mr);
+  req->collection("limited").execute(false);
+  ASSERT_OK(req);
+  ASSERT_EQ(2, req->getMatchCount());
+  auto ids = std::get<api::ColStr>(req->docList()->columns.at("id").kind).v;
+  EXPECT_TRUE(std::ranges::contains(ids, std::string_view("pos")));
+  EXPECT_TRUE(std::ranges::contains(ids, std::string_view("value")));
+}
+
+TEST_F(TypoToleranceTest, synonymPresenceProtectsAnOccurrenceOnWarmCaches) {
+  docs = {{.fields = {{"title_w", {{{"settle", 0}}}}}},
+          {.fields = {{"title_w", {{{"sofa", 0}}}}}},
+          {.fields = {{"title_w", {{{"seat", 0}}}}}}};
+  indexProximityScorers(1);
+  setFilterCache({.minSegmentDocs = 0, .admissionThreshold = 1});
+  SearchOverridesGuard guard(TypoQuery::checkDropsForTests);
+  TypoQuery::checkDropsForTests = true;
+  for (auto [rules, id] : {std::pair(R"([])", "0"), {R"([["settee","sofa"]])", "1"},
+                          {R"([{"from":"settee","to":"seat"}])", "2"}, {R"([])", "0"},
+                          {R"([["settee","sofa"]])", "1"}, {R"([{"from":"settee","to":"nowhere"}])", "0"}}) {
+    SCOPED_TRACE(rules);
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"settee","fields":["title_w"],
+      "prefix":false,"proximity":false,"relax":false,"synonyms":{}}}}},"count_limit":-1,"fields":["id"]}})", rules),
+                      req->rawRequest(), req->mr);
+    req->collection("main").execute(false);
+    ASSERT_OK(req);
+    ASSERT_EQ(1, req->getMatchCount());
+    const auto& ids = std::get<api::ColStr>(req->docList()->columns.at("id").kind).v;
+    ASSERT_EQ(1u, ids.size());
+    EXPECT_EQ(id, ids.front());
+  }
+}
+
+TEST_F(TypoToleranceTest, unsampledSynonymPhraseDoesNotProtectAcrossReadings) {
+  constexpr size_t block = Postings::DOCS_BLOCK_SIZE;
+  // With 24 blocks and 16 sample parts, block 0 is read and block 1 is skipped.
+  docs.resize(24 * block);
+  for (auto& doc : docs) doc.fields["title_w"] = {{{"red", 0}, {"near", 1}, {"blue", 2}}};
+  docs[0].fields["title_w"] = docs[block].fields["title_w"] = {{{"red", 0}, {"blue", 1}}};
+  docs[0].deleted = true;
+  docs.back().fields["title_w"].front().push_back({"settle", 3});
+  ASSERT_NO_FATAL_FAILURE(indexUncached(docs.size()));
+
+  const std::array places{TypedWords::Place{}};
+  const std::array fields{TypedWords::Field{"title_w"}};
+  const std::array words{TypedWords::Word{"settee"}};
+  const std::string_view source[]{"settee"}, phrase[]{"red", "blue"};
+  const std::array enabled{true};
+  const std::array targets{TypedSynonym{0, 0, 1, source, phrase, {}, 1.0, "inline entry 1"}};
+  const TypedSynonyms synonyms{1, enabled, targets};
+  const TypedWords typed{.places = places, .fields = fields, .words = words,
+                         .rules = {.splitSample = 16 * block, .loosest = Reading::CORRECTED}, .synonyms = &synonyms};
+  SpellingSteps steps(*reader);
+  std::vector<std::string> notes;
+  for (int step = 0; step < 2; ++step) {
+    const auto& result = steps.next(typed, true, &notes);
+    ASSERT_EQ(1u, result.synonyms.size());
+    EXPECT_EQ(Spelling::Presence::UNSEEN, result.synonyms.front().spelling.in(0));
+    EXPECT_TRUE(std::ranges::any_of(result.edges.front().spellings, [](const Spelling& spelling) {
+      return spelling.term == "settle" && spelling.kind == Spelling::Kind::CORRECTION && spelling.from == Reading::TYPED;
+    }));
+  }
+  EXPECT_TRUE(std::ranges::any_of(notes, [](const auto& note) {
+    return note.contains("'red blue' (not seen in the sample: the typed word may still be corrected)");
+  }));
+}
+
+TEST_F(TypoToleranceTest, synonymSourceCrossesAnalyzedGapsOnly) {
+  ASSERT_NO_FATAL_FAILURE(proximitySchema());
+  ASSERT_TRUE(helper.index(flatdoc("id", "1", "title_w", "design", "literal_w", "of"), UpdateMessage::COMMIT).success);
+  for (auto fields : {R"(["title_w"])", R"(["title_w",{"field":"literal_w","synonyms":false}])"}) {
+    for (auto [words, count] : {std::pair{"state of art", 1}, {"state -other of art", 0}}) {
+      SCOPED_TRACE(fields);
+      SCOPED_TRACE(words);
+      auto req = localReq(helper.getSearchEngine());
+      parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"{}","fields":{},
+        "prefix":false,"typos":false,"spacing":false,"proximity":false,"relax":false,
+        "synonyms":[{{"from":"state of art","to":"design"}}]}}}},"count_limit":-1}})", words, fields),
+                        req->rawRequest(), req->mr);
+      req->collection("main").execute(false);
+      ASSERT_OK(req);
+      EXPECT_EQ(count, req->getMatchCount());
+    }
   }
 }
 

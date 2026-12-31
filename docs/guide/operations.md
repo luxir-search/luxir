@@ -2,11 +2,9 @@
 
 Luxir runs as one process on one machine and hosts many isolated
 collections. Each query runs on one node.
-[Replication](replication.md) keeps followers that serve searches, with manual
-failover. Sharding across nodes, automatic failover, and scheduled backups are
-not built in yet; the
+[Replication](replication.md) keeps followers that serve searches. The
 [production boundary](#current-production-boundary) at the end of this page
-lists what is missing.
+lists what a deployment has to supply itself.
 
 The defaults are good for evaluation. Before you keep real data, decide on
 persistence and network isolation. The other settings on this page can stay
@@ -340,6 +338,12 @@ with `--store.option s3.write=true` and a stable `--node.id`. Use a fresh bucket
 prefix and the same node id when reopening it. Keep bucket sync and followers
 on separate storage. `--store.data-dir` holds disposable node-private scratch.
 The index and its authoritative metadata live in the bucket.
+
+The writer can exit after a commit, and the next one with the same node id
+continues from there. Starting one while another still runs is safe: the new
+one takes over, and the old one's commits fail from then on. Updates that the
+old one had accepted but not committed are lost, so count an update as stored
+only when its commit succeeds.
 
 An ordinary commit returns after the conditional STATE update. Search the
 prefix from an independent read-only node after it refreshes. Set
@@ -736,6 +740,9 @@ private roots containing `replication.json`. It excludes `fs` writers on the sam
 root and refuses a second writer with the same node id. Run one `shared_fs` node
 per process: NFS locks are process-scoped.
 
+A writer can exit after a commit, and the next one with the same node id
+continues from there, on any machine that mounts the root.
+
 NFS requires NFSv4 with working server-side locks: no `nolock` or
 `local_lock=flock|all`. A node stalled past its NFSv4 lease between compare and
 rename can lose its lock and overwrite a newer STATE. Files stay intact, but
@@ -991,7 +998,8 @@ continue.
 
 ## Network ports and security
 
-Luxir listens on four ports: a data and an admin listener per protocol.
+By default Luxir listens on four ports, with a data and an admin listener per
+protocol. Search-only listeners are opt-in.
 
 | Surface | Port | Binds | Control |
 |---|---:|---|---|
@@ -999,14 +1007,80 @@ Luxir listens on four ports: a data and an admin listener per protocol.
 | gRPC data | 9401 | `--server.host` | `--server.grpc.port` (HTTP port plus one) |
 | HTTP/JSON admin | 9402 | `--server.admin.host` | `--server.admin.http.port` (HTTP port plus two) |
 | gRPC admin | 9403 | `--server.admin.host` | `--server.admin.grpc.port` (gRPC port plus two) |
+| HTTP/JSON search | disabled | `--server.search.host` | `--server.search.http.port` |
+| gRPC search | disabled | `--server.search.host` | `--server.search.grpc.port` |
 
-Both hosts default to `127.0.0.1`. The data listeners serve search, update,
+The gRPC data listener can listen on a
+[Unix domain socket](#unix-domain-socket) instead of its port.
+
+All bind addresses default to `127.0.0.1`. The data listeners serve search, update,
 and the read-only views clients need (collection lists, schema reads, health).
 The admin listeners serve collection lifecycle, schema changes, cache control,
 `_stats` and `/metrics`, and the replication and snapshot routes followers
 use; the data listeners answer those with 404 `wrong_listener` (gRPC:
 `UNIMPLEMENTED`). Disable HTTP with `--no-http`. `--server.admin.combined`
 serves both halves on the data listeners, for single-host development only.
+
+Set a search port to enable that transport. A port of `0` requests an
+OS-assigned port, which Luxir logs at startup. `--no-http` disables the HTTP
+search listener along with the other HTTP listeners. Enabled search listeners
+use the same TLS settings and transport thread settings as the data listeners.
+Each gRPC listener has its own transport memory quota.
+
+Point your proxy or gateway at the search-only ports. They allow searches and
+health probes. Clients that reach them can run any search on any collection.
+See [Security](security.md). With the gRPC data listener on a
+[Unix domain socket](#unix-domain-socket), a client on the same host can write
+while the network can only search.
+
+### gRPC only
+
+`--grpc-only` (the same as `--no-http`) starts no HTTP/JSON listener. gRPC
+serves indexing, search, schema and collection administration, statistics,
+cache control and the standard health service, on the same data and admin
+listeners as before. A gRPC-only node does without the things only HTTP offers:
+
+- Prometheus `/metrics`, collection listing and tenant administration.
+- Serving as a replication source or peer. A follower can still run with
+  `--grpc-only`, since it connects out to its source over HTTP. With a Unix
+  socket and no gRPC port, set `--replication.follower-id` so that a restarted
+  follower keeps its name.
+
+### Unix domain socket
+
+For a client on the same host, or a sidecar container sharing a volume with
+Luxir (for example a Kubernetes `emptyDir`):
+
+```bash
+./luxir --grpc-only --server.admin.combined \
+  --server.grpc.unix-socket=/run/luxir/luxir.sock
+```
+
+The option takes a path or a `unix:///path` address, and clients connect to
+`unix:///run/luxir/luxir.sock`. The socket belongs to the gRPC data listener:
+it serves what that listener serves, with TLS when `--tls.cert` is set. A
+socket path is not a certificate name, so a TLS client must say which name to
+verify (in gRPC C++, `ChannelArguments::SetSslTargetNameOverride`). With a
+socket configured, the data listener opens no TCP port unless
+`--server.grpc.port` is also given, in which case it listens on both.
+
+The socket does not affect the other listeners. The command above has no
+network listener at all: `--grpc-only` drops HTTP, and
+`--server.admin.combined` serves administration on the data listener, so anyone
+who can open the socket can also create and delete collections. Without
+`--server.admin.combined`, the admin gRPC listener stays on TCP (port 9403 by
+default).
+
+- The parent directory must already exist and be writable.
+- A socket file left by a process that did not shut down cleanly is removed at
+  startup. Startup fails if the path holds anything else, or a socket that
+  still accepts connections. A graceful shutdown removes the socket.
+- The socket's mode is `0660`; change it with
+  `--server.grpc.unix-socket-mode`. A client needs write permission on the
+  socket, so it must run as the same user or group. In a Kubernetes Pod, set
+  `securityContext.fsGroup` so that containers running as different users
+  share the group of the files on the volume.
+- Linux limits socket paths to 107 bytes.
 
 ### HTTP connection limits
 
@@ -1078,10 +1152,11 @@ a deep read/write check of every collection or storage device.
 
 ### Readiness and load balancers
 
-`GET /ready` says whether a load balancer should send this node traffic: 200
-when ready, 503 with a `reason` when not. Point load balancers and Kubernetes
-readiness probes at it, and keep liveness probes on `/health`: restarting a
-follower that is catching up only delays it.
+`GET /ready` returns 200 when a load balancer can send this node traffic and
+503 otherwise. The data and admin listeners include a `reason` with the 503.
+Point load balancers and Kubernetes readiness probes at `/ready` and send
+liveness probes to `/health`. Restarting a follower that is catching up only
+delays it.
 
 A writer opens its collections before it listens, so it is ready as soon as it
 answers. A [follower](replication.md) is ready once it has read its source's
@@ -1122,7 +1197,9 @@ eligible for removal after their retention window and any follower pins expire.
 The first sweep after startup (a writer's at open, a follower's after its first
 advance) holds older manifests and their files for one full retention window;
 later sweeps do not extend it. Writer startup sweeps unreferenced index files
-from fenced, older epochs; it leaves files of newer epochs alone. While older
+from fenced, older epochs; it leaves files of newer epochs alone. On a bucket
+that sweep runs after the writer accepts updates, since listing a large index
+takes many requests; closing the collection waits for it. While older
 manifests exist it holds all of these files for that window, including output
 a crash left before any commit referenced it. Each restart begins a new window,
 so a writer that keeps restarting sooner than that frees none of them.
@@ -2641,15 +2718,15 @@ reopen of the same collection meanwhile fails with "changing".
 
 ## Current production boundary
 
-Before treating Luxir as a production service, account explicitly for the
-features it does not yet supply:
+Before treating Luxir as a production service, account explicitly for what it
+does not supply:
 
-- no automatic failover, leader election, or distributed query execution;
+- no leader election: nothing starts a new writer when one dies. On a
+  [shared filesystem](#shared-filesystem) or [S3](#direct-s3-writer-experimental),
+  start another with the same node id, and it continues from the last commit.
+  With followers, [promote one](replication.md#copy-restore-or-promote);
 - no built-in authentication or authorization (TLS and mutual TLS are built in; see [Security](security.md));
 - no scheduled backups or automatic restore (use `luxir pull` and `luxir promote`);
 - pre-1.0 wire and schema interfaces that may change.
 
-None of these can be enabled by configuration. The pieces those layers will
-build on are already in place: immutable commits, isolated collections,
-transport-independent request messages, and a node-wide scheduler and memory
-model.
+None of these can be enabled by configuration.

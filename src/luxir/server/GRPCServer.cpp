@@ -18,6 +18,7 @@
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/generic/async_generic_service.h>
 #include <grpcpp/health_check_service_interface.h>
+#include <grpcpp/impl/server_builder_option.h>
 #include <grpcpp/resource_quota.h>
 #include <grpcpp/ext/proto_server_reflection_plugin.h>
 #include <grpcpp/security/server_credentials.h>
@@ -71,6 +72,18 @@ GRPCServer::GRPCServer(LuxirNode& node, int nthreads, int port, int64_t streamBu
 
 namespace {
 
+// gRPC registers its reflection plugin process-wide. Remove it from builders
+// whose listener does not offer reflection, before the typed services start.
+class DisableReflection : public grpc::ServerBuilderOption {
+public:
+  void UpdateArguments(grpc::ChannelArguments*) override {}
+  void UpdatePlugins(std::vector<std::unique_ptr<grpc::ServerBuilderPlugin>>* plugins) override {
+    std::erase_if(*plugins, [](const auto& plugin) {
+      return dynamic_cast<grpc::reflection::ProtoServerReflectionPlugin*>(plugin.get()) != nullptr;
+    });
+  }
+};
+
 // Plaintext, or TLS from the listener's TlsConfig.  The certificate files are
 // watched, so a renewed certificate is picked up without a restart.  They are
 // loaded once here first: a bad file fails startup instead of every handshake.
@@ -102,12 +115,16 @@ bool luxir::GRPCServer::run() {
     nameThisThread("luxir_grpc_main");
 
     // requestedPort 0 picks a free port (tests); the actual port is stored in
-    // serverPort.
-    std::string server_address = bindHost + ":" + std::to_string(requestedPort);
+    // serverPort.  Below 0 there is no TCP listener.
+    bool listenTcp = requestedPort >= 0;
+    // A host like ::1 is shared with the HTTP listener, but gRPC takes host:port.
+    bool bareIpv6 = bindHost.find(':') != std::string::npos && !bindHost.starts_with('[');
+    std::string server_address = (bareIpv6 ? "[" + bindHost + "]" : bindHost) + ":" + std::to_string(requestedPort);
 
     std::shared_ptr<grpc::ServerCredentials> credentials;
     try {
       credentials = serverCredentials(tls);
+      if (!unixPath.empty()) prepareUnixSocket(unixPath);
     } catch (const std::exception& e) {
       LOG_ERROR("GRPCServer: {}", e.what());
       startupFailed.store(true);
@@ -117,14 +134,24 @@ bool luxir::GRPCServer::run() {
       return false;
     }
 
-    registerLuxirDescriptors();
-    grpc::EnableDefaultHealthCheckService(true);
-    // Process-wide: once registered, every server built afterwards serves it.
-    if (luxirNode.getConfig().server.grpc.reflection) grpc::reflection::InitProtoReflectionServerBuilderPlugin();
+    // Process-wide settings that every builder reads. The listeners start
+    // together, so they are set once, before the first builder.
+    static std::once_flag once;
+    std::call_once(once, [] {
+      registerLuxirDescriptors();
+      grpc::EnableDefaultHealthCheckService(true);
+      grpc::reflection::InitProtoReflectionServerBuilderPlugin();
+    });
     grpc::ServerBuilder builder;
+    if (!luxirNode.getConfig().server.grpc.reflection || !serves(role, ListenerSurface::DATA_ADMIN)) {
+      builder.SetOption(std::make_unique<DisableReflection>());
+    }
     // There is no authentication: TLS (when configured) protects the transport,
     // and the admin service lives on its own listener so it can be firewalled.
-    builder.AddListeningPort(server_address, credentials, &serverPort);
+    // A conflicting bind must fail instead of sharing traffic across roles.
+    builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
+    if (listenTcp) builder.AddListeningPort(server_address, credentials, &serverPort);
+    if (!unixPath.empty()) builder.AddListeningPort(unixSocketAddress(unixPath), credentials);
 
     // gRPC's own default (4 MiB) is far below the HTTP buffered-body limit and
     // rejects ordinary update batches.  The send size stays at gRPC's default
@@ -180,15 +207,25 @@ bool luxir::GRPCServer::run() {
       this->server = builder.BuildAndStart();
     }
     if (!server) {
-      LOG_ERROR("GRPCServer failed to listen on {}", server_address);
+      LOG_ERROR("GRPCServer failed to listen on {}{}{}", listenTcp ? server_address : "",
+                listenTcp && !unixPath.empty() ? " and " : "",
+                unixPath.empty() ? "" : unixSocketAddress(unixPath));
       startupFailed.store(true);
       released = true;
       startLatch.count_down();
       startLatchThreads.count_down(nthreads);
       return false;
     }
-    LOG_INFO("GRPCServer listening on {}:{} ({}{}, max receive message size {} bytes)",
-             bindHost, serverPort, listenerRoleName(role), tls.enabled() ? ", TLS" : "", maxReceive);
+    if (!unixPath.empty()) {
+      unixSocket = UnixSocketFile::claim(unixPath, unixMode);
+      LOG_INFO("GRPCServer listening on {} (mode {:04o}, {}{}, max receive message size {} bytes)",
+               unixSocketAddress(unixPath), (unsigned)unixMode, listenerRoleName(role),
+               tls.enabled() ? ", TLS" : "", maxReceive);
+    }
+    if (listenTcp) {
+      LOG_INFO("GRPCServer listening on {}:{} ({}{}, max receive message size {} bytes)",
+               bindHost, serverPort, listenerRoleName(role), tls.enabled() ? ", TLS" : "", maxReceive);
+    }
 
     threads.reserve(nthreads);
     for (int i=0; i<nthreads; i++) {
@@ -272,9 +309,7 @@ struct MethodEntry {
   // Many request messages on one call; a message's in-band failure does not
   // fail the call (searches and index batches count each message).
   bool clientStream = false;
-  // The listeners that serve it: DATA, ADMIN, or ALL for read-only views both
-  // need.  A listener whose own role is ALL serves every method.
-  ListenerRole listener = ListenerRole::DATA;
+  ListenerSurface surface = ListenerSurface::DATA;
   // Requests are updates admitted through the node's UpdateAdmission: a
   // streaming call reads its next message only while its own window and
   // the node have room.
@@ -830,14 +865,12 @@ public:
             readerWriter.Finish(grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "unknown method"), make_tag(FINISH));
             break;
           }
-          if (methodEntry->listener != ListenerRole::ALL && server.getRole() != ListenerRole::ALL &&
-              methodEntry->listener != server.getRole()) {
+          if (!serves(server.getRole(), methodEntry->surface)) {
             metricError(ErrorKind::NOT_FOUND);
             readsDone = true;
             finishSent = true;
             readerWriter.Finish(grpc::Status(grpc::StatusCode::UNIMPLEMENTED,
-                                             genericCtx.method() + " is served on the " +
-                                                 listenerRoleName(methodEntry->listener) + " listener"),
+                                             genericCtx.method() + wrongListenerSuffix(server.getRole())),
                                 make_tag(FINISH));
             break;
           }
@@ -1441,10 +1474,12 @@ static void handleSetSchema(GenericCallData& call, grpc::ByteBuffer& readBuf) {
         auto state = std::make_shared<State>();
         auto& proto = request->proto;
         auto target = LuxirNode::target(proto.tenant, proto.collection);
-        auto [id, snapshot, created] = call.server.getLuxirNode().updateSchema(target, *proto.schema, proto.mode);
+        auto [id, snapshot, created] = call.server.getLuxirNode().updateSchema(target, *proto.schema, proto.mode,
+                                                                             proto.expected_generation);
         auto members = created ? ReplicationSource::Members::SUBSCRIBED : ReplicationSource::Members::SERVING;
         auto wait = call.server.getLuxirNode().getCommitWaits().preparePublication(std::move(id), snapshot->id, options, members);
         snapshot->schema->toProto(&state->response.schema.emplace(), state->arena);
+        state->response.generation = snapshot->schema->gen_;
         state->response.commit = api::build::arenaStr(state->arena, snapshot->id.token());
         state->response.warnings = snapshot->schema->responseWarnings(state->arena);
         respondPublished(call, state, std::move(wait), stop);
@@ -1472,6 +1507,7 @@ static void handleGetSchema(GenericCallData& call, grpc::ByteBuffer& readBuf) {
         LuxirNode::target(request.proto.tenant, request.proto.collection));
     auto schema = collection->getSchema();
     schema->toProto(&response.schema.emplace(), respArena);
+    response.generation = schema->gen_;
 
     grpc::ByteBuffer buf = serializeToByteBuffer(response);
     call.respondRaw(std::move(buf), 1);
@@ -1545,20 +1581,20 @@ static void handleCacheControl(GenericCallData& call, grpc::ByteBuffer& readBuf)
 
 static const MethodEntry* lookupMethod(const std::string& method) {
   static const std::unordered_map<std::string, MethodEntry> table = {
-    {"/luxir.Searcher/Search",          {handleSearch, false, MetricOperation::SEARCH, true}},
-    {"/luxir.Indexer/Update",           {handleUpdate, true, MetricOperation::UPDATE, false, ListenerRole::DATA, true}},
+    {"/luxir.Searcher/Search",          {handleSearch, false, MetricOperation::SEARCH, true, ListenerSurface::SEARCH}},
+    {"/luxir.Indexer/Update",           {handleUpdate, true, MetricOperation::UPDATE, false, ListenerSurface::DATA, true}},
     {"/luxir.Searcher/Get",             {handleGet, false, MetricOperation::SEARCH, true}},
-    {"/luxir.Indexer/UpdateStream",     {handleUpdate, true, MetricOperation::UPDATE, true, ListenerRole::DATA, true}},
-    {"/luxir.Indexer/Delete",           {handleDelete, true, MetricOperation::UPDATE, false, ListenerRole::DATA, true}},
-    {"/luxir.Admin/SetSchema",          {handleSetSchema, true, MetricOperation::SCHEMA, false, ListenerRole::ADMIN}},
-    {"/luxir.Admin/GetSchema",          {handleGetSchema, false, MetricOperation::SCHEMA, false, ListenerRole::ALL}},
-    {"/luxir.Admin/CreateCollection",   {handleCreateCollection, true, MetricOperation::COLLECTIONS, false, ListenerRole::ADMIN}},
-    {"/luxir.Admin/RenameCollection", {handleCollectionNames<false>, true, MetricOperation::COLLECTIONS, false, ListenerRole::ADMIN}},
-    {"/luxir.Admin/SwapCollections", {handleCollectionNames<true>, true, MetricOperation::COLLECTIONS, false, ListenerRole::ADMIN}},
-    {"/luxir.Admin/SplitCollection", {handleSplitCollection, true, MetricOperation::COLLECTIONS, false, ListenerRole::ADMIN}},
-    {"/luxir.Admin/DeleteCollection",   {handleDeleteCollection, true, MetricOperation::COLLECTIONS, false, ListenerRole::ADMIN}},
-    {"/luxir.Admin/Stats",              {handleStats, false, MetricOperation::STATS, false, ListenerRole::ADMIN}},
-    {"/luxir.Admin/CacheControl",       {handleCacheControl, false, MetricOperation::OTHER, false, ListenerRole::ADMIN}},
+    {"/luxir.Indexer/UpdateStream",     {handleUpdate, true, MetricOperation::UPDATE, true, ListenerSurface::DATA, true}},
+    {"/luxir.Indexer/Delete",           {handleDelete, true, MetricOperation::UPDATE}},
+    {"/luxir.Admin/SetSchema",          {handleSetSchema, true, MetricOperation::SCHEMA, false, ListenerSurface::ADMIN}},
+    {"/luxir.Admin/GetSchema",          {handleGetSchema, false, MetricOperation::SCHEMA, false, ListenerSurface::DATA_ADMIN}},
+    {"/luxir.Admin/CreateCollection",   {handleCreateCollection, true, MetricOperation::COLLECTIONS, false, ListenerSurface::ADMIN}},
+    {"/luxir.Admin/RenameCollection", {handleCollectionNames<false>, true, MetricOperation::COLLECTIONS, false, ListenerSurface::ADMIN}},
+    {"/luxir.Admin/SwapCollections", {handleCollectionNames<true>, true, MetricOperation::COLLECTIONS, false, ListenerSurface::ADMIN}},
+    {"/luxir.Admin/SplitCollection", {handleSplitCollection, true, MetricOperation::COLLECTIONS, false, ListenerSurface::ADMIN}},
+    {"/luxir.Admin/DeleteCollection",   {handleDeleteCollection, true, MetricOperation::COLLECTIONS, false, ListenerSurface::ADMIN}},
+    {"/luxir.Admin/Stats",              {handleStats, false, MetricOperation::STATS, false, ListenerSurface::ADMIN}},
+    {"/luxir.Admin/CacheControl",       {handleCacheControl, false, MetricOperation::OTHER, false, ListenerSurface::ADMIN}},
   };
   auto it = table.find(method);
   return it == table.end() ? nullptr : &it->second;
@@ -1669,6 +1705,7 @@ void luxir::GRPCServer::shutdown() {
   else server->Shutdown();
 
   GRPC_DEBUG("server->Shutdown() returned.");
+  if (unixSocket) unixSocket->remove();
 
   // A call whose client has gone does not hold up the server's Shutdown, but its request can still be running
   // and then replies on the completion queue. Each queue stays open until every call is done with it.

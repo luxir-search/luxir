@@ -120,6 +120,8 @@ public:
     bool complete = true;
     bool typos = true;
     float prefixLengthWeight = 0.5f;
+    bool synonyms = true;
+    std::vector<std::string_view> synonymStops = {};
 
     auto spellingSettings() const { return std::tuple(value, complete, typos); }
   };
@@ -148,6 +150,13 @@ public:
     std::array<float, 3> readings{1.0f, 0.5f, 0.2f};
     std::array<float, 3> lacking{1.0f, 0.1f, 0.01f};  // by places that the document lacks
     float wholeWord = 1.1f;
+    float synonyms = 1.0f;
+  };
+
+  struct SynonymEntry {
+    std::vector<std::string> from;
+    std::vector<std::string> to = {};
+    double weight = 1.0;
   };
 
   struct Query {
@@ -168,6 +177,7 @@ public:
     float boost = 1.0f;
     Factors factors = {};
     bool missingCloseness = true;
+    std::vector<SynonymEntry> synonyms = {};
   };
 
   // Choices that may still change.
@@ -187,7 +197,7 @@ public:
     int64_t everydayShare = 20;
   };
 
-  enum class Kind : uint8_t { TYPED, SPLIT, MARK, CORRECTION, NEIGHBORS };
+  enum class Kind : uint8_t { TYPED, SPLIT, MARK, CORRECTION, NEIGHBORS, SYNONYM };
 
   // One way to write a unit.
   struct Spelling {
@@ -207,6 +217,7 @@ public:
     std::vector<Similarity::BM25Scorer> scorers = {};
     // A split into single letters, and the words of which it has to touch one, if any.
     std::vector<std::string> letters = {};
+    std::vector<int32_t> positions = {};  // relative to the first word of a synonym phrase
     std::set<std::string> neighbors = {};
     std::vector<bool> nowhere = {};  // by field, whether no document has them beside one of those
     bool neighborFirst = false;
@@ -281,6 +292,8 @@ private:
   std::vector<Unit> singles;                  // by place
   std::vector<std::optional<Unit>> joins;     // by first place
   std::vector<std::vector<Unit>> wider;       // letters or original analysis covering more than two places
+  std::vector<std::vector<Unit>> synonyms;
+  std::set<std::pair<int32_t, int32_t>> protectedSources;
 
   // Rounds a product on its own, so that no compiler fuses it with a sum.
   static float times(float a, float b) {
@@ -369,9 +382,11 @@ private:
         continue;
       }
       if (!s.letters.empty()) {
-        int32_t next = a.position;
-        if (std::ranges::all_of(s.letters, [&](const auto& letter) { return has(value, next++, letter); })
-            && a.text == s.letters.front()) found.push_back({a.position, next - 1, true});
+        if (a.text != s.letters.front()) continue;
+        auto position = [&](size_t i) { return a.position + (s.positions.empty() ? (int32_t)i : s.positions[i]); };
+        bool matches = true;
+        for (size_t i = 1; i < s.letters.size(); ++i) matches &= has(value, position(i), s.letters[i]);
+        if (matches) found.push_back({a.position, position(s.letters.size() - 1), true});
         continue;
       }
       if (s.kind != Kind::SPLIT) {
@@ -932,7 +947,7 @@ private:
     if (join) {
       addMarks(unit, markedJoins(unit), unit.spellings.front().from);
     } else {
-      bool free = unit.count == 0 && query.replaceMissing;
+      bool free = unit.count == 0 && query.replaceMissing && !protectedSources.contains({place, places});
       auto marks = markedForms(unit);
       addSplit(unit, free ? Reading::TYPED : Reading::SPACING, unit.count);
       if (unit.unfinished && (unit.count == 0 || query.loosest == Reading::CORRECTED)) {
@@ -946,7 +961,7 @@ private:
 
     int64_t oneEditCount = 0;
     int32_t baseline = 2;
-    const bool free = !join && unit.count == 0 && query.replaceMissing;
+    const bool free = !join && unit.count == 0 && query.replaceMissing && !protectedSources.contains({place, places});
     Spelling literal{.word = unit.word};
     if (!free && !join) countDocuments(literal, true);
     std::vector<int64_t> correctionFreq = std::move(literal.docFreq);
@@ -1004,6 +1019,129 @@ private:
       if (field.complete && (s.beginning || (s.kind == Kind::CORRECTION && s.once))) params.b *= field.prefixLengthWeight;
       s.scorers.push_back(Similarity(params)
           .getScorer(1.0f, stats[f], Similarity::TermStats{.docFreq = s.docFreq[f]}, !field.value));
+    }
+  }
+
+  // Equal sides and rule sources are tried at every token, and containment
+  // is tested against all resulting spans. The fixture supplies the stop words.
+  static Value synonymWords(std::string_view text, const Field& field, bool target = false) {
+    if (field.value && target) return {{std::string(text), 0}};
+    Value out;
+    int32_t position = 0;
+    while (!text.empty()) {
+      size_t end = std::min(text.size(), text.find_first_of(field.value ? " " : " -"));
+      auto word = text.substr(0, end);
+      if (!word.empty() && !std::ranges::contains(field.synonymStops, word)) out.push_back({std::string(word), position});
+      if (!word.empty()) ++position;
+      text.remove_prefix(std::min(text.size(), end + 1));
+    }
+    return out;
+  }
+
+  void findSynonyms() {
+    synonyms.resize(query.places.size());
+    for (size_t f = 0; f < query.fields.size(); ++f) {
+      const auto& field = query.fields[f];
+      if (!field.synonyms) continue;
+      auto words = field.source;
+      if (words.empty()) {
+        for (size_t i = 0; i < query.places.size(); ++i) {
+          const auto& place = query.places[i];
+          words.push_back({(int32_t)i, 1, place.position, place.position, place.word});
+        }
+      } else {
+        for (auto& word : words) if (word.form.empty()) {
+          for (int32_t p = word.place; p < word.place + word.places; ++p) word.form += query.places[(size_t)p].word;
+        }
+      }
+      struct Source {
+        size_t start, past, entry, side;
+      };
+      std::vector<Source> sources;
+      for (size_t entry = 0; entry < query.synonyms.size(); ++entry) {
+        const auto& from = query.synonyms[entry].from;
+        for (size_t side = 0; side < from.size(); ++side) {
+          auto pattern = synonymWords(from[side], field);
+          if (pattern.empty()) continue;
+          for (size_t start = 0; start + pattern.size() <= words.size(); ++start) {
+            size_t past = start + pattern.size();
+            if (!sameRun(words[start].place, words[past - 1].place + words[past - 1].places - 1)) continue;
+            bool matches = true;
+            for (size_t i = 0; i < pattern.size(); ++i) {
+              matches &= words[start + i].form == pattern[i].text
+                  && words[start + i].first - words[start].first == pattern[i].position - pattern.front().position;
+            }
+            if (matches) sources.push_back({start, past, entry, side});
+          }
+        }
+      }
+      for (const auto& source : sources) {
+        if (std::ranges::any_of(sources, [&](const Source& other) {
+              return other.start <= source.start && source.past <= other.past
+                  && (other.start < source.start || source.past < other.past);
+            })) continue;
+        int32_t first = words[source.start].place;
+        int32_t last = words[source.past - 1].place + words[source.past - 1].places;
+        auto input = std::span(words).subspan(source.start, source.past - source.start);
+        const auto& entry = query.synonyms[source.entry];
+        const auto& alternatives = entry.to.empty() ? entry.from : entry.to;
+        for (size_t side = 0; side < alternatives.size(); ++side) {
+          if (entry.to.empty() && side == source.side) continue;
+          auto target = synonymWords(alternatives[side], field, true);
+          if (target.empty() || (target.size() > 1 && !field.positions)) continue;
+          if (std::ranges::equal(input, target, [&](const SourceWord& a, const Token& b) {
+                return a.form == b.text && a.first - input.front().first == b.position - target.front().position;
+              })) continue;
+          Spelling s{.kind = Kind::SYNONYM, .word = target.front().text,
+                     .discount = (float)(entry.weight * query.factors.synonyms)};
+          if (target.size() > 1) {
+            for (const auto& token : target) {
+              s.letters.push_back(token.text);
+              s.positions.push_back(token.position - target.front().position);
+            }
+          }
+          int64_t live = std::ranges::count_if(documents, [&](const Document& doc) {
+            return !doc.deleted && isIn(doc, field, s);
+          });
+          if (live == 0) continue;
+          if (input.size() == 1) protectedSources.emplace(first, last - first);
+          s.docFreq.resize(query.fields.size());
+          s.docFreq[f] = target.size() == 1 ? frequency(docFreq[f], s.word) : live;
+          for (size_t g = 0; g < query.fields.size(); ++g) {
+            const auto& rated = query.fields[g];
+            Similarity sim(rated.bm25);
+            float cap = 0.0f;
+            for (const auto& token : input) cap += sim.idf(frequency(docFreq[g], token.form), stats[g].docsWithField);
+            float idf = std::min(cap, sim.idf(s.docFreq[g], stats[g].docsWithField));
+            s.scorers.emplace_back(1.0f, sim.k1, sim.b, idf, sim.avgFieldLength(stats[g]), !rated.value);
+          }
+          auto& edges = synonyms[(size_t)first];
+          auto edge = std::ranges::find(edges, last - first, &Unit::places);
+          if (edge == edges.end()) edge = edges.insert(edges.end(), {.place = first, .places = last - first});
+          auto duplicate = std::ranges::find_if(edge->spellings, [&](const Spelling& other) {
+            return other.docFreq[f] > 0 && other.word == s.word && other.letters == s.letters
+                && other.positions == s.positions;
+          });
+          if (duplicate == edge->spellings.end()) edge->spellings.push_back(std::move(s));
+          else duplicate->discount = std::max(duplicate->discount, s.discount);
+        }
+      }
+    }
+  }
+
+  void addSynonyms() {
+    for (size_t p = 0; p < synonyms.size(); ++p) {
+      for (auto& entry : synonyms[p]) {
+        if (entry.places == 1) singles[p].spellings.append_range(std::move(entry.spellings));
+        else if (entry.places == 2) {
+          if (joins[p]) joins[p]->spellings.append_range(std::move(entry.spellings));
+          else joins[p] = std::move(entry);
+        } else {
+          auto edge = std::ranges::find(wider[p], entry.places, &Unit::places);
+          if (edge == wider[p].end()) wider[p].push_back(std::move(entry));
+          else edge->spellings.append_range(std::move(entry.spellings));
+        }
+      }
     }
   }
 
@@ -1124,7 +1262,7 @@ private:
     part.score = query.fields.size() == 1 ? best : times(1.0f - query.tie, best) + times(query.tie, sum);
     const Spelling& s = *part.spellings[part.field];
     bool movedBoundary = !originalForm(*part.unit, query.fields[part.field]).has_value();
-    part.changes = changes(s) + (movedBoundary ? part.unit->places - 1 : 0);
+    part.changes = changes(s) + (movedBoundary && s.kind != Kind::SYNONYM ? part.unit->places - 1 : 0);
     return true;
   }
 
@@ -1763,9 +1901,12 @@ public:
     int32_t needed = (int32_t)std::ranges::count_if(this->query.places, &Place::needed);
     if (this->query.minMatch > 0) this->query.minMatch = std::max(this->query.minMatch, needed);
     this->query.omissions = std::min(this->query.omissions, (int32_t)n - std::max(needed, 1));
+    if (!this->query.synonyms.empty()) findSynonyms();
     for (size_t i = 0; i < n; i++) singles.push_back(makeUnit((int32_t)i, 1));
     // What the words around tell. What a correction costs tells what one beside it does.
-    if (this->query.foundNone) for (Unit& unit : singles) freeLikely(unit);
+    if (this->query.foundNone) for (Unit& unit : singles) {
+      if (!protectedSources.contains({unit.place, unit.places})) freeLikely(unit);
+    }
     std::vector<std::vector<Spelling>> placed;
     for (Unit& unit : singles) placed.push_back(rowsOf(unit)), placed.back().append_range(neighborsOf(unit));
     for (size_t i = 0; i < n; i++) singles[i].spellings.append_range(std::move(placed[i]));
@@ -1780,6 +1921,7 @@ public:
       if (!unit.spellings.empty()) wider[(size_t)place].push_back(std::move(unit));
     }
     addOriginals();
+    addSynonyms();
   }
 
   // Parts point into it.

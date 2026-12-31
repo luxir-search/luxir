@@ -594,9 +594,11 @@ public:
 
 private:
   const uint64_t componentFingerprint;
+  const uint64_t localIdentity;  // distinct instance when a component has no version
 
 public:
   uint64_t fingerprint(TermPolicy longTerms) const;
+  uint64_t unversionedIdentity() const { return localIdentity; }
 
   // An absent tokenizer means "whitespace".  Throws std::invalid_argument with a
   // teaching message for an unknown or unnamed component or a parameter it

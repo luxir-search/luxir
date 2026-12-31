@@ -26,9 +26,14 @@ using Kind = ClosenessPlace::Kind;
 using Pass = ClosenessSlot::Pass;
 using Oracle = test::TypoOracle;
 
-float score(const ClosenessField& field) {
+float score(ClosenessField field) {
   size_t largest = 0;
-  for (const auto& slot : field.slots) largest = std::max(largest, slot.places.size());
+  std::vector<ClosenessSlot> slots(field.slots.begin(), field.slots.end());
+  for (auto& slot : slots) {
+    largest = std::max(largest, slot.places.size());
+    for (const auto& place : slot.places) slot.widest = std::max(slot.widest, place.last - place.first);
+  }
+  field.slots = slots;
   std::vector<ClosenessState> scratch(ClosenessScratch::BANKS * largest);
   std::vector<float> leads(field.values.size());
   return fieldCloseness(field, {scratch, leads});
@@ -190,7 +195,7 @@ TEST(ClosenessTest, RandomAgainstProduct) {
           int32_t first = start + i + (i >= hole ? extra : 0);
           for (size_t stack = random(4); stack > 0; --stack) {
             auto& list = occurrences[random(n)];
-            int32_t width = random(3) == 0 ? (int32_t)random(3) : 0;
+            int32_t width = random(3) == 0 ? (int32_t)random(7) : 0;
             if (i + width >= (i < hole ? hole : length)) width = 0;
             float price = std::ldexp((float)random(10000) / 37.0f, (int)random(180) - 150);
             list.push_back({first, first + width, price, (Kind)random(3)});
@@ -231,6 +236,22 @@ TEST(ClosenessTest, RandomAgainstProduct) {
       EXPECT_EQ(std::bit_cast<uint32_t>(score(field)),
                 std::bit_cast<uint32_t>(product(field, std::span(frequent).first(valueCount), startShare, wholeShare)));
     }
+  }
+}
+
+TEST(ClosenessTest, WidePredecessorLinksDirectlyAndAcrossAnOptionalSlot) {
+  const std::array left{ClosenessPlace{0, 20, 10.0f, Kind::FINISHED}, ClosenessPlace{3, 3, 1.0f},
+                        ClosenessPlace{4, 4, 1.0f}};
+  const std::array right{ClosenessPlace{21, 21, 8.0f}};
+  const std::array values{ClosenessValue{0, 22}};
+  for (bool pass : {false, true}) {
+    std::vector<ClosenessSlot> slots{{left, {0, 0, 0}}};
+    if (pass) slots.push_back({{}, {0, 1, 1}, Pass::ANY});
+    auto end = (int32_t)slots.size();
+    slots.push_back({right, {0, end, end}});
+    const std::array runs{TypedLayout::Run{0, 0, end + 1, end + 1}};
+    const ClosenessField field{slots, runs, values, 1.0f, {0.0f, 0.0f}};
+    EXPECT_FLOAT_EQ(18.0f, score(field)) << pass;
   }
 }
 

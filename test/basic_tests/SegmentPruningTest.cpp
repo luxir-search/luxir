@@ -232,6 +232,46 @@ TEST_F(SegmentPruningTest, lexicalQueriesAndCollapseAcrossCacheStates) {
   expectSameWithAndWithoutPruning(topDocs(R"("body_t:kiwi")", R"(,"collapse":{"field":"tag_s","get_count":true})"));
 }
 
+// Every match of a pattern or a fuzzy term starts with a known literal, so
+// the dictionary bounds exclude a segment as they do for a prefix query.
+TEST_F(SegmentPruningTest, patternsAndFuzzyTermsPruneByTheirLiteralPrefix) {
+  indexJson({R"({"id":"1","tag_s":"alpha"})", R"({"id":"2","tag_s":"azure"})"});
+  indexJson({R"({"id":"3","tag_s":"beta"})", R"({"id":"4","tag_s":"bronze"})"});
+  indexJson({R"({"id":"5","tag_s":"\u00e9clair"})", R"({"id":"6","tag_s":"\u00e9tude"})"});
+  auto pattern = [](std::string_view kind, std::string_view text, std::string_view extra = "") {
+    return topDocs(std::format(R"({{"{}":{{"field":"tag_s","pattern":"{}"{}}}}})", kind, text, extra));
+  };
+  auto fuzzy = [](std::string_view term, int prefix) {
+    return topDocs(std::format(R"({{"fuzzy":{{"field":"tag_s","term":"{}","max_edits":2,"prefix_length":{}}}}})",
+                               term, prefix));
+  };
+  struct Case {
+    std::string query;
+    int pruned;
+  };
+  const std::vector<Case> cases = {
+      {pattern("wildcard", "al*a"), 2},
+      {pattern("wildcard", "br?nze"), 2},
+      {pattern("wildcard", "ba*z"), 3},                              // below every term with a b
+      {pattern("wildcard", "beta"), 2},                              // one term
+      {pattern("wildcard", "b*"), 2},                                // a plain prefix
+      {pattern("wildcard", "*ta"), 0},                               // no literal prefix
+      {pattern("wildcard", "\u00e9*r"), 2},
+      {pattern("wildcard", "AL*A", R"(,"case_insensitive":true)"), 0},
+      {pattern("regex", "b(eta|ronze)"), 2},
+      {pattern("regex", "[ab].*"), 0},
+      {fuzzy("alpho", 2), 2},
+      {fuzzy("alpho", 0), 0},
+      {fuzzy("\u00e9tudo", 1), 2},                                  // counted in characters
+      {fuzzy("zzz", 1), 3},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.query);
+    EXPECT_EQ(c.pruned, prunedBy(c.query));
+    expectSameWithAndWithoutPruning(c.query);
+  }
+}
+
 TEST_F(SegmentPruningTest, geoQueriesCrossTheDateline) {
   indexJson({R"({"id":"east","location_p":[179,0]})"});
   indexJson({R"({"id":"west","location_p":[-179,0]})"});

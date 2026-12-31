@@ -156,7 +156,7 @@ class ClosenessKernel {
         state.value = valueIndex;
         const auto value = field.values[(size_t)valueIndex];
         assert(value.start <= place.first && place.first <= place.last && place.last < value.end
-               && (int64_t)place.last - place.first <= ClosenessPlace::WIDEST);
+               && (int64_t)place.last - place.first <= slot.widest);
 
         if (k == 0) {
           state.exact = state.price;
@@ -199,7 +199,7 @@ class ClosenessKernel {
           } else {
             // Only the first positions ascend if places differ in width.
             forwardIndex = screaming::gallopLowerBound(forwardIndex, end,
-                (int64_t)place.first - high - ClosenessPlace::WIDEST, firstAt);
+                (int64_t)place.first - high - slots[k - 1].widest, firstAt);
             int64_t forwardEnd = (int64_t)place.first - low;
             for (int64_t j = forwardIndex; j < end && firstAt(j) <= forwardEnd; ++j) {
               const auto& from = previous[(size_t)j];
@@ -219,7 +219,7 @@ class ClosenessKernel {
         }
         if (pass == Pass::ANY || (pass == Pass::FINISHED && state.backwardPrice != absent)) {
           passIndex = screaming::gallopLowerBound(passIndex, (int64_t)beforeThat.size(),
-              (int64_t)place.first - 1 - ClosenessPlace::WIDEST, [&](int64_t i) { return beforeThat[(size_t)i].first; });
+              (int64_t)place.first - 1 - slots[k - 2].widest, [&](int64_t i) { return beforeThat[(size_t)i].first; });
           for (int64_t j = passIndex; j < (int64_t)beforeThat.size() && beforeThat[(size_t)j].first < place.first; ++j) {
             const auto& from = beforeThat[(size_t)j];
             if (from.last + 1 == place.first && sameValue(from)) forward(from, 0);
