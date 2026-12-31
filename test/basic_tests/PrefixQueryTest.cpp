@@ -22,7 +22,9 @@
 #include "test/SchemaBuilder.h"
 #include "luxir/query/BooleanQuery.h"
 #include "luxir/query/ConstantScoreQuery.h"
+#include "luxir/query/ParseContext.h"
 #include "luxir/query/PrefixQuery.h"
+#include "luxir/query/ProtobufQueryParser.h"
 #include "luxir/query/QueryBuilder.h"
 #include "luxir/query/QueryPrep.h"
 #include "luxir/query/TermQuery.h"
@@ -1192,12 +1194,32 @@ TEST_F(PrefixQueryTest, numericPrefixReusesSegmentsAfterNewExtremes) {
                              UpdateMessage::COMMIT).success);
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "c", "year_i", 190), flatdoc("id", "d", "year_i", 200)},
                              UpdateMessage::COMMIT).success);
-  auto count = [&](std::string_view prefix) {
+  auto count = [&](std::string_view prefix, bool box = false) -> int64_t {
     auto reader = writer->snapshots.readers.getReader();
     auto schema = helper.collection().getSchema();
     MemPool pool;
-    QueryBuilder builder(pool, *schema, CoerceContext{});
-    auto* query = builder.createPrefixQuery("year_i", prefix);
+    google::protobuf::Arena arena;
+    auto* query = [&]() -> Query* {
+      if (!box) return QueryBuilder(pool, *schema, CoerceContext{}).createPrefixQuery("year_i", prefix);
+
+      api::Query wire;
+      if (!api::read_json(wire, R"({"simple_query":{
+          "q":"year:19*","fields":["body_w"],"qualifiers":{"year":{"fields":["year_i"]}}}})", pool)) {
+        ADD_FAILURE() << "invalid box request";
+        return nullptr;
+      }
+      ParseView view(*schema, nullptr, &reader);
+      ParseContext context(pool, *schema, arena, CoerceContext{}, "q", nullptr, &view);
+      auto* filter = dynamic_cast<BooleanQuery*>(ProtobufQueryParser(context).parse(wire));
+      if (!filter || filter->getFilter().size() != 1) {
+        ADD_FAILURE() << "expected one filter leaf";
+        return nullptr;
+      }
+      return filter->getFilter().front();
+    }();
+    EXPECT_NE(nullptr, query);
+    if (!query) return -1;
+    EXPECT_EQ(QueryKind::NUMERIC_PREDICATE, query->getKind());
     Query::Context ctx(pool, *reader);
     auto* use = ctx.getFilterUse(*query);
     auto* weight = query->createWeight(ctx, 0);
@@ -1213,14 +1235,18 @@ TEST_F(PrefixQueryTest, numericPrefixReusesSegmentsAfterNewExtremes) {
   };
   EXPECT_EQ(2, count("19"));
   EXPECT_EQ(2, count("19"));
+  EXPECT_EQ(2, count("19", true));
   auto before = cache->counters();
   ASSERT_GT(before.hits, 0u);
 
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "e", "year_i", INT64_MIN),
       flatdoc("id", "f", "year_i", 1900), flatdoc("id", "g", "year_i", INT64_MAX)},
       UpdateMessage::COMMIT).success);
+  EXPECT_EQ(3, count("19", true));
+  auto afterBox = cache->counters();
+  EXPECT_GE(afterBox.hits, before.hits + 2);
   EXPECT_EQ(3, count("+19"));
-  EXPECT_GE(cache->counters().hits, before.hits + 2);
+  EXPECT_GE(cache->counters().hits, afterBox.hits + 2);
 }
 
 // A clause whose alternatives match nothing in the segment is read by windows

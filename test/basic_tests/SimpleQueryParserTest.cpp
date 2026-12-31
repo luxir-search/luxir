@@ -681,14 +681,15 @@ TEST_F(SimpleQueryParserTest, quotedNumericValueIsExactMatch) {
   EXPECT_TRUE(r.warnings.empty());
 }
 
-TEST_F(SimpleQueryParserTest, numericFieldWildcardDegrades) {
-  // A numeric prefix needs digits, and floats do not take a prefix.
-  for (auto [q, text] : {std::pair{"rating:10*", "rating:10*"}, {"rating:1\\0*", "rating:10*"}, {"-rating:10*", "rating:10*"}}) {
+TEST_F(SimpleQueryParserTest, invalidNumericPrefixDegrades) {
+  for (auto q : {"rating:x*", "count:4.5*"}) {
     auto r = parse(q);
-    const api::Query& leaf = q[0] == '-' ? asBool(*r.root).prohibited[0] : *r.root;
-    EXPECT_EQ("body", asMatch(leaf).field) << q;
-    EXPECT_EQ(text, matchVal(leaf)) << q;
-    EXPECT_TRUE(hasWarning(r, "numeric_field_syntax"));
+    ASSERT_NE(nullptr, r.root);
+    const auto* leaf = std::get_if<api::Match>(&r.root->kind);
+    ASSERT_NE(nullptr, leaf);
+    EXPECT_EQ("body", leaf->field);
+    EXPECT_EQ(q, leaf->val->asString());
+    EXPECT_TRUE(hasWarning(r, "numeric_field_value"));
   }
 }
 
@@ -714,6 +715,15 @@ TEST_F(SimpleQueryParserTest, numericFieldExistenceStar) {
   auto r = parse("count:*");
   EXPECT_EQ("(#count:*)", show(r.root));
   EXPECT_TRUE(r.warnings.empty());
+}
+
+TEST_F(SimpleQueryParserTest, numericBeginningHasOneLeafPerField) {
+  EXPECT_EQ("(#rating:10*)", show(parse("rating:10*").root));
+  EXPECT_EQ("(#rating:10*)", show(parse("rating:1\\0*").root));
+  EXPECT_EQ("(#*:* -rating:10*)", show(parse("-rating:10*").root));
+  qualifiers = R"({"value":{"fields":["count","rating","status"],"filter":true}})";
+  EXPECT_EQ("(#(count:19* rating:19* status:19*))", show(parse("value:19*").root));
+  EXPECT_EQ("(#(rating:19.5* status:19.5*))", show(parse("value:19.5*").root));
 }
 
 TEST_F(SimpleQueryParserTest, openRangeEndIsNotAPrefix) {

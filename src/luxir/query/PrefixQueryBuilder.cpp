@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/query/NumericPrefix.h"
 #include "luxir/query/QueryBuilder.h"
 
 #include <array>
@@ -10,7 +11,7 @@
 namespace luxir {
 namespace {
 
-using Intervals = boost::container::small_vector<PointsReader::ValueRange, 8>;
+using Intervals = NumericPrefix::Intervals;
 
 constexpr auto POW10 = [] {
   std::array<uint64_t, 19> powers{};
@@ -166,39 +167,46 @@ void floatingPrefix(Intervals& out, std::string_view whole, std::string_view fra
 
 } // namespace
 
+std::optional<NumericPrefix> NumericPrefix::parse(std::string_view text) {
+  auto digits = text;
+  bool negative = digits.starts_with('-');
+  if (negative || digits.starts_with('+')) digits.remove_prefix(1);
+  auto point = digits.find('.');
+  bool dotted = point != std::string_view::npos;
+  auto whole = digits.substr(0, point);
+  auto fraction = dotted ? digits.substr(point + 1) : std::string_view();
+  auto decimalDigits = [](std::string_view part) {
+    return std::ranges::all_of(part, [](char c) { return c >= '0' && c <= '9'; });
+  };
+  if ((whole.empty() && fraction.empty()) || !decimalDigits(whole) || !decimalDigits(fraction)) return std::nullopt;
+  return NumericPrefix(text, whole, fraction, dotted, negative);
+}
+
+NumericPrefix::Intervals NumericPrefix::intervals(const FieldType& type) const {
+  assert(supports(type) && accepts(type));
+  Intervals intervals;
+  if (whole.size() > 1 && whole.front() == '0') return intervals;
+  if (type.type() == FieldType::FLOAT) floatingPrefix<float>(intervals, whole, fraction, dotted, negative);
+  else if (type.type() == FieldType::DOUBLE) floatingPrefix<double>(intervals, whole, fraction, dotted, negative);
+  else {
+    int scale = type.type() == FieldType::DECIMAL ? static_cast<const DecimalFieldType&>(type).scale : 0;
+    fixedPrefix(intervals, text, scale, fraction.size(), dotted, negative);
+  }
+  return intervals;
+}
+
 Query* QueryBuilder::createPrefixQuery(const ResolvedFieldHandle& target, std::string_view prefix,
                                       int32_t maxExpansions, bool caseInsensitive) {
   FieldType& type = *target.fieldType;
   std::string_view field = target.physicalName;
-  if (FieldType::isNumericColumn(type.type()) && type.supports(FieldType::PREFIX)) {
+  if (NumericPrefix::supports(type)) {
     if (!type.hasColumn()) {
       throw RequestError(std::format("Prefix query field '{}' is not column-stored", field));
     }
     if (prefix.empty()) return createExistsQuery(target);
-
-    auto text = prefix;
-    bool negative = text.starts_with('-');
-    if (negative || text.starts_with('+')) text.remove_prefix(1);
-    auto point = text.find('.');
-    bool dotted = point != std::string_view::npos;
-    auto whole = text.substr(0, point);
-    auto fraction = dotted ? text.substr(point + 1) : std::string_view();
-    auto decimalDigits = [](std::string_view digits) {
-      return std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; });
-    };
-    if ((whole.empty() && fraction.empty()) || (dotted && type.type() == FieldType::INT)
-        || !decimalDigits(whole) || !decimalDigits(fraction)) {
-      invalidNumericPrefix(type, field, prefix);
-    }
-    if (whole.size() > 1 && whole.front() == '0') return matchNoDocs();
-
-    Intervals intervals;
-    if (type.type() == FieldType::FLOAT) floatingPrefix<float>(intervals, whole, fraction, dotted, negative);
-    else if (type.type() == FieldType::DOUBLE) floatingPrefix<double>(intervals, whole, fraction, dotted, negative);
-    else {
-      int scale = type.type() == FieldType::DECIMAL ? ((DecimalFieldType&)type).scale : 0;
-      fixedPrefix(intervals, prefix, scale, fraction.size(), dotted, negative);
-    }
+    auto parsed = NumericPrefix::parse(prefix);
+    if (!parsed || !parsed->accepts(type)) invalidNumericPrefix(type, field, prefix);
+    auto intervals = parsed->intervals(type);
     if (intervals.empty()) return matchNoDocs();
     if (intervals.size() == 1) {
       return pool.make<NumericPredicateQuery>(poolCopy(field), intervals.front().lo, intervals.front().hi);

@@ -6,8 +6,8 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
-#include <charconv>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <ranges>
@@ -24,6 +24,7 @@
 #include "luxir/api/build.h"
 #include "luxir/query/DigitEdits.h"
 #include "luxir/query/MultiTermBudget.h"
+#include "luxir/query/NumericPrefix.h"
 #include "luxir/query/TypedLayout.h"
 #include "luxir/query/TypedText.h"
 #include "luxir/query/TypoQuery.h"
@@ -33,6 +34,7 @@
 #include "luxir/search/IndexReader.h"
 #include "luxir/util/Cursor.h"
 #include "luxir/util/ApiError.h"
+#include "luxir/util/NumericUtils.h"
 
 namespace luxir {
 namespace {
@@ -94,11 +96,10 @@ class SimpleQueryLowering {
   struct RangeReading {
     SimpleQueryNode query;
     bool reversed = false;
+    bool beginning = false;
   };
 
   enum class RangeOrder { AS_TYPED, OPEN_IF_REVERSED, OPEN };
-
-  using IntWindows = boost::container::small_vector<FieldType::IntWindow, 8>;
 
   struct Lowered {
     SimpleQueryNode q;
@@ -1864,7 +1865,43 @@ private:
     return range;
   }
 
-  RangeReading readRanges(const Binding& binding, Bounds bounds, RangeOrder order = RangeOrder::AS_TYPED) {
+  // From the least to the greatest value in any of the fields, if every segment
+  // that has values knows its own.
+  std::optional<FieldType::IntWindow> numericBounds(std::span<const Field> fields) const {
+    if (!opts.reader) return std::nullopt;
+    FieldType::IntWindow pooled{INT64_MAX, INT64_MIN};
+    for (const Field& field : fields) {
+      auto nested = field.target->path != opts.reader->path() ? opts.reader->view(field.target->path) : nullptr;
+      const auto* reader = nested ? nested.get() : opts.reader;
+      auto segments = reader->field(field.target->physicalName);
+      for (size_t i = 0; i < segments.size(); i++) {
+        const auto* record = segments.at(i);
+        if (!record || record->docsWithField == 0) continue;
+        const auto* bounds = record->scalarBounds();
+        if (!bounds || bounds->empty()) return std::nullopt;
+        pooled.lo = std::min(pooled.lo, bounds->min);
+        pooled.hi = std::max(pooled.hi, bounds->max);
+      }
+    }
+    if (pooled.lo > pooled.hi) return std::nullopt;  // no document has a value
+    return pooled;
+  }
+
+  auto numericDomains(std::span<const Field> fields) const {
+    // A name over fields with the same encoding has one shared extent.
+    bool shared = fields.size() > 1 && std::ranges::all_of(fields, [&](const Field& field) {
+      const auto& first = fields.front().type();
+      return numericPrefixField(field) && field.type().type() == first.type()
+          && field.type().segmentTypeParameters() == first.segmentTypeParameters();
+    });
+    auto pooled = shared ? numericBounds(fields) : std::nullopt;
+    return [this, shared, pooled](const Field& field) {
+      return shared ? pooled : numericBounds(std::span(&field, 1));
+    };
+  }
+
+  RangeReading readRanges(const Binding& binding, Bounds bounds, RangeOrder order = RangeOrder::AS_TYPED,
+                          const NumericPrefix* upper = nullptr) {
     auto path = commonPath(binding.fields);
     size_t prefix = namePrefix(path);
     Bounds dates = bounds;
@@ -1874,11 +1911,25 @@ private:
     }
     boost::container::small_vector<api::Query, 8> leaves;
     bool empty = true;
+    bool beginning = false;
+    auto domain = numericDomains(upper ? binding.fields : std::span<const Field>());
     for (const auto& field : binding.fields) {
       auto name = rangeField(field);
       if (!name) return {};
       const auto& ends = field.type().type() == FieldType::DATE ? dates : bounds;
       auto range = rangeLeaf(name->substr(prefix), ends);
+      bool completed = false;
+      if (upper && numericPrefixField(field) && upper->accepts(field.type())) {
+        if (auto limits = domain(field)) {
+          auto exact = numericValue(field, ends.upper);
+          if (!exact || exact->empty() || exact->lo < limits->lo) {
+            if (const auto* last = prefixUpper(*upper, field.type(), *limits)) {
+              (bounds.upperInclusive ? range.lte : range.lt) = last;
+              completed = true;
+            }
+          }
+        }
+      }
       auto ptr = [](const auto& val) -> const api::Val* { return val ? &*val : nullptr; };
       auto literals = rangeBoundLiterals(ptr(range.gte), ptr(range.gt), ptr(range.lte), ptr(range.lt), field.name);
       try {
@@ -1891,6 +1942,7 @@ private:
         continue;  // as for one value, the fields that can read the ends answer
       }
       leaves.push_back(asQuery(range));
+      beginning |= completed;
     }
     if (leaves.empty()) return {};
     bool reversed = order == RangeOrder::OPEN || (empty && !bounds.lower.empty() && !bounds.upper.empty());
@@ -1903,58 +1955,66 @@ private:
     }
     SimpleQueryNode query = node(anyField(leaves, 1.0f));
     query.path = path;
-    return {query, reversed};
+    return {query, reversed, beginning};
   }
 
-  static std::optional<IntWindows> digitRanges(std::string_view text, FieldType::IntWindow domain = {}) {
-    bool negative = text.starts_with('-');
-    if (negative || text.starts_with('+')) text.remove_prefix(1);
-    if (text.empty() || !std::ranges::all_of(text, digit)) return std::nullopt;
-    IntWindows ranges;
-    if (text.starts_with('0')) {
-      if (text.size() == 1 && !negative && domain.lo <= 0 && domain.hi >= 0) ranges.push_back({0, 0});
-      return ranges;
-    }
-    uint64_t magnitude = 0;
-    if (std::from_chars(text.data(), text.data() + text.size(), magnitude).ec != std::errc()) return ranges;
-    __int128 limit = (__int128)INT64_MAX + negative;
-    for (__int128 lo = magnitude, hi = magnitude; lo <= limit; lo *= 10, hi = hi * 10 + 9) {
-      int64_t first = (int64_t)(negative ? -std::min(hi, limit) : lo);
-      int64_t last = (int64_t)(negative ? -lo : std::min(hi, limit));
-      first = std::max(first, domain.lo);
-      last = std::min(last, domain.hi);
-      if (first <= last) ranges.push_back({first, last});
-    }
-    return ranges;
+  static bool numericPrefixField(const Field& field) {
+    return NumericPrefix::supports(field.type()) && field.type().hasColumn();
   }
 
-  std::string_view integerText(int64_t n) {
-    return api::build::arenaStr(arena, fmt::format("{}", n));
+  std::optional<FieldType::IntWindow> numericValue(const Field& field, std::string_view text) const {
+    return field.type().tryCoerceIntWindow(coerce::scalarVal(text), FieldType::LiteralUse::MATCH,
+                                          field.name, opts.coerceContext);
   }
 
-  SimpleQueryNode readPrefix(const Binding& binding, std::string_view text, const std::optional<IntWindows>& digits) {
-    auto path = commonPath(binding.fields);
-    size_t prefix = namePrefix(path);
-    boost::container::small_vector<api::Query, 8> leaves;
-    for (const auto& field : binding.fields) {
-      if (field.valueWord()) {
-        api::PrefixQuery leaf;
-        leaf.field = field.name.substr(prefix);
-        leaf.prefix = text;
-        leaf.case_insensitive = caseable(field, normalized(field, text));
-        leaves.push_back(asQuery(leaf));
-      } else if (digits) {
-        auto name = rangeField(field);
-        if (!name) return {};
-        for (const auto& bounds : *digits) {
-          leaves.push_back(asQuery(rangeLeaf(name->substr(prefix), {integerText(bounds.lo), integerText(bounds.hi)})));
+  const api::Val* prefixUpper(const NumericPrefix& prefix, const FieldType& type,
+                              const FieldType::IntWindow& domain) {
+    auto intervals = prefix.intervals(type);
+    auto end = std::ranges::upper_bound(intervals, domain.hi, {}, &PointsReader::ValueRange::lo);
+    if (end == intervals.begin() || std::prev(end)->hi < domain.lo) return nullptr;
+    auto last = std::min(domain.hi, std::prev(end)->hi);
+    auto* bound = api::build::allocMessage<api::Val>(arena);
+    switch (type.type()) {
+      case FieldType::FLOAT: bound->kind = sortableInt32ToFloat((int32_t)last); break;
+      case FieldType::DOUBLE: bound->kind = sortableInt64ToDouble(last); break;
+      case FieldType::DECIMAL:
+        if (!opts.coerceContext.decimalScaled) {
+          int scale = static_cast<const DecimalFieldType&>(type).scale;
+          bound->kind = api::build::arenaStr(arena, fmt::format("{}e-{}", last, scale));
+          break;
         }
+        [[fallthrough]];
+      default: bound->kind = last; break;
+    }
+    return bound;
+  }
+
+  api::PrefixQuery prefixLeaf(const Field& field, std::string_view text) {
+    api::PrefixQuery leaf;
+    leaf.field = field.name;
+    leaf.prefix = text;
+    leaf.case_insensitive = field.valueWord() && caseable(field, normalized(field, text));
+    return leaf;
+  }
+
+  SimpleQueryNode readPrefix(const Binding& binding, const ParsedValue& typed) {
+    auto numeric = NumericPrefix::parse(typed.text);
+    const api::Val* literalValue = tooShort(binding, typed.text) ? value(literal(typed).text) : nullptr;
+    boost::container::small_vector<Field, 8> accepted;
+    for (const Field& field : binding.fields) {
+      if (numericPrefixField(field)) {
+        if (numeric && numeric->accepts(field.type())) accepted.push_back(field);
+      } else if (literalValue ? holds(field, Kind::WORD, literalValue->asString())
+                              : (field.type().indexed() && field.type().supports(FieldType::PREFIX))) {
+        accepted.push_back(field);
       }
     }
-    if (leaves.empty() && !digits) return {};
-    SimpleQueryNode query = node(anyField(leaves, 1.0f));
-    query.path = path;
-    return query;
+    if (accepted.empty() && !literalValue) return {};
+    ValueReading read{&binding, typed.kind, typed.text, accepted};
+    return perField(read, [&](const Field& field) {
+      if (literalValue && field.valueWord()) return asQuery(matchLeaf(field, literalValue, api::Match_::Operator::AND));
+      return asQuery(prefixLeaf(field, typed.text));
+    }).q;
   }
 
   ParsedValue literal(ParsedValue typed) {
@@ -2098,28 +2158,6 @@ private:
     return std::ranges::all_of(binding.fields, [type](const Field& f) { return f.type().type() == type; });
   }
 
-  // From the least to the greatest value in any of the fields, if every segment
-  // that has values knows its own.
-  std::optional<FieldType::IntWindow> integerBounds(const Binding& binding) const {
-    if (!opts.reader || !allOfType(binding, FieldType::INT)) return std::nullopt;
-    FieldType::IntWindow pooled{INT64_MAX, INT64_MIN};
-    for (const Field& field : binding.fields) {
-      auto nested = field.target->path != opts.reader->path() ? opts.reader->view(field.target->path) : nullptr;
-      const auto* reader = nested ? nested.get() : opts.reader;
-      auto segments = reader->field(field.target->physicalName);
-      for (size_t i = 0; i < segments.size(); i++) {
-        const auto* record = segments.at(i);
-        if (!record || record->docsWithField == 0) continue;
-        const auto* bounds = record->scalarBounds();
-        if (!bounds || bounds->empty()) return std::nullopt;
-        pooled.lo = std::min(pooled.lo, bounds->min);
-        pooled.hi = std::max(pooled.hi, bounds->max);
-      }
-    }
-    if (pooled.lo > pooled.hi) return std::nullopt;  // no document has a value
-    return pooled;
-  }
-
   ValueReading readValue(const Scope& scope, ParsedValue typed) {
     for (auto* s = &scope; s; s = s->outer) {
       if (auto read = readValue(s->binding, typed)) return *read;
@@ -2215,6 +2253,7 @@ private:
     });
     auto reversed = hasDate ? std::nullopt : reversedNumbers(*bounds);
     auto order = RangeOrder::AS_TYPED;
+    std::optional<NumericPrefix> upper;
     if (complete && reversed.value_or(false)) {
       order = RangeOrder::OPEN;
     } else if (complete) {
@@ -2228,21 +2267,12 @@ private:
           bounds->upper = window->upper;
           change = ValueChange::BEGINNING;
         }
-      } else if (auto upper = coerce::parseInt64(bounds->upper)) {
-        if (auto domain = integerBounds(binding); domain && *upper < domain->lo) {
-          auto ranges = digitRanges(bounds->upper, *domain);
-          if (ranges && !ranges->empty()) {
-            if (tooShort(binding, bounds->upper)) {
-              change = ValueChange::LIMITED;
-            } else {
-              bounds->upper = integerText(std::ranges::max(*ranges, {}, &FieldType::IntWindow::hi).hi);
-              change = ValueChange::BEGINNING;
-            }
-          }
-        }
+      } else if (!hasDate) {
+        upper = NumericPrefix::parse(bounds->upper);
       }
     }
-    auto read = readRanges(binding, *bounds, order);
+    auto read = readRanges(binding, *bounds, order, upper ? &*upper : nullptr);
+    if (read.beginning) change = ValueChange::BEGINNING;
     if (!read.query) return unreadableValue(binding, typed);
     if (read.reversed) {
       if (order != RangeOrder::AS_TYPED) {
@@ -2269,9 +2299,12 @@ private:
   std::optional<ValueReading> readValue(const Binding& binding, ParsedValue typed) {
     if (hasRange(binding, typed)) return readRange(binding, typed);
 
-    if (mayComplete(binding, typed)) {
-      // The first dot of the '..' that comes next says nothing yet.
-      if (typed.text.size() > 1 && typed.text.back() == '.' && std::ranges::all_of(binding.fields, ordered)) {
+    bool complete = mayComplete(binding, typed);
+    if (complete) {
+      // On fields without a decimal point, the first dot of '..' is unfinished syntax.
+      if (typed.text.size() > 1 && typed.text.back() == '.' && std::ranges::all_of(binding.fields, [](const Field& f) {
+            return f.type().type() == FieldType::INT || f.type().type() == FieldType::DATE;
+          })) {
         typed.text.remove_suffix(1);
       }
       if (allOfType(binding, FieldType::DATE)) {
@@ -2290,24 +2323,12 @@ private:
             break;
           }
         }
-      } else if (auto exact = coerce::parseInt64(typed.text.substr(typed.text.starts_with('+')))) {
-        if (auto domain = integerBounds(binding); domain && (*exact < domain->lo || *exact > domain->hi)) {
-          auto ranges = digitRanges(typed.text, *domain);
-          if (ranges && !ranges->empty()) {
-            if (tooShort(binding, typed.text)) {
-              report(binding, typed, ValueChange::LIMITED);
-            } else if (auto q = readPrefix(binding, typed.text, ranges)) {
-              report(binding, typed, ValueChange::BEGINNING);
-              return ValueReading{&binding, typed.kind, typed.text, {}, {}, q};
-            }
-          }
-        }
       }
     }
 
     if (typed.kind == Kind::PREFIX || typed.kind == Kind::FUZZY) {
       bool filterPrefix = binding.filter && typed.kind == Kind::PREFIX &&
-          std::ranges::all_of(binding.fields, [](const Field& f) { return f.valueWord() || f.type().type() == FieldType::INT; });
+          std::ranges::all_of(binding.fields, [](const Field& f) { return f.valueWord() || numericPrefixField(f); });
       if (!filterPrefix && (binding.filter || std::ranges::any_of(binding.fields, [](const Field& f) {
             return !canScoreWords(f.target);
           }))) {
@@ -2315,28 +2336,38 @@ private:
              fmt::format("wildcard '*' or fuzzy '~' does not apply to field '{}'; treated as text", binding.name));
         return std::nullopt;
       }
-      if (typed.kind == Kind::PREFIX && tooShort(binding, typed.text)) {
-        typed = literal(typed);
-      } else if (filterPrefix) {
-        auto digits = std::ranges::any_of(binding.fields, [](const Field& f) { return !f.valueWord(); })
-            ? digitRanges(typed.text) : std::nullopt;
-        if (auto q = readPrefix(binding, typed.text, digits)) return ValueReading{&binding, typed.kind, typed.text, {}, {}, q};
+      if (filterPrefix) {
+        if (auto q = readPrefix(binding, typed)) return ValueReading{&binding, typed.kind, typed.text, {}, {}, q};
         unreadable(binding, typed.text);
         return std::nullopt;
       }
+      if (typed.kind == Kind::PREFIX && tooShort(binding, typed.text)) typed = literal(typed);
     }
 
     ValueReading read{&binding, typed.kind, typed.text, binding.fields};
     if (typed.text.size() == 4 && std::ranges::any_of(binding.fields, [](const Field& f) { return f.type().type() == FieldType::DATE; })) {
       read.year = calendarYear(typed.text);
     }
+    auto numeric = complete ? NumericPrefix::parse(typed.text) : std::nullopt;
+    auto domain = numericDomains(numeric ? binding.fields : std::span<const Field>());
+    boost::container::small_vector<const ResolvedFieldHandle*, 4> beginnings;
     boost::container::small_vector<Field, 8> selected;
     bool excluded = false;
     bool readable = false;
     bool nonText = false;
     for (const Field& f : binding.fields) {
       auto text = read.literal(f);
-      bool accepts = canScoreWords(f.target) || coercible(f.type(), text);
+      bool accepts;
+      if (numeric && numericPrefixField(f) && numeric->accepts(f.type())) {
+        auto exact = numericValue(f, text);
+        auto limits = domain(f);
+        if (!exact || (limits && (exact->empty() || exact->lo < limits->lo || exact->lo > limits->hi))) {
+          beginnings.push_back(f.target);
+        }
+        accepts = true;
+      } else {
+        accepts = canScoreWords(f.target) || coercible(f.type(), text);
+      }
       readable |= accepts;
       nonText |= accepts && !isText(f);
       if (accepts && holds(f, typed.kind, text)) {
@@ -2352,6 +2383,14 @@ private:
     if (excluded) {
       if (!binding.filter && selected.empty() && !binding.name.empty()) return std::nullopt;
       read.fields = list(selected);
+    }
+    if (!beginnings.empty()) {
+      report(binding, typed, ValueChange::BEGINNING);
+      read.predicate = perField(read, [&](const Field& field) {
+        if (std::ranges::contains(beginnings, field.target)) return asQuery(prefixLeaf(field, typed.text));
+        return asQuery(matchLeaf(field, value(read.literal(field)), api::Match_::Operator::AND));
+      }).q;
+      return read;
     }
     read.silent = saysNothing(binding, typed.kind, typed.text, nonText);
     if (!read.silent) read.predicate = stringReadings(read, typed);
@@ -2404,7 +2443,7 @@ private:
   // Whether any field needs a longer prefix than was typed.
   bool tooShort(const Binding& binding, std::string_view prefix) {
     return opts.min_prefix_length > 0 && std::ranges::any_of(binding.fields, [&](const Field& f) {
-      return normalized(f, prefix).size() < (size_t) opts.min_prefix_length;
+      return (isText(f) || f.valueWord()) && normalized(f, prefix).size() < (size_t)opts.min_prefix_length;
     });
   }
 

@@ -203,6 +203,8 @@ TEST_F(SimpleQueryRangeTest, numericRangesUseOneValue) {
   }
   docs.push_back(flatdoc("id", "split", "spans_is", std::vector<int64_t>{1, 600}));
   docs.push_back(flatdoc("id", "max", "price_i", INT64_MAX));
+  docs.push_back(flatdoc("id", "fraction", "price_f", 19.55, "price_d", 19.55, "cost", "19.55"));
+  docs.push_back(flatdoc("id", "label", "code_s", "19.5a"));
   ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
   struct Case { std::string_view value, bounds; };
   for (const auto& [value, bounds] : std::initializer_list<Case>{
@@ -226,7 +228,14 @@ TEST_F(SimpleQueryRangeTest, numericRangesUseOneValue) {
     EXPECT_EQ(window, ids(box(kind, "spans_is:100..500")));
     EXPECT_EQ((Ids{"-5", "0", "1999", "max"}), ids(box(kind, "price_i:(<5 | >=1999)")));
     EXPECT_EQ((Ids{"19", "190", "1999", "max"}), ids(box(kind, "price_i:* -price_i:-5..5")));
-    EXPECT_EQ((Ids{"19", "190", "1999"}), ids(box(kind, "price_i:19*")));
+    for (std::string_view field : {"price_i", "price_f", "price_d", "cost"}) {
+      Ids expected{"19", "190", "1999"};
+      if (field != "price_i") expected.push_back("fraction");
+      EXPECT_EQ(expected, ids(box(kind, fmt::format("{}:19*", field)))) << kind << " " << field;
+      if (field != "price_i") {
+        EXPECT_EQ((Ids{"fraction"}), ids(box(kind, fmt::format("{}:19.5*", field)))) << kind << " " << field;
+      }
+    }
     EXPECT_EQ((Ids{"max"}), ids(box(kind, "price_i:922337203685477580*")));
     EXPECT_TRUE(ids(box(kind, "price_i:9223372036854775808*")).empty());
     EXPECT_EQ((Ids{"0"}), ids(box(kind, "price_i:0*")));
@@ -242,6 +251,10 @@ TEST_F(SimpleQueryRangeTest, numericRangesUseOneValue) {
   constexpr std::string_view aliases = R"({"simple_query":{"fields":["title_w"],
     "qualifiers":{"price":{"fields":["price_i","cost"]}}}})";
   EXPECT_EQ((Ids{"-5", "0", "5"}), ids(query(aliases, "price:-5..5")));
+  constexpr std::string_view mixedPrefix = R"({"simple_query":{"fields":["title_w"],
+    "qualifiers":{"price":{"fields":["price_i","price_d","code_s"],"filter":true}}}})";
+  EXPECT_EQ((Ids{"19", "190", "1999", "fraction", "label"}), ids(query(mixedPrefix, "price:19*")));
+  EXPECT_EQ((Ids{"fraction", "label"}), ids(query(mixedPrefix, "price:19.5*")));
   // Fields that cannot read the ends leave the range to the others.
   constexpr std::string_view mixed = R"({"simple_query":{"fields":["title_w"],
     "qualifiers":{"when":{"fields":["price_i","made_dt"]}}}})";

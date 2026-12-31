@@ -622,9 +622,12 @@ POST /collections/films/_search
 ```
 
 While the caret is just after `blade year:` or `blade year:>`, the query leaves
-the year out. The list's [`typed_values`](searching.md#match-keys) tells the page
-when this happens or when a value was read as a beginning or in other letter
-case. A name that is
+the year out. On a numeric filter, `price:-` or `price:.` at the caret
+also leaves the value out. When you type `price:19`, it matches 19 exactly
+within the field's bounds. Outside the bounds it matches values that start
+with 19. Type `price:19.5*` to ask for a prefix directly. The list's
+[`typed_values`](searching.md#match-keys) tells the page when a value was
+left out, read as a beginning, or found in another letter case. A name that is
 not in `qualifiers` is a word like any
 other: `terminator: dark fate` finds the film. Conditions that no user may remove,
 such as a tenant or "in stock", belong into the

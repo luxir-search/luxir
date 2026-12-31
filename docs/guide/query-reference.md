@@ -885,10 +885,11 @@ A date covers all that it leaves open: `released:2012` is the whole year,
 
 A trailing `*` on a string or ID filter matches values beginning with those
 letters, using the field's normalization. String filters ignore letter case
-in the beginning. ID filters use the letters as typed. On an integer filter it matches
-numbers whose digits begin that way. `year:19*` includes `19`, `190` through
-`199`, `1900` through `1999`, and longer numbers beginning with `19`. The same
-minimum prefix length applies as for words.
+in the beginning. ID filters use the letters as typed. On INT, FLOAT, DOUBLE,
+and DECIMAL filters, the star uses the [numeric prefix](#prefix) rules.
+`year:19*` includes `19`, `190` through `199`, and `1900` through `1999`.
+`price:19.5*` finds values such as `19.5` and `19.55`. The minimum prefix
+length applies to term fields only.
 
 A value that the fields cannot read, such as `year:dune`, becomes literal text.
 `simple_query` warns. The same rule applies to `year:1965~1` and to a trailing
@@ -1250,15 +1251,14 @@ and the list reports `limited`.
 The automatic string readings apply when the fields that can read the value
 are all indexed string or ID fields. Flattened keys use literal values.
 
-With `prefix` on, filter values can also be read as numeric beginnings
-away from the caret. An integer outside the least and greatest
-values across the name's fields can stand for numbers beginning with those
-digits within those bounds. If the bounds are unknown, the integer stays exact.
-If the minimum prefix length refuses a beginning, the integer stays exact and
-the list reports `limited`.
-An integer upper bound below the least value can extend to the largest matching
-number, keeping its comparison. `price:100..5` searches from 100 up while the
-upper end is below 100.
+With `prefix` on, numeric filters read an INT, FLOAT, DOUBLE, or DECIMAL
+as typed when it falls within the field's bounds. If the bounds are unknown,
+a readable number also stays exact. Outside the bounds, it is a
+[numeric prefix](#prefix). A spelling accepted only as a prefix uses that
+reading too. A lone `-` or `.` at the caret leaves the value out.
+An unfinished upper end below the least value can extend to the highest
+point of the prefix within the bounds, keeping its comparison.
+`price:100..5` searches from 100 up while the upper end is below 100.
 
 `released:2012-04-1` covers April 10 through 19. An unfinished date in a range
 supplies the widest end of its window. `active:F` matches false. A closed

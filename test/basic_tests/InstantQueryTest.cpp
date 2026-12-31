@@ -2236,6 +2236,69 @@ TEST_F(InstantQueryTest, typingFilterValuesNarrowsResults) {
   EXPECT_EQ("a", found("mixed:1000..1"));  // Year 1000 precedes the date at epoch tick 1.
 }
 
+TEST_F(InstantQueryTest, numericFilterBeginnings) {
+  LuxirConfig config;
+  config.search.multiterm_min_prefix_length = 3;
+  config.search.multiterm_max_expansions = 1;
+  config.search.multiterm_max_terms_examined = 1;
+  config.search.multiterm_max_postings = 1;
+  LuxirNode node(config);
+  CollectionHelper limited(node);
+  searched = &limited;
+  SchemaBuilder schema;
+  for (auto field : {"cost", "tiny_cost"}) {
+    auto& decimal = schema.field(field);
+    decimal.type = api::FieldDef::FieldClass::DECIMAL;
+    decimal.scale = 2;
+  }
+  schema.set(limited.collection());
+  ASSERT_TRUE(limited.indexAll({
+      flatdoc("id", "a", "price_i", 105, "price_f", 105.75, "price_d", 105.75, "cost", "105.75",
+              "tiny_f", 0.54, "tiny_d", 0.54, "tiny_cost", ".54", "tag_s", "1bag"),
+      flatdoc("id", "b", "price_i", 190, "price_f", 190.55, "price_d", 190.55, "cost", "190.55",
+              "tiny_f", 0.62, "tiny_d", 0.62, "tiny_cost", ".62"),
+      flatdoc("id", "c", "price_i", 250, "price_f", 250.5, "price_d", 250.5, "cost", "250.50", "tag_s", "1*")},
+      UpdateMessage::COMMIT).success);
+
+  using Reading = api::TypedValue::Reading;
+  auto check = [&](std::string_view fields, std::string_view text, std::string_view want, Reading reading) {
+    SCOPED_TRACE(::testing::Message() << fields << " " << text);
+    auto req = type(std::format("n:{}", text), std::format(R"(,"relax":false,"qualifiers":{{
+        "n":{{"fields":[{}],"filter":true}}}})", fields), true);
+    ASSERT_OK(req);
+    auto values = req->docList()->typed_values;
+    if (reading == Reading::AS_TYPED) {
+      EXPECT_TRUE(values.empty());
+    } else {
+      ASSERT_EQ(1u, values.size());
+      EXPECT_EQ(reading, values.front().reading);
+    }
+    std::string hits;
+    for (const auto& [id, score] : scores(std::move(req))) hits += id;
+    EXPECT_EQ(want, hits);
+  };
+  for (auto field : {R"("price_i")", R"("price_f")", R"("price_d")", R"("cost")"}) {
+    check(field, "1", "ab", Reading::BEGINNING);
+    check(field, "19", "b", Reading::BEGINNING);
+    check(field, "19*", "b", Reading::AS_TYPED);
+    check(field, "160", "", Reading::AS_TYPED);
+    check(field, "10..19", "ab", Reading::BEGINNING);
+    check(field, "<19", "ab", Reading::BEGINNING);
+    check(field, "-", "abc", Reading::LEFT_OUT);
+    check(field, ".", "abc", Reading::LEFT_OUT);
+  }
+  for (auto field : {R"("price_f")", R"("price_d")", R"("cost")"}) {
+    check(field, "19.", "", Reading::BEGINNING);
+    check(field, "+19", "b", Reading::BEGINNING);
+  }
+  for (auto field : {R"("tiny_f")", R"("tiny_d")", R"("tiny_cost")"}) {
+    check(field, ".5", "a", Reading::BEGINNING);
+    check(field, ".54", "a", Reading::AS_TYPED);
+  }
+  check(R"("price_i","tag_s")", "1*", "abc", Reading::AS_TYPED);
+  check(R"("absent_d")", "19", "", Reading::AS_TYPED);
+}
+
 TEST_F(InstantQueryTest, typedFilterValuesReportWhatChanged) {
   ASSERT_TRUE(helper.indexAll({
       flatdoc("id", "a", "title_un", "caf\u00e9", "year_i", 1982, "price_i", 100,
