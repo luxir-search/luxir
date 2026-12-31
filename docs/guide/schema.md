@@ -553,6 +553,7 @@ publication advances the schema generation.
 | `normalizer` | `string` only: a list of filter components applied to each whole value, with no tokenizer; see [STRING normalization and length](#string-normalization-and-length) |
 | `long_terms` | `string`, `text` (per token), and `id`: `hash128` (default), `truncate`, or `reject` for terms over 255 bytes after normalization/analysis; see [Long terms](#long-terms) |
 | `index_options` | `text` only: `positions` (default), `freqs`, or `docs`, what the postings record per term; see [Postings detail and norms](#postings-detail-and-norms) |
+| `common_grams` | Positive inverse frequency cutoff for storing [common word pairs](#common-word-pairs) on text fields with indexed positions |
 | `norms` | `text` only: keep per-document length norms for scoring; default `true`, always off at `docs`; see [Postings detail and norms](#postings-detail-and-norms) |
 | `offsets` | `text` only: store a sample of source offsets, one per 128 positions, beside long stored text; default `true`; see [Offsets for highlighting](#offsets-for-highlighting) |
 | `k1` | `text`, `string`, and `id`: BM25 term frequency saturation, finite and at least `0`, default `1.2`; see [BM25 parameters](#bm25-parameters) |
@@ -1172,6 +1173,31 @@ and asking you to reindex, until every live value is covered. If old segments
 lack indexed positions, build a new collection with positions and reindex
 into it.
 
+### Common word pairs
+
+Set `"common_grams": 1500` on a text field with indexed positions to store
+the pairs of everyday words that stand next to each other, such as `of the`.
+`1500` targets words that occur roughly once per 1,500 indexed words in the
+segment. A larger number covers more words. The setting must be a positive
+integer, inherits from the parent when omitted, and defaults to off.
+
+On articles, `1500` added about 6% to index size and 10 to 15% to indexing
+CPU. At `3000` those costs were about 10% and 17 to 22%. On millions of titles,
+`1500` added about 0.5% to the index and `3000` about 1%, with no measurable
+change in load time.
+
+New segments get pairs at flush. Existing segments pick them up as ordinary
+merges rewrite them with the option enabled.
+
+Inspect the stored pairs by naming `title__cgram_` explicitly, or
+`title__en__cgram_` for `title__en`. Each pair is one term, such as `of the`,
+and the field uses keyword analysis. Its contents can change when segments
+merge. Use a phrase on `title` to find all occurrences. The pair field shares
+its parent's document presence in segments that have a pair record.
+
+Check `_stats?field_bytes=true` for the pair field's storage and coverage. See
+[Per-field storage](operations.md#per-field-storage) for the counters.
+
 ### BM25 parameters
 
 A larger `k1` lets repeated terms keep adding score; `0` scores presence only.
@@ -1245,8 +1271,8 @@ is shown below, followed by the rules for inheritance and customization.
 
 Labels are ASCII: a letter first, then letters, digits, or single underscores.
 Labels ending in `_` are reserved for generated fields. A generated name is
-the name of the text it comes from plus `__endpos_`: `title__endpos_` for `title`,
-and `title__en__endpos_` for its variant `title__en`.
+the name of the text it comes from plus `__endpos_` or `__cgram_`: `title__endpos_`
+for `title`, and `title__en__endpos_` for its variant `title__en`.
 `self` is reserved case-insensitively, and labels differing only by case
 collide. Label lookup otherwise uses the authored case. `__` is reserved in
 authored field names, template names, labels, and final document keys after

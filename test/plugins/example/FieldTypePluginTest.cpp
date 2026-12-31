@@ -329,6 +329,21 @@ TEST_F(FieldTypePluginTest, missingTypeWarnsOnLoad) {
   EXPECT_EQ("unavailable_field_type", result.errors[0].code);
 }
 
+// The word pairs of a text field are not data of the plugin type beside it.
+TEST_F(FieldTypePluginTest, commonGramsDoNotGuardChanges) {
+  auto text = [](int scale) {
+    return std::format(R"({{"fields":{{"p":{{"type":"text","common_grams":100,"ignore_malformed":true,
+        "plugin_type":{{"name":"example_pair","params":{{"scale":{}}}}}}}}}}})", scale);
+  };
+  CollectionHelper helper(*LuxirTest::luxirNode, "ft_grams");
+  setSchema(helper, text(1));
+  ASSERT_EQ(0, add(helper, {R"({"id":"1","p":"red fox"})"}).total_errors);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_TRUE(reader->hasPhysicalField("p__cgram_"));
+  EXPECT_FALSE(reader->hasPhysicalField("p__a"));
+  setSchema(helper, text(2));
+}
+
 // The definitions a field's data was written with persist with the schema.
 // A reopen keeps a field whose type reads them all, and leaves one whose type
 // refuses any unavailable; a schema change refuses while segments hold data

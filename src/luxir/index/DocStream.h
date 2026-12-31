@@ -259,6 +259,49 @@ public:
     }
   }
 
+  class Cursor {
+    StreamReader docs;
+    StreamReader positions;
+    const DocFreqPosStream& source;
+    int32_t row = 0;
+    int32_t pos = -1;
+    int remaining = 0;
+    bool finalDoc = false;
+
+  public:
+    Cursor(const DocFreqPosStream& source, const MemPool& pool)
+        : docs(source.docs, pool), positions(source.positions, pool), source(source) {}
+
+    bool nextDoc() {
+      assert(!remaining);
+      if (finalDoc) {
+        assert(positions.eof());
+        return false;
+      }
+      if (docs.eof()) {
+        row = source.lastDoc;
+        remaining = source.termFreq;
+        finalDoc = true;
+      } else {
+        uint32_t code = (uint32_t)docs.readVint();
+        row += (int32_t)(code >> 1);
+        remaining = code & 1u ? 1 : docs.readVint();
+      }
+      pos = -1;
+      return true;
+    }
+
+    bool nextPosition() {
+      if (!remaining) return false;
+      --remaining;
+      pos += positions.readVint();
+      return true;
+    }
+
+    int32_t doc() const { return row; }
+    int32_t position() const { return pos; }
+  };
+
   template <class PostingsConsumer>
   void pushDocs(MemPool& pool, PostingsConsumer& sink) {
     StreamReader dstream(docs, pool);

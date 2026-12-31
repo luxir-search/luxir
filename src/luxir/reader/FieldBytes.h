@@ -42,6 +42,8 @@ struct FieldBytes {
   uint64_t terms = 0;
   uint64_t postings = 0;   // sum of doc freqs
   uint64_t positions = 0;  // sum of term freqs, for fields with positions
+  uint64_t commonGramPairs = 0;
+  uint64_t commonGramWords = 0;
 
   uint64_t total() const noexcept {
     uint64_t sum = 0;

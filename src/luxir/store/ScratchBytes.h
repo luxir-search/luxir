@@ -45,9 +45,11 @@ class ScratchBytes {
   uint64_t total = 0;
   bool sealed = false, failed = false;
 
+  static bool spaceExhausted(int error) { return error == ENOSPC || error == EDQUOT; }
+
   [[noreturn]] void fail(const char* operation, int error) const {
     auto message = "scratch " + std::string(operation) + " in " + dir.string() + ": " + strerror(error);
-    if (error == ENOSPC) {
+    if (spaceExhausted(error)) {
       ResourceExhaustedError full(message, "merge_scratch_full");
       full.redact = true;  // names the scratch directory: clients get the kind and code
       throw full;
@@ -62,7 +64,7 @@ class ScratchBytes {
 #ifdef O_TMPFILE
     if (!Signal::emit("scratchUseNamedFile")) {
       fd = ::open(dir.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
-      if (fd < 0 && errno == ENOSPC) fail("create", errno);
+      if (fd < 0 && spaceExhausted(errno)) fail("create", errno);
     }
 #endif
     if (fd >= 0) return;
@@ -80,7 +82,8 @@ class ScratchBytes {
   void writeAll(std::span<const char> bytes) {
     while (!bytes.empty()) {
       size_t count = bytes.size();
-      Signal::emit("scratchWrite", &fd, &count);
+      if (auto* error = (const int*)Signal::emit("scratchWrite", &fd, &count))
+        fail("write", *error);
       ssize_t n = ::write(fd, bytes.data(), std::min(count, bytes.size()));
       if (n < 0 && errno == EINTR) continue;
       if (n <= 0) fail("write", n ? errno : EIO);
@@ -162,7 +165,7 @@ public:
       Signal::emit("scratchRead", (void*)this, &count, (void*)&fd);
       ssize_t n = ::pread(fd, out.data(), std::min(count, out.size()), (off_t)offset);
       if (n < 0 && errno == EINTR) continue;
-      if (n < 0 && errno == ENOSPC) fail("read", ENOSPC);
+      if (n < 0 && spaceExhausted(errno)) fail("read", errno);
       if (n <= 0) throw ScratchReadError(dir, n < 0 ? errno : 0);
       out = out.subspan((size_t)n);
       offset += (size_t)n;

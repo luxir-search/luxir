@@ -31,5 +31,6 @@ inline std::string generatedFieldName(std::string_view parent, std::string_view 
 }
 
 inline std::string valueEndsName(std::string_view parent) { return generatedFieldName(parent, "endpos"); }
+inline std::string commonGramName(std::string_view parent) { return generatedFieldName(parent, "cgram"); }
 
 } // namespace luxir

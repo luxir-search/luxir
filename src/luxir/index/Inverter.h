@@ -145,6 +145,10 @@ public:
 
   PostingsWriter& getPostingsWriter() { return postingsWriter; }
 
+  std::optional<IndexRamBudget::Guard> tryReserveFlushWorkspace(int64_t bytes) const {
+    return ramGuard.tryAcquireAdditional(bytes);
+  }
+
   // Charges transient flush memory a handler holds at once (sort scratch,
   // uninverted ords, point buffers) to the draining reservation. Handlers
   // flush one at a time and the reservation is held until the inverter is

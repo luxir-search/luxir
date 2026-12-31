@@ -57,6 +57,8 @@ struct WrittenPoints {
   field_parts::Bounds bounds;
 };
 
+class Metrics;
+
 // Writes a segment's postings, columns, row spaces and catalog.
 // An inverter owns its writer. Merge tasks use independent stream checkouts.
 class PostingsWriter {
@@ -71,6 +73,7 @@ public:
   std::optional<uint64_t> idDictionaryBlocks;
   // The root id dictionary's membership filter. Set before writing.
   IdFilter::Options idFilterOptions;
+  Metrics* metrics = nullptr;  // Node counters, installed by the owning IndexWriter.
 
 private:
   Directory& directory;
@@ -164,6 +167,13 @@ public:
                            size_t bufferLimit = SIZE_MAX) {
     accountOutput = std::move(account);
     writeBufferLimit = bufferLimit;
+  }
+
+  // For a serial writer with no outstanding checkouts. The caller owns the
+  // allowance until all checkouts and encoder state have been released.
+  auto withOutputAccounting(std::function<bool(int64_t delta, bool staging)> account) {
+    accountOutput.swap(account);
+    return scope_guard([this, previous = std::move(account)]() mutable { accountOutput.swap(previous); });
   }
 
   bool stageBytes(int64_t delta) { return !accountOutput || accountOutput(delta, true); }
@@ -931,6 +941,12 @@ public:
   static constexpr int32_t L1_PERIOD = PostingsGroupTable::BLOCKS_PER_GROUP;
   static constexpr int32_t kCheckpointStride = 8;
   static inline int32_t checkpointStrideForTests = kCheckpointStride;
+
+  static size_t routingWorkspace(uint64_t terms, bool filesystem, size_t longestTerm) {
+    auto blocks = Postings::termBlockCount(terms);
+    return 3 * blocks * sizeof(uint64_t) + TrieBuilder::encodedWorkspace(blocks, filesystem, longestTerm)
+        + DictionaryRouting::guideWorkspace(blocks, filesystem, longestTerm);
+  }
 
   // A run's first term, block and postings offsets within the partition.
   struct RunStart {
@@ -2162,7 +2178,8 @@ public:
     return numTerms + (int64_t)termList.size();
   }
 
-  void endTerm(TermRef term) {
+  template<bool ReportFrequency = false>
+  auto endTerm(TermRef term) {
     unused(term);
     auto docfreq = getDocFreq();
     // For fields that don't index freqs, ttf is *defined* as docfreq (each doc counts
@@ -2176,7 +2193,8 @@ public:
     if (totalTermFreq == 0) {
       // term with no documents, remove term we just added
       termList.pop_back();
-      return;
+      if constexpr (ReportFrequency) return std::pair((int64_t)0, sumTotalTermFreq);
+      else return;
     }
     if (summaryDocs) checkFrequentOrdinalCount(numTerms + (int64_t)termList.size());
     if (docfreq >= summaryCutoff) {
@@ -2316,6 +2334,7 @@ public:
     if (termList.size() == Postings::TERMS_BLOCK_SIZE) {
       flushTerms(false);
     }
+    if constexpr (ReportFrequency) return std::pair(totalTermFreq, sumTotalTermFreq);
   }
 
 private:

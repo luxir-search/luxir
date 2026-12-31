@@ -59,6 +59,7 @@ struct ResolvedField {
   std::optional<bool> norms;
   std::optional<bool> offsets;
   std::optional<bool> endpos;
+  std::optional<int32_t> commonGrams;
   std::optional<bool> storedPhrases;
   std::optional<ApiDateUnit> dateUnit;
   std::optional<int32_t> scale;
@@ -297,8 +298,10 @@ static ResolvedField physicalSettings(std::string_view name, const api::FieldDef
   }
   r.norms = def.norms ? def.norms : parentResolved.norms;
   r.offsets = def.offsets ? def.offsets : parentResolved.offsets;
-  if (r.type == FieldClass::TEXT)
+  if (r.type == FieldClass::TEXT) {
     r.endpos = def.endpos ? def.endpos : parentResolved.endpos;
+    r.commonGrams = def.common_grams ? def.common_grams : parentResolved.commonGrams;
+  }
   r.storedPhrases = def.stored_phrases ? def.stored_phrases : parentResolved.storedPhrases;
   r.dateUnit = def.unit ? def.unit : parentResolved.dateUnit;
   if (r.dateUnit && *r.dateUnit != ApiDateUnit::MS && *r.dateUnit != ApiDateUnit::NS) {
@@ -554,6 +557,10 @@ static void validateDirectProps(const SourceEntry& entry, const ResolvedField& r
   std::string name(entry.name);
   if (def.endpos && (!r.hasType || r.type != FieldClass::TEXT))
     throw SchemaError("endpos is only valid for text fields (field: " + name + ")");
+  if (def.common_grams && (!r.hasType || r.type != FieldClass::TEXT))
+    throw SchemaError("common_grams is only valid for text fields (field: " + name + ")");
+  if (def.common_grams && *def.common_grams <= 0)
+    throw SchemaError("common_grams must be a positive integer (field: " + name + ")");
   if (r.pluginType && !r.hasType) {
     // A plugin-typed field's physical settings belong to its type's outputs.
     if (def.index || def.column || def.stored || def.stored_copy || def.stored_resource
@@ -775,6 +782,8 @@ struct FieldCompiler {
     IndexOptions indexOptions = r.indexOptions.value_or(IndexOptions::POSITIONS);
     if (r.endpos.value_or(false) && (index != IndexMode::MATCH || indexOptions != IndexOptions::POSITIONS))
       throw SchemaError("endpos requires indexed positions (field: " + std::string(name) + ")");
+    if (r.commonGrams && (index != IndexMode::MATCH || indexOptions != IndexOptions::POSITIONS))
+      throw SchemaError("common_grams requires indexed positions (field: " + std::string(name) + ")");
     if (indexOptions == IndexOptions::DOCS && r.norms.value_or(false)) {
       throw SchemaError("norms: true is unsupported at index_options docs (field: " + std::string(name) + ")");
     }
@@ -910,6 +919,7 @@ struct FieldCompiler {
         text->storedPhrases = r.storedPhrases.value_or(false);
         text->offsets = r.offsets.value_or(true);
         text->endpos = r.endpos.value_or(false);
+        text->commonGrams = r.commonGrams.value_or(0);
         ft = std::move(text);
         break;
       }
@@ -1733,6 +1743,11 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
         auto flags = FieldType::COLUMN_STORED | FieldType::DERIVED
             | (type.flags_ & (FieldType::MULTI_VALUED | FieldType::MULTI_ARRAY));
         return std::make_shared<ValueEndsFieldType>(name, flags);
+      });
+      if (text.commonGrams) project(commonGramName(type.name()), [](std::string_view name) {
+        auto flags = FieldType::INDEX_DOCS_FREQS_POSITIONS | FieldType::OMIT_NORMS
+            | FieldType::DERIVED | FieldType::OUTPUT_EXPLICIT;
+        return std::make_shared<TextFieldType>(name, flags, "keyword");
       });
     };
     projectText(*logical->primary);

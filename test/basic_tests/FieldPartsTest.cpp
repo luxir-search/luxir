@@ -314,6 +314,28 @@ TEST(FieldRecordCodecTest, zeroDocFieldWithPartsIsWriterMisuse) {
   EXPECT_THROW(writer.finish(), std::logic_error);
 }
 
+TEST(FieldRecordCodecTest, commonGramLimitRequiresPositionalNormFreeText) {
+  MemPool pool;
+  IndexFieldInfo field;
+  field.header.name = PackedTerm(pool, "text");
+  field.header.type = FieldType::TEXT;
+  field.header.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS | FieldType::OMIT_NORMS;
+  field.setPresence({1, {}});
+  field.commonGrams = {7, 0};
+  field.header.parts.add(FieldPart::GRAM_LIMIT);
+  EncodedFieldRecord valid(field, 1);
+  auto decoded = FieldRecordCodec::decode(valid.bytes, 1, {}, 0);
+  ASSERT_NE(nullptr, decoded->commonGrams());
+  EXPECT_EQ(7, decoded->commonGrams()->minTtf);
+  EXPECT_EQ(0u, decoded->commonGrams()->numWords);
+
+  auto invalid = valid.bytes;
+  invalid[valid.headerBytes] = 0;  // Zero cutoff.
+  EXPECT_THROW(FieldRecordCodec::decode(invalid, 1, {}, 0), SegmentCorruptError);
+  field.header.flags = FieldType::INDEX_DOCS_FREQS | FieldType::OMIT_NORMS;
+  EXPECT_THROW(EncodedFieldRecord(field, 1), std::logic_error);
+}
+
 TEST(FieldRecordCodecTest, textNormsPartMustMatchFlags) {
   MemPool pool;
   const auto offset = IndexFormat::HEADER.size();

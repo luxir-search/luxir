@@ -316,6 +316,12 @@ void fillServiceStats(LuxirNode& node, api::ServiceStats& dst, std::pmr::memory_
   dst.documents_rejected = counter(MetricCounter::DOCUMENTS_REJECTED);
   dst.delete_ids_accepted = counter(MetricCounter::DELETE_IDS_ACCEPTED);
   dst.document_errors = errorKinds(counts.documentErrors, resource);
+  std::span<const std::pair<std::string_view, uint64_t>> omissionEntries;
+  auto* omissions = api::build::allocArray(omissionEntries, commonGramOmissionCounters.size(), resource);
+  for (const auto& [metric, reason] : commonGramOmissionCounters) {
+    *omissions++ = {reason, counter(metric)};
+  }
+  dst.common_grams_omitted = {omissionEntries};
   fillActivity(dst.flush, counts, metricActivity(MetricStage::FLUSH), resource);
   fillActivity(dst.commit, counts, metricActivity(MetricStage::COMMIT), resource);
   fillActivity(dst.merge_publish, counts, metricActivity(MetricStage::MERGE_PUBLISH), resource);
@@ -573,6 +579,7 @@ void fillFieldBytes(api::IndexStats& dst, IndexReader& reader, const Stats& src,
   struct Totals {
     FieldBytes bytes;
     uint32_t segments = 0;
+    uint32_t commonGramSegments = 0;
     uint64_t vectorIndex = 0;
   };
   std::map<std::string, Totals, std::less<>> byField;
@@ -589,6 +596,9 @@ void fillFieldBytes(api::IndexStats& dst, IndexReader& reader, const Stats& src,
       totals.bytes.terms += field.terms;
       totals.bytes.postings += field.postings;
       totals.bytes.positions += field.positions;
+      totals.bytes.commonGramPairs += field.commonGramPairs;
+      totals.bytes.commonGramWords += field.commonGramWords;
+      totals.commonGramSegments += field.commonGramPairs != 0;
     }
   }
   for (const auto& segment : src.segmentStats) {
@@ -618,6 +628,9 @@ void fillFieldBytes(api::IndexStats& dst, IndexReader& reader, const Stats& src,
     entry.stored_bytes = b[FieldBytes::STORED];
     entry.vector_bytes = b[FieldBytes::VECTORS];
     entry.vector_index_bytes = totals.vectorIndex;
+    entry.common_gram_pairs = totals.bytes.commonGramPairs;
+    entry.common_gram_words = totals.bytes.commonGramWords;
+    entry.common_gram_segments = totals.commonGramSegments;
     entry.bytes = totals.bytes.total() + totals.vectorIndex;
     entry.docs = totals.bytes.docs;
     entry.values = totals.bytes.values;

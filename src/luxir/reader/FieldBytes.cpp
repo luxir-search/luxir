@@ -26,6 +26,10 @@ void addField(const DecodedFieldRecord& info, int32_t maxDoc, FieldBytes& out) {
       add(Kind::POSITIONS, run.positions);
     }
   }
+  if (const auto* grams = info.commonGrams()) {
+    out.commonGramWords = grams->numWords;
+    out.commonGramPairs = out.terms;
+  }
   add(Kind::TERM_INDEX, info.idFilter());
   add(Kind::TERM_INDEX, info.frequentTerms());
   const auto* ends = info.valueEnds();
@@ -54,7 +58,7 @@ void addField(const DecodedFieldRecord& info, int32_t maxDoc, FieldBytes& out) {
       add(Kind::STORED, slice);
     }
   }
-  add(Kind::DOCS_WITH_FIELD, info.docsBitmap());
+  if (!info.commonGrams()) add(Kind::DOCS_WITH_FIELD, info.docsBitmap());  // A pair field shares its parent's.
   add(Kind::COLUMN_INDEX, info.endValueRanks());
   add(Kind::COLUMN_INDEX, info.owners());
 }
