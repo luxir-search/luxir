@@ -41,6 +41,7 @@
 #include "luxir/query/SimpleQueryLowering.h"
 #include "luxir/search/RangeFacetGrid.h"
 #include "luxir/query/BooleanQuery.h"
+#include "luxir/query/PhraseQuery.h"
 #include "luxir/query/ForcePrepareQuery.h"
 #include "luxir/query/MinScoreQuery.h"
 #include "luxir/query/ProtobufQueryParser.h"
@@ -2505,6 +2506,31 @@ public:
         mandatory, std::span<Query*>{}, std::span<Query*>{}, filters);
   }
 
+  std::span<Query*> quoteLeadQueries(const SimpleQueryWords& quote) {
+    if (req.flags & RequestFlags::DISABLE_COMMON_GRAMS) return {};
+    auto& reader = *view();
+    bool hasPairs = false;
+    for (const auto& target : quote.typed.fields) {
+      const auto& phrase = quote.phrase[(size_t)target.group];
+      if (phrase.terms.size() < 3) return {};
+      if (hasPairs) continue;
+      auto finished = phrase.positions.first(phrase.terms.size() - 1);
+      if (std::ranges::adjacent_find(finished, [](int32_t a, int32_t b) { return (int64_t)b - a == 1; })
+          == finished.end()) continue;
+      hasPairs = reader.field(target.name).hasCommonGrams();
+    }
+    if (!hasPairs) return {};
+    auto leads = req.requestPool.make_span<Query*>(quote.typed.fields.size());
+    for (size_t i = 0; i < leads.size(); ++i) {
+      const auto& target = quote.typed.fields[i];
+      const auto& phrase = quote.phrase[(size_t)target.group];
+      size_t finished = phrase.terms.size() - 1;
+      leads[i] = req.requestPool.make<PhraseQuery>(target.name, req.requestPool.copy_span(phrase.terms.first(finished)),
+                                                  phrase.positions.first(finished));
+    }
+    return leads;
+  }
+
   void classifySelections(const OpsMap& ops, std::span<ParsedFilter> filters, size_t explicitCount) {
     for (size_t i = 0; i < filters.size(); ++i) {
       filters[i].selection = i >= explicitCount || std::ranges::any_of(filters[i].exceptOps, [&](std::string_view key) {
@@ -2889,7 +2915,7 @@ public:
 
     constexpr int64_t quoteDepth = ListStep::OpenQuote::DEPTH;
     bool tryQuote = !pins && quote && placement == TopDocsPlacement::ROOT_OP && list->step == 0
-        && !list->triedOpenQuote && limit > 0
+        && list->quoteDepth > 0 && limit > 0
         && countLimit <= quoteDepth && !collapse && !diversify
         && !req.resolvedFields && !req.testForcePrepare && !routedFilters
         && filters.size() == explicitFilters.size()
@@ -2911,7 +2937,7 @@ public:
     };
     query = withMinScore(tryQuote ? quote->words : query);
     Query* domainQuery = query;
-    if (tryQuote) topCount = quoteDepth;
+    if (tryQuote) topCount = list->quoteDepth;
     else if (list && list->confirmedQuoteRows) topCount = 0;
 
     // By default TopDocs filters are ordinary Boolean filter clauses, so one
@@ -2978,6 +3004,10 @@ public:
       std::ranges::transform(filters, clauses.begin(), &ParsedFilter::query);
       quoteCountQuery = foldListFilters(withMinScore(resultQuery), clauses);
     }
+    // Facets that can count the word domain do so on the first try. Exact
+    // facets come from the later phrase pass.
+    auto quoteLeads = tryQuote && (exactQuoteTry || topDocsReq.ops.empty())
+        ? quoteLeadQueries(*quote->analyzed) : std::span<Query*>{};
     // One unconditional serial pass validates the complete effective query,
     // including score decorations that an unscored Weight would not consume.
     // Folded filters are already children of query; passive filters remain
@@ -2985,6 +3015,7 @@ public:
     query->validateLogical(*planningContext);
     if (quoteCountQuery) quoteCountQuery->validateLogical(*planningContext);
     else if (tryQuote) resultQuery->validateLogical(*planningContext);
+    for (auto* lead : quoteLeads) lead->validateLogical(*planningContext);
     if (domainQuery != query && req.testForcePrepare) {
       // The test-only domain product has its own ForcePrepareQuery root. Its
       // child is already in the effective tree, but the wrapper itself is a
@@ -3081,6 +3112,7 @@ public:
             .pureCountShape = pureCountShape,
             .estimateCount = estimateCount && !tryQuote,
             .quoteCountQuery = quoteCountQuery,
+            .quoteLeads = quoteLeads,
         });
     qr->pins = pins;
     matchKeys->plan(*planningContext);

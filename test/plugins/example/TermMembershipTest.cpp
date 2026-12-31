@@ -14,7 +14,11 @@
 
 #include "luxir/plugin/Registries.h"
 #include "luxir/query/QueryPruning.h"
+#include "luxir/query/ReadDeclarer.h"
 #include "luxir/query/TermFactsCache.h"
+#include "luxir/search/ProtobufSearchParser.h"
+#include "luxir/search/ops/RootOp.h"
+#include "luxir/search/ops/TopDocsReq.h"
 #include "luxir/server/JsonRequest.h"
 #include "luxir/util/MemPool.h"
 #include "luxir/util/Uuid.h"
@@ -70,7 +74,7 @@ protected:
     {
       // Two segments whose term bounds [aa, zz] admit anything between.
       CollectionHelper helper(node, "logs");
-      setSchema(helper, std::format(R"({{"fields":{{"a_s":"string","t_w":"text"}},{}}})", OVERLAY));
+      setSchema(helper, std::format(R"({{"fields":{{"a_s":"string","t_w":{{"type":"text","common_grams":1500}}}},{}}})", OVERLAY));
       int segments = 0;
       for (std::string_view segment : {"s1", "s2"}) {
         mergedSegment(helper, {flatdoc("id", std::string(segment) + "a", "a_s", "aa", "t_w", "aa zz")},
@@ -229,6 +233,39 @@ TEST_F(TermMembershipTest, aStagedLookupOfAProvenAbsentTermReadsNothing) {
 
 TEST_F(TermMembershipTest, presentTermsAreUnaffected) {
   EXPECT_EQ((std::set<std::string>{"s1a", "s2a"}), search(term("aa")).first);
+}
+
+TEST_F(TermMembershipTest, QuoteLeadOverlayIsOnlyVisitedByVerification) {
+  LuxirNode node(config);
+  CollectionHelper helper(node, "logs");
+  auto writer = helper.getIndexWriter();
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  auto counts = std::make_shared<StrictStorageCounters>();
+  StrictDirectory dir(std::shared_ptr<Directory>(writer, &writer->dir), counts, StrictWholeFiles::DENY);
+  auto req = localReq(helper.getSearchEngine());
+  req->reader = std::make_shared<IndexReader>(dir, snapshot);
+  req->schema = req->reader->schema();
+  parseQueryRequest(R"({"limit":1,"count_limit":0,"query":{"instant_query":{
+      "q":"\"aa mmpresent mmp","fields":["t_w"],"relax":false}}})", req->rawRequest(), req->mr);
+  auto* root = ProtobufSearchParser(*req).parse();
+  auto& op = static_cast<TopDocsReq&>(*root->subOps.at("q"));
+  ASSERT_NE(nullptr, op.openQuote);
+  ReadFrameBinding binding(ReadFrame::independent(&req->readScope));
+#ifndef NDEBUG
+  // Exercise the projection in isolation from request materialization.
+  op.planning.requestStage = nullptr;
+#endif
+  op.selectSources(SourceSelectionTiming::ORDERED);
+  size_t overlayPins = 0;
+  counts->observeChecks([&](std::string_view, ReadExtent, PartKind kind) { overlayPins += kind == PartKind::OVERLAY; });
+  auto reset = scope_guard([&] { counts->observeChecks({}); });
+  ReadDeclarer projection(std::pmr::new_delete_resource());
+  op.declareReads(projection);
+  EXPECT_EQ(0u, overlayPins);
+  ReadVerification verifier(false);
+  op.declareReads(verifier);
+  EXPECT_GT(overlayPins, 0u);
 }
 
 // The overlay here lies on purpose. Filtering on a wrong proof loses hits, which

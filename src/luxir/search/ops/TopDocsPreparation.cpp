@@ -342,6 +342,11 @@ void TopDocsReq::declareReads(ReadDeclarer& reads) const {
   if (preparation.quoteCountQuery) {
     reads.independentRoot(*preparation.quoteCountQuery, planning, membership, {WeightRole::QUOTE_COUNT});
   }
+  if (reads.tracksOccurrences()) {
+    int32_t flags = membership | (view->hasCachedBaseImages() ? Query::TERM_STATS_ONLY : 0);
+    for (size_t i = 0; i < preparation.quoteLeads.size(); ++i)
+      reads.independentRoot(*preparation.quoteLeads[i], planning, flags, {WeightRole::QUOTE_LEAD, i});
+  }
   if (!selected.omitMainWeight) {
     reads.independentRoot(*query, planning, selected.mainWeightFlags, {WeightRole::MAIN});
     if (preparation.routedFilters)
@@ -667,6 +672,7 @@ void TopDocsReq::materialize() {
     quoteCountWeight = qcontext->createRootWeight(*preparation.quoteCountQuery,
         Query::membershipWeightFlags(requestFlags), {WeightRole::QUOTE_COUNT});
   }
+  if (!preparation.quoteLeads.empty()) buildQuoteLeads(*qcontext, requestFlags);
   weightContext = qcontext;
   this->weight = weight;
   this->variantMembershipWeight = variantMembershipWeight;
