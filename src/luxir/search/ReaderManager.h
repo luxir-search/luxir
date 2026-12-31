@@ -82,6 +82,9 @@ public:
   // Null without a node; set as `metrics` is.
   std::shared_ptr<TermHeadsFields> termHeads;
   std::shared_ptr<WordRowsFields> wordRows;
+  std::shared_ptr<ColumnCodesFields> columnCodes;
+  // For each reader that this one opens.
+  ReaderCaches caches() const { return {filterCache, termHeads, wordRows, columnCodes}; }
   alignas(64) std::atomic<std::shared_ptr<IndexReader>> indexReader;
 private:
   std::unique_ptr<Freshness> freshness; // Cold shared-store state follows the unchanged local hot members.

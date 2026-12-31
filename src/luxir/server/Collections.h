@@ -30,6 +30,7 @@ namespace api { struct SchemaDef; }
 class ControlExecutor;
 class TermHeadsCache;
 class WordRowsCache;
+class ColumnCodesCache;
 
 // Owns a node's collections: storage, the name -> collection map, and every
 // transition of it (startup discovery, creation, activation of a new
@@ -137,6 +138,7 @@ private:
   std::shared_ptr<Metrics> metrics;
   const std::shared_ptr<TermHeadsCache> termHeads;
   const std::shared_ptr<WordRowsCache> wordRows;
+  const std::shared_ptr<ColumnCodesCache> columnCodes;
   const LuxirConfig& config;
   const std::string lifetime;
   CollectionEvents& events;
@@ -227,6 +229,7 @@ public:
   std::optional<api::ObjectMergeStageStats> objectMergeStageStats() const;
   Collections(const LuxirConfig& config, std::string lifetime, CollectionEvents& events, IndexRamBudget& indexRamBudget,
               oneapi::tbb::task_arena& arena, std::shared_ptr<TermHeadsCache> termHeads, std::shared_ptr<WordRowsCache> wordRows,
+              std::shared_ptr<ColumnCodesCache> columnCodes,
               std::shared_ptr<Metrics> metrics = Metrics::detached(),
               CommitSnapshotRegistry::Now now = CommitSnapshotRegistry::Clock::now);
   ~Collections();

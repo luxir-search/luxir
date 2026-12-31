@@ -199,17 +199,6 @@ bool waitForMergesCommit(IndexWriter& iw) {
   return msg.success;
 }
 
-// Polls until `done` holds, so a missed event fails the test instead of hanging it.
-template <class Done>
-bool eventually(Done done) {
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (!done()) {
-    if (std::chrono::steady_clock::now() > deadline) return false;
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  return true;
-}
-
 // The graph may still complete a pass that timed out, so it keeps the message.
 void runDeletePass(IndexWriter& writer) {
   auto pass = std::make_unique<TimedCommitMessage>();

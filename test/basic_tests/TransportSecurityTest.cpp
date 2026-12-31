@@ -1,21 +1,26 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Listener roles (data vs admin), TLS on HTTP, gRPC and replication, and the
+// Listener roles, TLS on HTTP, gRPC and replication, and the
 // redaction of unclassified errors.
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <thread>
 
 #include <boost/beast/ssl.hpp>
+#include <CLI/CLI.hpp>
+#include <google/protobuf/descriptor.h>
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/security/credentials.h>
 
 #include "luxir/server/GRPCServer.h"
+#include "luxir/server/HttpRouteRegistry.h"
 #include "luxir/server/HttpServer.h"
 #include "luxir/server/Tls.h"
 #include "luxir/store/FileIOException.h"
@@ -90,6 +95,29 @@ grpc::Status search(const std::shared_ptr<grpc::Channel>& channel) {
   return stream.Finish();
 }
 
+grpc::Status rawCall(grpc::Channel& channel, const char* path, std::string_view body = "") {
+  grpc::Slice slice(body.data(), body.size());
+  grpc::ByteBuffer request(&slice, 1), response;
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + 10s);
+  grpc::internal::RpcMethod method(path, nullptr, grpc::internal::RpcMethod::NORMAL_RPC);
+  return grpc::internal::BlockingUnaryCall<grpc::ByteBuffer, grpc::ByteBuffer>(
+      &channel, method, &context, request, &response);
+}
+
+// The path of every method that the services of luxir.proto declare.
+std::vector<std::string> declaredMethods() {
+  std::vector<std::string> paths;
+  const auto* searcher = google::protobuf::DescriptorPool::generated_pool()->FindServiceByName("luxir.Searcher");
+  for (int s = 0; searcher && s < searcher->file()->service_count(); ++s) {
+    const auto* service = searcher->file()->service(s);
+    for (int m = 0; m < service->method_count(); ++m) {
+      paths.push_back("/" + std::string(service->full_name()) + "/" + std::string(service->method(m)->name()));
+    }
+  }
+  return paths;
+}
+
 std::string readFile(const std::string& path) {
   std::ifstream in(path);
   return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -159,10 +187,202 @@ TEST_F(TransportSecurityTest, grpcListenersSplitDataAndAdmin) {
   EXPECT_EQ(grpc::StatusCode::UNIMPLEMENTED, search(adminChannel).error_code());
 }
 
+TEST_F(TransportSecurityTest, searchListenerOptions) {
+  LuxirConfig config;
+  CLI::App app;
+  config.addOptions(app);
+  EXPECT_EQ("127.0.0.1", config.server.search.host);
+  app.parse("--server.search.host=0.0.0.0");
+  EXPECT_FALSE(config.server.search.http_port.has_value());
+  EXPECT_FALSE(config.server.search.grpc_port.has_value());
+
+  app.parse("--server.search.host=::1 --server.search.http.port=0 --server.search.grpc.port=9501");
+  config.normalize();
+  EXPECT_EQ("::1", config.server.search.host);
+  EXPECT_EQ(0, config.server.search.http_port);
+  EXPECT_EQ(9501, config.server.search.grpc_port);
+  EXPECT_THROW(app.parse("--server.search.http.port=-1"), CLI::ValidationError);
+  EXPECT_THROW(app.parse("--server.search.grpc.port=65536"), CLI::ValidationError);
+}
+
+TEST_F(TransportSecurityTest, listenersHaveTheirOwnPorts) {
+  auto accepts = [](std::string searchHost, int port, bool http) {
+    LuxirConfig config;
+    config.server.search.host = std::move(searchHost);
+    (http ? config.server.search.http_port : config.server.search.grpc_port) = port;
+    config.normalize();
+    try { config.server.checkPorts(); } catch (const std::invalid_argument&) { return false; }
+    return true;
+  };
+  EXPECT_TRUE(accepts("127.0.0.1", 9404, true));
+  EXPECT_TRUE(accepts("127.0.0.1", 0, true));
+  for (int port : {9400, 9401, 9402, 9403}) {  // the defaults of the others
+    for (bool http : {true, false}) {
+      EXPECT_FALSE(accepts("127.0.0.1", port, http)) << port;
+      EXPECT_FALSE(accepts("localhost", port, http)) << port;
+      EXPECT_TRUE(accepts("127.0.0.2", port, http)) << port;
+    }
+  }
+}
+
+TEST_F(TransportSecurityTest, httpSearchListener) {
+  LuxirNode node;
+  CollectionHelper h(node, "main");
+  ASSERT_TRUE(h.index(flatdoc("id", "a", "title_w", "apple"), UpdateMessage::NO_COMMIT).success);
+  ASSERT_TRUE(h.index(flatdoc("id", "b", "title_w", "apple"), UpdateMessage::COMMIT).success);
+  HttpServer server(node, 1, 0);
+  server.listen("127.0.0.1", ListenerRole::SEARCH);
+  server.start();
+
+  auto getResponse = httpRequest(server.getPort(), http::verb::get, "/collections/main/_search?query=*%3A*&fields=id");
+  ASSERT_EQ(200, getResponse.result_int()) << getResponse.body();
+  EXPECT_NE(std::string::npos, getResponse.body().find(R"("id":"a")")) << getResponse.body();
+  HttpReq request(server.getPort());
+  request.matchQuery("title_w", "apple").limit(2).batchSize(1).fields({"id"}).execute();
+  ASSERT_EQ(200, request.status()) << request.rawResponse();
+  EXPECT_GT(request.lineCount(), 1u);
+  auto ids = request.ids();
+  std::ranges::sort(ids);
+  EXPECT_EQ((std::vector<std::string>{"a", "b"}), ids);
+
+  for (auto path : {"/health", "/ready"}) {
+    EXPECT_EQ(200, httpRequest(server.getPort(), http::verb::get, path).result_int()) << path;
+  }
+  ASSERT_TRUE(HttpRouteRegistry::global().match("/_plugins/example/ping"));
+  HttpServer everything(node, 1, 0);
+  everything.listen("127.0.0.1", ListenerRole::ALL);
+  everything.start();
+  using enum http::verb;
+  auto refused = [&](http::verb method, std::string_view path) {
+    // The path exists: another listener answers a wrong method with 405.
+    EXPECT_EQ(405, httpRequest(everything.getPort(), patch, path).result_int()) << path;
+    auto res = httpRequest(server.getPort(), method, path);
+    EXPECT_EQ(404, res.result_int()) << path << ' ' << res.body();
+    if (method != head) {
+      EXPECT_NE(std::string::npos, res.body().find("wrong_listener")) << path << ' ' << res.body();
+    }
+  };
+  for (auto [method, path] : {std::pair{get, "/"},
+         {get, "/tenants"}, {post, "/collections/main/_update"},
+         {get, "/collections/main/_doc/a/_search"}, {get, "/collections/main/_doc/a"},
+         {delete_, "/collections/main/_doc/a"}, {post, "/collections/main/_mget"},
+         {post, "/collections/main/_delete"}, {get, "/metrics"},
+         {get, "/_replication/status"}, {get, "/_replication/watch"},
+         {post, "/_replication/installed"}, {get, "/_plugins/example/ping"},
+         {get, "/_plugins/example/control_ping"}, {get, "/_plugins/example/io_ping"},
+         {post, "/collections/main/_sample"}, {post, "/collections/main/_example_index"},
+         {post, "/health"}, {delete_, "/collections/main/_search"}}) {
+    refused(method, path);
+  }
+  auto noRoute = httpRequest(server.getPort(), get, "/not-a-route?pretty=bad");
+  EXPECT_EQ(404, noRoute.result_int()) << noRoute.body();
+  for (auto [method, path] : {std::pair{get, "/collections"},
+         {get, "/collections/_list"}, {post, "/collections/_list"},
+         {post, "/collections/_create"}, {put, "/collections/_create"}, {post, "/collections/_delete"},
+         {post, "/collections/_rename"}, {post, "/collections/_swap"}, {post, "/collections/_split"},
+         {get, "/collections/main/_schema"}, {post, "/collections/main/_schema"},
+         {get, "/_stats"}, {get, "/collections/main/_stats"},
+         {get, "/collections/main/_snapshot"}, {head, "/collections/main/_snapshot"},
+         {get, "/collections/main/_snapshot/files/index"}, {head, "/collections/main/_snapshot/files/index"}}) {
+    refused(method, path);
+    refused(method, std::string("/tenants/t0") + path);
+  }
+  auto update = httpRequest(server.getPort(), post, "/collections/main/_update",
+                            "{\"id\":\"c\"}\n", "application/x-ndjson");
+  EXPECT_EQ(404, update.result_int());
+  EXPECT_NE(std::string::npos, update.body().find("wrong_listener")) << update.body();
+
+  node.beginDrain();
+  auto ready = httpRequest(server.getPort(), get, "/ready");
+  EXPECT_EQ(503, ready.result_int());
+  EXPECT_EQ("{\"status\":\"not ready\"}\n", ready.body());
+}
+
+TEST_F(TransportSecurityTest, grpcSearchListener) {
+  LuxirConfig config;
+  config.server.grpc.reflection = true;
+  LuxirNode node(config);
+  CollectionHelper h(node, "main");
+  ASSERT_TRUE(h.index(flatdoc("id", "a"), UpdateMessage::NO_COMMIT).success);
+  ASSERT_TRUE(h.index(flatdoc("id", "b"), UpdateMessage::COMMIT).success);
+
+  RunningGrpc data(node, ListenerRole::DATA);
+  auto dataChannel = grpc::CreateChannel(data.address(), grpc::InsecureChannelCredentials());
+  TlsTestCerts certs;
+  RunningGrpc server(node, ListenerRole::SEARCH, certs.server());
+  grpc::SslCredentialsOptions options;
+  options.pem_root_certs = readFile(certs.caCert);
+  auto channel = grpc::CreateChannel(server.address(), grpc::SslCredentials(options));
+
+  auto methods = declaredMethods();
+  EXPECT_LT(10u, methods.size());
+  EXPECT_EQ(1, std::erase(methods, rpc::Search));
+  for (const auto& method : methods) {
+    auto refusal = rawCall(*channel, method.c_str());
+    EXPECT_EQ(grpc::StatusCode::UNIMPLEMENTED, refusal.error_code()) << method;
+    EXPECT_NE(std::string::npos, refusal.error_message().find("search listener")) << method << refusal.error_message();
+  }
+  for (const char* path : {"/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
+                          "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo"}) {
+    std::string_view listServices("\x3a\x00", 2);  // list_services = ""
+    EXPECT_TRUE(rawCall(*dataChannel, path, listServices).ok()) << path;
+    EXPECT_EQ(grpc::StatusCode::UNIMPLEMENTED, rawCall(*channel, path, listServices).error_code()) << path;
+  }
+  EXPECT_TRUE(rawCall(*channel, "/grpc.health.v1.Health/Check").ok());
+  {
+    grpc::ClientContext context;
+    context.set_deadline(std::chrono::system_clock::now() + 10s);
+    grpc::internal::RpcMethod method("/grpc.health.v1.Health/Watch", nullptr, grpc::internal::RpcMethod::SERVER_STREAMING);
+    grpc::Slice empty;
+    grpc::ByteBuffer request(&empty, 1), response;
+    std::unique_ptr<grpc::ClientReader<grpc::ByteBuffer>> watch(
+        grpc::internal::ClientReaderFactory<grpc::ByteBuffer>::Create(channel.get(), method, &context, request));
+    EXPECT_TRUE(watch->Read(&response));
+    context.TryCancel();
+    EXPECT_EQ(grpc::StatusCode::CANCELLED, watch->Finish().error_code());
+  }
+  auto plaintext = grpc::CreateChannel(server.address(), grpc::InsecureChannelCredentials());
+  EXPECT_EQ(grpc::StatusCode::UNAVAILABLE, rawCall(*plaintext, "/grpc.health.v1.Health/Check").error_code());
+
+  auto req = localReq(node.getSearchEngine());
+  req->collection("main").topDocs("q").allQuery().fields({"id"}).limit(2).batchSize(1);
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + 10s);
+  HppClientReaderWriter<api::SearchRequest, api::SearchResponse> stream(channel.get(), rpc::Search, &context);
+  for (std::string_view id : {"search-1", "search-2"}) {
+    req->requestId(id);
+    ASSERT_TRUE(stream.Write(req->proto));
+  }
+  ASSERT_TRUE(stream.WritesDone());
+  Reply<api::SearchResponse> reply;
+  std::map<std::string, int64_t> docsByRequest;
+  int batches = 0;
+  while (stream.Read(&reply)) {
+    ASSERT_FALSE(reply.msg.error.has_value());
+    const auto& list = std::get<api::DocList>(reply.msg.ops.at("q")->kind);
+    docsByRequest[std::string(reply.msg.request_id)] += list.row_count;
+    ++batches;
+  }
+  auto status = stream.Finish();
+  EXPECT_TRUE(status.ok()) << status.error_message();
+  EXPECT_EQ(4, batches);
+  EXPECT_EQ((std::map<std::string, int64_t>{{"search-1", 2}, {"search-2", 2}}), docsByRequest);
+}
+
+TEST_F(TransportSecurityTest, grpcListenersCannotShareAPort) {
+  RunningGrpc data(*luxirNode, ListenerRole::DATA);
+  GRPCServer searchServer(*luxirNode, 1, data.server.getPort());
+  searchServer.listen("127.0.0.1", ListenerRole::SEARCH);
+  std::thread thread([&] { EXPECT_FALSE(searchServer.run()); });
+  EXPECT_FALSE(searchServer.waitForStart());
+  searchServer.shutdown();
+  thread.join();
+}
+
 TEST_F(TransportSecurityTest, httpsServesAndRefusesPlaintext) {
   TlsTestCerts certs;
   HttpServer server(*luxirNode, 1, 0);
-  server.listen("127.0.0.1", ListenerRole::ALL, makeServerTlsContext(certs.server()));
+  server.listen("127.0.0.1", ListenerRole::SEARCH, makeServerTlsContext(certs.server()));
   server.start();
 
   auto res = httpsRequest(server.getPort(), certs.client(), http::verb::get, "/health");

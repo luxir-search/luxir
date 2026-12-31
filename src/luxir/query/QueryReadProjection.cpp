@@ -10,11 +10,15 @@
 #include "luxir/query/DisMaxQuery.h"
 #include "luxir/query/ForcePrepareQuery.h"
 #include "luxir/query/FuzzyQuery.h"
+#include "luxir/query/GeoBoxQuery.h"
+#include "luxir/query/GeoDistanceQuery.h"
+#include "luxir/query/GeoPolygonQuery.h"
 #include "luxir/query/MinScoreQuery.h"
 #include "luxir/query/MultiTermQuery.h"
 #include "luxir/query/NumericPredicateQuery.h"
 #include "luxir/query/PhrasePrefixQuery.h"
 #include "luxir/query/PhraseQuery.h"
+#include "luxir/query/RangeFieldQuery.h"
 #include "luxir/query/RescoreQuery.h"
 #include "luxir/query/TermInSetQuery.h"
 #include "luxir/query/ToParentQuery.h"
@@ -110,6 +114,36 @@ void NumericPredicateQuery::declareReads(ReadDeclarer& reads, PlanningContext& p
   reads.field(planning, field, FIELD_PRESENCE, select([](RangeParts p) { return p == RangeParts::DOCS; }));
   reads.field(planning, field, FIELD_COLUMN, select([](RangeParts p) { return p >= RangeParts::COLUMN; }));
   reads.field(planning, field, FIELD_POINTS, select([](RangeParts p) { return p == RangeParts::COLUMN_POINTS; }));
+}
+
+void declarePointReads(ReadDeclarer& reads, Query::PlanningContext& planning, std::string_view field) {
+  if (!planning.topReader.hasCachedBaseImages()) return;
+  auto segInfos = planning.topReader.field(field);
+  if (!segInfos.exists()) return;
+  auto select = [&](bool points) {
+    return SegmentSet::select(planning.pool, planning.topReader.segments().size(), [&](size_t segment) {
+      const auto* info = segInfos.at(segment);
+      return info && info->numberColumn() && (info->points() != nullptr) == points;
+    });
+  };
+  reads.field(planning, field, FIELD_POINTS, select(true));
+  reads.field(planning, field, FIELD_COLUMN, select(false));
+}
+
+void GeoBoxQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t, float) const {
+  if (!isEmpty()) declarePointReads(reads, planning, field);
+}
+
+void GeoDistanceQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t, float) const {
+  if (!isEmpty()) declarePointReads(reads, planning, field);
+}
+
+void GeoPolygonQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t, float) const {
+  if (!isEmpty()) declarePointReads(reads, planning, field);
+}
+
+void RangeFieldQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t, float) const {
+  declarePointReads(reads, planning, field);
 }
 
 // A field some documents of a segment lack is answered from its docs bitmap;

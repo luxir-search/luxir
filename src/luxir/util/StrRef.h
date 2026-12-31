@@ -290,6 +290,7 @@ public:
   uint32_t size() const noexcept {
     return *(unsigned char *) ptr_;
   }
+  bool empty() const noexcept { return size() == 0; }
 
   char *data() const noexcept {
     return ptr_ + 1;

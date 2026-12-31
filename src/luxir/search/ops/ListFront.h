@@ -14,18 +14,18 @@
 namespace luxir {
 
 // The documents of a list that have all words, where others may lack some (see
-// ListStep::words). By a field they come before the others. By score they compete freely,
-// but those that were in the list in its first step are guarded: one that lacks a word
-// comes after the last of them, whatever their scores. All documents compete behind this
-// line. It is a matter of documents: in a list of groups one that is not the first of its
-// group sets it as well.
+// ListStep::words). They compete freely, but those that were in the list in its first step
+// are guarded: one that lacks a word comes after the last of them, whatever their scores.
+// All documents compete behind this line. It is a matter of documents: in a list of groups
+// one that is not the first of its group sets it as well. A list by a field compares the
+// missing words itself (see MatchKeys), and wants only the number of these documents.
 //
 // The list is collected like any other one, whatever is around the query that has the
 // words, and that gives its counts and the domains of its operations. If the documents
-// of its first step are known, the page follows from that. Only where one of them did not
-// get among the rows, and one of these lacks a word, there may be others to come in: then
-// the documents with all words are collected as far as the line. If they are not known, or
-// the list is not one of documents by score, all of them are, beside the list. The scores
+// of its first step are known, the ranked prefix follows from that. If one missed the ranked
+// rows and a ranked row lacks a word, collect the documents with all words as far as the line.
+// If the first step's documents are not known, or the list is not one of documents by score,
+// all documents with all words are collected beside the list. The scores
 // are the final ones in both, so what else decides on the rank of the last guarded
 // document moves the line with it.
 class ListFront : public MergeableData {
@@ -55,7 +55,7 @@ public:
 
 private:
   std::optional<Row> line;  // the last guarded document, by score
-  Rows page;
+  Rows prefix;
 
   static bool isBefore(const Row& a, const Row& b) { return a.score == b.score ? a.doc < b.doc : a.score > b.score; }
 
@@ -87,7 +87,7 @@ public:
 
   /// The first rows of the list: these documents as far as the line, and then what the
   /// list has beside them. They stay valid with this object.
-  Rows& pageOf(MergeableCollector& list, int64_t end);
+  Rows& prefixOf(MergeableCollector& list, int64_t rowsToKeep);
 };
 
 } // namespace luxir

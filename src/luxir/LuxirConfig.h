@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 #include <oneapi/tbb/info.h>
@@ -77,6 +78,13 @@ struct ServerConfig {
     bool combined = false;
   } admin;
 
+  struct Search {
+    std::string host = "127.0.0.1";
+    // Each transport is disabled until its port is set. 0 requests an OS-assigned port.
+    std::optional<int> http_port;
+    std::optional<int> grpc_port;
+  } search;
+
   TlsConfig tls;
 
   // Cap on buffered (rendered/serialized) response bytes, per HTTP connection
@@ -115,6 +123,8 @@ struct ServerConfig {
   int memory_pressure_hysteresis_percent = 5;
   int64_t memory_pressure_sample_ms = 250;
   void validate() const;
+  /// Throws when two listeners would share a port. Only for a process that listens.
+  void checkPorts() const;
   // Threads of the node's control executor (ControlExecutor): administration,
   // schema changes, collection lifecycle, replication transfers and timers,
   // and detailed stats. Dedicated OS threads outside the worker pool.
@@ -135,8 +145,12 @@ struct ServerConfig {
 
   struct Grpc {
     // <0 means "derive from the HTTP port" (http.port + 1), resolved in normalize().
-    // An explicit --server.grpc.port / -p overrides.
+    // An explicit --server.grpc.port overrides.  With unix_socket set it is not
+    // derived, and <0 means no TCP listener.
     int port = -1;
+    // Unix domain socket to listen on (a path or unix: address; empty = none).
+    std::string unix_socket;
+    std::string unix_socket_mode = "0660";  // octal
     int threads = 0;  // 0 = auto
     // Max size of one received gRPC message (a unary request or one message of
     // a stream).  Larger messages fail with RESOURCE_EXHAUSTED before they are
@@ -372,6 +386,11 @@ struct IngestConfig {
 };
 
 struct SearchConfig {
+  // A search over HTTP or gRPC runs at once if others like it recently took a
+  // thread for at most this long; the rest wait for a worker, and collections
+  // take turns (SearchScheduler). 0 turns this off: HTTP searches then all run
+  // on their connection's thread, and gRPC ones on workers in order of arrival.
+  int64_t cheap_max_us = 2000;
   // Process-wide fan-out policy, installed by LuxirConfig::apply().
   int64_t fanout_grain_us = 50;
   int64_t fanout_sibling_grain_us = 1000;
@@ -398,9 +417,14 @@ struct SearchConfig {
   // included. -1 = auto: a sixteenth of max_ram_mb, or unlimited when that is;
   // 0 builds none.
   int64_t fuzzy_tables_max_bytes = -1;
-  // Includes builds and readers pinning retired tables. Auto uses a sixteenth
-  // of the node budget, or 256 MiB with no node limit. Zero builds none.
+  // Includes builds and readers pinning retired tables. Auto uses an eighth
+  // of the node budget, but at least 256 MiB, or half of the budget if that is
+  // less. 256 MiB with no node limit. Zero builds none.
   int64_t word_rows_max_bytes = -1;
+  // One byte per document and numeric column that factors on typed text read
+  // (ColumnCodes), builds included. -1 = auto: a sixteenth of max_ram_mb, or
+  // unlimited when that is; 0 builds none.
+  int64_t column_codes_max_bytes = -1;
   // Term-dictionary expansion guards for prefix, wildcard, regex, string
   // range, and fuzzy queries (see MultiTermLimits). Zero is unlimited; a
   // request can never raise or disable them.
@@ -494,7 +518,9 @@ struct LuxirConfig {
 
   std::string log_level = "info";
   LogConfig log;
-  size_t queryCacheBytes = 64ULL * 1024 * 1024;
+  // Of each collection. -1 = auto: a 32nd of max_ram_mb, but 64 MiB at least and
+  // 256 MiB at most, which is also the value without a limit; 0 caches nothing.
+  int64_t queryCacheBytes = -1;
   FipsConfig fips;
   ServerConfig server;
   StoreConfig store;

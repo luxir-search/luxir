@@ -592,11 +592,12 @@ TEST(ItemReadTest, StressAgainstDirect) {
     while (!done.load()) f.cache->reclaim(2 * chunk, true);
   });
   for (auto& reader : readers) reader.join();
+  // The readers can be through before the reclaimer had its turn.
+  EXPECT_TRUE(waitForCache([&] { return f.cache->stats().discardedChunks > 0; }));
   done.store(true);
   reclaimer.join();
   EXPECT_EQ(0u, failures.load());
   EXPECT_GT(hits.load(), 0u);
-  EXPECT_GT(f.cache->stats().discardedChunks, 0u);
 }
 
 } // namespace

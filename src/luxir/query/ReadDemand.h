@@ -11,7 +11,8 @@ namespace luxir {
 // queries that scan the dictionary instead of seeking named terms. The
 // FIELD_PARTS products are field-wide too, read whole by numeric ranges: the
 // documents with a value, the number column (with those documents) and the
-// points.
+// points. Two-dimensional points (geo and range fields) mean their directory
+// alone: the query picks leaves from it.
 enum ReadProduct : uint8_t {
   TERM_STATS = 1, TERM_DOCS = 2, TERM_POSITIONS = 4, FIELD_NORMS = 8, TERM_DICTIONARY = 16,
   FIELD_PRESENCE = 32, FIELD_COLUMN = 64, FIELD_POINTS = 128,

@@ -24,6 +24,8 @@
 
 namespace luxir {
 
+class SynonymSet;
+
 class MergePolicySpec;
 class SegmentOverlaySpec;
 
@@ -122,7 +124,8 @@ public:
   // SchemaDef.index_sort: the order merges write their documents in (see
   // SegmentMerger). Null keeps arrival order.
   IndexSortPtr indexSort;
-  // Introduction generations for declared concrete and template representations.
+  // Introduction generations for declared concrete and template representations, and for names
+  // that are no longer declared and have a template's definition since another version.
   std::map<std::string, api::SchemaVersion, std::less<>> introducedGen;
   // SchemaDef.id_mode: what a document without an id does.
   api::SchemaDef::IdMode idMode = api::SchemaDef::IdMode::ALLOW_MISSING;
@@ -132,6 +135,7 @@ public:
   // SchemaDef.segment_overlays whose kind is registered, by name. Merges build
   // them for their outputs.
   std::vector<std::shared_ptr<const SegmentOverlaySpec>> segmentOverlays;
+  std::map<std::string, std::shared_ptr<const SynonymSet>, std::less<>> synonymSets;
   // Manifest names ("<kind>.<name>") of stored overlays whose kind is not
   // registered: nothing builds them, and commits keep the ones already built.
   std::vector<std::string> unavailableOverlays;

@@ -23,6 +23,9 @@ public:
   explicit DelegatingDirectory(std::shared_ptr<Directory> inner) : Directory(inner->privateTemps), delegate(std::move(inner)) {}
 
   void listFiles(std::vector<FileInfo>& target) override { delegate->listFiles(target); }
+  void listPrefix(std::string_view namePrefix, std::vector<FileInfo>& target) override {
+    delegate->listPrefix(namePrefix, target);
+  }
   std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override {
     return delegate->openFile(name, options);
   }

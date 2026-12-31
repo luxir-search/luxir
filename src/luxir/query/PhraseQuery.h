@@ -87,6 +87,7 @@ public:
   // groups stay one code path.
   template<class MatcherPolicy, class DocsT = DocsPosEnum, class PosT = PosEnum>
   class PhraseScorer;
+  class AnyScorer;
   using Scorer = PhraseScorer<ExactMatcher>;
   using SloppyScorer = PhraseScorer<SloppyMatcher>;
 
@@ -1686,8 +1687,18 @@ public:
     }
   };
 
+  // What every scorer of a phrase offers beyond others, whatever its slots read.
+  class AnyScorer : public Query::Scorer {
+  public:
+    // Sets the bits of the matches in [min, max), counted from base, and returns the next
+    // document, a match or not. Without words it stops at a match and returns that.
+    virtual int32_t membershipScan(int32_t min, int32_t max, uint64_t* words, int32_t base) = 0;
+    // On the current document. Not of a sloppy phrase, which only has a frequency.
+    virtual int32_t numMatches() = 0;
+  };
+
   template<class MatcherPolicy, class DocsT, class PosT>
-  class PhraseScorer final : public Query::Scorer {
+  class PhraseScorer final : public AnyScorer {
     friend MatcherPolicy;
     friend class ExactMatcher;
 
@@ -2076,7 +2087,7 @@ public:
     // gcc's inlining of the scored next()/score() paths (phrase TOP_k +0.1-
     // 0.2% instructions), and a per-match call from the fill cost COUNT ~10%.
     [[gnu::noinline]] int32_t membershipScan(int32_t min, int32_t max,
-                                             uint64_t* words, int32_t base) {
+                                             uint64_t* words, int32_t base) override {
 #ifndef NDEBUG
       // A terminal membership drain may follow either locally owned
       // iteration protocol. Externally driven enums remain with their owner.
@@ -2146,8 +2157,11 @@ public:
 
     int32_t docId() override { return docid; }
 
-    int32_t numMatches() requires (!MatcherPolicy::IS_SLOPPY) {
-      return matcher.numMatches(*this);
+    int32_t numMatches() override {
+      if constexpr (MatcherPolicy::IS_SLOPPY) {
+        assert(false);
+        return 0;
+      } else return matcher.numMatches(*this);
     }
 
     int32_t countPositionMatchesForTests() requires MatcherPolicy::IS_SLOPPY {

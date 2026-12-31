@@ -148,17 +148,16 @@ public:
   public:
     using Result = std::shared_ptr<const Table>;
     static constexpr size_t tableOverhead = sizeof(Table);
-    uint64_t limit() const { return cache.limit(); }
     bool cancelled() const;
     std::optional<typename Policy::BuildInfo> previousSize() const;
     void remember(const typename Policy::BuildInfo&);
     std::optional<Share> reserve(SegmentTableSize size);
-    SegmentTableSize estimate() const;
+    // Raises the reservation to this many bytes if that much is free. Evicts nothing.
+    bool grow(Share&, uint64_t bytes);
     // Builders keep one reservation through publication. Return its scratch
     // allowance on success, or remember a better estimate on an abandoned build.
     void shrink(Share&, uint64_t retained);
     void needs(SegmentTableSize);
-
 
     template <class Built>
     std::shared_ptr<const Table> finish(Built&& data, Share&& bytes) {
@@ -226,7 +225,7 @@ struct SegmentTableField {
   Slot* find(SegmentId);
   std::shared_ptr<const Tables> allTables();
   double saving(const Slot& slot, Clock::time_point now) const { return demand.now(now) * slot.work; }
-  Slot& slotFor(SegmentId, const DecodedFieldRecord&, int32_t maxDoc);
+  Slot& slotFor(SegmentId, const DecodedFieldRecord&);
   bool ask(Slot&, Clock::time_point);
 };
 

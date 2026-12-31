@@ -189,35 +189,97 @@ std::span<WordOccurrence> WordRows::read(int32_t doc, std::span<WordOccurrence> 
   return into.first(written);
 }
 
-SegmentTableSize WordRowsPolicy::estimatedBytes(const DecodedFieldRecord& field, int32_t maxDoc) {
-  using Context = SegmentTableCache<WordRowsPolicy>::BuildContext;
+// Calls visit(doc, positions) for the documents with the field, ascending. A document has SPARSE if its
+// words are stored with the gaps between them: arrays, long values, and what a norm does not tell exactly.
+bool WordRowsPolicy::visitLengths(PostingsReader& postings, const DecodedFieldRecord& field,
+                                  std::function_ref<bool()> cancelled, auto&& visit) {
   using Rows = WordRows;
-  uint64_t words = (uint64_t)field.indexedTotals().sumTotalTermFreq;
-  unsigned width = (unsigned)std::bit_width((uint64_t)field.indexedTotals().numTerms);
-  if (words > (uint64_t)INT64_MAX / 80) return {UINT64_MAX, UINT64_MAX};
-  auto addresses = (uint64_t)maxDoc + ((uint64_t)maxDoc + Rows::DOCS_PER_OFFSET - 1) / Rows::DOCS_PER_OFFSET * 8;
-  auto ready = Context::tableOverhead + addresses + packedBytes(words, width);
-  if ((field.flags & FieldType::MULTI_VALUED) || words > 39 * (uint64_t)field.docsWithField) {
-    ready += addresses + packedBytes(words, width + 2) - packedBytes(words, width);
-    return {ready, ready + decoderBytes + words * sparseScratchWidth(field, width)
-                + (uint64_t)field.docsWithField * sizeof(SparseRow) + ready / 8 + 4096};
+  auto left = (uint64_t)field.indexedTotals().sumTotalTermFreq;
+  auto add = [&](int32_t doc, int64_t length) {
+    // Bound dense holes by the actual token count for this segment.
+    if (length < 0 || length >= Rows::SPARSE || (uint64_t)length > left) length = Rows::SPARSE;
+    else left -= (uint64_t)length;
+    visit(doc, (uint8_t)length);
+  };
+  // Ends describe the span exactly. Arrays and long values use sparse rows:
+  // storing their absolute positions also elides every inter-value gap.
+  if (auto ends = field.valueEnds()) {
+    IntColReader column(postings, field, *ends);
+    IntColReader::BlockValues values(column, false);
+    auto* ranks = column.getEndValueRankReader();
+    const auto& docs = column.docsReader();
+    auto sparse = docs.bitmapIterator();
+    for (int32_t rank = 0; rank < docs.docsWithField(); ++rank) {
+      if (!(rank & 4095) && cancelled()) return false;
+      auto doc = docs.allRows() ? rank : sparse.next();
+      auto [first, past] = ranks ? ranks->valuesAt(rank) : std::pair<int64_t, int64_t>{rank, (int64_t)rank + 1};
+      if (first < 0 || past <= first || past > column.numValues()) {
+        throw SegmentCorruptError("invalid value-end ranks for word rows");
+      }
+      add(doc, past - first == 1 ? values.valueAt(first) : Rows::SPARSE);
+    }
+    return true;
   }
-  // A single short value normally scatters without temporary word storage.
-  return {ready, ready + decoderBytes + ready / 4 + 4096};
+  NormsReader norms(postings, field);
+  NormsReader::Iterator doc(norms);
+  for (int32_t id = doc.next(); id != NormsReader::ENDDOC; id = doc.next()) {
+    if (!(doc.rank() & 4095) && cancelled()) return false;
+    auto code = doc.value();
+    auto count = SmallFloat::byte4ToInt(code);
+    bool exact = !(field.flags & FieldType::MULTI_VALUED)
+        && count < Rows::SPARSE && SmallFloat::intToByte4(count + 1) != code;
+    // A norm is a token count, not a position extent. A word beyond this
+    // dense prefix is retained in the overflow with its absolute position.
+    add(id, exact ? count : Rows::SPARSE);
+  }
+  return true;
+}
+
+std::optional<SegmentTableSize> WordRowsPolicy::measure(PostingsReader& postings, const DecodedFieldRecord& field,
+                                                        std::function_ref<bool()> cancelled) {
+  using Rows = WordRows;
+  const auto tokens = (uint64_t)field.indexedTotals().sumTotalTermFreq;
+  const auto width = (unsigned)std::bit_width((uint64_t)field.indexedTotals().numTerms);
+  NormsReader norms(postings, field);
+  NormsReader::Iterator norm(norms);
+  uint64_t slots = 0, sparseRows = 0, longRows = 0, sparseWords = 0;
+  if (!visitLengths(postings, field, cancelled, [&](int32_t doc, uint8_t length) {
+    if (length != Rows::SPARSE) {
+      slots += length;
+      return;
+    }
+    norm.advance(doc);
+    ++sparseRows;
+    // The most words with this norm.
+    auto most = norm.value() == 255 ? tokens : (uint64_t)SmallFloat::byte4ToInt((uint8_t)(norm.value() + 1)) - 1;
+    longRows += most >= Rows::SPARSE;
+    sparseWords = std::min(sparseWords + most, tokens);
+  })) return {};
+  const auto docs = (uint64_t)postings.maxDoc();
+  const auto addresses = docs + (docs + Rows::DOCS_PER_OFFSET - 1) / Rows::DOCS_PER_OFFSET * sizeof(uint64_t);
+  auto ready = SegmentTableCache<WordRowsPolicy>::BuildContext::tableOverhead + addresses + packedBytes(slots, width);
+  longRows = std::min(longRows, tokens / Rows::SPARSE);
+  if (sparseRows) ready += addresses + packedBytes(sparseWords, width + 2) + longRows * sizeof(Rows::LongRow);
+  // An eighth for holes and stacks. The build asks for more if there is more of them.
+  return SegmentTableSize{ready, ready + ready / 8 + 4096 + decoderBytes + sparseRows * sizeof(SparseRow)
+                                     + sparseWords * sparseScratchWidth(field, width)};
 }
 
 auto WordRowsPolicy::build(SegmentTableCache<WordRowsPolicy>::BuildContext& context,
                            PostingsReader& postings, const DecodedFieldRecord& field, int64_t width)
     -> SegmentTableCache<WordRowsPolicy>::BuildContext::Result {
   using Rows = WordRows;
-  if (context.cancelled()) return {};
-  auto estimate = context.estimate();
-  if (!estimate.peak) return {};
-  auto budget = context.reserve(estimate);
-  if (!budget || context.cancelled()) return {};
-  Signal::emit("wordRowsBuild");
+  auto cancelled = [&] { return context.cancelled(); };
+  if (cancelled()) return {};
   OperationReadScope reads;
   ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
+  auto size = context.previousSize();
+  if (!size) size = measure(postings, field, cancelled);
+  if (!size) return {};
+  context.remember(*size);
+  auto budget = context.reserve(*size);
+  if (!budget || context.cancelled()) return {};
+  Signal::emit("wordRowsBuild");
   auto termsCount = (uint64_t)field.indexedTotals().numTerms;
   auto tokens = (uint64_t)field.indexedTotals().sumTotalTermFreq;
   Rows rows;
@@ -229,19 +291,17 @@ auto WordRowsPolicy::build(SegmentTableCache<WordRowsPolicy>::BuildContext& cont
   std::vector<uint32_t> narrowWords;
   std::vector<uint64_t> wideWords;
   size_t sparseTotal = 0;
+  uint64_t most = 0;  // that it had at a time
   auto hasRoom = [&](uint64_t extra) {
     uint64_t wanted = Context::tableOverhead + rows.allocatedBytes() + decoderBytes
         + bytesOf(sparseRows) + bytesOf(narrowWords) + bytesOf(wideWords) + extra;
-    if (wanted <= estimate.peak) return true;
-    // Positions, stacks and holes are not in the header totals. On an
-    // underestimate remember the peak so another build can reserve it
-    // up front. If the current budget could still work, give it one try.
-    constexpr uint64_t max = INT64_MAX;
-    uint64_t perWord = 6 * sizeof(Rows::Extra) + 10;
-    uint64_t perDoc = sizeof(SparseRow) + sizeof(Rows::LongRow) + sizeof(Rows::JumpRow) + 4;
-    auto worst = Context::tableOverhead + decoderBytes + perDoc * (uint64_t)postings.maxDoc();
-    worst = tokens > (max - worst) / perWord ? max : worst + perWord * tokens;
-    context.needs({estimate.ready, std::max(wanted, std::min(context.limit(), worst))});
+    most = std::max(most, wanted);
+    if (context.grow(*budget, wanted)) return true;
+    // Stacks and holes are not in the lengths. The next build reserves the room that this one
+    // did not get, and so it gets further each time.
+    size->peak = wanted;
+    context.remember(*size);
+    context.needs(*size);
     return false;
   };
 
@@ -251,49 +311,16 @@ auto WordRowsPolicy::build(SegmentTableCache<WordRowsPolicy>::BuildContext& cont
   rows.lengths.resize(numDocs);
   rows.offsets.resize(checkpoints);
 
-  // Ends describe the span exactly. Arrays and long values use sparse rows:
-  // storing their absolute positions also elides every inter-value gap.
-  if (auto ends = field.valueEnds()) {
-    IntColReader column(postings, field, *ends);
-    IntColReader::BlockValues values(column, false);
-    auto* ranks = column.getEndValueRankReader();
-    const auto& docs = column.docsReader();
-    auto sparse = docs.bitmapIterator();
-    for (int32_t rank = 0; rank < docs.docsWithField(); ++rank) {
-      if (!(rank & 4095) && context.cancelled()) return {};
-      auto doc = docs.allRows() ? rank : sparse.next();
-      auto [first, past] = ranks ? ranks->valuesAt(rank) : std::pair<int64_t, int64_t>{rank, (int64_t)rank + 1};
-      if (first < 0 || past <= first || past > column.numValues()) {
-        throw SegmentCorruptError("invalid value-end ranks for word rows");
-      }
-      auto end = past - first == 1 ? values.valueAt(first) : Rows::SPARSE;
-      rows.lengths[(size_t)doc] = end >= 0 && end < Rows::SPARSE ? (uint8_t)end : Rows::SPARSE;
-    }
-  } else {
-    NormsReader norms(postings, field);
-    NormsReader::Iterator doc(norms);
-    for (int32_t id = doc.next(); id != NormsReader::ENDDOC; id = doc.next()) {
-      if (!(doc.rank() & 4095) && context.cancelled()) return {};
-      auto code = doc.value();
-      auto count = SmallFloat::byte4ToInt(code);
-      bool exact = !(field.flags & FieldType::MULTI_VALUED)
-          && count < Rows::SPARSE && SmallFloat::intToByte4(count + 1) != code;
-      // A norm is a token count, not a position extent. A word beyond this
-      // dense prefix is retained in the overflow with its absolute position.
-      rows.lengths[(size_t)id] = exact ? (uint8_t)count : Rows::SPARSE;
-    }
-  }
-
-  uint64_t slots = 0;
   size_t sparseCount = 0;
+  if (!visitLengths(postings, field, cancelled, [&](int32_t doc, uint8_t length) {
+    rows.lengths[(size_t)doc] = length;
+    sparseCount += length == Rows::SPARSE;
+  })) return {};
+  uint64_t slots = 0;
   for (size_t i = 0; i < numDocs; ++i) {
     if (!(i & 4095) && context.cancelled()) return {};
     if (!(i % Rows::DOCS_PER_OFFSET)) rows.offsets[i / Rows::DOCS_PER_OFFSET] = slots;
-    auto size = rows.lengths[i];
-    // Bound dense holes by the actual token count for this segment.
-    if (size != Rows::SPARSE && size > tokens - slots) size = rows.lengths[i] = Rows::SPARSE;
-    sparseCount += size == Rows::SPARSE;
-    slots += size == Rows::SPARSE ? 0 : size;
+    slots += rows.lengths[i] == Rows::SPARSE ? 0 : rows.lengths[i];
   }
   size_t denseBytes = packedBytes(slots, rows.width);
   if (!hasRoom(denseBytes + sparseCount * sizeof(SparseRow))) return {};
@@ -480,7 +507,9 @@ auto WordRowsPolicy::build(SegmentTableCache<WordRowsPolicy>::BuildContext& cont
     std::vector<uint64_t>().swap(wideWords);
   }
   if (context.cancelled()) return {};
-  context.shrink(*budget, Context::tableOverhead + rows.allocatedBytes());
+  auto ready = Context::tableOverhead + rows.allocatedBytes();
+  context.remember({ready, std::max(ready, most)});
+  context.shrink(*budget, ready);
   return context.finish(std::move(rows), std::move(*budget));
 }
 

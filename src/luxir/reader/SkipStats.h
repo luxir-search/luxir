@@ -447,6 +447,7 @@ struct SkipStats {
   static inline int64_t numericPredicateProofIndexes = 0;
   static inline int64_t numericPartRounds = 0;
   static inline int64_t existsPartRounds = 0;
+  static inline int64_t pointPartRounds = 0;  // Rounds of geo and range field queries.
   static inline int64_t rangeFacetPointsArms = 0;
   static inline int64_t rangeExtremePointsArms = 0;
   // Range facet zones (blocks or leaves) counted whole, without a decode.
@@ -510,9 +511,20 @@ struct SkipStats {
   static inline std::array<int64_t, MAX_SWEEP_LEVELS> maxScoreCompactionKeptByLevel{};
   // Dictionary terms examined for the corrections of typed words (Spellings).
   static inline int64_t typoTermsExamined = 0;
+  static inline int64_t typoPairSampleDocs = 0;  // documents in blocks read to sample neighboring words
+  static inline int64_t quoteListsRead = 0;      // of the words that end an open quote, again for each span
+  static inline int64_t pinSpliceProbes = 0;     // ranked rows checked for replacement
+  static inline int64_t quoteCheckLiteralLists{};
+  static inline int64_t quoteCheckRowDocs{};
+  static inline int64_t quoteCheckTextDocs{};
+  static inline int64_t quoteCheckPostingDocs{};
+  static inline size_t pairPositionsHeld = 0;  // the most owed positions held in one batch
   // Documents scored by each reading of typed words that all have to match.
   static inline std::array<int64_t, 3> typoDocsByReading{};
   static inline int64_t typoDocsPassedOver{};
+  static inline int64_t typoCeilingCuts{};      // of those, by the lengths and codes of a factor
+  static inline int64_t typoFactorCuts{};       // of those, by the factor alone
+  static inline int64_t typoCeilingRuns{};      // windows they were cut from that were read in several runs
   static inline int64_t typoDocsScored{};       // by any reading, for a list or its front
   static inline int64_t proximityPositionDocs{};
   static inline int64_t proximityTextCuts{};
@@ -521,15 +533,24 @@ struct SkipStats {
   static inline int64_t proximityEssentialCuts{};
   static inline int64_t proximityUnionWalks{};
   static inline int64_t proximityUnionPostings{};
+  static inline int64_t proximityTexts{};       // documents read from their stored text
+  static inline int64_t proximityTextListsRead{};
+  static inline int64_t proximityAnalysisMismatch{};  // segment fields rejected before reading text
+  static inline int64_t proximityOtherTexts{};  // stored texts with other words than the postings
   static inline int64_t typoFrontDocsScored{};  // for the front of a list alone
 
   static void reset() {
-    typoTermsExamined = 0;
+    typoTermsExamined = typoPairSampleDocs = quoteListsRead = 0;
+    pinSpliceProbes = 0;
+    quoteCheckLiteralLists = quoteCheckRowDocs = quoteCheckTextDocs = quoteCheckPostingDocs = 0;
+    pairPositionsHeld = 0;
     typoDocsByReading = {};
-    typoDocsPassedOver = 0;
+    typoDocsPassedOver = typoCeilingCuts = typoFactorCuts = typoCeilingRuns = 0;
     typoDocsScored = typoFrontDocsScored = 0;
     proximityPositionDocs = proximityTextCuts = proximityFactCuts = proximitySingletonProofs = 0;
-    proximityEssentialCuts = proximityUnionWalks = proximityUnionPostings = 0;
+    proximityEssentialCuts = proximityUnionWalks = proximityUnionPostings = proximityTexts = 0;
+    proximityTextListsRead = 0;
+    proximityAnalysisMismatch = proximityOtherTexts = 0;
     rowOperationRows = rowOperationLeafPlans = 0;
     docBlocksDecoded = 0;
     catalogVisits = 0;
@@ -831,6 +852,7 @@ struct SkipStats {
     numericPredicateProofIndexes = 0;
     numericPartRounds = 0;
     existsPartRounds = 0;
+    pointPartRounds = 0;
     rangeFacetPointsArms = 0;
     rangeExtremePointsArms = 0;
     rangeFacetZoneRuns = 0;

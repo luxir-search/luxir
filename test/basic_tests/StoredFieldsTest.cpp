@@ -10,6 +10,8 @@
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <filesystem>
+#include <format>
 #include <numeric>
 #include <random>
 #include <set>
@@ -978,6 +980,7 @@ TEST_F(StoredFieldsTest, mergePreAdoptsLargestCopyFieldTable) {
     schema->fieldTypeMap["_stored_"] = std::make_shared<StoredFieldType>("_stored_", format);
     IndexWriter iw(snapshots, schema);
     auto addFields = [&](int docs, bool titleFirst, std::string_view body) {
+      iw.storedDictionaries.clearFieldIds();  // number the fields anew, as after a restart
       auto& inv = iw.obtainInverter();
       for (int doc = 0; doc < docs; doc++) {
         inv.startDoc();
@@ -1016,6 +1019,8 @@ TEST_F(StoredFieldsTest, mergePreAdoptsLargestCopyFieldTable) {
     auto stored = defaultStored(reader->segments()[0].postingsReader());
     EXPECT_EQ(tie ? 0 : 1, stored->fieldId("body"));
     EXPECT_EQ(tie ? 1 : 0, stored->fieldId("title"));
+    // Later segments follow the winner, so the next merge copies them.
+    EXPECT_EQ((uint32_t)stored->fieldId("body"), iw.storedDictionaries.fieldIds("", "_stored_")->idOf("body"));
     for (int doc = 0; doc < stored->maxDoc(); doc++) {
       EXPECT_TRUE(stored->readField(doc, "body", [&](std::span<const std::string_view> values) {
         ASSERT_EQ(1u, values.size());
@@ -2124,6 +2129,251 @@ TEST_F(StoredFieldsSearchTest, cleanChunkRunsOnEitherSideOfAHoleAreCopied) {
       EXPECT_EQ(expected, values.front());
     }));
   }
+}
+
+// Segments that meet their fields in different orders, or miss some, still
+// number them alike, so a merge copies every chunk.
+TEST_F(StoredFieldsSearchTest, fieldOrderDoesNotStopChunkCopies) {
+  using namespace luxir::test;
+  CollectionHelper helper;
+  SchemaBuilder schema;
+  schema.storedResource("_stored_").chunk_size_bytes = 1024;
+  for (auto name : {"body", "title", "extra"}) {
+    auto& field = schema.field(name);
+    field.type = api::FieldDef::FieldClass::TEXT;
+    field.stored = true;
+  }
+  schema.set(helper.collection());
+  helper.getIndexWriter()->setMergeFactor(1000);
+  auto text = [](std::string_view field, int doc) { return std::string(field) + std::string(80, 'v') + std::to_string(doc); };
+  int chunks = 0;
+  for (int segment = 0; segment < 4; ++segment) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 2000; ++i) {
+      int id = segment * 2000 + i;
+      Doc doc = flatdoc("id", std::to_string(id), "body", text("body", id), "title", text("title", id));
+      if (segment % 2) std::ranges::reverse(doc);
+      if (segment == 2) doc.pop_back();
+      if (segment == 3) doc.push_back({"extra", text("extra", id)});
+      docs.push_back(std::move(doc));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+    chunks += defaultStored(reader->segments().back().postingsReader())->numChunks();
+  }
+  int copied = 0;
+  Signal::listen("storedExtentChunksCopied", [&](void* count, void*, void*) -> void* {
+    copied += *(int32_t*)count;
+    return nullptr;
+  });
+  auto cleanup = scope_guard([] { Signal::unlisten("storedExtentChunksCopied"); });
+  helper.getIndexWriter()->mergeSegments();
+  EXPECT_EQ(chunks, copied);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto stored = defaultStored(reader->segments()[0].postingsReader());
+  for (int doc : {0, 1999, 2000, 4001, 7999}) {
+    for (std::string_view field : {"body", "title", "extra"}) {
+      bool present = field == "extra" ? doc >= 6000 : field == "body" || doc / 2000 != 2;
+      std::string value;
+      stored->readField(doc, field, [&](auto values) { value = values.front(); });
+      EXPECT_EQ(present ? text(field, doc) : "", value) << doc << ' ' << field;
+    }
+  }
+}
+
+// A segment lists only the fields its documents have, not every shared id.
+TEST_F(StoredFieldsSearchTest, unusedFieldIdsAreNotListed) {
+  using namespace luxir::test;
+  CollectionHelper helper;
+  helper.getIndexWriter()->setMergeFactor(1000);
+  ASSERT_TRUE(helper.index(flatdoc("id", "1", "gone_t", "x", "kept_t", "y"), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.index(flatdoc("id", "2", "kept_t", "z"), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.deleteById("1", UpdateMessage::COMMIT, 1).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto stored = defaultStored(reader->segments()[0].postingsReader());
+  EXPECT_TRUE(stored->hasField("kept_t"));
+  EXPECT_FALSE(stored->hasField("gone_t"));
+  EXPECT_FALSE(stored->hasField(""));
+  for (auto name : stored->fieldNames()) EXPECT_NE("gone_t", (std::string_view)name);
+}
+
+TEST_F(StoredFieldsSearchTest, namesPastTheSharedLimitSurviveMerges) {
+  using namespace luxir::test;
+  CollectionHelper helper;
+  helper.getIndexWriter()->setMergeFactor(1000);
+  int count = (int)StoredFieldIds::LIMIT + 40;
+  auto name = [](int i) { return "f" + std::to_string(i) + "_t"; };
+  for (int step : {1, -1}) {
+    Doc doc = flatdoc("id", std::to_string(step));
+    for (int i = 0; i < count; ++i) {
+      int field = step > 0 ? i : count - 1 - i;
+      doc.push_back({name(field), std::to_string(field * step)});
+    }
+    ASSERT_TRUE(helper.index(doc, UpdateMessage::COMMIT).success);
+  }
+  helper.getIndexWriter()->mergeSegments();
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto stored = defaultStored(reader->segments()[0].postingsReader());
+  for (int doc = 0; doc < 2; ++doc) for (int i = 0; i < count; ++i) {
+    ASSERT_TRUE(stored->readField(doc, name(i), [&](auto values) {
+      EXPECT_EQ(std::to_string(doc ? -i : i), values.front());
+    })) << doc << ' ' << i;
+  }
+}
+
+static void expectOwnValues(luxir::test::CollectionHelper& helper, int docs) {
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  int seen = 0;
+  for (auto& segment : reader->segments()) {
+    auto stored = defaultStored(segment.postingsReader());
+    for (int doc = 0; doc < segment.maxDoc(); ++doc, ++seen) {
+      std::string id;
+      ASSERT_TRUE(stored->readField(doc, "a_t", [&](auto values) { id = values.front().substr(3); }));
+      for (std::string_view field : {"b_t", "c_t"}) {
+        ASSERT_TRUE(stored->readField(doc, field, [&](auto values) {
+          EXPECT_EQ(std::string(field) + id, values.front());
+        })) << id << ' ' << field;
+      }
+    }
+  }
+  EXPECT_EQ(docs, seen);
+}
+
+static luxir::test::Doc shuffledDoc(int id) {
+  using namespace luxir::test;
+  auto key = std::to_string(id);
+  Doc doc = flatdoc("id", key, "a_t", "a_t" + key, "b_t", "b_t" + key, "c_t", "c_t" + key);
+  std::ranges::rotate(doc, doc.begin() + id % 4);
+  return doc;
+}
+
+// A restart forgets the numbering, and merges with older segments restore it.
+TEST(StoredFieldIdsStorageTest, segmentsOfSeveralRunsMerge) {
+  using namespace luxir::test;
+  auto path = std::filesystem::temp_directory_path()
+      / std::format("luxir_stored_ids_{}", std::chrono::steady_clock::now().time_since_epoch().count());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  LuxirConfig config;
+  config.store.backend = "fs";
+  config.store.data_dir = path.string();
+  for (int run = 0; run < 4; ++run) {
+    LuxirNode node(config);
+    CollectionHelper helper(node, "main");
+    helper.getIndexWriter()->setMergeFactor(1000);
+    for (int i = 0; i < 2; ++i) {
+      ASSERT_TRUE(helper.index(shuffledDoc(run * 5 + i), UpdateMessage::COMMIT).success);
+    }
+    expectOwnValues(helper, run * 2 + 2);
+    if (run % 2) helper.getIndexWriter()->mergeSegments();
+    expectOwnValues(helper, run * 2 + 2);
+  }
+}
+
+TEST_F(StoredFieldsSearchTest, concurrentWritersAndMergesShareFieldIds) {
+  using namespace luxir::test;
+  CollectionHelper helper;
+  helper.getIndexWriter()->setMergeFactor(3);
+  constexpr int THREADS = 4, REQUESTS = 25, DOCS = 8;
+  std::vector<std::thread> threads;
+  for (int t = 0; t < THREADS; ++t) threads.emplace_back([&, t] {
+    for (int r = 0; r < REQUESTS; ++r) {
+      std::vector<Doc> docs;
+      for (int i = 0; i < DOCS; ++i) docs.push_back(shuffledDoc((t * REQUESTS + r) * DOCS + i));
+      EXPECT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    }
+  });
+  for (auto& thread : threads) thread.join();
+  helper.getIndexWriter()->mergeSegments();
+  expectOwnValues(helper, THREADS * REQUESTS * DOCS);
+}
+
+// After a restart, the first merge aligns new segments with the old ones, in
+// each row space and also when a table is past the limit.
+TEST_F(StoredFieldsSearchTest, fieldTablesAgreeAgainAfterARestart) {
+  using namespace luxir::test;
+  for (auto [count, docs] : {std::pair{10, 1200}, {(int)StoredFieldIds::LIMIT + 40, 20}}) {
+    SCOPED_TRACE(count);
+    CollectionHelper helper;
+    helper.clear();
+    SchemaBuilder schema;
+    schema.storedResource("_stored_").chunk_size_bytes = 1024;
+    schema.set(helper.collection());
+    auto writer = helper.getIndexWriter();
+    writer->setMergeFactor(1000);
+    auto add = [&, count = count, docs = docs](bool reversed) {
+      // Fewer reversed ones, so that the merge copies an old segment.
+      CollectionHelper::UpdateBuilder input;
+      for (int i = 0; i < (reversed ? docs / 3 : docs); ++i) {
+        auto fields = [&](char prefix) {
+          std::string out;
+          for (int f = 0; f < count; ++f)
+            out += std::format("\"{}{}_t\":\"value{}\",", prefix, reversed ? count - 1 - f : f, i);
+          return out;
+        };
+        auto doc = std::format(R"({{{}"items_nested":[{{{}"last_t":"x"}}]}})", fields('r'), fields('c'));
+        input.addRaw([&](auto& out, auto& arena) { ASSERT_TRUE(api::read_json(out, doc, arena)); });
+      }
+      input.commit(true);
+      ASSERT_TRUE(helper.submit(input).success);
+    };
+    add(false);
+    add(false);
+    writer->storedDictionaries.clearFieldIds();
+    add(true);
+    writer->mergeSegments();
+    add(false);
+    int copied = 0, chunks = 0;
+    for (auto& segment : writer->snapshots.readers.getReader()->segments()) {
+      for (auto path : {"", "items_nested"}) chunks += defaultStored(*segment.segmentCore().spaceReader(path))->numChunks();
+    }
+    Signal::listen("storedExtentChunksCopied", [&](void* n, void*, void*) -> void* {
+      copied += *(int32_t*)n;
+      return nullptr;
+    });
+    auto cleanup = scope_guard([] { Signal::unlisten("storedExtentChunksCopied"); });
+    writer->mergeSegments();
+    EXPECT_EQ(chunks, copied);
+  }
+}
+
+TEST(StoredFieldIdsTest, followsTheLargestSegment) {
+  MemPool pool;
+  auto names = [&](std::initializer_list<std::string_view> list) {
+    std::vector<PackedTerm> out;
+    for (auto name : list) out.emplace_back(pool, name);
+    return out;
+  };
+  StoredFieldIds ids;
+  EXPECT_EQ(0u, ids.idOf("a"));
+  EXPECT_EQ(1u, ids.idOf("b"));
+  ids.follow(names({"b", "", "a"}), 100);
+  EXPECT_EQ(0u, ids.idOf("b"));
+  EXPECT_EQ(2u, ids.idOf("a"));
+  EXPECT_EQ(3u, ids.idOf("c"));
+  ids.follow(names({"a", "b"}), 50);  // smaller than the segment followed
+  EXPECT_EQ(0u, ids.idOf("b"));
+  ids.follow(names({"c", "a"}), 200);
+  EXPECT_EQ(0u, ids.idOf("c"));
+  EXPECT_EQ(1u, ids.idOf("a"));
+  EXPECT_EQ(4u, ids.idOf("b"));  // lost its id
+  ids.follow(names({"", "", "z"}), 300);
+  EXPECT_EQ(0u, ids.idOf("c"));  // kept its id
+}
+
+TEST(StoredFieldIdsTest, namesThatATablePutsPastTheLimitGetNoId) {
+  MemPool pool;
+  StoredFieldIds ids;
+  EXPECT_EQ(0u, ids.idOf("late"));
+  EXPECT_EQ(1u, ids.idOf("other"));
+  std::vector<PackedTerm> table(StoredFieldIds::LIMIT + 1, PackedTerm(pool, std::string_view{}));
+  table.back() = PackedTerm(pool, std::string_view("late"));
+  ids.follow(table, 100);
+  EXPECT_FALSE(ids.idOf("late"));
+  EXPECT_EQ(1u, ids.idOf("other"));
+  EXPECT_FALSE(ids.idOf("new"));
 }
 
 TEST_F(StoredFieldsSearchTest, returnsStoredTextInSearch) {

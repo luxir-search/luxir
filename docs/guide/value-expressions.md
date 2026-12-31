@@ -88,7 +88,8 @@ apply to arbitrary expressions or let-bound names. Use `year(t)` for a
 let-bound date.
 
 Request variables use `$name` in both per-document and bucket expressions.
-`score` and `_score` denote the query score.
+`score` and `_score` denote the query score. In the `sort` of a list, `_missing_`,
+`_typos_` and `_spacing_` are its [match keys](searching.md#match-keys).
 
 ## Descendant arrays
 
@@ -230,7 +231,7 @@ function rather than returned as the expression's numeric result. Decimal and
 boolean values become numbers. A name shadows a column of the same name,
 cannot shadow another binding or a reserved name, and is not visible outside
 the `body`. The reserved binding names are `score`, `_score`, `_score_`,
-`_docid_`, and `col`.
+`_docid_`, `_missing_`, `_typos_`, `_spacing_`, and `col`.
 
 A used value is evaluated at most once per document (and again if its score
 changes and the value depends on score). An unused value is not evaluated,

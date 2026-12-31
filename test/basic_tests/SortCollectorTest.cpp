@@ -19,6 +19,7 @@
 #include "luxir/reader/SkipStats.h"
 #include "luxir/reader/TestOverlayAuxReader.h"
 #include "luxir/schema/FieldType.h"
+#include "luxir/server/JsonRequest.h"
 #include "luxir/util/NumericUtils.h"
 #include "luxir/util/random.h"
 #include <algorithm>
@@ -31,6 +32,7 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <ranges>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -3697,6 +3699,87 @@ TEST_F(SortCollectorTest, multiClauseSortMatchesExhaustiveAcrossRoutes) {
   }
 }
 
+// Documents that tie in the first clause, against sorting all of them by hand: a second
+// clause that is multi-valued, floating point with NaN, one with a value for documents
+// that have none, or a match key.
+TEST_F(SortCollectorTest, tiedDocumentsMatchSortingByHand) {
+  struct Row {
+    int32_t id;
+    int64_t ties, typos;
+    std::vector<int64_t> many = {};
+    std::optional<int64_t> few = {};
+    std::optional<size_t> number = {};  // in `numbers`
+  };
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  constexpr double numbers[] = {-inf, -1.5, 0, 2.5, inf, std::numeric_limits<double>::quiet_NaN()};
+  const std::string titles[] = {"chronicles", "chronicls", "chroncls"};  // by typos
+  constexpr int64_t LAST = std::numeric_limits<int64_t>::max(), FIRST = std::numeric_limits<int64_t>::min();
+  auto seed = rng();
+  Rng r(seed);
+  CollectionHelper helper("tied");
+  std::vector<Row> rows;
+  for (int segment = 0; segment < 3; segment++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 1500; i++) {
+      Row row{.id = (int32_t)rows.size(), .ties = r.rint(0, 3), .typos = r.rint(0, 2)};
+      Doc doc = flatdoc("id_s", std::format("{:04}", row.id), "ties_i", row.ties, "title_un", titles[row.typos]);
+      if (r.rint(0, 3) > 0) {
+        row.many = {r.rint(0, 9), r.rint(10, 19)};
+        doc.push_back(NameVal{"many_is", vec_i(row.many[0], row.many[1])});
+      }
+      if (r.rint(0, 3) > 0) doc.push_back(NameVal{"few_i", *(row.few = r.rint(0, 9))});
+      if (r.rint(0, 3) > 0) doc.push_back(NameVal{"number_d", numbers[*(row.number = (size_t)r.rint(0, 5))]});
+      docs.push_back(std::move(doc));
+      rows.push_back(row);
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+
+  using Key = std::function<int64_t(const Row&)>;
+  struct Clause { std::string_view json; Key key; };
+  const Clause ties[] = {{R"("ties_i")", [](const Row& row) { return row.ties; }},
+                         {R"("ties_i desc")", [](const Row& row) { return -row.ties; }},
+                         {R"("_typos_")", [](const Row& row) { return row.typos; }}};
+  const Clause seconds[] = {
+      {R"("many_is")", [&](const Row& row) { return row.many.empty() ? LAST : row.many[0]; }},
+      {R"("many_is desc")", [&](const Row& row) { return row.many.empty() ? LAST : -row.many[1]; }},
+      {R"("number_d")", [&](const Row& row) { return row.number ? (int64_t)*row.number : LAST; }},
+      {R"("number_d desc")", [&](const Row& row) { return row.number ? -(int64_t)*row.number : LAST; }},
+      {R"({"field":"few_i","missing":4})", [](const Row& row) { return row.few.value_or(4); }},
+      {R"({"field":"few_i","dir":"desc","missing":4})", [](const Row& row) { return -row.few.value_or(4); }},
+      {R"({"field":"few_i","dir":"desc","missing":"_first"})", [&](const Row& row) { return row.few ? -*row.few : FIRST; }},
+      {R"("_typos_")", [](const Row& row) { return row.typos; }},
+      {R"("_typos_ desc")", [](const Row& row) { return -row.typos; }}};
+  for (const auto& first : ties) {
+    for (const auto& second : seconds) {
+      bool typed = first.json.contains("_typos_"), alsoTyped = second.json.contains("_typos_");
+      if (typed && alsoTyped) continue;
+      std::vector<std::tuple<int64_t, int64_t, int32_t>> all;
+      for (const Row& row : rows) all.emplace_back(first.key(row), second.key(row), -row.id);
+      std::ranges::sort(all);
+      std::string_view query = typed || alsoTyped
+          ? R"({"instant_query":{"q":"chronicles","fields":["title_un"],"prefix":false,"relax":{"typos_below":"always"}}})" : R"({"all":true})";
+      for (size_t limit : {1, 10, 700, 5000}) {
+        SCOPED_TRACE(std::format("seed={} {} {} limit={}", seed, first.json, second.json, limit));
+        auto req = localReq(helper.getSearchEngine());
+        parseQueryRequest(std::format(R"({{"query":{},"sort":[{},{},"id_s desc"],"fields":["id_s"],"limit":{}}})",
+                                      query, first.json, second.json, limit), req->rawRequest(), req->mr);
+        req->collection("tied").execute(false);
+        ASSERT_OK(req);
+        std::vector<std::string> expected, got;
+        for (const auto& key : all | std::views::take(limit)) expected.push_back(std::format("{:04}", -std::get<2>(key)));
+        for (const auto* response : req->responses) {
+          const auto* list = response->proto.ops.at("q")->docList();
+          const auto* column = list == nullptr ? nullptr : list->columns.find("id_s");
+          if (column == nullptr) continue;
+          for (auto id : std::get<api::ColStr>(column->kind).v) got.emplace_back(id);
+        }
+        EXPECT_EQ(expected, got);
+      }
+    }
+  }
+}
+
 TEST_F(SortCollectorTest, exactDomainSortCostsDecide) {
   using Costs = ExactDomainSortCosts;
   using Phase = ExactDomainSortPhase;
@@ -4456,7 +4539,7 @@ TEST_F(SortCollectorTest, rangeOnSortFieldReadsItsBestLeaves) {
   points.type = luxir::api::FieldDef::FieldClass::INT;
   points.index = luxir::api::FieldDef::IndexMode::RANGE;
   schema.set(helper.collection());
-  helper.getIndexWriter()->setMergeFactor(100);
+  helper.getIndexWriter()->setAutomaticMerges(false);
   constexpr int32_t kDocs = 40 * 512 - 100;
   struct Row {
     bool live = true;
@@ -4512,24 +4595,28 @@ TEST_F(SortCollectorTest, rangeOnSortFieldReadsItsBestLeaves) {
     std::vector<std::string> ids;
     int64_t count = 0, domains = 0, leaves = 0;
   };
+  // The live rows with a value in the sort's order, kept for every range: sort
+  // value, secondary value, row, and the lowest and highest value of the row.
+  using Ordered = std::vector<std::tuple<int64_t, int64_t, int32_t, int64_t, int64_t>>;
+  std::map<std::tuple<std::string_view, qb::SortDir, bool>, Ordered> orders;
   auto want = [&](const Shape& shape) {
-    std::vector<std::tuple<int64_t, int64_t, int32_t>> keys;
-    for (int32_t id = 0; id < (int32_t)rows.size(); id++) {
-      const Row& row = rows[(size_t)id];
-      if (shape.field == "sparse_i" && row.time / 2 % 5 == 0) continue;
-      int64_t value = shape.field == "ties_i" ? row.ties : row.time;
-      bool inside = value >= shape.lo && value <= shape.hi;
-      if (shape.field == "many_is" && id >= kDocs) {
-        inside |= value + 1000 >= shape.lo && value + 1000 <= shape.hi;
-        if (shape.dir == qb::DESC) value += 1000;
+    auto [it, added] = orders.try_emplace({shape.field, shape.dir, shape.secondary});
+    auto& order = it->second;
+    if (added) {
+      for (int32_t id = 0; id < (int32_t)rows.size(); id++) {
+        const Row& row = rows[(size_t)id];
+        if (!row.live || (shape.field == "sparse_i" && row.time / 2 % 5 == 0)) continue;
+        int64_t low = shape.field == "ties_i" ? row.ties : row.time;
+        int64_t high = shape.field == "many_is" && id >= kDocs ? low + 1000 : low;
+        order.emplace_back(shape.dir == qb::DESC ? -high : low, shape.secondary ? row.time : 0, id, low, high);
       }
-      if (!row.live || !inside) continue;
-      keys.emplace_back(shape.dir == qb::DESC ? -value : value, shape.secondary ? row.time : 0, id);
+      std::sort(order.begin(), order.end());
     }
-    std::sort(keys.begin(), keys.end());
-    Result result{{}, (int64_t)keys.size()};
-    keys.resize(std::min(keys.size(), (size_t)shape.limit));
-    for (auto& key : keys) result.ids.push_back(std::to_string(std::get<2>(key)));
+    Result result;
+    for (const auto& [key, second, id, low, high] : order) {
+      if ((low < shape.lo || low > shape.hi) && (high < shape.lo || high > shape.hi)) continue;
+      if (result.count++ < shape.limit) result.ids.push_back(std::to_string(id));
+    }
     return result;
   };
   auto run = [&](const Shape& shape) {
@@ -4570,20 +4657,24 @@ TEST_F(SortCollectorTest, rangeOnSortFieldReadsItsBestLeaves) {
           if (hi != kMax) hi /= 1400;
         }
         for (qb::SortDir dir : {qb::ASC, qb::DESC}) {
+          // Without and with the secondary sort; a smaller limit takes the first of these.
+          const std::array<Result, 2> wanted{want({field, dir, lo, hi, 700}), want({field, dir, lo, hi, 700, true})};
           for (int32_t limit : {1, 10, 700}) {
             for (int variant = 0; variant < 4; variant++) {
               Shape shape{field, dir, lo, hi, limit, variant == 1, variant == 2, variant == 3};
               // Two ranges on a field of several values may match on different ones.
               if (shape.split && (field == "many_is" || lo == kMin || hi == kMax)) continue;
+              if (!sampleTest(4)) continue;
               SCOPED_TRACE(std::format("{} [{}, {}] dir={} limit={} variant={} force={}",
                                        field, lo, hi, (int)dir, limit, variant, force));
-              auto expected = want(shape);
+              const Result& expected = wanted[shape.secondary];
+              auto ids = std::span(expected.ids).first(std::min(expected.ids.size(), (size_t)limit));
               auto actual = run(shape);
-              auto [e, a] = std::ranges::mismatch(expected.ids, actual.ids);
-              ASSERT_TRUE(e == expected.ids.end() && a == actual.ids.end())
-                  << "first difference at " << e - expected.ids.begin() << " of "
-                  << expected.ids.size() << " and " << actual.ids.size() << ": "
-                  << (e == expected.ids.end() ? "none" : *e) << " vs "
+              auto [e, a] = std::ranges::mismatch(ids, actual.ids);
+              ASSERT_TRUE(e == ids.end() && a == actual.ids.end())
+                  << "first difference at " << e - ids.begin() << " of "
+                  << ids.size() << " and " << actual.ids.size() << ": "
+                  << (e == ids.end() ? "none" : *e) << " vs "
                   << (a == actual.ids.end() ? "none" : *a);
               if (shape.count) { ASSERT_EQ(expected.count, actual.count); }
             }

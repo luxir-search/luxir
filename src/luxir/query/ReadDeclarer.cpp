@@ -21,10 +21,6 @@ bool undeclaredKind(QueryKind kind) {
     case QueryKind::TYPO:
     case QueryKind::AUTOMATON:
     case QueryKind::KNN:
-    case QueryKind::GEO_BOX:
-    case QueryKind::GEO_DISTANCE:
-    case QueryKind::GEO_POLYGON:
-    case QueryKind::RANGE_FIELD:
     case QueryKind::PLUGIN:
     case QueryKind::TEST:
       return true;

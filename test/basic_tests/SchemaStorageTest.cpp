@@ -4,6 +4,7 @@
 #include "test/CollectionHelper.h"
 #include "test/SchemaBuilder.h"
 #include "test/TestUtils.h"
+#include "luxir/query/Synonyms.h"
 #include "luxir/util/Signal.h"
 
 using namespace luxir;
@@ -85,6 +86,33 @@ TEST(SchemaStorageTest, cacheSeparatesLocationsAndReleasesTenantCharges) {
     parsed.reset();
     EXPECT_EQ(0u, temporary->bytes());
   }
+}
+
+TEST(SchemaStorageTest, loadedSchemaVersionsShareSynonymContentWeakly) {
+  LuxirNode node;
+  CollectionHelper h(node);
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef def, extra;
+  ASSERT_TRUE(api::read_json(def, R"({"synonyms":{"products":[["hp","laptop"]]}})", arena));
+  ASSERT_TRUE(api::read_json(extra, R"({"fields":{"added":"string"}})", arena));
+  auto first = h.collection().updateSchema(def, api::SchemaRequest::Mode::SET);
+  auto& dir = h.getIndexWriter()->dir;
+  // Publishing the next version may delete the file of this one.
+  SchemaCache follower;
+  auto a = follower.load(dir, *readDurableIndexInfo(dir));
+  auto next = h.collection().updateSchema(extra, api::SchemaRequest::Mode::SET);
+  auto nextInfo = readDurableIndexInfo(dir);
+  ASSERT_NE(first->schema->gen_, next->schema->gen_);
+
+  auto b = follower.load(dir, *nextInfo);
+  ASSERT_NE(a, b);
+  ASSERT_EQ(a->synonymSets.at("products"), b->synonymSets.at("products"));
+  std::weak_ptr<const SynonymSet> set = a->synonymSets.at("products");
+  a.reset();
+  EXPECT_FALSE(set.expired());
+  b.reset();
+  EXPECT_TRUE(set.expired());
+  EXPECT_EQ(0u, follower.bytes());
 }
 
 TEST(SchemaStorageTest, failedChangesAndWriterEpochsCannotReuseSchemaNames) {

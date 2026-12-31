@@ -1477,10 +1477,11 @@ private:
 
   Query* buildPhrasePrefix(const ResolvedFieldHandle& target, std::span<const std::string_view> tokens,
       std::span<const int64_t> positions, int32_t slop, int32_t maxExpansions,
-      PhraseAnchors anchors = {}, std::string_view endColumn = {}, Query* limitFallback = nullptr);
+      PhraseAnchors anchors = {}, std::string_view endColumn = {}, Query* limitFallback = nullptr,
+      std::optional<float> prefixLengthWeight = {});
 
 public:
-  Query* createOpenPhrasePrefix(std::string_view field, std::string_view text);
+  Query* createOpenPhrasePrefix(std::string_view field, std::string_view text, std::optional<float> prefixLengthWeight = {});
 
   Query* createMarkedPhrase(const ResolvedFieldHandle& target,
                             std::span<const std::string_view> values,

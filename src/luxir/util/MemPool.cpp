@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 
+#include <limits>
 #include <stdexcept>
 
 #include "MemPool.h"
@@ -45,6 +46,10 @@ void MemPool::destroyOwnedFrom(const save_point& savePoint) noexcept {
 
 // Gives the current block a next one that has room for the allocation.
 void MemPool::addBuffer(size_t sz) {
+  // Positions in a block are ints, and its size with the header is a uint32_t.
+  if (sz > (size_t)std::numeric_limits<int>::max() - HEADER_SIZE) {
+    throw std::length_error("MemPool allocation does not fit in a block");
+  }
   size_t next = (size_t)bufferIdx + 1;
   auto size = std::min(bufferSize(buffer) * 2, BYTE_BLOCK_SIZE);  // double the size of the next buffer
   if (sz + HEADER_SIZE > size) {

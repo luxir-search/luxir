@@ -1458,10 +1458,12 @@ TEST_P(ReplicationMatrixTest, snapshotsBarriersAndRestarts) {
   if (sourceConfig.store.backend == "ram") {
     ASSERT_TRUE(until([&] { return stateIs("waiting"); }));
     EXPECT_EQ(old, follower->getCollection("main")->getShard()->getSnapshots().snapshot()->id);
+    ASSERT_TRUE(until([&] { return source->getReplication().status().size() == 1; }));
   } else {
     ASSERT_TRUE(caughtUp());
+    // A follower is known before it says what it serves, and only then does a commit wait for it.
+    ASSERT_TRUE(acknowledged(CollectionId::of("main")));
   }
-  ASSERT_TRUE(until([&] { return source->getReplication().status().size() == 1; }));
   commitAndRead("restarted", sourceConfig.store.backend == "ram" ? 0 : 1);
   EXPECT_EQ(sourceConfig.store.backend == "ram", source->storageBytes() > 0);
   EXPECT_EQ(followerConfig.store.backend == "ram", follower->storageBytes() > 0);

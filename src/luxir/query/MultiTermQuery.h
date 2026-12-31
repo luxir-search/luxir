@@ -397,13 +397,10 @@ public:
         share(&probe);
       }
 
-      // Costs in postings. Consulting a cursor for a window, finding and
-      // decoding the block of one that has docs there, taking it from the heap
-      // and back, and gathering a list.
+      // More costs in postings: consulting a cursor for a window, and taking it
+      // from the heap and back.
       static constexpr int64_t CURSOR_COST = 3;
-      static constexpr int64_t BLOCK_COST = 20;
       static constexpr int64_t HEAP_COST = 40;
-      static constexpr int64_t LIST_COST = 50;
 
       // Gathering reads every posting of the states once, and clears and
       // searches the bitset at the price of a posting for two cache lines.

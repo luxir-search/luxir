@@ -82,7 +82,8 @@ public:
     return term;
   }
 
-  int32_t readLittleEndian32() { return loadUnaligned<int32_t>(take(sizeof(int32_t)).data()); }
+  template <class T>
+  T readLittleEndian() { return loadUnaligned<T>(take(sizeof(T)).data()); }
   void requireEnd() const { if (input.left()) invalid("trailing bytes"); }
 };
 

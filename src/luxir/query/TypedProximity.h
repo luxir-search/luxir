@@ -17,10 +17,11 @@ struct TypedProximity {
   std::optional<float> start = {};
   std::optional<float> whole = {};
   std::span<const api::FieldProximity> fields = {};
+  bool missing = true;
 
   bool operator==(const TypedProximity& that) const {
     return weight == that.weight && start == that.start && whole == that.whole
-        && std::ranges::equal(fields, that.fields);
+        && missing == that.missing && std::ranges::equal(fields, that.fields);
   }
 };
 

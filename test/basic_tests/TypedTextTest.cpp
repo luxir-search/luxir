@@ -109,11 +109,48 @@ TEST_F(TypedTextTest, unitsJoinIfNothingStandsBetween) {
             show({{"state"}, {"of"}, {"art"}}, {"stopped", "words"}));
 }
 
+// Only between two words that are not listed themselves, and if nothing divides them.
+TEST_F(TypedTextTest, listedWordsAreOptionalBetweenTheirNeighbors) {
+  std::vector<std::string_view> names{"words"}, entries{"And", "the"};
+  auto between = [&](std::vector<Unit> units) {
+    std::vector<ResolvedWeightedField> fields;
+    for (auto name : names) fields.push_back({name, &resolver.resolve(name, OpClass::SEARCH), 1.0f});
+    auto text = readTypedText(units, fields, named, resolver, arena, {}, {}, false, true, nullptr, entries);
+    std::string out;
+    for (const auto& place : text.words.places) out += place.between ? 'x' : '.';
+    return out;
+  };
+  EXPECT_EQ(".x.", between({{"romeo"}, {"and"}, {"juliet"}}));
+  EXPECT_EQ(".x.x.", between({{"rock-AND-roll"}, {"and"}, {"soul"}}));
+  EXPECT_EQ("....", between({{"lion"}, {"and"}, {"the"}, {"witch"}}));
+  EXPECT_EQ("...", between({{"and"}, {"romeo"}, {"and"}}));
+  EXPECT_EQ("...", between({{"romeo", true}, {"and"}, {"juliet"}}));
+  EXPECT_EQ("...", between({{"romeo"}, {"and", true}, {"juliet"}}));
+  EXPECT_EQ("...", between({{"romeo"}, {.text = "and", .literal = true}, {"juliet"}}));
+  EXPECT_EQ("...", between({{"romeo"}, {"ands"}, {"juliet"}}));
+  names = {"tag", "stopped"};
+  EXPECT_EQ(".x.", between({{"romeo"}, {"and"}, {"juliet"}}));
+  EXPECT_EQ("..", between({{"romeo"}, {"the"}, {"juliet"}}));  // no place, so nothing is missing
+  entries = {"x-y", "&"};
+  EXPECT_EQ("....", between({{"romeo"}, {"x-y"}, {"juliet"}}));
+}
+
+// Three and more are one word as well, all of them. A letter at the caret may be the
+// beginning of the next one.
+TEST_F(TypedTextTest, singleLettersJoin) {
+  EXPECT_EQ("     [0:h 0:h+m/2 0:+hms/3 1:m 1:m+s/2 2:s 2:s+pinafore/2 3:pinafore]",
+            show({{"H M S Pinafore"}}, {"words"}));
+  EXPECT_EQ(" |  [0:h 0:h+m/2 1:m 2:s]", show({{"h"}, {"m", true}, {"s"}}, {"words"}));
+  EXPECT_EQ("    [0:h 0:h+5/2 1:5 1:5+s/2 2:s]", show({{"h 5 s"}}, {"words"}));
+  EXPECT_EQ("     [0:h 0:h+m/2 0:+hms/3 0:+hmsp/4 1:m 1:m+s/2 2:s 2:s+p/2 3:p]",
+            show({{.text = "h m s p", .caret = 7}}, {"words"}));
+}
+
 TEST_F(TypedTextTest, pointInsideAWordIsAHyphenAsWell) {
   EXPECT_EQ(".  [0:c 0:c.e/2 0:c+e/2 1:e] [0:c.e./2] [0:=c.e./2]", show({{"c.e."}}, {"words", "whole", "tag"}));
-  EXPECT_EQ("..  [0:f 0:f+b/2 0:f.b.i/3 1:b 1:b+i/2 2:i]", show({{"f.b.i"}}, {"words"}));
+  EXPECT_EQ("..  [0:f 0:f+b/2 0:f.b.i/3 0:+fbi/3 1:b 1:b+i/2 2:i]", show({{"f.b.i"}}, {"words"}));
   // Both readings join with their neighbors.
-  EXPECT_EQ(" .   [0:a 0:a+c/2 0:a+c.e/3 1:c 1:c.e/2 1:c+e/2 1:c.e+b/3 2:e 2:e+b/2 3:b]",
+  EXPECT_EQ(" .   [0:a 0:a+c/2 0:a+c.e/3 0:+aceb/4 1:c 1:c.e/2 1:c+e/2 1:c.e+b/3 2:e 2:e+b/2 3:b]",
             show({{"a"}, {"c.e"}, {"b"}}, {"words"}));
   EXPECT_EQ("   [0:3.5 0:3.5+st/2 1:st]", show({{"3.5"}, {".st."}}, {"words"}));
 }
@@ -292,6 +329,32 @@ TEST_F(TypedTextTest, scoringLayoutFollowsOriginalWordsThroughPointDeduplication
   Spelling free{.term = "color", .kind = Spelling::Kind::CORRECTION, .from = Reading::TYPED};
   EXPECT_EQ(source.spelling(split), TypedLayout::Origin::SPLIT);
   EXPECT_EQ(source.spelling(free), TypedLayout::Origin::FREE_CORRECTION);
+}
+
+TEST_F(TypedTextTest, scoringLayoutKeepsJoinedLettersApartFromTheJoinedPair) {
+  const CoerceContext coerce;
+  SimpleQueryOptions options(coerce);
+  api::InstantField field{.field = "words", .weight = {}};
+  options.instantFields = std::span(&field, 1);
+  options.schema = schema.get();
+  options.fieldResolver = &resolver;
+  options.words.emplace();
+  options.searchBox = true;
+  options.captureLayout = true;
+  auto text = parseSimpleQuery("n y s e wipro", options, arena).root.words;
+  ASSERT_NE(text, nullptr);
+  ASSERT_NE(text->layout, nullptr);
+  ASSERT_EQ(text->layout->words.size(), text->typed.words.size());
+  std::vector<std::string_view> joined;
+  for (size_t i = 0; i < text->typed.words.size(); i++) {
+    const auto& word = text->typed.words[i];
+    const auto& position = text->layout->words[i];
+    EXPECT_EQ(position.first, word.first) << word.form;
+    EXPECT_EQ(position.last, word.end() - 1) << word.form;
+    if (word.places > 1) joined.push_back(word.form);
+  }
+  EXPECT_EQ(std::ranges::count(joined, std::string_view("nyse")), 1);
+  EXPECT_EQ(std::ranges::count(joined, std::string_view("ewipro")), 1);
 }
 
 TEST_F(TypedTextTest, scoringLayoutExcludesBothPipeOperands) {

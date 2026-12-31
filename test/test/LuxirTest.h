@@ -98,6 +98,11 @@ public:
   // each side doubles.
   static int64_t scaleTestDimension(int64_t atEffortOne, int32_t dimensions);
 
+  // Whether to run one case of a large set: at effort 1 a random one in
+  // `oneIn` of them, at effort `oneIn` and above all. For checks whose cases
+  // overlap, not for ones that each cover something of their own.
+  static bool sampleTest(int32_t oneIn) { return effort >= oneIn || rng.rint(oneIn) < effort; }
+
   // This is called from a listener with a seed that is different for every test.
   inline static void init_test(uint64_t seed) {
     rng_seed = seed;

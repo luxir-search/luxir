@@ -417,6 +417,7 @@ public:
 
 class Highlighter final : public HitDecorator, private QueryVisitor {
   SearchRequest& req;
+  IndexReader* reader = nullptr;
   const Query* overrideQuery;
   std::string path;
   Options options;
@@ -545,6 +546,8 @@ public:
   std::string_view columnName() const override { return "_highlight_"; }
 
   void bind(std::span<const QuerySource> sources) override {
+    if (sources.empty()) return;
+    reader = &sources.front().context.topReader;
     if (overrideQuery) overrideQuery->visit(*this, sources.front().context);
     else for (const auto& [query, context] : sources) if (query) query->visit(*this, context);
     for (auto& [root, field] : fields) {
@@ -571,6 +574,14 @@ public:
       uint32_t window = (uint32_t)(byteAxis ? options.size : std::max(1, options.size / 6));
       auto path = disableHighlightPostings ? HighlightPath::INELIGIBLE : field.path;
       std::pmr::vector<RowHits> hits(&scratch);
+      if (path == HighlightPath::POSTINGS) {
+        const auto& variant = field.variants.begin()->second;
+        auto seg = (size_t)docs[rows.front()].segment();
+        auto* postings = reader->segments()[seg].segmentCore().spaceReader(this->path);
+        const auto* record = postings ? postings->fieldInfo(variant.physical) : nullptr;
+        if (record && !variant.type->matchesAnalysisFingerprint(record->analysisFingerprint()))
+          path = HighlightPath::MISMATCH;
+      }
       if (path == HighlightPath::POSTINGS) {
         hits.reserve(rows.size());
         for (auto row : rows) {
