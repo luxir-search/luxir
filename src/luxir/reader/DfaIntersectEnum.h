@@ -287,6 +287,11 @@ class DfaIntersectEnum final : public AutomatonSeekCore<automaton::ByteDfaView> 
   void planLinearRange(const A& a, std::string_view suffix, S& s) {
     constexpr bool LITERAL = std::is_same_v<S, LiteralScan>;
     if (s.liveDepth == 0) return;
+    if constexpr (LITERAL) {
+      // Whole characters lead from a dense state only to dense ones, so a path
+      // that ends in a sparse state has none worth a walk to look for.
+      if (commonSuffix.empty() && !denseStates[(size_t)stack[s.liveDepth]]) return;
+    }
     if (++visitedGeneration == 0) {
       memset(visitedStates, 0, a.size() * sizeof(*visitedStates));
       visitedGeneration = 1;
@@ -465,9 +470,10 @@ public:
   int64_t linearTerms() const { return linearTermCount; }
   int64_t suffixRejects() const { return suffixRejectCount; }
   int64_t literalRejects() const { return literalRejectCount; }
-  // Terms neither rejection settled.
+  // Terms the DFA ran on. In a linear range a literal that decides replaces it.
   int64_t dfaTerms() const {
-    return termsExaminedCount + linearTermCount - suffixRejectCount - literalRejectCount;
+    return termsExaminedCount
+        + (literalDecides ? 0 : linearTermCount - suffixRejectCount - literalRejectCount);
   }
 };
 

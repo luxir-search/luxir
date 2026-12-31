@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace luxir::automaton {
@@ -25,20 +26,48 @@ class Finder {
 
   bool exhausted() const { return work > WORK_LIMIT; }
 
-  // Clears states with a byte in [0, lastByte] that is dead or leads to a
+  struct ByteRange { uint8_t min, max; };
+  // Strings with one byte from each range.
+  using Sequence = std::span<const ByteRange>;
+
+  static constexpr ByteRange ANY_BYTE[] = {{0, 0xff}};
+  static constexpr Sequence BYTES[] = {ANY_BYTE};
+
+  // Every UTF-8 character.
+  static constexpr ByteRange ASCII[] = {{0, 0x7f}};
+  static constexpr ByteRange TWO[] = {{0xc2, 0xdf}, {0x80, 0xbf}};
+  static constexpr ByteRange THREE_E0[] = {{0xe0, 0xe0}, {0xa0, 0xbf}, {0x80, 0xbf}};
+  static constexpr ByteRange THREE_LOW[] = {{0xe1, 0xec}, {0x80, 0xbf}, {0x80, 0xbf}};
+  static constexpr ByteRange THREE_ED[] = {{0xed, 0xed}, {0x80, 0x9f}, {0x80, 0xbf}};
+  static constexpr ByteRange THREE_HIGH[] = {{0xee, 0xef}, {0x80, 0xbf}, {0x80, 0xbf}};
+  static constexpr ByteRange FOUR_F0[] = {{0xf0, 0xf0}, {0x90, 0xbf}, {0x80, 0xbf}, {0x80, 0xbf}};
+  static constexpr ByteRange FOUR_MID[] = {{0xf1, 0xf3}, {0x80, 0xbf}, {0x80, 0xbf}, {0x80, 0xbf}};
+  static constexpr ByteRange FOUR_F4[] = {{0xf4, 0xf4}, {0x80, 0x8f}, {0x80, 0xbf}, {0x80, 0xbf}};
+  static constexpr Sequence CHARACTERS[] = {ASCII, TWO, THREE_E0, THREE_LOW, THREE_ED, THREE_HIGH,
+                                            FOUR_F0, FOUR_MID, FOUR_F4};
+
+  // Whether every string of `sequence` leads from `state` to one of `states`.
+  bool allLeadTo(const std::string& states, State state, Sequence sequence) {
+    if (sequence.empty()) return states[(size_t)state] != 0;
+    int32_t next = sequence[0].min;
+    for (const Range& range : dfa.transitions(state)) {
+      work++;
+      if (range.max < next) continue;
+      if (range.min > next || exhausted() || !allLeadTo(states, range.dest, sequence.subspan(1))) return false;
+      next = (int32_t)range.max + 1;
+      if (next > sequence[0].max) return true;
+    }
+    return false;
+  }
+
+  // Clears states from which a string of `sequences` dies or leads to a
   // cleared state, until none is left.
-  void closeOver(std::string& states, int32_t lastByte) {
+  void closeOver(std::string& states, std::span<const Sequence> sequences) {
     for (bool changed = true; changed;) {
       changed = false;
       for (State state = 0; state < (State)states.size(); state++) {
         if (!states[(size_t)state]) continue;
-        int32_t next = 0;
-        for (const Range& range : dfa.transitions(state)) {
-          work++;
-          if (next > lastByte || range.min != next || !states[(size_t)range.dest]) break;
-          next = (int32_t)range.max + 1;
-        }
-        if (next <= lastByte) {
+        if (!std::ranges::all_of(sequences, [&](Sequence sequence) { return allLeadTo(states, state, sequence); })) {
           states[(size_t)state] = 0;
           changed = true;
         }
@@ -155,7 +184,7 @@ public:
     RequiredLiteral out;
     if (start == ByteDfaView::DEAD) return out;
     dense.assign(dfa.size(), 1);
-    closeOver(dense, 0x7f);
+    closeOver(dense, CHARACTERS);
     // Only scans below a dense state test for the literal, and one that accepts
     // comes after it.
     bool useful = false;
@@ -165,7 +194,7 @@ public:
     if (!shortest || shortest->empty()) return out;
     universal.resize(dfa.size());
     for (size_t i = 0; i < universal.size(); i++) universal[i] = dfa.isMatch((State)i);
-    closeOver(universal, 0xff);
+    closeOver(universal, BYTES);
 
     std::string_view candidates = *shortest;
     auto consider = [&](std::string_view literal) {

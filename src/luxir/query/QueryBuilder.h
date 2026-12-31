@@ -49,6 +49,7 @@
 #include "luxir/util/automaton/WildcardCompiler.h"
 #include "luxir/util/automaton/CaseAlternates.h"
 #include "luxir/util/automaton/RegExpParser.h"
+#include "luxir/util/automaton/RequiredLiteral.h"
 
 namespace luxir {
 
@@ -840,11 +841,6 @@ private:
       if (policy != TermPolicy::REJECT) out.fittedPolicy = policy;
       out.literal = std::move(prefixAndState.first);
       out.afterLiteral = prefixAndState.second;
-      // Only an automaton query scans with it, and a fitted prefix replaces that.
-      if (!out.fittedPrefix) {
-        out.commonSuffix = out.dfa.commonSuffix();
-        out.infix = automaton::requiredLiteral(out.dfa.view(), out.afterLiteral, out.commonSuffix);
-      }
     }
     return out;
   }
@@ -857,11 +853,16 @@ private:
     bool normal = compiled.kind == automaton::ByteDfaKind::NORMAL;
     std::string_view patternCopy = poolCopy(pattern);
     std::string_view exactOrPrefixCopy = normal ? std::string_view() : poolCopy(compiled.literal);
+    std::string commonSuffix;
+    automaton::RequiredLiteral infix;
+    if (normal) {
+      commonSuffix = compiled.dfa.commonSuffix();
+      infix = automaton::requiredLiteral(compiled.dfa.view(), compiled.afterLiteral, commonSuffix);
+    }
     DfaScanPlan scanPlan{normal ? poolCopy(compiled.literal) : std::string_view(),
-                         poolCopy(compiled.commonSuffix),
+                         poolCopy(commonSuffix),
                          normal ? compiled.afterLiteral : compiled.dfa.start(),
-                         poolCopy(compiled.infix.bytes), compiled.infix.decides,
-                         poolCopy(compiled.infix.dense)};
+                         poolCopy(infix.bytes), infix.decides, poolCopy(infix.dense)};
     automaton::ByteDfaView frozen = compiled.dfa.freeze(pool);
     return pool.make<AutomatonQuery>(field, queryKind, caseInsensitive, patternCopy, frozen,
                                      compiled.kind, exactOrPrefixCopy, scanPlan,

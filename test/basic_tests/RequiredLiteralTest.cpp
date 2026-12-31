@@ -82,6 +82,8 @@ TEST(RequiredLiteralTest, Shapes) {
       {".*[0-9]ab[^c]d.*", true, "ab", false},
       {".*x(\xc3\xa8|\xc3\xa9).*", true, "x\xc3", false},  // a shared lead byte
       {"[0-9]+abc.*", true, "", false},
+      {"[^\xc3\xa9]*abc.*", true, "", false},      // a dead character beyond ASCII
+      {"[^\xf0\x9f\x98\x80]*abc.*", true, "", false},
       {"[a-h].*abc.*", true, "abc", false}}) {
     auto found = find(pattern, regex);
     EXPECT_EQ(found.bytes, literal) << pattern;

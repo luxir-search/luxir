@@ -14,6 +14,7 @@
 #include "luxir/reader/DfaIntersectEnum.h"
 #include "luxir/search/FilterCache.h"
 #include "luxir/util/automaton/RegExpParser.h"
+#include "luxir/util/automaton/RequiredLiteral.h"
 #include "luxir/util/automaton/WildcardCompiler.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
@@ -84,6 +85,56 @@ void BM_AutomatonEnum(benchmark::State& state, std::string_view pattern, bool re
     }
     benchmark::DoNotOptimize(matched);
   }
+  state.counters["matches"] = matched;
+}
+
+// Worst cases for the literal test, on terms of over 200 bytes. Args: case,
+// whether to test for the literal.
+void BM_LiteralStress(benchmark::State& state) {
+  struct Case {
+    TestIndex index;
+    TestField field{index, "value_s"};
+    ByteDfa dfa;
+
+    Case(bool regex, const char* pattern, std::string (*term)(int32_t)) {
+      Budget budget(10'000'000);
+      dfa = regex ? compileRegex(pattern, budget) : compileWildcard(pattern, budget);
+      field.startIndexing();
+      int32_t count = unit_tests ? 1'000 : 50'000;
+      for (int32_t i = 0; i < count; i++) field.add(i, term(i));
+      index.flush();
+      field.startReading();
+    }
+  };
+  // No term gets past the class before the slash, so none is in a linear range.
+  static Case sparse(true, "[0-9a-z]+/.*abc.*",
+                     [](int32_t i) { return std::string(200, 'a') + std::to_string(i); });
+  // Almost every offset passes the first and last byte test.
+  static Case zeros(false, "*000000000000000010000000*",
+                    [](int32_t i) { return std::to_string(100'000 + i) + std::string(200, '0'); });
+  luxir::test::TestReadScope reads;
+  Case& test = state.range(0) == 0 ? sparse : zeros;
+  auto* segment = test.field.currentSegment();
+  auto view = test.dfa.view();
+  auto [prefix, initialState] = view.commonPrefixAndState();
+  std::string commonSuffix = test.dfa.commonSuffix();
+  DfaScanPlan plan{prefix, commonSuffix, initialState};
+  RequiredLiteral literal;
+  if (state.range(1)) {
+    literal = requiredLiteral(view, initialState, commonSuffix);
+    plan.literal = literal.bytes;
+    plan.literalDecides = literal.decides;
+    plan.denseStates = literal.dense;
+  }
+  int32_t matched = 0;
+  for (auto _ : state) {
+    auto guard = test.index.pool.rewindScopeGuard();
+    TermsEnum source(guard.pool(), segment->postingsReader(), test.field.fieldInfo());
+    DfaIntersectEnum terms(guard.pool(), source, view, plan);
+    matched = count(terms);
+    benchmark::DoNotOptimize(matched);
+  }
+  state.SetLabel(state.range(0) == 0 ? "sparse shared prefix" : "zeros");
   state.counters["matches"] = matched;
 }
 
@@ -237,6 +288,7 @@ void BM_PatternQuery(benchmark::State& state) {
 
 } // namespace
 
+LUXIR_BENCHMARK(BM_LiteralStress)->ArgsProduct({{0, 1}, {0, 1}})->Unit(benchmark::kMicrosecond);
 LUXIR_BENCHMARK(BM_PatternTerms)
     ->ArgsProduct({benchmark::CreateDenseRange(0, (int64_t)std::size(PATTERN_CASES) - 1, 1), {0, 1}})
     ->Unit(benchmark::kMicrosecond);

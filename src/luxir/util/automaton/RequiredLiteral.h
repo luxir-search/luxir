@@ -23,9 +23,9 @@ struct RequiredLiteral {
   // The strings accepted from the start state are exactly those that contain
   // `bytes`, so the DFA need not run.
   bool decides = false;
-  // One byte per DFA state, nonzero when no ASCII string leads from it out of
-  // the live DFA: a scan below such a state has no dead subtree to jump over.
-  // Empty when `bytes` is.
+  // One byte per DFA state, nonzero when no valid UTF-8 string leads from it
+  // out of the live DFA: a scan below such a state has no dead subtree to jump
+  // over, except among malformed terms. Empty when `bytes` is.
   std::string dense;
 };
 

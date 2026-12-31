@@ -266,7 +266,12 @@ TEST_F(AutomatonSeekTest, LiteralDifferential) {
     check(text, false);
     check("*" + text + "*", false);
   }
-  EXPECT_GT(check("*zz*", false).literalRejects, (int64_t)terms.size() * 9 / 10);
+  auto stats = check("*zz*", false);
+  EXPECT_GT(stats.literalRejects, (int64_t)terms.size() * 9 / 10);
+  // The literal decides, so only terms outside the linear ranges run the DFA.
+  stats = check("*a*", false);
+  EXPECT_GT(stats.linearTerms, stats.literalRejects);
+  EXPECT_EQ(stats.dfaTerms, stats.examined);
 }
 
 // A state with dead ASCII branches keeps the successor's jumps.
@@ -286,6 +291,27 @@ TEST_F(AutomatonSeekTest, LiteralKeepsJumps) {
   EXPECT_EQ(collectSmart(field, dfa, nullptr, &after, &stats, true), expected);
   EXPECT_EQ(before, after);
   EXPECT_LT(stats.examined + stats.linearTerms, 1100);
+}
+
+// So does one whose dead branch is a single character beyond ASCII.
+TEST_F(AutomatonSeekTest, LiteralKeepsUnicodeJump) {
+  TestIndex index;
+  TestField field(index, "value_s");
+  std::vector<std::string> terms{"a"};
+  for (int i = 0; i < 2000; i++) terms.push_back("\xc3\xa9" + std::to_string(i));
+  terms.push_back("\xc3\xaa" "abc");
+  terms.push_back("\xc3\xaa" "abc7");
+  addTerms(index, field, terms);
+  for (const char* pattern : {"[^\xc3\xa9]*abc.*", "[^\xc3\xa9]*abc.*7"}) {
+    Budget budget;
+    ByteDfa dfa = compileRegex(pattern, budget);
+    DfaStats before, after;
+    auto expected = collectSmart(field, dfa, nullptr, nullptr, &before);
+    EXPECT_FALSE(expected.empty()) << pattern;
+    EXPECT_EQ(collectSmart(field, dfa, nullptr, nullptr, &after, true), expected) << pattern;
+    EXPECT_EQ(after.examined + after.linearTerms, before.examined + before.linearTerms) << pattern;
+    EXPECT_LT(after.examined + after.linearTerms, 10) << pattern;
+  }
 }
 
 TEST_F(AutomatonSeekTest, SuffixEmptyPreservesSuccessorOracle) {
