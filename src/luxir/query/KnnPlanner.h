@@ -147,7 +147,7 @@ struct KnnPlanner {
     double exact = 0, a = 0, b = 0;
     double boundedDims = 0, intervalDims = 0, boundedDimLimit = 0;
     double boundedReads = 0, intervalReads = 0, boundedReadLimit = 0;
-    int64_t live = 0, eligibleVectors = 0, eligibleDocs = 0, exactDocs = 0;
+    int64_t eligibleVectors = 0, eligibleDocs = 0, exactDocs = 0;
     int64_t boundedDocs = 0, boundedLive = 0, ivf = 0, intervalVectors = 0;
     double selectivity = 1; // Over every segment, whatever its mode.
   };
@@ -334,7 +334,6 @@ struct KnnPlanner {
   }
   static void addIvf(Totals& t, const Segment& s, const Price& p, int sign) {
     t.exact -= sign * p.exactCost; t.a += sign * p.a; t.b += sign * p.b;
-    t.live += sign * s.liveVectors;
     t.eligibleVectors += sign * s.eligibleVectors;
     t.eligibleDocs += sign * s.selectedUnits();
     t.exactDocs -= sign * s.selectedUnits();
@@ -409,9 +408,11 @@ struct KnnPlanner {
     t.boundedReadLimit = request.boundedTarget * vectors / std::max((int64_t)1, docs);
     return t;
   }
-  // Routing changes P0, hence which selectors fold in round one. A Fenwick
-  // tree keeps exact sums on each side of the crossover in O(log S) per
-  // substitution, without walking all selected segments for every trial.
+  // P0 decides which selectors fold in round one. It is the same for every
+  // nonempty IVF configuration; routing changes the selected segments and
+  // whether coverage exceeds P0. A Fenwick tree keeps exact sums on each side
+  // of the crossover in O(log S) per substitution, without walking all
+  // selected segments for every trial.
   class SelectorSums {
     struct Sum { double fold = 0, resolve = 0; };
     std::vector<double> thresholds;
@@ -434,7 +435,6 @@ struct KnnPlanner {
       for (size_t j = ranks[i]; j < tree.size(); j += j & -j) { tree[j].fold += f; tree[j].resolve += r; }
     }
     double cost(const Effort& e) const {
-      // Configurations can move coverage either way; this is not a forward cursor.
       size_t i = (size_t)(std::lower_bound(thresholds.begin(), thresholds.end(), e.initial) - thresholds.begin());
       Sum folded;
       for (; i; i -= i & -i) { folded.fold += tree[i].fold; folded.resolve += tree[i].resolve; }
