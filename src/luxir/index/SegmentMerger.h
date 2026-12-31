@@ -1328,7 +1328,7 @@ private:
       StoredChunkFormat format = storedFormat(std::string_view(fields[0].record->name));
       int64_t largest = format.chunkTarget, orderedReaders = 0, largestTransient = 0;
       bool stage = false;
-      uint64_t namesBound = 0;
+      uint64_t namesBound = StoredFieldIds::LIMIT;  // the output can use any shared id
       for (const auto& field : fields) {
         auto& part = *field.record->stored();
         largest = std::max(largest, part.maxChunkBytes);
@@ -3422,7 +3422,8 @@ private:
     std::vector<const DecodedFieldRecord*> infos(space.segs.size());
     for (auto& field : fields) infos[field.seg->ord] = field.record.get();
     auto format = storedFormat(name);
-    StoredFieldsWriter writer(postingsWriter, format, storedDictionary(space, name, format, infos, bootstrap));
+    auto fieldIds = storedDictionaries.fieldIds(postingsWriter.spacePath(space.ordinal), name);
+    StoredFieldsWriter writer(postingsWriter, format, storedDictionary(space, name, format, infos, bootstrap), fieldIds);
     using Access = StoredFieldsReader::Access;
     struct Source {
       std::optional<OperationReadScope> indexReads;
@@ -3467,7 +3468,10 @@ private:
       if (info && continuous(seg) && !seg.hasDeletes() && (!best || info->stored()->chunksBytes > infos[best->ord]->stored()->chunksBytes)
           && copyable(seg)) best = &seg;
     }
-    if (best) writer.adoptFieldTable(metadata(*best)->fieldNames());
+    if (best) {
+      writer.adoptFieldTable(metadata(*best)->fieldNames());
+      fieldIds->follow(metadata(*best)->fieldNames(), infos[best->ord]->stored()->chunksBytes);
+    }
 
     auto& temps = postingsWriter.getDirectory().privateTemps;
     StoredRuns runs(temps, storedRunPlan(fields), "stored fields");
