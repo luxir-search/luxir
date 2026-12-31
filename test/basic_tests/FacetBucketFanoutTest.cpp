@@ -199,6 +199,36 @@ TEST_F(FacetBucketFanoutTest, sparseBucketsShareOneColumnPass) {
   EXPECT_EQ((size_t)SEGMENTS + 1, stats.columnPasses.load());
 }
 
+// A count of distinct groups does not bound a bucket's documents: domains are
+// reserved as they are for document counts, on every route.
+TEST_F(FacetBucketFanoutTest, distinctCountsReserveDocumentDomains) {
+  // Metrics fused into the counting pass would feed no bucket domains.
+  SearchOverridesGuard inlineMode(forcedFacetSubOpInline);
+  forcedFacetSubOpInline = FacetSubOpInlineMode::SORT_KEY_ONLY;
+  // Every bucket holds one value of n_i: one group.
+  std::string distinct = R"j("count_distinct":"n_i",)j";
+  std::string children = R"j("ops":{"s":"sum(x_d * 1.7)","a":"avg(x_d + x_i)","v":"sum(count(u_s))"}}}}})j";
+  std::string range = R"j({"ops":{"f":{"range_facet":{"field":"n_i","start":0,"end":13,"gap":1,)j";
+  std::string field = R"j({"ops":{"f":{"field_facet":{"field":"n_i","limit":-1,)j";
+  std::string query = R"j({"ops":{"f":{"query_facet":{"buckets":{"a":"n_i:3","b":"n_i:4","c":"n_i:5"},)j";
+  auto reserved = [&](const std::string& json) {
+    SCOPED_TRACE(json);
+    stats.reservedBytes = stats.buckets = stats.segments = 0;
+    run(json, -1);
+    EXPECT_EQ(1u, fanouts());
+    return stats.reservedBytes.load();
+  };
+  for (auto route : {FacetBucketFanout::AUTO, FacetBucketFanout::BUCKETS}) {
+    forcedFacetBucketFanout = route;
+    size_t documents = reserved(range + children);
+    EXPECT_EQ(route == FacetBucketFanout::AUTO ? 1u : 0u, stats.segments.load());
+    EXPECT_EQ(documents, reserved(range + distinct + children));
+    EXPECT_EQ(documents, reserved(field + distinct + children));
+    // An independent producer: a bitset per concurrent task.
+    EXPECT_EQ(0u, reserved(query + distinct + children) % facetBucketDomainBytes(DOCS * 3));
+  }
+}
+
 // A growing child starts with a probe block of one bucket, which has no bucket
 // ranges: its segments fan out, and double sums still round as in a serial run.
 TEST_F(FacetBucketFanoutTest, probeBucketRunsBySegment) {

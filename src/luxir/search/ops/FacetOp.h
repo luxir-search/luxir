@@ -724,14 +724,15 @@ public:
     }
 
     template <typename Key, typename Buckets, typename KeyAt, typename IdAt>
-    static auto selectedBuckets(
+    auto selectedBuckets(
         const Buckets& finalized, KeyAt&& keyAt, IdAt&& idAt) {
       std::vector<SelectedFacetBucket<Key>> buckets;
       buckets.reserve(finalized.size());
       for (size_t i = 0; i < finalized.size(); i++) {
         buckets.push_back({keyAt(i), idAt(i), finalized[i].count,
             FacetOwnerSlot{(int32_t)i}, FacetOutputSlot{(int32_t)i},
-            finalized[i].pinned() ? FacetBucketFlags::PINNED : FacetBucketFlags::NONE});
+            finalized[i].pinned() ? FacetBucketFlags::PINNED : FacetBucketFlags::NONE,
+            fieldOp().countDistinct == nullptr});
       }
       return buckets;
     }
@@ -2540,7 +2541,8 @@ public:
             .owner = FacetOwnerSlot{(int32_t)i},
             .output = FacetOutputSlot{(int32_t)i},
             .flags = pinned[emitted[i]] != 0
-                ? FacetBucketFlags::PINNED : FacetBucketFlags::NONE
+                ? FacetBucketFlags::PINNED : FacetBucketFlags::NONE,
+            .countBoundsDocs = fixedOp().countDistinct == nullptr
         });
       }
 

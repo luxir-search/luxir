@@ -58,6 +58,9 @@ struct SelectedFacetBucket {
   FacetOwnerSlot owner;
   FacetOutputSlot output;
   FacetBucketFlags flags = FacetBucketFlags::NONE;
+  // False when count is not of documents (distinct groups): the bucket may
+  // then hold any number of them.
+  bool countBoundsDocs = true;
 };
 
 // One concrete parent source offered to result children. The selected bucket
@@ -140,11 +143,14 @@ inline size_t facetBucketDomainBytes(int32_t maxDoc) {
   return (size_t)(((uint64_t)maxDoc + 63) / 64) * 8 + BUILDER_FIXED_BYTES;
 }
 
-// The same for a bucket of at most count documents. A builder grows a doc
-// array before it promotes to a bitset (domainBytes, the above).
-inline size_t facetBucketDomainBytes(size_t domainBytes, int64_t count) {
+// The same for a selected bucket, which holds at most its count in documents
+// unless that counts groups. A builder grows a doc array before it promotes to
+// a bitset (domainBytes, the above).
+template <typename Key>
+size_t facetBucketDomainBytes(size_t domainBytes, const SelectedFacetBucket<Key>& bucket) {
+  if (!bucket.countBoundsDocs) return domainBytes;
   return std::min(domainBytes, saturatingAdd(
-      saturatingMultiply((size_t)std::max<int64_t>(0, count), 8), 128));
+      saturatingMultiply((size_t)std::max<int64_t>(0, bucket.count), 8), 128));
 }
 
 // Set by a parallel bucket task for the producer calls it makes on its own
@@ -407,16 +413,16 @@ public:
 
     // A joint producer's chunk is this task's share of the budget, priced at
     // a bitset per bucket; any other producer holds one domain at a time. A
-    // builder grows a doc array before it promotes to a bitset, and a bucket
-    // holds at most its count in any segment, so the charge prices each
-    // bucket at the smaller of the two, over the task's widest range.
+    // builder grows a doc array before it promotes to a bitset, so the charge
+    // prices each bucket at what it can hold (facetBucketDomainBytes), over
+    // the task's widest range.
     size_t taskBytes = domainBytes;
     if (joint) {
       size_t chunk = std::max<size_t>(1, std::min(budget / concurrent, serialChunk) / domainBytes);
       taskBytes = std::min(widest, chunk) * domainBytes;
     }
     auto bucketBytes = [&](const SelectedFacetBucket<Key>& bucket) {
-      return facetBucketDomainBytes(domainBytes, bucket.count);
+      return facetBucketDomainBytes(domainBytes, bucket);
     };
     size_t chargedBytes = 0;
     for (size_t t = 0; t < tasks; t++) {
@@ -518,7 +524,7 @@ public:
     size_t end = begin;
     bytes = 0;
     while (end < block.size()) {
-      size_t next = facetBucketDomainBytes(domainBytes, block[end].count);
+      size_t next = facetBucketDomainBytes(domainBytes, block[end]);
       if (end != begin && bytes + next > limit) break;
       bytes += next;
       end++;
@@ -535,9 +541,9 @@ public:
   //
   // A task joins a pass's feeds before it builds the next, so it holds one
   // pass at a time and the tasks together stay within the reserved bytes. A
-  // bucket holds at most its count in any segment, and a pass is priced by
-  // that (facetBucketDomainBytes). A share fits the serial loop's chunk, so a
-  // segment takes no more passes than it would serially.
+  // pass is priced by its buckets' counts (facetBucketDomainBytes). A share
+  // fits the serial loop's chunk, so a segment takes no more passes than it
+  // would serially.
   // Returns false, having done nothing, without work or room for two tasks.
   template <typename Key, typename DomainSource>
   static bool executeJointSegments(
@@ -571,7 +577,7 @@ public:
     }
     size_t blockBytes = 0;
     for (const auto& bucket : block) {
-      blockBytes = saturatingAdd(blockBytes, facetBucketDomainBytes(largest, bucket.count));
+      blockBytes = saturatingAdd(blockBytes, facetBucketDomainBytes(largest, bucket));
     }
     size_t need = std::min(blockBytes, std::max(largest, FACET_BUCKET_DOMAIN_BYTES));
     size_t tasks = std::min(segments.size(), available / need);
@@ -600,12 +606,14 @@ public:
     // whose waves hold half of the available bytes each. A wave of one piece
     // builds while the one before is fed, so two passes run at a time there,
     // and one per task here: keep to the waves unless that makes up for it.
-    size_t passes = 0, unusedBytes;
-    for (size_t begin = 0; begin < buckets; passes++) {
-      begin = facetBucketPassEnd(block, begin, largest, share, unusedBytes);
-    }
-    size_t perWave = std::max<size_t>(1, available / 2 / largest);
-    size_t wavePasses = (buckets + perWave - 1) / perWave;
+    auto countPasses = [&](size_t limit) {
+      size_t passes = 0, bytes;
+      for (size_t begin = 0; begin < buckets; passes++) {
+        begin = facetBucketPassEnd(block, begin, largest, limit, bytes);
+      }
+      return passes;
+    };
+    size_t passes = countPasses(share), wavePasses = countPasses(available / 2);
     if (passes > wavePasses && passes * 2 >= wavePasses * std::min(tasks, width)) return false;
     size_t reserved = 0;
     for (const auto& group : groups) {
