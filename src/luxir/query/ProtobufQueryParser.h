@@ -32,6 +32,8 @@ namespace luxir {
 class MemPool;
 class Query;
 class FirstFoundQuery;
+class IndexReader;
+class RowRelation;
 class Schema;
 class ValueProgram;
 struct ParseContext;
@@ -101,7 +103,8 @@ class ProtobufQueryParser {
   Query* parseTyped(std::string_view q, const SimpleQueryOptions& options, TypedBox& box, StepSlot steps = {});
   Query* parseTyped(const SimpleQueryResult& result, TypedBox* box, bool searchBox, StepSlot steps = {});
   Query* parse(const SimpleQueryNode& node, StepSlot steps = {});
-  Query* parseReadings(const SimpleQueryReadings& reads);
+  struct JoinSource;
+  Query* parseReadings(const SimpleQueryReadings& reads, const JoinSource* join);
   Query* parseExpr(const luxir::api::ExprQuery& exprQuery, const luxir::api::Query& node, StepSlot steps);
   Query* parseConstantScore(const luxir::api::ConstantScoreQuery& constantScoreQuery, StepSlot steps);
   Query* parseToParent(const luxir::api::ToParentQuery& query);
@@ -117,6 +120,7 @@ class ProtobufQueryParser {
   Query* parseRankFeature(const luxir::api::RankFeatureQuery& query, const ResolvedFieldHandle& target);
   Query* parsePlugin(const luxir::api::PluginQuery& query, StepSlot steps);
 
+  JoinSource joinSource(IndexReader& source, IndexReader& destination);
   template <class Lower> Query* inPath(std::string_view path, RowReduction reduction, Lower&& lower);
   template <class Leaf, class Lower> Query* parseLeaf(const Leaf& leaf, Lower&& lower);
 

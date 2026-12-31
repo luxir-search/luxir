@@ -1613,15 +1613,15 @@ struct PinResult {
   std::optional<int64_t> reserved;
 };
 namespace TypedValue_ {
-enum class Reading : int32_t { NONE = 0, BEGINNING = 1, OTHER_CASE = 2, NEAREST = 3,
-                               OPEN_END = 4, LEFT_OUT = 5, LIMITED = 6, NOTHING = 7 };
+enum class Reading : int32_t { AS_TYPED = 0, BEGINNING = 1, OTHER_CASE = 2, NEAREST = 3,
+                               OPEN_END = 4, LEFT_OUT = 5, LIMITED = 6, NOT_FOUND = 7 };
 }
 struct TypedValue {
   using Reading = TypedValue_::Reading;
   int32_t start = 0;
   int32_t end = 0;
   std::string_view name;
-  Reading reading = Reading::NONE;
+  Reading reading = Reading::AS_TYPED;
   std::span<const std::string_view> values = {};
 };
 struct TypedFacetSpan {

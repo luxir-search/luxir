@@ -33,10 +33,14 @@ struct MultiTermLimits {
   // Estimate: summed docFreq of selected terms, not decoded postings.
   // Fuzzy scored rewrites do not count toward this limit.
   int64_t maxPostings = 0;
+
+  bool limited() const noexcept { return maxExpansions > 0 || maxTermsExamined > 0 || maxPostings > 0; }
 };
 
-// Request-wide dictionary work allowance shared by every multi-term query in
-// one request, across planning contexts, weights, and segments. Charges are
+// Dictionary work allowance shared by every multi-term query in one request,
+// across planning contexts, weights, and segments. A list that tries again gets
+// back what its last round has charged, and a menu has an allowance of its own,
+// from zero for planning and again for its values. Charges are
 // atomic and report work after use. The outcome depends only on the total,
 // not scheduling; work can pass a limit by at most one slice per concurrent scan.
 class MultiTermBudget : public ScanAllowance {

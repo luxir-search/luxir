@@ -1276,7 +1276,7 @@ message SimpleQuery {
   optional bool spacing = 9;
 
   // As InstantQuery.optional_between, but unset = ["and"] only if letter
-  // corrections are on, for the query or for any of its fields.
+  // corrections are on for a text field that the words search.
   ArrStr optional_between = 10;
 }
 
@@ -1632,8 +1632,9 @@ message Qualifier {
   // A trailing '*' matches a beginning in STRING, ID and INT fields.
   bool filter = 2;
 
-  // For a STRING filter, opt into the closest values when earlier readings
-  // find nothing. For a scoring name, override the field and query settings.
+  // For a STRING filter, also try letter case and then the closest values.
+  // Letter case is tried even for words protected from edits. For a scoring
+  // name, override the field and query settings.
   Typos typos = 3;
 }
 
@@ -2063,14 +2064,14 @@ message PinResult {
 // OPEN_END marks the upper end. A missing value has an empty span.
 message TypedValue {
   enum Reading {
-    NONE = 0;
+    AS_TYPED = 0;
     BEGINNING = 1;
     OTHER_CASE = 2; // The whole value in another letter case.
     NEAREST = 3;
     OPEN_END = 4;
     LEFT_OUT = 5;
     LIMITED = 6; // A limit refused an inferred expansion. The value stays exact.
-    NOTHING = 7; // None of the readings found a term in the index.
+    NOT_FOUND = 7; // None of the readings found a term in the index.
   }
   int32 start = 1;
   int32 end = 2;

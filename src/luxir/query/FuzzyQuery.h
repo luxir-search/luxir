@@ -13,13 +13,10 @@
 #include <vector>
 
 #include "FittedTerms.h"
-#include "DigitEdits.h"
 #include "MatchNoDocsQuery.h"
 #include "Query.h"
-#include "SimilarTerms.h"
 #include "TermQuery.h"
-#include "luxir/reader/SimilarRanges.h"
-#include "luxir/search/TermHeadsCache.h"
+#include "luxir/reader/LevenshteinAutomaton.h"
 #include "luxir/store/ReadScopeBinding.h"
 #include "luxir/util/MemPool.h"
 #include "CatalogPredicates.h"
@@ -48,22 +45,6 @@ enum class FuzzyRewrite : uint8_t {
 // identical across scored, count-only, and filter use. Whether the rewritten
 // clauses score is decided by the request's NEED_SCORES flag alone.
 class FuzzyQuery final : public Query {
-public:
-  struct Nearest {
-    bool protectDigits = false;
-    bool protectFirst = false;
-
-    bool operator==(const Nearest&) const = default;
-  };
-
-  struct NearestMatch {
-    std::string_view term;
-    size_t segment;
-    int edits;
-    int32_t docFreq;
-  };
-
-private:
   std::string_view field;
   float boost;
   std::string_view term;
@@ -77,7 +58,6 @@ private:
   // truncated) long value, whose discarded bytes distance cannot see;
   // nullopt means no warning applies.
   std::optional<TermPolicy> fittedPolicy;
-  std::optional<Nearest> nearest;
 
   struct ExpansionCandidate {
     std::string_view term;
@@ -118,18 +98,12 @@ public:
              std::optional<TermPolicy> fittedPolicy = std::nullopt,
              bool transpositions = true,
              FuzzyRewrite rewrite = FuzzyRewrite::TOP_TERMS_BLENDED_FREQS,
-             int rewriteSize = 0, std::optional<Nearest> nearest = {})
+             int rewriteSize = 0)
     : Query(QueryKind::FUZZY), field(field), boost(boost), term(term),
       maxEdits(maxEdits),
       prefixLength(std::min(prefixLength, fuzzy_units::count(term))),
       maxExpansions(maxExpansions), transpositions(transpositions), rewrite(rewrite),
-      rewriteSize(rewriteSize), fittedPolicy(fittedPolicy), nearest(nearest) {}
-
-  FuzzyQuery(std::string_view field, std::string_view term, int maxEdits, Nearest nearest)
-    : FuzzyQuery(field, term, maxEdits, 0, 0, 1.0f, std::nullopt, true,
-                 FuzzyRewrite::CONSTANT_SCORE, 0, nearest) {}
-
-  void visitNearest(Context& context, std::function_ref<void(const NearestMatch&)> visit) const;
+      rewriteSize(rewriteSize), fittedPolicy(fittedPolicy) {}
 
   bool equalsSameKind(const Query& other) const override {
     const auto& rhs = static_cast<const FuzzyQuery&>(other);
@@ -137,7 +111,7 @@ public:
         && maxEdits == rhs.maxEdits && prefixLength == rhs.prefixLength
         && maxExpansions == rhs.maxExpansions
         && transpositions == rhs.transpositions && rewrite == rhs.rewrite
-        && rewriteSize == rhs.rewriteSize && nearest == rhs.nearest
+        && rewriteSize == rhs.rewriteSize
         && std::bit_cast<uint32_t>(boost)
             == std::bit_cast<uint32_t>(rhs.boost);
   }
@@ -151,10 +125,6 @@ public:
     value = mixHash(value, (int)transpositions);
     value = mixHash(value, (int)rewrite);
     value = mixHash(value, rewriteSize);
-    if (nearest) {
-      value = mixHash(value, nearest->protectDigits);
-      value = mixHash(value, nearest->protectFirst);
-    }
     return mixHash(value, std::bit_cast<uint32_t>(boost));
   }
 
@@ -192,11 +162,6 @@ public:
     out.appendInt32(prefixLength);
     out.appendInt32(transpositions ? 1 : 0);
     out.appendInt32(expansionLimit());
-    out.appendBool(nearest.has_value());
-    if (nearest) {
-      out.appendBool(nearest->protectDigits);
-      out.appendBool(nearest->protectFirst);
-    }
     return FilterKeyScope::CORE_STABLE;
   }
 
@@ -205,52 +170,7 @@ private:
     return std::format("fuzzy query '{}' on field '{}'", term, field);
   }
 
-  template <typename Visit>
-  void scanMatches(Context& context, MemPool& scratch, CachedFieldInfo& cachedFieldInfo,
-                   std::span<const SimilarPattern> patterns, Visit&& visit) const {
-    MultiTermBudget& budget = context.multiTermBudget();
-    size_t nSegs = context.numSegments();
-    for (size_t s = 0; s < nSegs; s++) {
-      pollReadRequest();
-      auto* fieldInfo = cachedFieldInfo.segInfos.at(s);
-      if (fieldInfo == nullptr) continue;
-      auto& segment = context.topReader.segments()[s];
-      int64_t expanded = 0;
-      for (const auto& pattern : patterns) {
-        TermsEnum te(scratch, segment.postingsReader(), *fieldInfo);
-        auto table = pattern.ignoresCase() ? TermHeadsSearch::Found{}
-            : context.termHeads().find(context.topReader, segment, *fieldInfo, te, pattern);
-        if (!visitSimilar(scratch, te, table.get(), pattern, budget.scanAllowance(), [&](const SimilarRange& range) {
-              visit(te, pattern, range, s, expanded);
-            })) budget.throwTermsExamined(describe());
-      }
-    }
-  }
-
-  std::vector<ExpansionCandidate> collectCandidates(Context& context, MemPool& scratch,
-                                                     CachedFieldInfo& cachedFieldInfo) const {
-    assert(!nearest);
-    SimilarPattern pattern(term, maxEdits, false, transpositions, prefixLength);
-    SimilarTerms similar(scratch);
-    // CONSTANT_SCORE has no cap of its own, so it answers to the operator's
-    // expansion limits as the other unselective expansions do.
-    bool allTerms = rewrite == FuzzyRewrite::CONSTANT_SCORE;
-    auto& budget = context.multiTermBudget();
-    scanMatches(context, scratch, cachedFieldInfo, std::span(&pattern, 1),
-                [&](TermsEnum& te, const SimilarPattern&, const SimilarRange& range, size_t, int64_t& expanded) {
-      expanded += range.hi - range.lo;
-      if (allTerms && expanded > budget.maxExpansions()) budget.throwTooManyExpansions(describe());
-      int64_t docFreqs = similar.add(te, range);
-      if (allTerms && !budget.chargePostings(docFreqs)) budget.throwPostings(describe());
-    });
-
-    std::vector<ExpansionCandidate> candidates;
-    candidates.reserve(similar.all().size());
-    for (const SimilarTerm& found : similar.all()) {
-      candidates.push_back({found.term, pattern.similarity(found.edits, found.term), found.stats[0]});
-    }
-    return candidates;
-  }
+  std::vector<ExpansionCandidate> collectCandidates(Context&, MemPool&, CachedFieldInfo&) const;
 
   void truncateCandidates(std::vector<ExpansionCandidate>& candidates) const {
     int matched = (int)candidates.size();

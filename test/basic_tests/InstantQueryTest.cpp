@@ -1641,7 +1641,7 @@ TEST_F(InstantQueryTest, stringReadingChangesAcrossCachedSegments) {
   auto cache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0, .admissionThreshold = 2});
   auto& readers = helper.getIndexWriter()->snapshots.readers;
   readers.filterCache = cache;
-  ASSERT_TRUE(helper.indexAll({flatdoc("id", "shoe", "brand_s", "Nike"), flatdoc("id", "unbranded")},
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "shoe", "brand_s", "Nike", "title_un", "shoe"), flatdoc("id", "unbranded")},
                              UpdateMessage::COMMIT).success);
   auto search = [&](std::string_view q, int limit = -1) {
     auto req = localReq(helper.getSearchEngine());
@@ -1651,7 +1651,7 @@ TEST_F(InstantQueryTest, stringReadingChangesAcrossCachedSegments) {
         "qualifiers":{"brand":{"fields":["brand_s"],"filter":true,"typos":true}}}}}})", top.mr()));
     top.fields({"id"}).limit(limit).countLimit();
     std::get<api::InstantQuery>(top.rawQuery().kind).q = q;
-    req->execute();
+    req->execute(1);
     EXPECT_OK(req);
     return req;
   };
@@ -1662,10 +1662,12 @@ TEST_F(InstantQueryTest, stringReadingChangesAcrossCachedSegments) {
   };
   // One sighting per key does not admit a set.
   auto admissions = cache->counters().admissions;
+  auto entries = cache->entryCountForTest();
   for (auto q : {"brand:n", "brand:ni", "brand:nik", "brand:nike"}) {
     EXPECT_EQ(std::vector<std::string>{"shoe"}, ids(*search(q))) << q;
   }
   EXPECT_EQ(admissions, cache->counters().admissions);
+  EXPECT_EQ(entries, cache->entryCountForTest());  // These readings are not worth one.
 
   for (int i = 0; i < 3; ++i) ASSERT_EQ(std::vector<std::string>{"shoe"}, ids(*search("brand:ni")));
   auto hits = cache->counters().hits;
@@ -1691,12 +1693,37 @@ TEST_F(InstantQueryTest, stringReadingChangesAcrossCachedSegments) {
   EXPECT_EQ(api::TypedValue::Reading::NEAREST, near->docList()->typed_values.front().reading);
   EXPECT_GT(cache->counters().hits, hits);
 
+  auto noteFor = [&](LocalReq& req, std::string_view expected) {
+    auto notes = helper.getSearchEngine().explain(req.rawRequest(), {});
+    EXPECT_TRUE(std::ranges::any_of(notes, [&](const auto& note) {
+      return note.starts_with("op q: ") && note.contains(expected);
+    })) << expected;
+  };
+  noteFor(*count, "prefix query 'ni*'");
+  noteFor(*near, "nearest values 'Nike'");
+
+  int walks = 0;
+  Signal::listen("firstFoundDictionaryLookup", [&](void*, void*, void*) -> void* {
+    ++walks;
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("firstFoundDictionaryLookup"); });
+  for (auto q : {"brand:nkie", "brand:nkie sho", "brand:nkie shoe"}) {
+    EXPECT_EQ(std::vector<std::string>{"shoe"}, ids(*search(q))) << q;
+  }
+  EXPECT_EQ(1, walks);
+
   auto before = readers.getReader();
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "exact", "brand_s", "ni"),
                                flatdoc("id", "exact-typo", "brand_s", "NKIE"),
+                               flatdoc("id", "exact-lower", "brand_s", "nkie", "title_un", "shoe"),
                                flatdoc("id", "other", "brand_s", "Puma")}, UpdateMessage::COMMIT).success);
   auto after = readers.getReader();
   ASSERT_EQ(before->segments().size() + 1, after->segments().size());
+  auto newReading = search("brand:nkie shoe");
+  EXPECT_EQ(std::vector<std::string>{"exact-lower"}, ids(*newReading));
+  EXPECT_TRUE(newReading->docList()->typed_values.empty());
+  EXPECT_EQ(2, walks);
   auto exact = search("brand:ni");
   EXPECT_EQ(std::vector<std::string>{"exact"}, ids(*exact));
   EXPECT_TRUE(exact->docList()->typed_values.empty());
@@ -1725,13 +1752,13 @@ TEST_F(InstantQueryTest, stringFiltersTryExactCaseAndBeginningInOrder) {
   constexpr std::string_view settings = R"(,"relax":false,"qualifiers":{
       "brand":{"fields":["brand_s","maker_s"],"filter":true},
       "mixed":{"fields":["year_i","brand_s"],"filter":true},"part":{"fields":["id"],"filter":true}})";
-  auto check = [&](std::string_view q, std::string_view want, Reading reading = Reading::NONE,
+  auto check = [&](std::string_view q, std::string_view want, Reading reading = Reading::AS_TYPED,
                    std::initializer_list<std::string_view> cases = {}, std::string_view extra = "") {
     SCOPED_TRACE(q);
     auto req = type(q, std::string(settings) + std::string(extra), true);
     ASSERT_OK(req);
     auto values = req->docList()->typed_values;
-    if (reading == Reading::NONE) {
+    if (reading == Reading::AS_TYPED) {
       EXPECT_TRUE(values.empty());
     } else {
       ASSERT_EQ(1u, values.size());
@@ -1750,14 +1777,18 @@ TEST_F(InstantQueryTest, stringFiltersTryExactCaseAndBeginningInOrder) {
   check("brand:\"ni", "abcd", Reading::BEGINNING);
   check("brand:\"ni\"", "");
   check("brand:ni*", "abcd");
-  check("brand:never", "", Reading::NOTHING);
-  check("brand:\xff", "", Reading::NOTHING);
-  check("brand:ni", "", Reading::NOTHING, {}, R"(,"prefix":false)");
+  check("brand:never", "", Reading::NOT_FOUND);
+  auto missing = type("brand:never", settings, true);
+  ASSERT_OK(missing);
+  EXPECT_TRUE(renderSearchResponseBody(missing->responses.front()->proto).contains(R"("reading":"not_found")"));
+
+  check("brand:\xff", "", Reading::NOT_FOUND);
+  check("brand:ni", "", Reading::NOT_FOUND, {}, R"(,"prefix":false)");
   check("brand:nike", "ab", Reading::OTHER_CASE, {"NIKE", "Nike"}, R"(,"prefix":false)");
   check("-(brand:nike)", "Part9cd", Reading::OTHER_CASE, {"NIKE", "Nike"});
-  check("-brand:ni", "Part9abcd", Reading::NOTHING);
+  check("-brand:ni", "Part9abcd", Reading::NOT_FOUND);
   check("part:Par", "Part9", Reading::BEGINNING);
-  check("part:par", "", Reading::NOTHING);
+  check("part:par", "", Reading::NOT_FOUND);
   check("camera brand:nik", "");
   check("camera brand:ni", "c", Reading::BEGINNING);
 
@@ -1813,7 +1844,8 @@ TEST_F(InstantQueryTest, qualifierTyposChooseTheClosestStringValues) {
       flatdoc("id", "c", "brand_s", "Nikes"),
       flatdoc("id", "d", "brand_s", "Sci-Fi"),
       flatdoc("id", "e", "brand_s", "SKU123"),
-      flatdoc("id", "f", "brand_s", "\xc3\x89" "cole")}, UpdateMessage::COMMIT).success);
+      flatdoc("id", "f", "brand_s", "\xc3\x89" "cole"),
+      flatdoc("id", "g", "brand_s", "ibm")}, UpdateMessage::COMMIT).success);
   using Reading = api::TypedValue::Reading;
   auto check = [&](std::string_view q, std::string_view want, Reading reading,
                    std::initializer_list<std::string_view> values = {}, std::string_view typos = "true",
@@ -1826,7 +1858,7 @@ TEST_F(InstantQueryTest, qualifierTyposChooseTheClosestStringValues) {
                        : run(std::format(R"({{"simple_query":{{{},"q":"{}"}}}})", fields, q));
     ASSERT_OK(req);
     auto changed = req->docList()->typed_values;
-    if (reading == Reading::NONE) {
+    if (reading == Reading::AS_TYPED) {
       EXPECT_TRUE(changed.empty());
     } else {
       ASSERT_EQ(1u, changed.size());
@@ -1841,29 +1873,33 @@ TEST_F(InstantQueryTest, qualifierTyposChooseTheClosestStringValues) {
   };
   check("brand:NKIE", "ab", Reading::NEAREST, {"NIKE", "Nike"}, "[4,4]");
   check("brand:NKIE", "ab", Reading::NEAREST, {"NIKE", "Nike"}, "true", false);
-  check("brand:Nike", "a", Reading::NONE, {}, "true", false);
-  check("brand:nike", "ab", Reading::NEAREST, {"NIKE", "Nike"}, "true", false);
+  check("brand:Nike", "a", Reading::AS_TYPED, {}, "true", false);
+  check("brand:nike", "ab", Reading::OTHER_CASE, {"NIKE", "Nike"}, "true", false);
+  check("brand:IBM", "g", Reading::OTHER_CASE, {"ibm"}, "true", false);
+  check("brand:IBM", "", Reading::AS_TYPED, {}, "false", false);
+  check("brand:sku123", "e", Reading::OTHER_CASE, {"SKU123"}, R"({"no_edits":["digit_words"]})", false);
+  check("brand:nike", "ab", Reading::OTHER_CASE, {"NIKE", "Nike"}, R"({"no_edit_words":["NIKE"]})", false);
   check("brand:nike", "ab", Reading::OTHER_CASE, {"NIKE", "Nike"});
   check("brand:nik", "abc", Reading::BEGINNING, {}, "[3]");
-  check("brand:nki", "", Reading::NOTHING);
+  check("brand:nki", "", Reading::NOT_FOUND);
   check("brand:scifi", "d", Reading::NEAREST, {"Sci-Fi"});
   check("brand:\xc3\xa9" "ocle", "f", Reading::NEAREST, {"\xc3\x89" "cole"}, R"({"no_edits":["first_letter"]})");
   check("brand:skv123", "e", Reading::NEAREST, {"SKU123"}, R"({"no_edits":["digits"]})");
-  check("brand:sku124", "", Reading::NOTHING, {}, R"({"no_edits":["digits"]})");
-  check("brand:skv123", "", Reading::NOTHING, {}, R"({"no_edits":["digit_words"]})");
-  check("brand:bike", "", Reading::NOTHING, {}, R"({"no_edits":["first_letter"]})");
-  check("brand:nkie", "", Reading::NOTHING, {}, R"({"no_edit_words":["NKIE"]})");
-  check("brand:nkie", "", Reading::NOTHING, {}, "false");
+  check("brand:sku124", "", Reading::NOT_FOUND, {}, R"({"no_edits":["digits"]})");
+  check("brand:skv123", "", Reading::NOT_FOUND, {}, R"({"no_edits":["digit_words"]})");
+  check("brand:bike", "", Reading::NOT_FOUND, {}, R"({"no_edits":["first_letter"]})");
+  check("brand:nkie", "", Reading::NOT_FOUND, {}, R"({"no_edit_words":["NKIE"]})");
+  check("brand:nkie", "", Reading::NOT_FOUND, {}, "false");
   check("brand:\"nkie", "ab", Reading::NEAREST, {"NIKE", "Nike"});
-  check("brand:\"nkie\"", "", Reading::NONE);
-  check("brand:nkie*", "", Reading::NONE);
-  check("brand:nkie~0", "", Reading::NONE);
-  check("-brand:nkie", "abcdef", Reading::NOTHING);
+  check("brand:\"nkie\"", "", Reading::AS_TYPED);
+  check("brand:nkie*", "", Reading::AS_TYPED);
+  check("brand:nkie~0", "", Reading::AS_TYPED);
+  check("-brand:nkie", "abcdefg", Reading::NOT_FOUND);
   auto excluded = run(R"({"boolean":{"required":["*:*"],"prohibited":[{"simple_query":{
       "q":"brand:nkie","fields":["title_un"],"qualifiers":{"brand":{"fields":["brand_s"],"filter":true,"typos":true}}
   }}]}})");
   ASSERT_OK(excluded);
-  EXPECT_EQ(6, excluded->docList()->row_count);
+  EXPECT_EQ(7, excluded->docList()->row_count);
 }
 
 TEST_F(InstantQueryTest, qualifierTyposOverrideTextFieldSettings) {
@@ -1885,6 +1921,51 @@ TEST_F(InstantQueryTest, qualifierTyposOverrideTextFieldSettings) {
   auto inherited = run(R"({"simple_query":{"q":"title:runer","fields":[{"field":"title_un","typos":true}],
       "qualifiers":{"title":{"fields":["title_un"],"typos":false}}}})");
   EXPECT_TRUE(scores(std::move(inherited)).empty());
+}
+
+TEST_F(InstantQueryTest, unusedQualifierTyposDoNotChangeTheBox) {
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "rock", "title_un", "rock and roll live", "body_un", "rock & roll")},
+                              UpdateMessage::COMMIT).success);
+  auto query = [](const LocalReq& req) {
+    auto& root = static_cast<RootOp::Calc*>(req.rootCalc.get())->getOp();
+    return static_cast<const TopDocsReq&>(*root.subOps.at("q")).query;
+  };
+  auto check = [&](std::string_view kind, std::string_view fields, std::string_view extras) {
+    for (auto text : {R"(\"rock and roll\" live)", "rock and roll", R"(\"rock and roll)", "live | rock and roll"}) {
+      SCOPED_TRACE(::testing::Message() << kind << " " << fields << " " << extras << " " << text);
+      auto search = [&](std::string_view typos) {
+        return run(std::format(R"({{"{}":{{"q":"{}","fields":[{}],"typos":false,"spacing":false,
+            "qualifiers":{{"author":{{"fields":["author_t"]{}}}}}{}}}}})", kind, text, fields, typos, extras));
+      };
+      auto plain = search("");
+      auto unused = search(R"(,"typos":true)");
+      ASSERT_OK(plain);
+      ASSERT_OK(unused);
+      ASSERT_NE(nullptr, query(*plain));
+      ASSERT_NE(nullptr, query(*unused));
+      EXPECT_TRUE(query(*plain)->equals(*query(*unused)));
+      EXPECT_EQ(scores(std::move(plain)), scores(std::move(unused)));
+    }
+  };
+  check("simple_query", R"("title_un")", "");
+  check("simple_query", R"("title_un","body_un")", R"(,"min_match":2)");
+  check("simple_query", R"("title_un","body_un")", R"(,"operator":"and","proximity":true)");
+  check("instant_query", R"("title_un","body_un")", R"(,"tie":0.3,"relax":false)");
+  // A field of the box has its own spacing when it is used as a name.
+  for (auto [box, field, ok] : {std::tuple(true, false, true), {false, true, false}}) {
+    auto req = run(std::format(R"({{"instant_query":{{"fields":[{{"field":"title_un","spacing":{}}}],"typos":false,"spacing":{},
+        "qualifiers":{{"title_un":{{"typos":true}}}},"factors":{{"typos":0.8,"spacing":0.4}},"relax":false}}}})", field, box), "rock");
+    EXPECT_EQ(ok, req->ok()) << box << field;
+  }
+  // Wrong settings of a name are an error before anybody types it.
+  for (auto qualifiers : {R"("author":{"fields":["author_t"],"typos":true})", R"("author_t":{"typos":true})", R"("*_t":{"typos":true})"}) {
+    for (auto text : {"rock and roll", "author:roll"}) {
+      auto req = run(std::format(R"({{"instant_query":{{"fields":["title_un"],"typos":false,"qualifiers":{{{}}},
+          "factors":{{"typos":0.8,"spacing":0.4}},"relax":false}}}})", qualifiers), text);
+      EXPECT_FALSE(req->ok()) << qualifiers << " " << text;
+      EXPECT_TRUE(req->errorMsg().contains("typos (0.8) exceeds factors.spacing (0.4)"));
+    }
+  }
 }
 
 TEST_F(InstantQueryTest, qualifierTyposRejectNonStringFilters) {
@@ -2169,14 +2250,14 @@ TEST_F(InstantQueryTest, typedFilterValuesReportWhatChanged) {
     "offset":{"fields":["offset_i"]},"active":{"fields":["active_b"]},
     "pooled":{"fields":["year_i","short_i"]},"unused":{"fields":["year_i","absent_i"]},
     "mixed":{"fields":["year_i","title_un"],"filter":true}})";
-  auto check = [&](std::string_view q, std::string_view ids, Reading reading = Reading::NONE,
+  auto check = [&](std::string_view q, std::string_view ids, Reading reading = Reading::AS_TYPED,
                    int start = 0, int end = 0, std::string_view options = "") {
     SCOPED_TRACE(q);
     auto req = type(q, std::string(settings) + std::string(options), true);
     ASSERT_OK(req);
     ASSERT_NE(nullptr, req->docList());
     auto values = req->docList()->typed_values;
-    if (reading == Reading::NONE) {
+    if (reading == Reading::AS_TYPED) {
       EXPECT_TRUE(values.empty());
     } else {
       ASSERT_EQ(1u, values.size());
@@ -2214,8 +2295,8 @@ TEST_F(InstantQueryTest, typedFilterValuesReportWhatChanged) {
   check("mixed:weapons runner", "");
   check("-(year:19)", "123abc");
   check("-(price:100..5)", "123abc");
-  check("year:19", "", Reading::NONE, 0, 0, R"(,"prefix":false)");
-  check("year:>", "", Reading::NONE, 0, 0, R"(,"prefix":false)");
+  check("year:19", "", Reading::AS_TYPED, 0, 0, R"(,"prefix":false)");
+  check("year:>", "", Reading::AS_TYPED, 0, 0, R"(,"prefix":false)");
 
   auto middle = type("runner | year:> | weapons", std::string(settings) + R"(,"caret":15)", true);
   ASSERT_OK(middle);

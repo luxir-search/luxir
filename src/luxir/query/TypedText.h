@@ -72,6 +72,13 @@ struct FieldTypoOptions {
   std::optional<bool> spacing;
   bool instant;
 
+  bool edits(const api::Typos* typos) const {
+    return !(typos ? typos->off : defaults.corrections.off);
+  }
+  bool spaces(const api::Typos* typos, std::optional<bool> fieldSpacing) const {
+    return fieldSpacing.value_or(spacing.value_or(instant || edits(typos)));
+  }
+
   FieldTypoPolicy resolve(const api::Typos* typos, std::optional<bool> fieldSpacing, std::string_view query) const;
 };
 

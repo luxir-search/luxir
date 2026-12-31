@@ -3406,7 +3406,13 @@ TEST_F(TypoToleranceTest, perFieldCorrectionsMatchAnEditOracle) {
     MemPool pool;
     google::protobuf::Arena arena;
     ParseContext parse(pool, *reader->schema(), arena, CoerceContext{}, "search");
-    auto* query = dynamic_cast<TypoQuery*>(ProtobufQueryParser(parse).parse(wire));
+    auto* parsed = ProtobufQueryParser(parse).parse(wire);
+    ASSERT_NE(parsed, nullptr);
+    auto* query = dynamic_cast<TypoQuery*>(parsed);
+    if (std::ranges::all_of(selected, [](unsigned policy) { return policy == 0; })) {
+      EXPECT_EQ(query, nullptr);
+      continue;
+    }
     ASSERT_NE(query, nullptr);
     Query::Context context(pool, *reader);
     const auto& spellings = query->spellings(context);
@@ -3496,6 +3502,23 @@ TEST_F(TypoToleranceTest, proximityApiKeepsSimpleMembershipAndResolvesFields) {
     ASSERT_OK(off);
     ASSERT_OK(on);
     EXPECT_TRUE(std::ranges::equal(hits(off) | std::views::keys, hits(on) | std::views::keys)) << q;
+  }
+  // Settings of every field mean the same as those of the query, whatever that has.
+  for (std::string_view typos : {"true", "false"}) {
+    for (std::string_view spacing : {"true", "false"}) {
+      auto each = std::format(R"([{{"field":"title_w","typos":{0},"spacing":{1}}},{{"field":"body_w","typos":{0},"spacing":{1}}}])",
+                              typos, spacing);
+      auto all = std::format(R"(,"proximity":true,"min_match":2,"typos":{},"spacing":{})", typos, spacing);
+      for (auto q : {"blade and runner", "blade-runner runner", "blade | runner"}) {
+        auto expected = search("simple_query", q, fields, all);
+        ASSERT_OK(expected);
+        for (std::string_view other : {"true", "false"}) {
+          auto actual = search("simple_query", q, each, std::format(R"(,"proximity":true,"min_match":2,"typos":{0},"spacing":{0})", other));
+          ASSERT_OK(actual);
+          EXPECT_EQ(hits(expected), hits(actual)) << q << typos << spacing << other;
+        }
+      }
+    }
   }
   constexpr auto offTitle = R"(["title_w", {"field":"title_w","proximity":false}, "body_w"])";
   auto off = search("simple_query", "blade runner", offTitle, "");

@@ -81,7 +81,7 @@ MatchKeys::MatchKeys(SearchRequest& req, std::string_view list, std::span<TypedB
 
 void MatchKeys::declareTypedValues(ReadDeclarer& reads) const {
   if (!box) return;
-  for (const auto* choice : box->choices) if (choice) choice->declareReportReads(reads);
+  for (const auto* choice : box->choices) if (choice) choice->declareReportReads(reads, *planning);
 }
 
 void MatchKeys::bindTypedValues() {
@@ -94,8 +94,8 @@ void MatchKeys::bindTypedValues() {
   size_t reported = 0;
   for (size_t i = 0; i < box->values.size(); ++i) {
     auto value = box->values[i];
-    if (const auto* choice = box->choices[i]) choice->readReport(value, req.arena);
-    if (value.reading != api::TypedValue::Reading::NONE) resolved[reported++] = value;
+    if (const auto* choice = box->choices[i]) choice->readReport(value, *planning, req.arena);
+    if (value.reading != api::TypedValue::Reading::AS_TYPED) resolved[reported++] = value;
   }
   values = resolved.first(reported);
 }
@@ -167,8 +167,8 @@ void MatchKeys::simplify(SortPlan& sort) const {
 }
 
 void MatchKeys::plan(Query::PlanningContext& planning) {
-  if (!used) return;
   this->planning = &planning;
+  if (!used) return;
   typed = box->query ? TypedPart::of(req.requestPool, *box->query) : TypedPart{.kind = TypedPart::Kind::ALL};
   req.addMaterializationStep<&MatchKeys::bind, &MatchKeys::declareReads>(*this);
 }

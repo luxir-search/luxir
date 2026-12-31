@@ -371,10 +371,13 @@ public:
 
 
 public:
+  // The typed beginning of a menu, which the limits may refuse. If the list has
+  // read the same beginning, its answer holds.
   struct PrefixAdmission {
     MultiTermQuery* prefix;
-    Query::PlanningContext* planning;
+    Query::PlanningContext* planning;  // with the menu's allowance
     std::span<FirstFoundQuery* const> choices;
+    Query::PlanningContext* listPlanning;  // where those choices were made
   };
   std::optional<PrefixAdmission> prefixAdmission;
   std::optional<api::TypedFacetSpan> typed;
@@ -428,7 +431,7 @@ public:
       auto& admission = *prefixAdmission;
       std::optional<bool> admitted;
       for (const auto* choice : admission.choices) {
-        if (choice) admitted = choice->prefixAdmission(*admission.prefix);
+        if (choice) admitted = choice->prefixAdmission(*admission.prefix, *admission.listPlanning);
         if (admitted) break;
       }
       if (!admitted) {

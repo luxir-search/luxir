@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "SearchRequest.h"
-#include "luxir/query/FirstFoundQuery.h"
 #include "luxir/query/QueryPruning.h"
 #include "luxir/query/ReadDeclarer.h"
 #include "luxir/api/RequestFlags.h"
@@ -21,11 +20,6 @@
 #include "luxir/util/log.h"
 
 namespace luxir {
-
-FirstFoundMemo& SearchRequest::firstFoundMemo() {
-  if (!foundReadings) foundReadings = arenaCreate<FirstFoundMemo>(arena);
-  return *foundReadings;
-}
 
 const std::shared_ptr<IndexReader>& SearchRequest::pinView(std::string_view path) {
   if (path == reader->path()) return reader;

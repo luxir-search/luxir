@@ -569,8 +569,8 @@ void appendTypedValues(std::string& out, std::span<const luxir::api::TypedValue>
     out += '{';
     appendTypedSpan(out, value);
     out += R"(,"reading":)";
-    constexpr std::string_view names[] = {"none", "beginning", "other_case", "nearest",
-                                           "open_end", "left_out", "limited", "nothing"};
+    constexpr std::string_view names[] = {"as_typed", "beginning", "other_case", "nearest",
+                                           "open_end", "left_out", "limited", "not_found"};
     appendJsonString(out, names[(size_t)value.reading]);
     if (!value.values.empty()) {
       out += R"(,"values":)";

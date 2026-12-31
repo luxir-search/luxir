@@ -151,8 +151,10 @@ counts a fifth as usual. [Few results](query-reference.md#few-results) has the e
 | `AB-1201`, in a string filter without `typos` on the name | String filters leave typos alone by default. |
 
 With `typos` on a string filter's name, `brand:nkie` can find `Nike`, and
-`genre:scifi` can find `sci-fi`. The filter ignores letter case and uses the
-nearest values. For a part number, set `"no_edits": ["digits"]` to keep its digits.
+`genre:scifi` can find `sci-fi`. If the exact value is absent, `brand:IBM`
+can find `ibm` even when edits are disallowed for the word. The list reports
+that as `other_case`. For a part number, set `"no_edits": ["digits"]` to keep
+its digits.
 
 ## Choose the fields
 

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory_resource>
 #include <span>
+#include <string>
 #include <string_view>
 
 #include "luxir/api/luxir_types.hpp"
@@ -63,10 +64,9 @@ struct SimpleQueryOptions {
   // How plain words are looked up together (see TypedText).  Unset = each on its
   // own, as it is typed.
   std::optional<TypedWords::Rules> words;
-  bool onlyNamedWords = false;  // a scoring qualifier is the only reason to gather words
-  std::span<const std::string_view> noEditWords;
+  std::string factorOrderError;  // for a name with both letter corrections and spacing
   bool noEditAtCaret = false;  // the letters of the word at the caret stay, in every field
-  std::span<const std::string_view> optionalBetween;  // see TypedWords::Place::between
+  std::optional<std::span<const std::string_view>> optionalBetween;  // see TypedWords::Place::between
   std::optional<FieldTypoOptions> fieldTypos;
   const Synonyms* synonyms = nullptr;
   // A clause scores best + tie * (sum - best) over its fields.
@@ -77,7 +77,6 @@ struct SimpleQueryOptions {
   bool hasPopularity = false;
   std::optional<TypedProximity> proximity;
   IndexReader* reader = nullptr;
-  bool literalOnly = false;    // the words have to be as they are typed, or missing between their neighbors
   bool captureLayout = false;  // internal scoring geometry, also available in resolved explain
   const MultiTermLimits* multiTermLimits = nullptr;
 

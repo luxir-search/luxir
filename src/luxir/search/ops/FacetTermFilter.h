@@ -35,8 +35,8 @@ struct FacetTermFilterSpec {
   // or before it when afterDescending.
   std::optional<std::string> after;
   bool afterDescending = false;
-  bool typeable = false;
-  bool rejectFitted = false;
+  bool typeable = false;      // keeps only terms that somebody can type
+  bool rejectFitted = false;  // drops terms that stand for a longer value
 };
 
 // Which INT64 keys (encoded column values) of a numeric, date, or boolean

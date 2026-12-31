@@ -3,19 +3,19 @@
 
 #include "FirstFoundQuery.h"
 
-#include <map>
 #include <set>
 
 #include "AutomatonQuery.h"
 #include "BooleanQuery.h"
 #include "BoostQuery.h"
-#include "FuzzyQuery.h"
 #include "ReadDeclarer.h"
 #include "TermInSetQuery.h"
 #include "TermQuery.h"
 #include "ToParentQuery.h"
 #include "luxir/api/build.h"
+#include "luxir/reader/SimilarRanges.h"
 #include "luxir/store/ReadScopeBinding.h"
+#include "luxir/util/Signal.h"
 
 namespace luxir {
 namespace {
@@ -40,108 +40,108 @@ bool terms(Query& query, Query::PlanningContext& view,
   }
 }
 
-bool hasLimits(const MultiTermBudget& budget) {
-  const auto& limits = budget.getLimits();
-  return limits.maxTermsExamined > 0 || limits.maxExpansions > 0 || limits.maxPostings > 0;
-}
+using TermLists = std::vector<std::vector<std::string>>;
+using TermVisitor = std::function_ref<void(std::string_view)>;
 
-bool equalArm(const Query* a, const Query* b) {
-  return a == b || (a && b && a->equals(*b));
-}
-
-using ClosestTerms = std::pmr::map<const Query*, std::pmr::set<std::pmr::string, std::less<>>>;
-
-// Keep the row scope of each field while replacing the fuzzy leaves with
-// membership in exactly the terms that won across all fields and segments.
-Query* rewriteNearest(MemPool& pool, Query& query, const ClosestTerms& closest,
-                      std::pmr::vector<std::string_view>& names) {
-  switch (query.getKind()) {
-    case QueryKind::BOOLEAN: {
-      auto children = static_cast<const BooleanQuery&>(query).getOptional();
-      auto rewritten = pool.make_span<Query*>(children.size());
-      size_t size = 0;
-      for (auto* child : children) {
-        if (auto* matched = rewriteNearest(pool, *child, closest, names)) rewritten[size++] = matched;
-      }
-      if (size < 2) return size ? rewritten.front() : nullptr;
-      return pool.make<BooleanQuery>(std::span<Query*>{}, rewritten.first(size),
-                                     std::span<Query*>{}, std::span<Query*>{});
-    }
-    case QueryKind::TO_PARENT: {
-      auto& join = static_cast<const ToParentQuery&>(query);
-      auto* child = rewriteNearest(pool, *join.getChild(), closest, names);
-      return child ? pool.make<ToParentQuery>(child, join.getSource(), join.getRelation(), join.getReduction())
-                   : nullptr;
-    }
-    case QueryKind::FUZZY: {
-      auto found = closest.find(&query);
-      if (found == closest.end()) return nullptr;
-      auto values = pool.make_span<std::string_view>(found->second.size());
-      std::ranges::transform(found->second, values.begin(), [&](const auto& name) {
-        return api::build::arenaStr(pool, name);
-      });
-      names.insert(names.end(), values.begin(), values.end());
-      return pool.make<TermInSetQuery>(static_cast<const FuzzyQuery&>(query).getField(), values);
-    }
-    default: std::unreachable();
+// A value arm probes indexed terms, without making a weight or reading postings.
+bool findsValue(Query& leaf, Query::Context& context, std::optional<TermVisitor> visit = {}) {
+  if (auto* term = dynamic_cast<const TermQuery*>(&leaf)) {
+    auto* field = context.getCachedFieldInfo(term->getField());
+    if (!field || !context.getCachedTerminfo(*field, term->getTerm(), TERM_STATS)) return false;
+    if (visit) (*visit)(term->getTerm());
+    return true;
   }
+  if (auto* expansion = dynamic_cast<MultiTermQuery*>(&leaf)) return expansion->findsAnyTerm(context, visit);
+  throw std::logic_error("a typed value arm requires a dictionary query");
 }
 
 } // namespace
 
-bool FirstFoundMemo::Key::operator==(const Key& rhs) const {
-  return view == rhs.view && privateBudget == rhs.privateBudget && equalArm(query, rhs.query);
-}
+struct FirstFoundQuery::Reading final : FilterCache::Fact {
+  Kind kind;
+  // Case variants use one list. Nearest keeps the terms for each field.
+  TermLists matches;
+  bool searched;  // The nearest values were looked for, which a later request should not have to do again.
 
-size_t FirstFoundMemo::Hash::operator()(const Key& key) const {
-  return key.query->hash() ^ std::hash<const IndexReader*>()(key.view)
-      ^ std::hash<const MultiTermBudget*>()(key.privateBudget);
+  Reading(Kind kind, TermLists matches = {}, bool searched = false)
+      : kind(kind), matches(std::move(matches)), searched(searched) {}
+
+  size_t ramBytesUsed() const override {
+    size_t bytes = sizeof(*this) + matches.capacity() * sizeof(TermLists::value_type);
+    for (const auto& terms : matches) {
+      bytes += terms.capacity() * sizeof(std::string);
+      for (const auto& term : terms) bytes += term.capacity() + 1;
+    }
+    return bytes;
+  }
+};
+
+Query* FirstFoundQuery::arm(Kind reading) const {
+  auto found = std::ranges::find(arms, reading, &Arm::reading);
+  return found != arms.end() ? found->query : nullptr;
 }
 
 bool FirstFoundQuery::equalsSameKind(const Query& rhs) const {
   const auto& q = static_cast<const FirstFoundQuery&>(rhs);
-  return limitedBeginning == q.limitedBeginning && equalArm(exact, q.exact)
-      && equalArm(otherCase, q.otherCase) && equalArm(beginning, q.beginning) && equalArm(nearest, q.nearest);
+  return std::ranges::equal(arms, q.arms, [](const Arm& a, const Arm& b) {
+    return a.reading == b.reading && (a.query == b.query || (a.query && b.query && a.query->equals(*b.query)));
+  }) && std::ranges::equal(nearest, q.nearest);
 }
 
 uint64_t FirstFoundQuery::hashImpl() const {
-  uint64_t hash = mixHash(Query::hashImpl(), limitedBeginning);
-  for (const auto* arm : {exact, otherCase, beginning, nearest}) hash = mixHash(hash, arm ? arm->hash() : 0);
+  uint64_t hash = Query::hashImpl();
+  for (const auto& a : arms) {
+    hash = mixHash(hash, a.reading);
+    if (a.query) hash = mixHash(hash, a.query->hash());
+  }
+  for (const auto& f : nearest) {
+    hash = mixHash(mixHash(hash, f.field), f.term);
+    hash = mixHash(hash, f.edits);
+    hash = mixHash(mixHash(hash, f.protectDigits), f.protectFirst);
+    if (auto path = f.sourcePath()) hash = mixHash(hash, *path);
+  }
   return hash;
 }
 
 FilterKeyScope FirstFoundQuery::appendFilterKey(FilterKeyBuilder& out, const FilterKeyContext& ctx) const {
-  auto scope = FilterKeyScope::CORE_STABLE;
-  const auto& limits = reportContext.limits.multiTermBudget->getLimits();
-  if (ctx.limitedScans || limits.maxTermsExamined > 0 || limits.maxPostings > 0) {
-    scope = FilterKeyScope::REQUEST_STABLE;
-  }
+  auto scope = ctx.limitedScans || limitedPostings ? FilterKeyScope::REQUEST_STABLE : FilterKeyScope::CORE_STABLE;
   out.appendKind(kind);
-  out.appendInt32(limits.maxExpansions);
-  out.appendBool(limitedBeginning);
-  for (const auto* arm : {exact, otherCase, beginning, nearest}) {
-    out.appendBool(arm != nullptr);
-    if (arm) scope = strongestFilterKeyScope(scope, arm->appendFilterKey(out, ctx));
+  out.appendInt32(maxExpansions);
+  out.appendSize(arms.size());
+  for (const auto& a : arms) {
+    out.appendByte((uint8_t)a.reading);
+    if (a.query) scope = strongestFilterKeyScope(scope, a.query->appendFilterKey(out, ctx));
+  }
+  out.appendSize(nearest.size());
+  for (const auto& f : nearest) {
+    out.appendString(f.field);
+    out.appendTerm(f.term);
+    out.appendInt32(f.edits);
+    out.appendBool(f.protectDigits);
+    out.appendBool(f.protectFirst);
+    auto path = f.sourcePath();
+    out.appendBool(path.has_value());
+    if (path) out.appendString(*path);
   }
   return scope;
 }
 
 void FirstFoundQuery::validateLogicalImpl(PlanningContext& planning, float multiplier) const {
-  for (const auto* arm : {exact, otherCase, beginning, nearest}) {
-    if (arm) arm->validateLogical(planning, multiplier);
-  }
+  for (const auto& a : arms) if (a.query) a.query->validateLogical(planning, multiplier);
 }
 
 void FirstFoundQuery::declareReads(ReadDeclarer& reads, PlanningContext& view, int32_t flags, float multiplier) const {
-  reads.child(*exact, view, flags, multiplier, {ReadEdge::Role::FORWARD});
+  reads.child(*arm(Kind::AS_TYPED), view, flags, multiplier, {ReadEdge::Role::FORWARD});
   reads.undeclared(*this);  // the other arms need their dictionaries only on demand
 }
 
-void FirstFoundQuery::declareReportReads(ReadDeclarer& reads) const {
-  terms(*exact, reportContext, [&](const Query& leaf, PlanningContext& source) {
-    assert(leaf.getKind() == QueryKind::TERM);
-    const auto& term = static_cast<const TermQuery&>(leaf);
-    reads.term(source, term.getField(), term.getTerm(), TERM_STATS);
+void FirstFoundQuery::declareReportReads(ReadDeclarer& reads, PlanningContext& planning) const {
+  terms(*arm(Kind::AS_TYPED), rows ? *rows : planning, [&](const Query& leaf, PlanningContext& source) {
+    if (auto* term = dynamic_cast<const TermQuery*>(&leaf)) {
+      reads.term(source, term->getField(), term->getTerm(), TERM_STATS);
+    } else {
+      reads.undeclared(leaf);
+    }
     return false;
   });
 }
@@ -154,57 +154,52 @@ bool FirstFoundQuery::hasAlternateCase(const Query& query) {
       });
     case QueryKind::BOOST: return hasAlternateCase(*static_cast<const BoostQuery&>(query).getChild());
     case QueryKind::TO_PARENT: return hasAlternateCase(*static_cast<const ToParentQuery&>(query).getChild());
-    case QueryKind::AUTOMATON: return static_cast<const AutomatonQuery&>(query).hasAlternateCase();
-    default: return false;
+    default:
+      auto* pattern = dynamic_cast<const AutomatonQuery*>(&query);
+      return pattern && pattern->hasAlternateCase();
   }
 }
 
 FirstFoundQuery::Reading FirstFoundQuery::choose(Context& context) const {
+  Signal::emit("firstFoundDictionaryLookup");
   auto lookup = [&](PlanningContext& source) -> Context& {
     return &source == &context.planningContext() ? context : *Context::create(&context.arena(), source);
   };
-  if (terms(*exact, context.planningContext(), [&](const Query& leaf, PlanningContext& source) {
-        assert(leaf.getKind() == QueryKind::TERM);
-        const auto& term = static_cast<const TermQuery&>(leaf);
-        auto& scoped = lookup(source);
-        auto* field = scoped.getCachedFieldInfo(term.getField());
-        return field && scoped.getCachedTerminfo(*field, term.getTerm(), TERM_STATS);
-      })) {
-    return {Kind::NONE};
-  }
   try {
-    if (otherCase) {
-      RequestMemResource memory(context.planningContext().memoryTracker, {}, "typed case variants");
-      std::pmr::set<std::pmr::string, std::less<>> names(&memory);
-      terms(*otherCase, context.planningContext(), [&](Query& leaf, PlanningContext& source) {
-        auto& scan = static_cast<MultiTermQuery&>(leaf);
-        scan.findsAnyTerm(lookup(source), [&](std::string_view term) {
-          if (!names.contains(term)) names.emplace(term);
+    for (const auto& a : arms) {
+      if (!a.query) return {a.reading};
+      if (a.reading == Kind::OTHER_CASE) {
+        RequestMemResource memory(context.planningContext().memoryTracker, {}, "typed case variants");
+        std::pmr::set<std::pmr::string, std::less<>> names(&memory);
+        terms(*a.query, context.planningContext(), [&](Query& leaf, PlanningContext& source) {
+          findsValue(leaf, lookup(source), [&](std::string_view term) {
+            if (!names.contains(term)) names.emplace(term);
+          });
+          return false;
         });
-        return false;
-      });
-      if (!names.empty()) {
-        auto values = context.pool.make_span<std::string_view>(names.size());
-        std::ranges::transform(names, values.begin(), [&](auto& name) { return api::build::arenaStr(context.pool, name); });
-        return {Kind::OTHER_CASE, values};
+        if (!names.empty()) {
+          TermLists matches;
+          auto& values = matches.emplace_back();
+          values.reserve(names.size());
+          for (const auto& name : names) values.emplace_back(name);
+          return {a.reading, std::move(matches)};
+        }
+      } else {
+        bool found = false;
+        bool exhaustive = a.reading == Kind::BEGINNING && context.multiTermBudget().getLimits().limited();
+        terms(*a.query, context.planningContext(), [&](Query& leaf, PlanningContext& source) {
+          found |= findsValue(leaf, lookup(source));
+          return found && !exhaustive;
+        });
+        if (found) return {a.reading};
       }
     }
-    if (limitedBeginning) return {Kind::LIMITED};
-    if (beginning) {
-      bool found = false;
-      bool limited = hasLimits(context.multiTermBudget());
-      terms(*beginning, context.planningContext(), [&](Query& leaf, PlanningContext& source) {
-        auto& scan = static_cast<MultiTermQuery&>(leaf);
-        found |= scan.findsAnyTerm(lookup(source));
-        return found && !limited;
-      });
-      if (found) return {Kind::BEGINNING};
-    }
-    if (nearest) {
+    if (!nearest.empty()) {
       RequestMemResource memory(context.planningContext().memoryTracker, {}, "typed nearest values");
-      ClosestTerms closest(&memory);
+      using FieldTerms = std::pmr::set<std::pmr::string, std::less<>>;
+      std::vector<FieldTerms> closest;
       struct Expansion {
-        const FuzzyQuery* leaf;
+        const NearestField* field;
         size_t segment;
         MultiTermBudget* budget;
         int64_t terms = 0;
@@ -212,109 +207,126 @@ FirstFoundQuery::Reading FirstFoundQuery::choose(Context& context) const {
       };
       std::pmr::vector<Expansion> expansions(&memory);
       int distance = SimilarPattern::MAX_EDITS + 1;
-      terms(*nearest, context.planningContext(), [&](Query& leaf, PlanningContext& source) {
-        assert(leaf.getKind() == QueryKind::FUZZY);
-        auto& fuzzy = static_cast<const FuzzyQuery&>(leaf);
-        auto& scoped = lookup(source);
+      for (const auto& field : nearest) {
+        auto& names = closest.emplace_back(&memory);
+        auto& scoped = field.source ? lookup(*field.source) : context;
         auto& budget = scoped.multiTermBudget();
         const auto& limits = budget.getLimits();
         bool limited = limits.maxExpansions > 0 || limits.maxPostings > 0;
-        fuzzy.visitNearest(scoped, [&](const FuzzyQuery::NearestMatch& match) {
+        field.visit(scoped, [&](const NearestField::Match& match) {
           if (match.edits < distance) {
-            closest.clear();
+            for (auto& field : closest) field.clear();
             expansions.clear();
             distance = match.edits;
           }
           if (match.edits != distance) return;
-          auto& names = closest[&leaf];
           if (!names.contains(match.term)) names.emplace(match.term);
           if (limited) {
-            if (expansions.empty() || expansions.back().leaf != &fuzzy || expansions.back().segment != match.segment) {
-              expansions.emplace_back(&fuzzy, match.segment, &budget);
+            if (expansions.empty() || expansions.back().field != &field || expansions.back().segment != match.segment) {
+              expansions.emplace_back(&field, match.segment, &budget);
             }
             auto& expansion = expansions.back();
             expansion.terms++;
             expansion.postings += match.docFreq;
           }
         });
-        return false;
-      });
+      }
       // Scan limits apply during the walk. Only the closest terms expand to postings.
       for (const auto& expansion : expansions) {
         auto& budget = *expansion.budget;
         if (expansion.terms > budget.maxExpansions()) {
-          budget.throwTooManyExpansions(std::format("nearest values on field '{}'", expansion.leaf->getField()));
+          budget.throwTooManyExpansions(std::format("nearest values on field '{}'", expansion.field->field));
         }
         if (expansion.postings > 0 && !budget.chargePostings(expansion.postings)) {
-          budget.throwPostings(std::format("nearest values on field '{}'", expansion.leaf->getField()));
+          budget.throwPostings(std::format("nearest values on field '{}'", expansion.field->field));
         }
       }
-      if (!closest.empty()) {
-        std::pmr::vector<std::string_view> names(&memory);
-        auto* query = rewriteNearest(context.pool, *nearest, closest, names);
-        std::ranges::sort(names);
-        auto unique = std::ranges::unique(names).begin() - names.begin();
-        auto values = context.pool.make_span<std::string_view>((size_t)unique);
-        std::copy_n(names.begin(), unique, values.begin());
-        return {Kind::NEAREST, values, query};
+      if (distance <= SimilarPattern::MAX_EDITS) {
+        TermLists matches;
+        matches.reserve(closest.size());
+        for (const auto& field : closest) {
+          auto& values = matches.emplace_back();
+          values.reserve(field.size());
+          for (const auto& name : field) values.emplace_back(name);
+        }
+        return {Kind::NEAREST, std::move(matches), true};
       }
     }
   } catch (const ResourceExhaustedError& error) {
     if (!MultiTermBudget::isLimit(error)) throw;
     return {Kind::LIMITED};
   }
-  return {Kind::NOTHING};
+  return {Kind::NOT_FOUND, {}, !nearest.empty()};
 }
 
-FirstFoundQuery::Reading FirstFoundQuery::resolve(PlanningContext& view, google::protobuf::Arena& arena) const {
-  FirstFoundMemo::Key key{this, &view.topReader};
-  // Planning is serial, and the report asks after it, so nobody else is here.
-  auto found = memo.readings.find(key);
-  if (found != memo.readings.end()) return found->second;
-  // An independent allowance can reuse a list's reading. Its own choices
-  // must not reach other operations or a list that will retry later.
-  auto* budget = view.limits.multiTermBudget;
-  if (budget && !budget->isShare()) {
-    key.privateBudget = budget;
-    found = memo.readings.find(key);
-    if (found != memo.readings.end()) return found->second;
-  }
+const FirstFoundQuery::Reading& FirstFoundQuery::resolve(PlanningContext& view, google::protobuf::Arena& arena) const {
+  auto* use = view.getFilterUse(*this);
+  if (auto* known = use ? use->loadFact() : nullptr) return static_cast<const Reading&>(*known);
   auto reading = choose(*Context::create(&arena, view));
-  memo.readings.emplace(key, reading);
-  return reading;
+  // A menu has an allowance of its own, not a share of the request's. What that
+  // refuses says nothing about the list.
+  bool ownRefusal = reading.kind == Kind::LIMITED && !view.limits.multiTermBudget->isShare();
+  if (!use || ownRefusal) return *arenaCreate<Reading>(arena, std::move(reading));
+  auto kept = std::make_shared<Reading>(std::move(reading));
+  // The other readings take a lookup or two, less than an entry is worth.
+  if (kept->searched) use->storeFact(kept);
+  else use->pinFact(kept);
+  return *kept;
 }
 
-std::optional<bool> FirstFoundQuery::prefixAdmission(const MultiTermQuery& prefix) const {
+std::optional<bool> FirstFoundQuery::prefixAdmission(const MultiTermQuery& prefix, PlanningContext& view) const {
+  auto* beginning = arm(Kind::BEGINNING);
   if (!beginning || !beginning->equals(prefix)) return std::nullopt;
-  auto found = memo.readings.find({this, &reportContext.topReader});
-  if (found == memo.readings.end()) return std::nullopt;
-  if (found->second.kind == Kind::BEGINNING) return true;
-  if (found->second.kind == Kind::LIMITED) return false;
+  auto* use = (rows ? *rows : view).getFilterUse(*this);
+  auto* found = use ? static_cast<const Reading*>(use->loadFact()) : nullptr;
+  if (!found) return std::nullopt;
+  if (found->kind == Kind::BEGINNING) return true;
+  if (found->kind == Kind::LIMITED) return false;
   return std::nullopt;
 }
 
-Query* FirstFoundQuery::selected(const Reading& reading) const {
-  if (reading.kind == Kind::NEAREST) return reading.rewritten;
-  if (reading.kind == Kind::OTHER_CASE) return otherCase;
-  if (reading.kind == Kind::BEGINNING) return beginning;
-  return exact;
+Query* FirstFoundQuery::selected(const Reading& reading, PlanningContext& view) const {
+  if (reading.kind == Kind::NEAREST) {
+    return &view.getOrCreateLogicalPlan<Query>(*this, [&]() -> Query* {
+      auto leaves = view.pool.make_span<Query*>(nearest.size());
+      size_t count = 0;
+      for (size_t i = 0; i < nearest.size(); ++i) {
+        const auto& terms = reading.matches[i];
+        if (terms.empty()) continue;
+        const auto& field = nearest[i];
+        auto values = view.pool.make_span<std::string_view>(terms.size());
+        std::ranges::transform(terms, values.begin(), [&](const auto& term) { return api::build::arenaStr(view.pool, term); });
+        Query* leaf = view.pool.make<TermInSetQuery>(field.field, values);
+        if (field.source) leaf = view.pool.make<ToParentQuery>(leaf, *field.source, *field.relation,
+                                                             RowReduction{RowReduction::MAXIMUM});
+        leaves[count++] = leaf;
+      }
+      assert(count != 0);
+      if (count == 1) return leaves.front();
+      return view.pool.make<BooleanQuery>(std::span<Query*>{}, leaves.first(count),
+                                           std::span<Query*>{}, std::span<Query*>{});
+    });
+  }
+  if (auto* query = arm(reading.kind)) return query;
+  return arm(Kind::AS_TYPED);
 }
 
 Query::Weight* FirstFoundQuery::createWeight(Context& context, int32_t flags, float multiplier) {
-  auto reading = resolve(context.planningContext(), context.arena());
-  auto& query = *selected(reading);
+  const auto& reading = resolve(context.planningContext(), context.arena());
+  auto& query = *selected(reading, context.planningContext());
   if (reading.kind != Kind::BEGINNING && reading.kind != Kind::OTHER_CASE && reading.kind != Kind::NEAREST) {
     return context.buildForwardedChildWeight(*this, query, flags, multiplier);
   }
   // Admission has already enforced the limits. The selected query can
-  // replay its scan for scoring, counting or a nested view.
+  // replay its scan for scoring, counting or a nested view, and in a later
+  // round of the list, without paying again.
   boost::container::small_vector<std::pair<PlanningContext*, MultiTermBudget*>, 4> budgets;
   auto restore = scope_guard([&] {
     for (auto [source, budget] : budgets) source->limits.multiTermBudget = budget;
   });
   auto replay = [&](PlanningContext& source) {
     auto* budget = source.limits.multiTermBudget;
-    if (hasLimits(*budget)) {
+    if (budget->getLimits().limited()) {
       budgets.emplace_back(&source, budget);
       source.limits.multiTermBudget = &source.admittedMultiTermReplay();
     }
@@ -333,25 +345,37 @@ Query::Weight* FirstFoundQuery::createWeight(Context& context, int32_t flags, fl
 }
 
 void FirstFoundQuery::visitImpl(QueryVisitor& visitor, Context& context, float boost) const {
-  selected(resolve(context.planningContext(), context.arena()))->visit(visitor, context, boost);
+  auto& view = context.planningContext();
+  selected(resolve(view, context.arena()), view)->visit(visitor, context, boost);
 }
 
-void FirstFoundQuery::readReport(api::TypedValue& value, google::protobuf::Arena& arena) const {
-  auto& source = reportContext;
-  auto reading = resolve(source, arena);
+void FirstFoundQuery::readReport(api::TypedValue& value, PlanningContext& list, google::protobuf::Arena& arena) const {
+  auto& source = rows ? *rows : list;
+  const auto& reading = resolve(source, arena);
   value.reading = reading.kind;
-  value.values = reading.values;
-  if (source.proofNotes && (reading.kind == Kind::BEGINNING || reading.kind == Kind::OTHER_CASE)) {
-    terms(*selected(reading), source, [&](const Query& leaf, PlanningContext& view) {
-      source.proofNotes->push_back(std::format("op {}: {}", view.opName,
-                                             static_cast<const MultiTermQuery&>(leaf).describe()));
+  if (!reading.matches.empty()) {
+    size_t count = 0;
+    for (const auto& terms : reading.matches) count += terms.size();
+    auto values = source.pool.make_span<std::string_view>(count);
+    auto end = values.begin();
+    for (const auto& terms : reading.matches) end = std::ranges::copy(terms, end).out;
+    std::ranges::sort(values);
+    values = values.first(std::ranges::unique(values).begin() - values.begin());
+    for (auto& term : values) term = api::build::arenaStr(source.pool, term);
+    value.values = values;
+  }
+  if (list.proofNotes && (reading.kind == Kind::BEGINNING || reading.kind == Kind::OTHER_CASE)) {
+    terms(*selected(reading, source), source, [&](const Query& leaf, PlanningContext&) {
+      if (auto* expansion = dynamic_cast<const MultiTermQuery*>(&leaf)) {
+        list.proofNotes->push_back(std::format("op {}: {}", list.opName, expansion->describe()));
+      }
       return false;
     });
   }
-  if (source.proofNotes && reading.kind == Kind::NEAREST) {
-    std::string note = std::format("op {}: nearest values", source.opName);
-    for (auto term : reading.values) std::format_to(std::back_inserter(note), " '{}'", term);
-    source.proofNotes->push_back(std::move(note));
+  if (list.proofNotes && reading.kind == Kind::NEAREST) {
+    std::string note = std::format("op {}: nearest values", list.opName);
+    for (auto term : value.values) std::format_to(std::back_inserter(note), " '{}'", term);
+    list.proofNotes->push_back(std::move(note));
   }
 }
 

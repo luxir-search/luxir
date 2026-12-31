@@ -707,7 +707,7 @@ applies when the rescore is a non-scoring filter. In the expression form:
 | `analyzer` | Optional [registered analyzer name](#query-time-analyzer) for term and phrase clauses on text fields. Other fields and prefix and fuzzy clauses are unaffected. |
 | `typos` | `true` also finds [other spellings](#typos) of plain words. Off by default. |
 | `spacing` | Allows splits, joins and changes to marks. Unset follows the letter corrections enabled in each field. |
-| `optional_between` | [Words that may be missing between their neighbors](#optional-between-its-neighbors), as a list. Unset is `["and"]` if letter corrections are on, for the query or in any of its fields, and otherwise none. |
+| `optional_between` | [Words that may be missing between their neighbors](#optional-between-its-neighbors), as a list. Unset is `["and"]` for words searched in text fields with letter corrections enabled, and otherwise none. |
 
 What can be typed:
 
@@ -844,13 +844,15 @@ long form says what each name does, and can define names of your own:
   `year:1965 | year:1966`, which is one filter. A value that no document can
   have, such as one that is too long for the field, finds nothing. Only a value
   without a word in a text field, such as a stop word, is left out as everywhere.
-- `"typos": true` on a string filter lets `brand:NKIE` find `Nike` if earlier
-  readings find nothing. It ignores letter case and searches every value tied
-  for closest. Without `typos`, the filter skips this reading. A filter with
+- `"typos": true` on a string filter lets `brand:IBM` find `ibm` when the exact
+  value is absent, even below the edit length or with edits disabled for that
+  word. If earlier readings find nothing, `brand:NKIE` can find `Nike` and every
+  value tied for closest. A filter with
   `typos` needs a string field and cannot have a text field beside it. Under a
   pattern such as `*_attr` it means something for the string fields only. On a name
   that searches text, the name's settings take precedence over the field's settings,
-  then the query's.
+  then the query's. Settings that do not fit are an error of every request, also
+  while nobody types the name.
 
 Beside any other clause, `|` makes a filter an ordinary alternative that adds no
 score: `dune | year:1965` finds either. `-year:1965` excludes the documents that
@@ -1008,7 +1010,8 @@ A field entry in either query can set its own `typos`. When omitted, the
 field uses the query's settings. The field replaces only the members it supplies.
 A list replaces the whole list, and an empty list clears it. `false` turns letter
 corrections off in the field. `true` or an object turns them on, even if the
-query has `"typos": false`. Exact completions follow the prefix setting.
+query has `"typos": false`. Exact completions follow the prefix setting. The same
+settings on every field and on the query give the same results and scores.
 
 `spacing` controls splits, joins and changes to marks. A field's value takes
 precedence over the query's. If neither is set, `instant_query` enables spacing
@@ -1275,7 +1278,7 @@ spellings would not help.
 Put `{"typed_facet":{"limit":5}}` in the `ops` of a root `top_docs` whose
 query is a direct `instant_query`. Use one menu per list, without a list
 `domain` or `min_score`. The limit defaults to 5. Use 0 for no buckets or a
-negative limit for all matching values.
+negative limit for all matching values, which can be very many.
 
 The caret, in code points, must be in or at the end of a value for a name
 that searches one local indexed STRING field with a column. An empty value

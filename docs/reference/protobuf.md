@@ -2589,7 +2589,7 @@ What a name typed as name:value in a SimpleQuery or an InstantQuery searches, bo
 |---|---|---|---|---|
 | <a id="field-luxir.qualifier.fields"></a>[`fields`](#field-luxir.qualifier.fields) | 1 | [`WeightedField`](#message-luxir.weightedfield) | repeated | Unset = the schema's field with the typed name. A scoring name follows SimpleQuery.fields. A filter can use any field that matches a value. |
 | <a id="field-luxir.qualifier.filter"></a>[`filter`](#field-luxir.qualifier.filter) | 2 | `bool` | singular | A name whose fields cannot search free text is always a filter. Filter fields cannot have weights. In a text field the value matches all its terms, or their phrase when the value is quoted and the field can match phrases. It goes into the filter list of its clause level, so it always restricts that level, whatever the operator, and never scores. So does a group of only filters and exclusions. Alternatives that are all filters (year:1965 \| year:1966) are one filter; beside any other alternative it is an ordinary one that adds no score. A filter has no vote of its own in min\_match, but it can give the vote of such alternatives, which are together one clause. A value that none of the fields can read is literal text. A trailing '\*' matches a beginning in STRING, ID and INT fields. |
-| <a id="field-luxir.qualifier.typos"></a>[`typos`](#field-luxir.qualifier.typos) | 3 | [`Typos`](#message-luxir.typos) | singular | For a STRING filter, opt into the closest values when earlier readings find nothing. For a scoring name, override the field and query settings. |
+| <a id="field-luxir.qualifier.typos"></a>[`typos`](#field-luxir.qualifier.typos) | 3 | [`Typos`](#message-luxir.typos) | singular | For a STRING filter, also try letter case and then the closest values. Letter case is tried even for words protected from edits. For a scoring name, override the field and query settings. |
 
 <a id="message-luxir.query"></a>
 
@@ -3501,7 +3501,7 @@ Forgiving end-user query for raw search-box input. Malformed query text degrades
 | <a id="field-luxir.simplequery.typos"></a>[`typos`](#field-luxir.simplequery.typos) | 7 | [`Typos`](#message-luxir.typos) | singular | Also finds plain words spelled a little differently. Quoted text, filters, excluded words and values of string and id fields are matched as typed. Works best without stemming. A list of fields with a text field in it cannot mix nested paths then. Unset = false. |
 | <a id="field-luxir.simplequery.proximity"></a>[`proximity`](#field-luxir.simplequery.proximity) | 8 | [`Proximity`](#message-luxir.proximity) | singular | Extra credit for nearby typed words. Unset = off. |
 | <a id="field-luxir.simplequery.spacing"></a>[`spacing`](#field-luxir.simplequery.spacing) | 9 | `bool` | optional | Splits, joins and changes to marks. Unset follows effective field typos. With true, a list of fields cannot mix nested paths, as with typos. |
-| <a id="field-luxir.simplequery.optional_between"></a>[`optional_between`](#field-luxir.simplequery.optional_between) | 10 | [`ArrStr`](#message-luxir.arrstr) | singular | As InstantQuery.optional\_between, but unset = \["and"\] only if letter corrections are on, for the query or for any of its fields. |
+| <a id="field-luxir.simplequery.optional_between"></a>[`optional_between`](#field-luxir.simplequery.optional_between) | 10 | [`ArrStr`](#message-luxir.arrstr) | singular | As InstantQuery.optional\_between, but unset = \["and"\] only if letter corrections are on for a text field that the words search. |
 
 <a id="message-luxir.snapshotfreshnessstats"></a>
 
@@ -4802,14 +4802,14 @@ Where the resource's bytes live. INLINE (the default) keeps them in the segment'
 
 | Value | Number | Description |
 |---|---|---|
-| <a id="value-luxir.typedvalue.reading.none"></a>[`NONE`](#value-luxir.typedvalue.reading.none) | 0 |  |
+| <a id="value-luxir.typedvalue.reading.as_typed"></a>[`AS_TYPED`](#value-luxir.typedvalue.reading.as_typed) | 0 |  |
 | <a id="value-luxir.typedvalue.reading.beginning"></a>[`BEGINNING`](#value-luxir.typedvalue.reading.beginning) | 1 |  |
 | <a id="value-luxir.typedvalue.reading.other_case"></a>[`OTHER_CASE`](#value-luxir.typedvalue.reading.other_case) | 2 | The whole value in another letter case. |
 | <a id="value-luxir.typedvalue.reading.nearest"></a>[`NEAREST`](#value-luxir.typedvalue.reading.nearest) | 3 |  |
 | <a id="value-luxir.typedvalue.reading.open_end"></a>[`OPEN_END`](#value-luxir.typedvalue.reading.open_end) | 4 |  |
 | <a id="value-luxir.typedvalue.reading.left_out"></a>[`LEFT_OUT`](#value-luxir.typedvalue.reading.left_out) | 5 |  |
 | <a id="value-luxir.typedvalue.reading.limited"></a>[`LIMITED`](#value-luxir.typedvalue.reading.limited) | 6 | A limit refused an inferred expansion. The value stays exact. |
-| <a id="value-luxir.typedvalue.reading.nothing"></a>[`NOTHING`](#value-luxir.typedvalue.reading.nothing) | 7 | None of the readings found a term in the index. |
+| <a id="value-luxir.typedvalue.reading.not_found"></a>[`NOT_FOUND`](#value-luxir.typedvalue.reading.not_found) | 7 | None of the readings found a term in the index. |
 
 <a id="enum-luxir.updateresponse.status"></a>
 

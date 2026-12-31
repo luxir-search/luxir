@@ -504,12 +504,17 @@ luxir::Query* ProtobufQueryParser::parseBoolean(const Clauses& booleanQuery, Ste
   return pool.make<luxir::BooleanQuery>(required, optional, prohibited, filter, minMatch);
 }
 
+struct ProtobufQueryParser::JoinSource {
+  Query::PlanningContext* planning;
+  RowRelation* relation;
+};
+
 luxir::Query* ProtobufQueryParser::parse(const SimpleQueryNode& node, StepSlot steps) {
   bool here = !node.path || *node.path == context.fields.path();
-  auto lower = [&]() -> Query* {
+  auto lower = [&](const JoinSource* join = nullptr) -> Query* {
     if (node.clauses) return parseBoolean(*node.clauses, {});
     if (node.unit) return parse(*node.unit);
-    if (node.readings) return parseReadings(*node.readings);
+    if (node.readings) return parseReadings(*node.readings, join);
     if (node.quote) {
       const auto& quote = *node.quote;
       QueryBuilder builder(pool, schema, context.coerceContext, context.opName, context.warnings,
@@ -574,10 +579,9 @@ static float tieOf(std::optional<float> tie, std::string_view label, float defau
 }
 
 // The words that are optional between their neighbors.
-static std::span<const std::string_view> optionalBetween(const std::optional<api::ArrStr>& settings,
-                                                         std::string_view query, bool usual) {
-  static constexpr std::string_view USUAL[] = {"and"};
-  if (!settings) return usual ? std::span<const std::string_view>(USUAL) : std::span<const std::string_view>{};
+static std::optional<std::span<const std::string_view>> optionalBetween(const std::optional<api::ArrStr>& settings,
+                                                                       std::string_view query) {
+  if (!settings) return std::nullopt;
   for (auto entry : settings->v) {
     if (entry.empty() || entry.find_first_of(" \t\r\n") != std::string_view::npos) {
       throw RequestError(std::format("{} 'optional_between' got '{}'. Write each entry as one word, such as 'and'.", query, entry));
@@ -595,48 +599,16 @@ bool setTypoOptions(SimpleQueryOptions& options, const Request& request, bool de
   const auto& defaults = fields.defaults;
   bool corrects = !defaults.corrections.off;
   bool spaces = !defaults.corrections.spacingOff;
-  bool overrides = false;
   for (const auto& f : request.fields) {
     if (f.typos || f.spacing) {
       auto policy = fields.resolve(f.typos ? &*f.typos : nullptr, f.spacing, options.query);
       corrects |= !policy.corrections.off;
       spaces |= !policy.corrections.spacingOff;
-      overrides |= policy.corrections != defaults.corrections
-          || !std::ranges::equal(policy.noEditWords, defaults.noEditWords);
     }
   }
-  bool bareWords = defaultsOn || corrects || spaces || options.proximity
-      || (request.optional_between && !request.optional_between->v.empty());
-  // A name can be the only part of the request that needs word correction.
-  auto searchesText = [&](std::string_view name) {
-    try {
-      const auto& field = options.fieldResolver->resolve(name, OpClass::SEARCH);
-      return field.fieldType->type() == FieldType::TEXT && field.fieldType->indexed();
-    } catch (const RequestError&) {
-      return false;  // name validation happens when the bindings are read
-    }
-  };
-  for (const auto& [name, qualifier] : request.qualifiers) {
-    if (!qualifier.typos || qualifier.filter) continue;
-    bool text = qualifier.fields.empty() ? name.contains('*') || searchesText(name)
-        : std::ranges::any_of(qualifier.fields, [&](const auto& f) { return searchesText(f.field); });
-    if (!text) continue;
-    overrides = true;
-    if (!qualifier.typos->off) {
-      corrects = true;
-      spaces |= request.spacing.value_or(true);
-    }
-  }
-  options.onlyNamedWords = !bareWords && corrects;
-  if (overrides && (corrects || spaces)) options.fieldTypos = fields;
-  options.optionalBetween = optionalBetween(request.optional_between, options.query, defaultsOn || corrects);
-  if (defaultsOn || corrects || spaces) {
-    auto& rules = options.words.emplace();
-    rules.loosest = corrects ? Reading::CORRECTED : spaces ? Reading::SPACING : Reading::TYPED;
-    rules.replaceMissing = corrects || spaces;
-    rules.corrections = defaults.corrections;
-    if (!defaults.corrections.off) options.noEditWords = defaults.noEditWords;
-  }
+  options.fieldTypos = fields;
+  options.optionalBetween = optionalBetween(request.optional_between, options.query);
+  options.words.emplace().corrections = defaults.corrections;
   return corrects && spaces;
 }
 
@@ -702,13 +674,6 @@ luxir::Query* ProtobufQueryParser::parseSimpleQuery(const luxir::api::SimpleQuer
   options.min_match = sq.min_match;
   options.excluded = context.prohibited;
   setTypoOptions(options, sq, false);
-  if (!options.words && (options.proximity || !options.optionalBetween.empty())) {
-    options.literalOnly = true;
-    options.words.emplace();
-    options.words->loosest = Reading::TYPED;
-    options.words->replaceMissing = false;
-    options.words->corrections.spacingOff = true;
-  }
 
   TypedBox box{.required = steps.required};
   Query* typed = parseTyped(sq.q, options, box);
@@ -735,12 +700,14 @@ static void setInstantFactors(SimpleQueryOptions& options, const api::InstantFac
   double spacing = settings.spacing.value_or(Factors::DEFAULT_SPACING);
   factors.readings[(size_t)Reading::CORRECTED] = discount(typos, "typos", "\"typos\": false");
   factors.readings[(size_t)Reading::SPACING] = discount(spacing, "spacing", "\"spacing\": false");
-  if (ordered && typos > spacing) {
+  if (typos > spacing) {
     auto shown = [](double value, bool given) { return std::format("{}{}", value, given ? "" : ", the default"); };
-    throw RequestError(std::format("factors.typos ({}) exceeds factors.spacing ({}). Set typos to at most {}, raise "
-                                   "spacing to at least {}, or turn one of them off.",
-                                   shown(typos, settings.typos.has_value()), shown(spacing, settings.spacing.has_value()),
-                                   spacing, typos));
+    auto message = std::format("factors.typos ({}) exceeds factors.spacing ({}). Set typos to at most {}, raise "
+                               "spacing to at least {}, or turn one of them off.",
+                               shown(typos, settings.typos.has_value()), shown(spacing, settings.spacing.has_value()),
+                               spacing, typos);
+    if (ordered) throw RequestError(std::move(message));
+    options.factorOrderError = std::move(message);
   }
   if (settings.missing) {
     double missing = *settings.missing;
@@ -940,7 +907,7 @@ Query* ProtobufQueryParser::parseTyped(const SimpleQueryResult& result, TypedBox
   auto restore = scope_guard([&]() noexcept { context.nestingBudget = left; });
   std::span<FirstFoundQuery*> choices;
   if (box && std::ranges::any_of(result.values, [](const api::TypedValue& v) {
-        return v.reading == api::TypedValue::Reading::NONE;
+        return v.reading == api::TypedValue::Reading::AS_TYPED;
       })) {
     choices = pool.make_span<FirstFoundQuery*>(result.values.size());
     std::ranges::fill(choices, nullptr);
@@ -953,32 +920,41 @@ Query* ProtobufQueryParser::parseTyped(const SimpleQueryResult& result, TypedBox
   return query;
 }
 
-Query* ProtobufQueryParser::parseReadings(const SimpleQueryReadings& readings) {
+ProtobufQueryParser::JoinSource ProtobufQueryParser::joinSource(IndexReader& source, IndexReader& destination) {
+  auto& req = *context.view.owner();
+  auto& relation = req.ownershipRelation(source, destination);
+  return {req.createPlanningContext(source), &relation};
+}
+
+Query* ProtobufQueryParser::parseReadings(const SimpleQueryReadings& readings, const JoinSource* rowSource) {
+  using Kind = FirstFoundQuery::Kind;
   auto* exact = parse(*readings.exact);
   auto* req = context.view.owner();
   if (!req || !context.view.get()) return exact;
-  auto* otherCase = readings.otherCase ? parse(*readings.otherCase) : nullptr;
-  if (otherCase && !FirstFoundQuery::hasAlternateCase(*otherCase)) otherCase = nullptr;
-  auto* beginning = readings.beginning ? parse(*readings.beginning) : nullptr;
-  Query* nearest = nullptr;
-  if (!readings.nearest.empty()) {
-    auto clauses = pool.make_span<Query*>(readings.nearest.size());
-    std::ranges::transform(readings.nearest, clauses.begin(), [&](const auto& f) -> Query* {
-      const auto& target = context.fields.resolve(f.name, OpClass::SEARCH, context.opName);
-      auto lower = [&]() -> Query* {
-        return pool.make<FuzzyQuery>(api::build::arenaStr(pool, target.physicalName), f.term, f.edits,
-            FuzzyQuery::Nearest{f.protectDigits, f.protectFirst});
-      };
-      if (target.path == context.fields.path()) return lower();
-      return inPath(target.path, {RowReduction::MAXIMUM}, lower);
-    });
-    nearest = clauses.size() == 1 ? clauses.front()
-        : pool.make<BooleanQuery>(std::span<Query*>{}, clauses, std::span<Query*>{}, std::span<Query*>{});
+  boost::container::small_vector<FirstFoundQuery::Arm, 3> arms;
+  arms.push_back({exact, Kind::AS_TYPED});
+  if (readings.otherCase) {
+    auto* otherCase = parse(*readings.otherCase);
+    if (FirstFoundQuery::hasAlternateCase(*otherCase)) arms.push_back({otherCase, Kind::OTHER_CASE});
   }
-  if (!otherCase && !beginning && !nearest && !readings.limitedBeginning) return exact;
-  auto& view = *req->createPlanningContext(*context.view.get());
-  auto* choice = pool.make<FirstFoundQuery>(exact, otherCase, beginning, nearest, readings.limitedBeginning,
-                                            view, req->firstFoundMemo());
+  if (readings.beginning) arms.push_back({parse(*readings.beginning), Kind::BEGINNING});
+  if (readings.limitedBeginning) arms.push_back({nullptr, Kind::LIMITED});
+  if (arms.size() == 1 && readings.nearest.empty()) return exact;
+
+  auto nearest = pool.make_span<FirstFoundQuery::NearestField>(readings.nearest.size());
+  std::ranges::transform(readings.nearest, nearest.begin(), [&](const auto& f) {
+    const auto& target = context.fields.resolve(f.name, OpClass::SEARCH, context.opName);
+    FirstFoundQuery::NearestField field{api::build::arenaStr(pool, target.physicalName), f.term, f.edits,
+                                       f.protectDigits, f.protectFirst};
+    if (target.path != context.fields.path()) {
+      auto join = joinSource(*req->pinView(target.path), *context.view.get());
+      field.source = join.planning;
+      field.relation = join.relation;
+    }
+    return field;
+  });
+  auto* choice = pool.make<FirstFoundQuery>(pool.copy_span(std::span(arms.data(), arms.size())), nearest,
+      req->multiTermBudget.getLimits(), rowSource ? rowSource->planning : nullptr);
   if (!typedChoices.empty()) typedChoices[readings.value] = choice;
   return choice;
 }
@@ -1011,16 +987,21 @@ Query* ProtobufQueryParser::inPath(std::string_view path, RowReduction reduction
   auto& destination = context.view.reader();
   auto scope = context.view.scoped(path);
   auto& source = context.view.reader();
-  auto& relation = req->ownershipRelation(*source, *destination);
-  auto* planning = req->createPlanningContext(*source);
+  auto join = joinSource(*source, *destination);
   auto* collapse = std::exchange(context.collapse, nullptr);
   auto* boxes = std::exchange(context.boxes, nullptr);
   auto restore = scope_guard([&]() noexcept {
     context.collapse = collapse;
     context.boxes = boxes;
   });
-  auto* child = lower();
-  return child ? pool.make<ToParentQuery>(child, *planning, relation, reduction) : nullptr;
+  auto* child = [&]() {
+    if constexpr (std::invocable<Lower, const JoinSource*>) {
+      return lower(&join);
+    } else {
+      return lower();
+    }
+  }();
+  return child ? pool.make<ToParentQuery>(child, *join.planning, *join.relation, reduction) : nullptr;
 }
 
 template <class Leaf, class Lower>

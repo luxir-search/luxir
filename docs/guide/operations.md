@@ -2340,7 +2340,9 @@ Search has its own limits:
   `instant_query` search a shorter prefix as a word, and the request does not fail. The other three also
   hold for what a user types, and fail the request: a typed prefix such as `r*`
   can exceed any of them, and a fuzzy word such as `roc~` the one on examined terms.
-  With these limits set, a filter that expands in a `typed_facet` domain can exceed them and fail the request.
+  A `typed_facet` does not use up the list's allowance. It has the same limits again, counted from zero once
+  for its query and once for its values. A beginning that they refuse, for the menu or for its list, closes the
+  menu. Another filter in its domain that exceeds them fails the request.
 - `multi_match` field lists containing patterns may resolve to at most `64`
   distinct physical targets after resolving search bindings and deduplicating,
   including explicit fields. See [Multi-match](query-reference.md#field-patterns).

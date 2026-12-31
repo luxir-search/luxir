@@ -285,20 +285,22 @@ struct SearchParserImpl {
   // view) pairs over the request bytes (luxir::api::map_view<sv, indirect_view<SearchOp>>).
   using OpsMap = decltype(ReqProto::ops);
 
+  // A typed_facet, from when its list is parsed until all lists are.
   struct PendingMenu {
     std::string_view list;
     std::string_view name;
     const api::SearchOp* op;
     const api::InstantQuery* box;
     OpParseContext options;
-    std::vector<Query*> filters = {};
-    std::span<FirstFoundQuery* const> choices = {};
+    std::vector<Query*> filters = {};  // those of the list that hold for the menu
+    std::span<FirstFoundQuery* const> choices = {};  // how the list reads the typed values
+    Query::PlanningContext* listPlanning = nullptr;
   };
 
   struct ListChildren {
-    OpsMap visible;
+    OpsMap visible;  // the ops that run in the list
     std::string_view menuName;
-    PendingMenu* menu = nullptr;
+    PendingMenu* menu = nullptr;  // in the first round only
   };
 
   std::vector<PendingMenu> menus;
@@ -2748,8 +2750,7 @@ public:
                            &parseView.fields, view().get(), req.searchConfig.multiterm_min_prefix_length);
       filter.regex = builder.compileCaselessPrefix(target, menu.prefix);
       if (!filter.regex || filter.regex->fittedPrefix || filter.regex->kind == automaton::ByteDfaKind::NONE) return false;
-      const auto& limits = req.record->budget.getLimits();
-      if (limits.maxExpansions > 0 || limits.maxTermsExamined > 0 || limits.maxPostings > 0) {
+      if (req.record->budget.getLimits().limited()) {
         auto* prefix = builder.createPrefixQuery(target, menu.prefix, 0, true);
         if (prefix->getKind() != QueryKind::NONE) admission = static_cast<MultiTermQuery*>(prefix);
       }
@@ -2813,12 +2814,17 @@ public:
     ops[0] = {pending.name, {child}};
     hidden->ops = OpsMap(ops);
 
-    auto predicates = req.requestPool.make_span<Query*>(1 + domain.filters.size() + pending.filters.size());
-    predicates[0] = domain.query ? domain.query : menu.query;
-    auto end = std::ranges::copy(domain.filters, predicates.begin() + 1).out;
-    end = std::ranges::copy(pending.filters, end).out;
-    auto* query = req.requestPool.make<BooleanQuery>(std::span<Query*>{}, std::span<Query*>{}, std::span<Query*>{},
-                                                    predicates.first(end - predicates.begin()));
+    auto* query = domain.query ? domain.query : menu.query;
+    bool all = query->getKind() == QueryKind::ALL;
+    if (!all || !domain.filters.empty() || !pending.filters.empty()) {
+      auto predicates = req.requestPool.make_span<Query*>(1 + domain.filters.size() + pending.filters.size());
+      auto end = predicates.begin();
+      if (!all) *end++ = query;
+      end = std::ranges::copy(domain.filters, end).out;
+      end = std::ranges::copy(pending.filters, end).out;
+      query = req.requestPool.make<BooleanQuery>(std::span<Query*>{}, std::span<Query*>{}, std::span<Query*>{},
+                                                predicates.first(end - predicates.begin()));
+    }
     auto* list = parseTopDocs(pending.name, *hidden, TopDocsPlacement::ROOT_OP, query);
     list->name = key;
     list->flags = options.flags;
@@ -2828,7 +2834,7 @@ public:
     auto* facet = static_cast<StrFacetOp*>(
         createFieldFacetReq(pending.name, proto, OpsPlacement::TOP_DOCS, nullptr, std::move(filter)));
     facet->typed = menu.typed;
-    if (admission) facet->prefixAdmission.emplace(admission, createPlanningContext(pending.name), pending.choices);
+    if (admission) facet->prefixAdmission.emplace(admission, createPlanningContext(pending.name), pending.choices, pending.listPlanning);
     preparedFacets.emplace(child, FacetParsePlan{.execution = facet, .bucketQueries = {}, .selectedBuckets = {}});
     addSubs(*list, hidden->ops, 1, OpsPlacement::TOP_DOCS);
     root.subOps.emplace(key, list);
@@ -3258,6 +3264,7 @@ public:
             .quoteLeads = quoteLeads,
         });
     qr->pins = pins;
+    if (pending) pending->listPlanning = planningContext;
     matchKeys->plan(*planningContext);
     qr->matchKeys = matchKeys;
     if (tryQuote) {
