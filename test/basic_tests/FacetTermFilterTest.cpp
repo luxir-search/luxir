@@ -278,6 +278,10 @@ TEST_F(FacetTermFilterTest, filteredCountsMatchDocuments) {
     for (const auto& bucket : top.buckets) other -= bucket.second;
     EXPECT_EQ(other, top.other);
 
+    // Without the sum, the index's own list of top terms can answer for all docs.
+    EXPECT_EQ(page(byCount, 3, 1), facet(R"json("limit":3)json").buckets);
+    EXPECT_EQ(page(byCount, 3, 40), facet(R"json("limit":3,"mincount":40)json").buckets);
+
     auto ascending = facet(R"json("limit":5,"sort":["val"],"missing":true)json");
     EXPECT_EQ(page(kept, 5, 1), ascending.buckets);
     EXPECT_EQ(missing, ascending.missing);
@@ -325,6 +329,57 @@ TEST_F(FacetTermFilterTest, filteredCountsMatchDocuments) {
   // Deleted docs leave their terms in the dictionary, at a count of zero.
   for (const auto& key : gone) rows.at(key).group = 1000;
   everyWay();
+}
+
+TEST_F(FacetTermFilterTest, topTermsAnswerForWhatTheFilterKeeps) {
+  // 640 terms, so the index lists its ten strongest: v0 on 60 docs, v1 on 59, ...
+  CollectionHelper listed;
+  std::vector<Doc> docs;
+  int id = 0;
+  for (int term = 0; term < 640; term++) {
+    for (int i = 0; i < std::max(1, 60 - term); i++) {
+      docs.push_back(flatdoc("id", std::to_string(id++), "v_s", (term % 2 ? "odd" : "even") + std::to_string(term)));
+    }
+  }
+  std::span<Doc> all(docs);
+  ASSERT_TRUE(listed.indexAll({all.begin(), all.begin() + 700}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(listed.indexAll({all.begin() + 700, all.end()}, UpdateMessage::COMMIT).success);
+  auto facet = [&](std::string_view options, std::string_view domain = "") {
+    auto req = localReq(listed.getSearchEngine());
+    auto json = std::format(R"({{"profile":true,"query":"v_s:even0","limit":0,"count_limit":0,"ops":{{"f":{{
+        "field_facet":{{"field":"v_s",{}}},"domain":{{"query":{{"all":true}}{}}}}}}}}})", options, domain);
+    parseQueryRequest(json, req->rawRequest(), req->mr);
+    req->collection("main");
+    req->execute();
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    std::pair<Buckets, std::set<std::string>> result;
+    if (!req->ok()) return result;
+    const auto& proto = req->responses.back()->proto;
+    for (const auto& op : proto.profile->ops) {
+      if (op.name != "f") continue;
+      for (const auto& piece : op.pieces) {
+        // The collection has segments without the field, which have nothing to count.
+        if (piece.strategy != "none") result.second.emplace(piece.strategy);
+      }
+    }
+    const auto* list = req->docList();
+    result.first = bucketsOf(*list->ops.at("f")->facetResult());
+    return result;
+  };
+  using Strategies = std::set<std::string>;
+  auto [top, how] = facet(R"("limit":2,"term_filter":{"prefix":"odd"})");
+  EXPECT_EQ((Buckets{{"odd1", 59}, {"odd3", 57}}), top);
+  EXPECT_EQ(Strategies{"toplist"}, how);
+  std::tie(top, how) = facet(R"("limit":2,"term_filter":{"regex":".*[24]"})");
+  EXPECT_EQ((Buckets{{"even2", 58}, {"even4", 56}}), top);
+  EXPECT_EQ(Strategies{"toplist"}, how);
+  // Only five odd terms are listed, and a part of the documents has other counts.
+  std::tie(top, how) = facet(R"("limit":6,"term_filter":{"prefix":"odd"})");
+  EXPECT_EQ((Buckets{{"odd1", 59}, {"odd3", 57}, {"odd5", 55}, {"odd7", 53}, {"odd9", 51}, {"odd11", 49}}), top);
+  EXPECT_FALSE(how.contains("toplist"));
+  std::tie(top, how) = facet(R"("limit":1,"term_filter":{"prefix":"odd"})", R"(,"filter":["-v_s:odd1"])");
+  EXPECT_EQ((Buckets{{"odd3", 57}}), top);
+  EXPECT_NE(Strategies{"toplist"}, how);  // the segment without odd1 is whole, and counted after all
 }
 
 TEST_F(FacetTermFilterTest, skinnyOverflowRejected) {
