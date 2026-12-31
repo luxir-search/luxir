@@ -321,11 +321,8 @@ TEST(NumericPredicateEnvelope, requiredValueEnvelopeComposes) {
   EXPECT_TRUE(is(envelope(range("n_i", 10, 20)), 10, 20));
   EXPECT_FALSE(envelope(range("other_i", 10, 20)).has_value());
   EXPECT_FALSE(envelope(term).has_value());
-  int64_t values[] = {3, 7, 9};
   PointsReader::ValueRange intervals[] = {{3, 3}, {7, 7}, {9, 9}};
-  EXPECT_TRUE(is(envelope(pool.make<NumericPredicateQuery>(
-                     "n_i", std::span<const int64_t>(values),
-                     std::span<const PointsReader::ValueRange>(intervals))),
+  EXPECT_TRUE(is(envelope(pool.make<NumericPredicateQuery>("n_i", std::span(intervals))),
                  3, 9));
 
   // MUST and FILTER intersect, through nesting and wrappers.

@@ -760,11 +760,13 @@ public:
   }
 
   class Bulk {
+    // Place the decode destination on a cache-line boundary. Cursor state
+    // follows the buffer so adding fields cannot shift its frames.
+    alignas(64) int64_t decoded[BULK_SIZE];
     const NumColumnT& column;
     int64_t index_ = -1;
     int64_t decodedStart = -1;
     uint32_t decodedCount = 0;
-    int64_t decoded[BULK_SIZE];
 
     LUXIR_INLINE bool contains(int64_t rank) const {
       return (uint64_t)rank - (uint64_t)decodedStart < decodedCount;

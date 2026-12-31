@@ -32,7 +32,7 @@ bool addToSoleRange(const Query& query, const NumericPredicateQuery*& sole) {
           [&](const Query& clause) { return addToSoleRange(clause, sole); });
     case QueryKind::NUMERIC_PREDICATE: {
       const auto& range = static_cast<const NumericPredicateQuery&>(query);
-      if (sole || range.isExactSet() || range.forcedArm || range.getHi() < range.getLo()) return false;
+      if (sole || range.hasMultipleIntervals() || range.forcedArm || range.getHi() < range.getLo()) return false;
       sole = &range;
       return true;
     }
@@ -57,7 +57,7 @@ bool constrainsOnlyRangesOf(const Query& query, std::string_view field,
           [&](const Query& clause) { return constrainsOnlyRangesOf(clause, field, range); });
     case QueryKind::NUMERIC_PREDICATE: {
       const auto& clause = static_cast<const NumericPredicateQuery&>(query);
-      if (clause.getField() != field || clause.isExactSet() || clause.forcedArm) return false;
+      if (clause.getField() != field || clause.hasMultipleIntervals() || clause.forcedArm) return false;
       Query::ValueEnvelope values{clause.getLo(), clause.getHi()};
       range = range ? range->intersect(values) : values;
       return true;

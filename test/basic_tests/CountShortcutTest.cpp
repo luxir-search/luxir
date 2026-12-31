@@ -15,6 +15,7 @@
 #include "luxir/query/NumericPredicateQuery.h"
 #include "luxir/query/PrefixQuery.h"
 #include "luxir/query/PhraseQuery.h"
+#include "luxir/query/QueryBuilder.h"
 #include "luxir/query/RescoreQuery.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/query/TermInSetQuery.h"
@@ -254,6 +255,71 @@ TEST_P(CountShortcutTest, numericLevelsAgree) {
       }
     }
   }
+}
+
+TEST_P(CountShortcutTest, numericIntervalsUseTheSegmentRange) {
+  const std::array<PointsReader::ValueRange, 2> intervals = {{{-35, -32}, {50, 53}}};
+  for (auto field : {"number", "numbers", "scan"}) {
+    SCOPED_TRACE(field);
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    NumericPredicateQuery set(field, intervals, &pool);
+    NumericPredicateQuery low(field, -35, -32), high(field, 50, 53);
+    std::array<Query*, 2> clauses = {&low, &high};
+    BooleanQuery either({}, clauses, {}, {});
+    auto* weight = set.createWeight(context, 0);
+    auto* reference = either.createWeight(context, 0);
+    for (auto& segment : reader->segments()) {
+      SCOPED_TRACE(segment.ord);
+      auto* supplier = weight->scorerSupplier(pool, segment);
+      auto expected = iterated(reference->scorerSupplier(pool, segment), pool, segment, nullptr);
+      EXPECT_EQ(expected, countForTests(weight, segment));
+
+      auto* bounds = segment.postingsReader().fieldInfo(field)->scalarBounds();
+      auto active = set.intervalsIn(bounds->min, bounds->max);
+      auto shortcut = weight->countShortcut(segment, nullptr);
+      if (active.empty()) {
+        EXPECT_EQ(nullptr, supplier);
+        EXPECT_EQ(Query::CountHow::METADATA, shortcut.how);
+        EXPECT_EQ(0, shortcut.maxMatches);
+        continue;
+      }
+      ASSERT_EQ(1u, active.size());
+      auto* rangeWeight = (active.front().lo < 0 ? low : high).createWeight(context, 0);
+      auto rangeShortcut = rangeWeight->countShortcut(segment, nullptr);
+      EXPECT_EQ(rangeShortcut.how, shortcut.how);
+      EXPECT_EQ(rangeShortcut.maxMatches, shortcut.maxMatches);
+      auto* range = rangeWeight->scorerSupplier(pool, segment);
+      ASSERT_NE(nullptr, supplier);
+      ASSERT_NE(nullptr, range);
+      EXPECT_EQ(range->cost(), supplier->cost());
+      EXPECT_EQ(resolveScorerPlanForTests(pool, *range, 0)->shape().verificationPoints,
+                resolveScorerPlanForTests(pool, *supplier, 0)->shape().verificationPoints);
+    }
+  }
+}
+
+TEST_P(CountShortcutTest, numericSetSpellingsShareCachedMembership) {
+  if (!GetParam()) return;
+  MemPool pool;
+  QueryBuilder builder(pool, *reader->schema(), CoerceContext());
+  auto predicate = [&](std::span<const int64_t> members) {
+    api::Val values;
+    values.kind.emplace<api::ArrInt>().v = members;
+    return builder.createAnyOfQuery(builder.canonicalizeFieldValues("number", ValueSequence(values, "any_of")));
+  };
+  const std::array<int64_t, 4> values = {-35, -34, 40, 41};
+  const std::array<int64_t, 6> reordered = {41, -34, 40, -35, 41, -34};
+  auto* first = predicate(values);
+  auto* second = predicate(reordered);
+  EXPECT_TRUE(first->equals(*second));
+  EXPECT_EQ(first->hash(), second->hash());
+  publishWholeMembershipForTests(*reader, *first);
+  Query::Context context(pool, *reader, {}, nullptr,
+      FilterKeyContext{.schemaGen = reader->schema()->gen_, .timeZone = {}});
+  auto* use = context.getFilterUse(*second, FilterCache::AdmissionLane::WHOLE);
+  ASSERT_NE(nullptr, use);
+  for (auto& segment : reader->segments()) EXPECT_TRUE(use->look((size_t)segment.ord));
 }
 
 TEST_P(CountShortcutTest, geoLevelsAgree) {

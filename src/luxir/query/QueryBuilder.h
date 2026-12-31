@@ -14,6 +14,7 @@
 #include <variant>
 #include <vector>
 
+#include <boost/container/small_vector.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
 
 #include "luxir/analysis/Analyzer.h"
@@ -674,24 +675,19 @@ public:
             field));
       }
       auto encoded = values.numerics();
-      auto intervals = pool.make_span<PointsReader::ValueRange>(encoded.size());
-      size_t intervalCount = 0;
+      boost::container::small_vector<PointsReader::ValueRange, 8> intervals;
       for (int64_t value : encoded) {
-        if (intervalCount != 0
-            && intervals[intervalCount - 1].hi
-                != std::numeric_limits<int64_t>::max()
-            && value == intervals[intervalCount - 1].hi + 1) {
-          intervals[intervalCount - 1].hi = value;
+        if (!intervals.empty() && (uint64_t)value - (uint64_t)intervals.back().hi == 1) {
+          intervals.back().hi = value;
         } else {
-          intervals[intervalCount++] = {value, value};
+          intervals.push_back({value, value});
         }
       }
-      // Members without a gap are a range, which compares and prices better.
-      if (intervalCount == 1) {
-        return pool.make<NumericPredicateQuery>(field, intervals[0].lo, intervals[0].hi);
+      if (intervals.size() == 1) {
+        return pool.make<NumericPredicateQuery>(field, intervals.front().lo, intervals.front().hi);
       }
       return pool.make<NumericPredicateQuery>(
-          field, encoded, intervals.first(intervalCount), NumericPredicateQuery::makeMemberBits(pool, encoded));
+          field, pool.copy_span(std::span(intervals.data(), intervals.size())), &pool);
     }
 
     assert(values.termBacked());

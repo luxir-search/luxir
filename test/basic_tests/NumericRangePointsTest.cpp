@@ -49,18 +49,10 @@ struct QueryState {
       : context(pool, reader), query(field, lo, hi),
         weight(static_cast<NumericPredicateQuery::Weight*>(
             query.createWeight(context, 0))) {}
-};
 
-struct ExactSetQueryState {
-  Query::Context context;
-  NumericPredicateQuery query;
-  NumericPredicateQuery::Weight* weight;
-
-  ExactSetQueryState(
-      MemPool& pool, IndexReader& reader, std::string_view field,
-      std::span<const int64_t> values,
-      std::span<const PointsReader::ValueRange> intervals)
-      : context(pool, reader), query(field, values, intervals),
+  QueryState(MemPool& pool, IndexReader& reader, std::string_view field,
+             std::span<const PointsReader::ValueRange> intervals)
+      : context(pool, reader), query(field, intervals, &pool),
         weight(static_cast<NumericPredicateQuery::Weight*>(
             query.createWeight(context, 0))) {}
 };
@@ -643,12 +635,10 @@ TEST_F(NumericRangePointsTest, exactSetUsesCoalescedPointRunsForCostAndShape) {
   writer->commit();
   auto reader = writer->snapshots.readers.getReader();
 
-  const std::array<int64_t, 5> values{1022, 1023, 1024, 1025, 1300};
   const std::array<PointsReader::ValueRange, 2> intervals{{
       {1022, 1025}, {1300, 1300}}};
   MemPool pool;
-  ExactSetQueryState state(
-      pool, *reader, "point_set", values, intervals);
+  QueryState state(pool, *reader, "point_set", intervals);
   auto& segment = reader->segments()[0];
   auto* supplier = state.weight->scorerSupplier(pool, segment);
   ASSERT_NE(nullptr, supplier);
@@ -668,8 +658,7 @@ TEST_F(NumericRangePointsTest, exactSetUsesCoalescedPointRunsForCostAndShape) {
             collect(scorer));
 
   MemPool sparsePool;
-  ExactSetQueryState sparseState(
-      sparsePool, *reader, "point_set", values, intervals);
+  QueryState sparseState(sparsePool, *reader, "point_set", intervals);
   auto* sparseSupplier = sparseState.weight->scorerSupplier(sparsePool, segment);
   Query::PlanContext sparseContext;
   sparseContext.demand = Query::Demand::fromLeadCost(0);
@@ -693,11 +682,10 @@ TEST_F(NumericRangePointsTest, absentExactSetInsideEnvelopeIsStructurallyEmpty) 
       UpdateMessage::COMMIT).success);
   auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
 
-  const std::array<int64_t, 2> values{5, 7};
   const std::array<PointsReader::ValueRange, 2> intervals{{
       {5, 5}, {7, 7}}};
   MemPool pool;
-  ExactSetQueryState state(pool, *reader, "set_gap", values, intervals);
+  QueryState state(pool, *reader, "set_gap", intervals);
   auto* supplier = state.weight->scorerSupplier(
       pool, reader->segments()[0]);
   ASSERT_NE(nullptr, supplier);
@@ -762,6 +750,32 @@ TEST_F(NumericRangePointsTest, randomizedOracleAcrossScorerAndBulkPaths) {
       if (constant.has_value()) {
         EXPECT_EQ((int64_t)expected.size(), *constant);
       }
+    }
+  }
+
+  const std::array<PointsReader::ValueRange, 8> intervals = {{
+      {-4900, -3800}, {-3100, -1800}, {-1000, -400}, {-80, 15},
+      {90, 211}, {250, 750}, {1000, 1500}, {2500, 4700}}};
+  for (auto [field, values] : {std::pair{"point_single", &single}, {"point_multi", &multi}}) {
+    for (size_t count : {2, 4, 5, 8}) {
+      auto active = std::span(intervals).first(count);
+      std::vector<int32_t> expected;
+      for (auto interval : active) {
+        auto docs = oracle(*values, interval.lo, interval.hi);
+        expected.insert(expected.end(), docs.begin(), docs.end());
+      }
+      std::ranges::sort(expected);
+      expected.erase(std::unique(expected.begin(), expected.end()), expected.end());
+      MemPool pool;
+      QueryState state(pool, *reader, field, active);
+      auto& segment = reader->segments()[0];
+      EXPECT_EQ(expected, collect(state.weight->createPointsScorerForTests(pool, segment)));
+      if (values == &single) {
+        EXPECT_EQ(expected, collect(state.weight->createComplementScorerForTests(pool, segment)));
+      }
+      auto result = QueryPrep::materialize(*state.weight, nullptr, segment, nullptr);
+      EXPECT_EQ(expected, collectSet(*result, segment.maxDoc()));
+      EXPECT_EQ((int64_t)expected.size(), countForTests(state.weight, segment));
     }
   }
 
