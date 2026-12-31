@@ -146,7 +146,7 @@ counts a fifth as usual. [Few results](query-reference.md#few-results) has the e
 |---|---|
 | `"blade runer"` | Quotes ask for exactly these words. |
 | `dune -mesiah` | An exclusion that guessed could hide good results. |
-| `year:1965`, where `year` searches a number field | A number field filters by exact value. |
+| `year:1965`, where `year` searches a number field | The value `1965` is exact. |
 | `mess*`, `mesiah~` | The pattern says itself what may differ. |
 | `AB-1201`, in a string field | Another part number is another part. |
 

@@ -1195,6 +1195,9 @@ message ExprQuery {
 // An open group extends to the end of the input. Under AND, an unsigned group
 // with no name and no adjacent '|' is equivalent to its members. One sign can
 // follow a boundary '|', as in a |-b.
+// Number and date names take comparisons and ranges, as in year:>=2010 and
+// year:1980..1989. Missing ends and '*' range ends are open. A four-digit DATE
+// value denotes a calendar year, including as a bound or a quoted value.
 message SimpleQuery {
   string q = 1;  // the raw user input
 
@@ -1616,6 +1619,7 @@ message Qualifier {
   // an ordinary one that adds no score. A filter has no vote of its own in
   // min_match, but it can give the vote of such alternatives, which are together
   // one clause. A value that none of the fields can read is literal text.
+  // A trailing '*' matches a beginning in STRING, ID and INT fields.
   bool filter = 2;
 }
 

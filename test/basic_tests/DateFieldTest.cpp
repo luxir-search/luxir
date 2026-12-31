@@ -302,7 +302,8 @@ TEST_F(DateFieldTest, nanosecondColumnsAndNativeQueryKeys) {
   }
   EXPECT_EQ(1, req->getMatchCount("iso"));
   EXPECT_TRUE(containsDoc(req->getDocs("iso"), flatdoc("id", "iso")));
-  for (auto name : {"large", "large_expr", "large_simple", "expr", "simple"}) EXPECT_EQ(1, req->getMatchCount(name));
+  for (auto name : {"large", "large_expr", "large_simple", "expr"}) EXPECT_EQ(1, req->getMatchCount(name));
+  EXPECT_EQ(0, req->getMatchCount("simple"));  // four typed digits are a year
 }
 
 TEST_F(DateFieldTest, nanosecondRangeBoundsSaturateAndExclusiveBoundsDoNotOverflow) {

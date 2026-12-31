@@ -156,9 +156,162 @@ TEST_F(SimpleQueryTest, numericFieldSyntaxDegradesWithWarning) {
     ASSERT_TRUE(req->ok()) << req->errorMsg();
     EXPECT_TRUE(req->hasWarning(warnCode)) << q;
   };
-  run("pop_i:1*", "numeric_field_syntax");
+  run("pop_i:one*", "numeric_field_value");
   run("pop_i:10~1", "numeric_field_syntax");
   run("pop_i:abc", "numeric_field_value");
+}
+
+class SimpleQueryRangeTest : public SimpleQueryTest {
+protected:
+  LocalReqHandle query(std::string_view json, std::string_view text = {}, std::string_view zone = "UTC") {
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("main").timeZone(zone).topDocs("q").fields({"id"}).limit(-1);
+    std::string error;
+    EXPECT_TRUE(api::read_json(top.rawQuery(), json, top.mr(), &error)) << error;
+    if (auto* simple = std::get_if<api::SimpleQuery>(&top.rawQuery().kind)) simple->q = text;
+    if (auto* instant = std::get_if<api::InstantQuery>(&top.rawQuery().kind)) instant->q = text;
+    req->execute();
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    return req;
+  }
+
+  static std::vector<std::string> ids(const LocalReqHandle& req) {
+    std::vector<std::string> hits;
+    for (const auto& doc : req->getDocs()) hits.push_back(std::get<std::string>(*find(doc, "id")));
+    std::ranges::sort(hits);
+    return hits;
+  }
+
+  LocalReqHandle box(const char* kind, std::string_view text, std::string_view zone = "UTC") {
+    auto options = kind == std::string_view("instant_query") ? R"(,"relax":false,"prefix":false)" : "";
+    return query(fmt::format(R"({{"{}":{{"fields":["title_w"],"qualifiers":["*"]{}}}}})", kind, options), text, zone);
+  }
+};
+
+TEST_F(SimpleQueryRangeTest, numericRangesUseOneValue) {
+  SchemaBuilder schema;
+  auto& price = schema.field("cost");
+  price.type = api::FieldDef::FieldClass::DECIMAL;
+  price.scale = 2;
+  schema.variant(price, "label").type = api::FieldDef::FieldClass::STRING;
+  price.defaults.emplace().value = "label";
+  schema.set(helper.collection());
+  std::vector<Doc> docs;
+  for (int64_t n : {-5, 0, 5, 19, 190, 1999}) {
+    docs.push_back(flatdoc("id", std::to_string(n), "price_i", n, "price_f", (double)n, "price_d", (double)n,
+                           "cost", std::to_string(n), "spans_is", std::vector<int64_t>{n}));
+  }
+  docs.push_back(flatdoc("id", "split", "spans_is", std::vector<int64_t>{1, 600}));
+  docs.push_back(flatdoc("id", "max", "price_i", INT64_MAX));
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  struct Case { std::string_view value, bounds; };
+  for (const auto& [value, bounds] : std::initializer_list<Case>{
+           {">5", R"(,"gt":"5")"}, {">=5", R"(,"gte":"5")"}, {"<5", R"(,"lt":"5")"},
+           {"<=5", R"(,"lte":"5")"}, {"-5..5", R"(,"gte":"-5","lte":"5")"},
+           {"5..", R"(,"gte":"5")"}, {"..5", R"(,"lte":"5")"}, {"5..*", R"(,"gte":"5")"},
+           {"*..5", R"(,"lte":"5")"}, {"*..*", ""}}) {
+    for (auto field : {"price_i", "price_f", "price_d", "cost"}) {
+      auto text = fmt::format("{}:{}", field, value);
+      SCOPED_TRACE(text);
+      auto rangeField = field == std::string_view("cost") ? "cost__self" : field;
+      auto wanted = ids(query(fmt::format(R"({{"range":{{"field":"{}"{}}}}})", rangeField, bounds)));
+      ASSERT_FALSE(wanted.empty());
+      for (auto kind : {"simple_query", "instant_query"}) EXPECT_EQ(wanted, ids(box(kind, text))) << kind;
+    }
+  }
+  using Ids = std::vector<std::string>;
+  auto window = ids(query(R"({"range":{"field":"spans_is","gte":"100","lte":"500"}})"));
+  ASSERT_EQ((Ids{"190"}), window);
+  for (auto kind : {"simple_query", "instant_query"}) {
+    EXPECT_EQ(window, ids(box(kind, "spans_is:100..500")));
+    EXPECT_EQ((Ids{"-5", "0", "1999", "max"}), ids(box(kind, "price_i:(<5 | >=1999)")));
+    EXPECT_EQ((Ids{"19", "190", "1999", "max"}), ids(box(kind, "price_i:* -price_i:-5..5")));
+    EXPECT_EQ((Ids{"19", "190", "1999"}), ids(box(kind, "price_i:19*")));
+    EXPECT_EQ((Ids{"max"}), ids(box(kind, "price_i:922337203685477580*")));
+    EXPECT_TRUE(ids(box(kind, "price_i:9223372036854775808*")).empty());
+    EXPECT_EQ((Ids{"0"}), ids(box(kind, "price_i:0*")));
+    auto reversed = box(kind, "price_i:100..5");
+    EXPECT_TRUE(ids(reversed).empty());
+    EXPECT_EQ(kind == std::string_view("simple_query"), reversed->hasWarning("range_reversed"));
+  }
+  for (auto text : {"price_i:5..oops", "price_i:\\>5", "price_i:0\\.\\.5", "price_i:0..\\*", "price_i:\"0..5\""}) {
+    auto rejected = box("simple_query", text);
+    EXPECT_TRUE(ids(rejected).empty()) << text;
+    EXPECT_TRUE(rejected->hasWarning("numeric_field_value")) << text;
+  }
+  constexpr std::string_view aliases = R"({"simple_query":{"fields":["title_w"],
+    "qualifiers":{"price":{"fields":["price_i","cost"]}}}})";
+  EXPECT_EQ((Ids{"-5", "0", "5"}), ids(query(aliases, "price:-5..5")));
+  // Fields that cannot read the ends leave the range to the others.
+  constexpr std::string_view mixed = R"({"simple_query":{"fields":["title_w"],
+    "qualifiers":{"when":{"fields":["price_i","made_dt"]}}}})";
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "made", "made_dt", "2012-04-15")}, UpdateMessage::COMMIT).success);
+  EXPECT_EQ((Ids{"made"}), ids(query(mixed, "when:2012-04..2012-05")));
+  EXPECT_EQ((Ids{"1999", "made"}), ids(query(mixed, "when:1999..2012")));
+}
+
+TEST_F(SimpleQueryRangeTest, dateRangesUseCalendarWindows) {
+  SchemaBuilder schema;
+  auto& stamp = schema.field("stamp_ns");
+  stamp.type = api::FieldDef::FieldClass::DATE;
+  stamp.unit = api::FieldDef::DateUnit::NS;
+  schema.set(helper.collection());
+  std::vector<Doc> docs;
+  for (auto [id, instant, day] : {
+           std::tuple{"pre", "2011-12-31T23:59:59.999999999Z", "2011-12-31"},
+           {"start", "2012-01-01T05:00:00Z", "2012-01-01"}, {"leap", "2012-02-29T12:00:00Z", "2012-02-29"},
+           {"beforeDST", "2012-03-11T06:59:59.999999999Z", "2012-03-11"}, {"dst", "2012-03-11T07:00:00Z", "2012-03-11"},
+           {"april", "2012-05-01T03:59:59.999999999Z", "2012-04-30"}, {"may", "2012-05-01T04:00:00Z", "2012-05-01"},
+           {"dec", "2013-01-01T04:59:59.999999999Z", "2012-12-31"}, {"next", "2013-01-01T05:00:00Z", "2013-01-01"}}) {
+    docs.push_back(flatdoc("id", id, "stamp_dt", instant, "stamp_ns", instant, "day_ld", day));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  constexpr auto zone = "America/New_York";
+  struct Case { std::string_view value, bounds; };
+  for (auto field : {"stamp_dt", "stamp_ns", "day_ld"}) {
+    for (auto [text, bounds] : std::initializer_list<Case>{
+             {"2012", R"(,"gte":"2012-01","lte":"2012-12")"}, {"\"2012\"", R"(,"gte":"2012-01","lte":"2012-12")"},
+             {"2012-02", R"(,"gte":"2012-02","lte":"2012-02")"}, {"2012-02-29", R"(,"gte":"2012-02-29","lte":"2012-02-29")"},
+             {">2012", R"(,"gt":"2012-12")"}, {">=2012", R"(,"gte":"2012-01")"},
+             {"<2012", R"(,"lt":"2012-01")"}, {"<=2012", R"(,"lte":"2012-12")"}, {">2012-04", R"(,"gt":"2012-04")"},
+             {"2012..2012-02", R"(,"gte":"2012-01","lte":"2012-02")"}, {"2012-04..2012", R"(,"gte":"2012-04","lte":"2012-12")"},
+             {"2012..*", R"(,"gte":"2012-01")"}, {"..2012", R"(,"lte":"2012-12")"}, {"*..2012", R"(,"lte":"2012-12")"},
+             {">12345", R"(,"gt":"12345")"}, {"<now-7d", R"(,"lt":"now-7d")"},
+             {">=2012-04||+1M", R"(,"gte":"2012-04||+1M")"}}) {
+      auto typed = fmt::format("{}:{}", field, text);
+      SCOPED_TRACE(typed);
+      auto wanted = ids(query(fmt::format(R"({{"range":{{"field":"{}"{}}}}})", field, bounds), {}, zone));
+      ASSERT_FALSE(wanted.empty());
+      for (auto kind : {"simple_query", "instant_query"}) EXPECT_EQ(wanted, ids(box(kind, typed, zone))) << kind;
+    }
+  }
+  auto nanos = ids(query(R"({"range":{"field":"stamp_ns","gt":"2012-03-11T01:59:59.999999999","lte":"2012-03-11T03:00:00.000000000"}})", {}, zone));
+  ASSERT_EQ((std::vector<std::string>{"dst"}), nanos);
+  for (auto kind : {"simple_query", "instant_query"}) {
+    EXPECT_EQ(nanos, ids(box(kind, "stamp_ns:2012-03-11T03:00:00.000000000..2012-03-11T03:00:00.000000000", zone)));
+  }
+}
+
+TEST_F(SimpleQueryRangeTest, textAndStringKeepPunctuationAndFiltersCanUsePrefixes) {
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "ni1", "title_w", "a..b >5", "brand_s", ">5"),
+                              flatdoc("id", "ni2", "title_w", "thriller", "brand_s", "thriller", "mix_i", 1),
+                              flatdoc("id", "ni3", "title_w", "other", "brand_s", "thriller extra"),
+                              flatdoc("id", "other", "title_w", "other", "brand_s", "1..2")}, UpdateMessage::COMMIT).success);
+  using Ids = std::vector<std::string>;
+  for (auto kind : {"simple_query", "instant_query"}) {
+    EXPECT_EQ((Ids{"ni1"}), ids(box(kind, "title_w:a..b")));
+    EXPECT_EQ((Ids{"ni1"}), ids(box(kind, "title_w:>5")));
+    EXPECT_EQ((Ids{"ni1"}), ids(box(kind, "brand_s:>5")));
+    EXPECT_EQ((Ids{"other"}), ids(box(kind, "brand_s:\"1..2\"")));
+    auto options = kind == std::string_view("instant_query") ? R"(,"relax":false,"prefix":false)" : "";
+    auto config = fmt::format(R"({{"{}":{{"fields":["title_w"],
+        "qualifiers":{{"brand":{{"fields":["brand_s"],"filter":true}},"id":{{"filter":true}},
+                       "mixed":{{"fields":["brand_s","mix_i"],"filter":true}}}}{}}}}})", kind, options);
+    EXPECT_EQ((Ids{"ni2", "ni3"}), ids(query(config, "brand:thr*")));
+    EXPECT_EQ((Ids{"ni1", "ni2", "ni3"}), ids(query(config, "id:ni*")));
+    EXPECT_EQ((Ids{"other"}), ids(query(config, "mixed:1..2")));
+    EXPECT_EQ((Ids{"ni2", "ni3"}), ids(query(config, "mixed:thr*")));
+  }
 }
 
 TEST_F(SimpleQueryTest, phraseAndPrefix) {
@@ -444,7 +597,8 @@ TEST_F(SimpleQueryTest, typedTextNeverFails) {
       {"LONG~ \"LONG\" LONG*", all, ""}, {"short:LONG sku:LONG~1 sku:\"LONG\" sku:s1", all, "ae"},
       {"sku:(LONG s1)", all, "a"}, {"s:LONG s:s1", own, "a"},
       // As a filter such a value has no document.
-      {"quick k:s1", own, "a"}, {"quick k:LONG", own, ""}, {"quick -k:LONG", own, "ab"}, {"quick | k:LONG", own, "ab"},
+      {"quick k:s1", own, "a"}, {"quick k:s1*", own, ""}, {"quick k:LONG", own, ""},
+      {"quick -k:LONG", own, "ab"}, {"quick | k:LONG", own, "ab"},
       // Phrases where the field has no positions are all of their words.
       {"\"quick brown\"", all, "acd"}, {"\"brown quick\"~0", and_, "bc"}, {"tags:\"quick brown\"~1", all, "c"},
       {"tags:\"quick fox\"", all, ""}, {"tags:(\"quick brown\")", all, "c"}, {"quick -\"quick brown\"", all, "b"},

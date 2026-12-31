@@ -722,6 +722,8 @@ What can be typed:
 | `mess*` | words that begin so |
 | `mesiah~`, `mesiah~1` | similar words, by default with edits for the length of the word, `2` at most |
 | `title_t:dune`, `title_t:"dune messiah"`, `title_t:( ... )` | a value, a phrase or a group in one field, if `qualifiers` has the name |
+| `year:>=2010`, `year:1980..1989` | years at least 2010, or from 1980 through 1989 |
+| `genre:thr*`, `year:19*` | filter values beginning with `thr` or with the digits `19` |
 | `title_t:*` | documents with any value in such a field |
 | `*`, `*:*` | every document |
 
@@ -730,7 +732,7 @@ or after `(`, so `rock-n-roll`, `c++` and `dune|messiah` are words, and `|` need
 a space before it. One sign can touch the `|`, as in `dune |-messiah`. A quote
 opens a phrase at those same boundaries, or after a `|`, a sign, or a name.
 `*` and `~` count at the end of a word. A `\` makes the next character text;
-the characters that can need one are `+ - | ( ) * ~ :`, the quote delimiters and
+the characters that can need one are `+ - | ( ) * ~ : < > .`, the quote delimiters and
 `\` itself. Input with every one of them escaped is searched as words: `\*:\*`
 is not every document.
 
@@ -861,9 +863,26 @@ alternatives that it is one of. They are together one clause, whatever the
 | `dune \| year:1965 herbert` | `herbert`, and `dune` or the year |
 | `dune \| year:1965 messiah \| kind:book` | one from each pair, so the two filters alone are enough |
 
-A value that none of the fields can read, such as `year:dune`, is literal text
-with a warning. Filter values such as `year:196*` and `year:1965~1` also become
-literal text with a warning. `year:1965~0` matches the value `1965`.
+Names whose fields are all integers, floating point numbers, decimals or dates
+take `>`, `>=`, `<`, `<=` and `..` ranges. `price:-5..5` includes both ends. `price:10..*` and
+`price:10..` have only a lower bound. `price:..10` and `price:*..10` have only
+an upper bound. One value must satisfy both ends, even on a field with several
+values. A reversed range finds nothing. Quotes keep the text together as one
+literal value.
+
+A date covers all that it leaves open: `released:2012` is the whole year,
+`released:2012-04` is April, `released:<=2012` includes December, and
+`released:>2012-04` starts in May. See [Dates](dates.md#request-flags-and-literal-units).
+
+A trailing `*` on a string or ID filter matches values beginning with those
+letters, using the field's normalization. On an integer filter it matches
+numbers whose digits begin that way. `year:19*` includes `19`, `190` through
+`199`, `1900` through `1999`, and longer numbers beginning with `19`. The same
+minimum prefix length applies as for words.
+
+A value that the fields cannot read, such as `year:dune`, becomes literal text.
+`simple_query` warns. The same rule applies to `year:1965~1` and to a trailing
+`*` on a filter that cannot search a beginning. `year:1965~0` matches `1965`.
 
 If several entries fit a typed name, one of your own comes first, then the name
 itself, then the longest pattern, and of equally long ones the first in byte
@@ -1143,7 +1162,7 @@ settings fail it.
 Inside or directly after a word, the caret makes that whole word unfinished, so
 `ultra` and `(ultra` find `ultrasonic`. Behind a space or a closing quote or parenthesis there
 is no unfinished word. A word after the caret is finished. Filter qualifiers
-match exact values. Given `typos.lengths` apply as written to the word at the
+take exact values, ranges and typed beginnings as in `simple_query`. Given `typos.lengths` apply as written to the word at the
 caret too. With default lengths a corrected beginning needs one more letter
 than a whole-word correction. The word at the caret also gets the usual
 whole-word corrections, splits and marks. The query's `prefix.typos` only

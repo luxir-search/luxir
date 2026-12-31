@@ -682,9 +682,8 @@ TEST_F(SimpleQueryParserTest, quotedNumericValueIsExactMatch) {
 }
 
 TEST_F(SimpleQueryParserTest, numericFieldWildcardDegrades) {
-  // '*' has no numeric meaning: all that is typed becomes a word, with a
-  // teaching warning
-  for (auto [q, text] : {std::pair{"count:10*", "count:10*"}, {"count:1\\0*", "count:10*"}, {"-count:10*", "count:10*"}}) {
+  // A numeric prefix needs digits, and floats do not take a prefix.
+  for (auto [q, text] : {std::pair{"rating:10*", "rating:10*"}, {"rating:1\\0*", "rating:10*"}, {"-rating:10*", "rating:10*"}}) {
     auto r = parse(q);
     const api::Query& leaf = q[0] == '-' ? asBool(*r.root).prohibited[0] : *r.root;
     EXPECT_EQ("body", asMatch(leaf).field) << q;
@@ -715,6 +714,16 @@ TEST_F(SimpleQueryParserTest, numericFieldExistenceStar) {
   auto r = parse("count:*");
   EXPECT_EQ("(#count:*)", show(r.root));
   EXPECT_TRUE(r.warnings.empty());
+}
+
+TEST_F(SimpleQueryParserTest, openRangeEndIsNotAPrefix) {
+  auto r = parse("count:10..*");
+  ASSERT_EQ(1u, asBool(*r.root).filter.size());
+  const auto* range = std::get_if<api::RangeQuery>(&asBool(*r.root).filter.front().kind);
+  ASSERT_NE(nullptr, range);
+  ASSERT_TRUE(range->gte);
+  EXPECT_EQ("10", range->gte->asString());
+  EXPECT_FALSE(range->gt || range->lte || range->lt);
 }
 
 TEST_F(SimpleQueryParserTest, starColonStarIsMatchAll) {
@@ -1168,7 +1177,7 @@ TEST_F(SimpleQueryParserTest, qualifiersWithoutFieldsAreSchemaNames) {
       {R"(["t*e","*t*"])", "title:(a status:b) count:1 url:c", "(#count:1 (title:a status:b) body:url:c @1)"},
       // a filter, where the field can read the value
       {R"({"*":{"filter":true}})", "a status:x -count:1 rating:*", "(#status:x #rating:* body:a -count:1 @1)"},
-      {R"({"*":{"filter":true}})", "count:x status:y*", "(body:count:x body:status:y*)"},
+      {R"({"*":{"filter":true}})", "count:x status:y*", "(#status:y* body:count:x @1)"},
       // the name itself, then the longest pattern, then the first in byte order
       {R"({"*":{"filter":true},"title":{},"titl*":{"filter":true}})", "title:a body:b", "(#body:b title:a @1)"},
       {R"({"*":{},"st*":{"filter":true}})", "status:a title:b", "(#status:a title:b @1)"},
@@ -1241,7 +1250,7 @@ TEST_F(SimpleQueryParserTest, qualifiersWithFieldsAreOwnNames) {
       {"n:1 | -a", "(#count:1 -body:a)", "(#count:1 -body:a)"},
       // what the field cannot match is text
       {"a n:x", "(body:a body:n:x)", "(+body:a +body:n:x)"},
-      {"n:1* s:x~1", "(body:n:1* body:s:x~1)", "(+body:n:1* +body:s:x~1)"},
+      {"n:x* s:x~1", "(body:n:x* body:s:x~1)", "(+body:n:x* +body:s:x~1)"},
       {"n:\"x y\"", "(body:n: body:\"x y\"~0)", "(+body:n: +body:\"x y\"~0)"}}) {
     SCOPED_TRACE(c.q);
     op = Operator::OR;
@@ -1275,9 +1284,11 @@ TEST_F(SimpleQueryParserTest, qualifiersWithFieldsAreOwnNames) {
     EXPECT_EQ("(#count:2 body:a (#count:1) @1)", show(parse("a | n:1 n:2").root));
   }
 
-  auto message = [&](std::string_view q) { return std::string(parse(q).warnings[0].message); };
-  EXPECT_EQ("'x' is not a valid integer value for field 'n'; treated as text", message("n:x"));
-  EXPECT_TRUE(message("s:x*").starts_with("field 's' requires exact-match syntax"));
+  auto unreadable = parse("n:x");
+  ASSERT_EQ(1u, unreadable.warnings.size());
+  EXPECT_EQ("'x' is not a valid integer value for field 'n'; treated as text", unreadable.warnings.front().message);
+  EXPECT_TRUE(parse("s:x*").warnings.empty());
+  EXPECT_TRUE(hasWarning(parse("s:x~1"), "numeric_field_syntax"));
   EXPECT_TRUE(parse("title:a title:* N:1").warnings.empty());
 }
 

@@ -43,6 +43,16 @@ struct SimpleQueryUnit {
   enum class Sign : uint8_t { NONE, REQUIRED, PROHIBITED };
   enum class Slop : uint8_t { NONE, NUMBER, CLAMPED, MALFORMED };
 
+  struct RangeSyntax {
+    enum class Comparison : uint8_t { NONE, GT, GTE, LT, LTE };
+    static constexpr size_t NO_SEPARATOR = std::string_view::npos;
+
+    size_t separator = NO_SEPARATOR;  // first unescaped '..', in decoded bytes
+    Comparison comparison = Comparison::NONE;
+    bool firstStar = false;
+    bool lastStar = false;
+  };
+
   Kind kind;
   Sign sign = Sign::NONE;
   Slop slopSuffix = Slop::NONE;
@@ -57,6 +67,8 @@ struct SimpleQueryUnit {
   std::string_view text{};         // the value without escapes
   std::string_view token{};        // WORD, PREFIX, FUZZY: head and text together
   std::string_view suffix{};       // PREFIX, FUZZY: what follows them, '*' or '~1'
+  RangeSyntax tokenRange{};
+  RangeSyntax valueRange{};       // when a name precedes the value
 
   std::string_view name() const { return head.substr(0, head.size() - !head.empty()); }
 };

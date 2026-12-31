@@ -173,6 +173,7 @@ type, with the same request:
 | `title:harry actor:cai` | *Harry Brown* |
 | `genre:thriller -blade har` | *Harry Brown*, *The Fugitive* |
 | `year:(1982 \| 2017) blaed` | *Blade Runner*, *Blade Runner 2049* |
+| `year:1980..1989 genre:thr* blade` | *Blade Runner* |
 
 - **Groups work before you close them.** `(blade | fug` looks for `blade` or a
   word that begins with `fug`. `-(blade | fug` excludes `blade` and the word
@@ -181,8 +182,9 @@ type, with the same request:
   each one searches. Without it, `actor:ford` is ordinary text, so no field is open to the
   box by accident. Everything else works in every `instant_query`.
 - **A name can forgive or filter.** `actor` searches a text field, so `actor:har` completes and
-  `actor:harison` is corrected. `genre` and `year` have `"filter": true` and match only
-  the exact value. Numbers and dates filter even if you leave out `"filter": true`.
+  `actor:harison` is corrected. `genre` and `year` have `"filter": true`. Use
+  `genre:thr*` for a beginning or `year:1980..1989` for a range. Numbers and dates
+  filter even if you leave out `"filter": true`.
 - **What is meant exactly stays exact.** Quoted words, exclusions, filters and patterns
   such as `run*` are [never corrected](typo-tolerance.md#what-is-never-corrected).
   Only the last word of a quote that is still open is completed.

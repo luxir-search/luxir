@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <charconv>
 #include <functional>
 #include <map>
 #include <optional>
@@ -26,6 +27,7 @@
 #include "luxir/query/TypedText.h"
 #include "luxir/query/TypoQuery.h"
 #include "luxir/schema/FieldPattern.h"
+#include "luxir/schema/RangeBounds.h"
 #include "luxir/search/IndexReader.h"
 #include "luxir/util/Cursor.h"
 #include "luxir/util/ApiError.h"
@@ -53,6 +55,32 @@ class SimpleQueryLowering {
     Binding binding;
     const Scope* outer = nullptr;
     bool excluded = false;  // inside of -( ... ), where words are only what was typed
+  };
+
+  struct ParsedValue {
+    Kind kind;
+    std::string_view text;
+    Unit::RangeSyntax range{};
+    std::string_view suffix{};
+  };
+
+  struct ValueReading {
+    const Binding* binding;
+    Kind kind;
+    std::string_view text;
+    std::span<const Field> fields;
+    std::string_view year{};
+    SimpleQueryNode predicate{};
+    bool silent = false;
+
+    std::string_view literal(const Field& field) const {
+      return !year.empty() && field.type().type() == FieldType::DATE ? year : text;
+    }
+  };
+
+  struct Bounds {
+    std::string_view lower{}, upper{};
+    bool lowerInclusive = true, upperInclusive = true;
   };
 
   struct Lowered {
@@ -335,7 +363,7 @@ private:
     return fields;
   }
 
-  std::span<const Field> list(const std::vector<Field>& fields) {
+  std::span<const Field> list(std::span<const Field> fields) {
     std::span<const Field> out;
     std::ranges::copy(fields, api::build::allocArray(out, fields.size(), arena));
     return out;
@@ -1020,19 +1048,19 @@ private:
   // ---- units ----
 
   void addPhrase(Level& level, const Unit& unit, const Scope& scope) {
-    std::optional<Binding> named;
-    if (!unit.head.empty()) named = bindingOf(unit.name());
+    auto named = unit.head.empty() ? std::nullopt : bindingOf(unit.name());
     if (unit.slopSuffix == Unit::Slop::MALFORMED) {
       warn("phrase_slop_malformed", "malformed phrase slop suffix consumed; exact slop 0 is used");
     } else if (unit.slopSuffix == Unit::Slop::CLAMPED) {
       warn("phrase_slop_clamped", "phrase slop overflow clamped to INT_MAX");
     }
-    if (named && !unit.text.empty() && !reads(*named, unit.kind, unit.text)) named.reset();
-    bool canGather = unit.head.empty() || named.has_value();
+    ParsedValue typed{unit.kind, unit.text};
+    auto read = named && !unit.text.empty() ? readValue(*named, typed) : std::nullopt;
+    bool canGather = unit.head.empty() || read.has_value();
     auto phrase = [&]() -> Lowered {
       if (unit.text.empty()) return {};
-      const Binding& binding = named ? *named : readerOf(scope, unit.kind, unit.text);
-      return quoted(binding, unit, scope.excluded, canGather);
+      if (!read) read = readValue(scope, typed);
+      return quoted(*read, unit, scope.excluded, canGather);
     };
     if (!canGather) {
       addWithTextName(level, unit, scope, phrase);
@@ -1075,7 +1103,7 @@ private:
   // clauses, but a sign covers both, and under AND they are one alternative
   // beside '|'.
   void addWithTextName(Level& level, const Unit& unit, const Scope& scope, auto&& value) {
-    Lowered head = word(readerOf(scope, Kind::WORD, unit.head), unit.head, unit, scope);
+    Lowered head = word(readValue(scope, {Kind::WORD, unit.head}), unit, scope);
     Lowered rest = value();
     if (unit.sign != Sign::NONE || (defaultAnd && level.pipe)) {
       add(level, unit.sign, both(head, rest));
@@ -1087,40 +1115,42 @@ private:
   }
 
   void addWord(Level& level, const Unit& unit, const Scope& scope, size_t caret) {
-    if (unit.minusUnlessNamed && !bindingOf(unit.name())) {
+    auto named = unit.head.empty() ? std::nullopt : bindingOf(unit.name());
+    if (unit.minusUnlessNamed && !named) {
       Unit word{.kind = Kind::WORD};
       word.text = word.token = api::build::arenaStr(arena, fmt::format("-{}", unit.token));
+      word.tokenRange = unit.tokenRange;
+      if (word.tokenRange.separator != Unit::RangeSyntax::NO_SEPARATOR) word.tokenRange.separator++;
       addWord(level, word, scope, caret != 0 ? caret + 1 : 0);
       return;
     }
 
     // Unknown names and values their fields cannot read stay as literal text.
-    std::optional<Binding> named;
     Kind kind = unit.kind == Kind::FUZZY && unit.edits == 0 ? Kind::WORD : unit.kind;
-    std::string_view text = unit.token;
-    if (!unit.head.empty() && !unit.text.empty()) {
-      named = bindingOf(unit.name());
-      if (named && !reads(*named, kind, unit.text)) {
-        named.reset();
-        kind = Kind::WORD;
-        if (!unit.suffix.empty()) text = api::build::arenaStr(arena, fmt::format("{}{}", text, unit.suffix));
-      }
-    } else if (!unit.head.empty() && unit.kind == Kind::PREFIX) {
+    ParsedValue typed{kind, unit.token, unit.tokenRange, unit.suffix};
+    std::optional<ValueReading> read;
+    if (named && !unit.text.empty()) {
+      read = readValue(*named, {kind, unit.text, unit.valueRange, unit.suffix});
+      if (!read) typed = literal(typed);
+    } else if (!unit.head.empty() && unit.kind == Kind::PREFIX && unit.text.empty()) {
       if (Lowered exists = hasValue(unit.name()); exists.q) {
         add(level, unit.sign, exists);
         return;
       }
     }
 
-    if (named) {
-      text = unit.text;
+    bool qualified = read.has_value();
+    if (qualified) {
       caret = caret > unit.head.size() ? caret - unit.head.size() : 0;
+    } else {
+      read = readValue(scope, typed);
     }
-    const Binding* binding = named ? &*named : &readerOf(scope, kind, text);
-    if (kind == Kind::PREFIX && tooShort(*binding, text)) {
-      kind = Kind::WORD;  // which the same fields can search
-      text = api::build::arenaStr(arena, fmt::format("{}{}", text, unit.suffix));
+    if (read->predicate) {
+      add(level, unit.sign, {read->predicate, true});
+      return;
     }
+    kind = read->kind;
+    auto text = read->text;
     std::optional<int32_t> edits = unit.edits;
     if (edits == -1) edits = 0;
     if (kind == Kind::FUZZY && edits > 2) {
@@ -1129,14 +1159,14 @@ private:
       edits = 2;
     }
     if (kind == Kind::PREFIX) {
-      add(level, unit.sign, perField(*binding, kind, text, [&](const Field& f) {
+      add(level, unit.sign, perField(*read, [&](const Field& f) {
         api::PrefixQuery prefix;
         prefix.field = f.name;
         prefix.prefix = text;
         return prefix;
       }));
     } else if (kind == Kind::FUZZY && edits != 0) {  // foo~0 is a plain word
-      add(level, unit.sign, perField(*binding, kind, text, [&](const Field& f) {
+      add(level, unit.sign, perField(*read, [&](const Field& f) {
         api::FuzzyQuery fuzzy;
         fuzzy.field = f.name;
         fuzzy.term = text;
@@ -1144,8 +1174,8 @@ private:
         return fuzzy;
       }));
     } else {
-      if (named) level.at++;
-      add(level, unit.sign, unit.kind == Kind::WORD ? word(*binding, text, unit, scope, caret) : match(*binding, text));
+      if (qualified) level.at++;
+      add(level, unit.sign, unit.kind == Kind::WORD ? word(*read, unit, scope, caret) : match(*read));
     }
   }
 
@@ -1153,8 +1183,8 @@ private:
   // PhraseQuery for analyzed TEXT, or all of its words where the field cannot
   // tell a phrase; for unanalyzed STRING/ID the whole quoted text is one exact
   // term, so it is a plain Match.
-  Lowered quoted(const Binding& binding, const Unit& unit, bool excluded, bool canGather) {
-    const api::Val* val = nullptr;
+  Lowered quoted(const ValueReading& read, const Unit& unit, bool excluded, bool canGather) {
+    const Binding& binding = *read.binding;
     auto exact = [&](const Field& f) -> api::Query {
       bool text = f.type().type() == FieldType::Type::TEXT;
       if (text && ((TextFieldType&) f.type()).matchesPhrases()) {
@@ -1170,8 +1200,7 @@ private:
              fmt::format("phrase slop does not apply to non-TEXT field '{}'; "
                          "the quoted value remains an exact match", f.name));
       }
-      if (val == nullptr) val = value(unit.text);
-      return asQuery(matchLeaf(f, val, api::Match_::Operator::AND));
+      return asQuery(matchLeaf(f, value(read.literal(f)), api::Match_::Operator::AND));
     };
     auto completes = [&](const Field& f) {
       return f.prefix && isText(f) && ((TextFieldType&)f.type()).hasPositions();
@@ -1181,7 +1210,7 @@ private:
         && std::ranges::any_of(binding.fields, completes)) {
       auto path = commonPath(binding.fields);
       boost::container::small_vector<SimpleQueryQuote::Field, 8> leaves;
-      forFields(binding, unit.kind, unit.text, path, [&](const Field& f) {
+      forFields(read.fields, path, [&](const Field& f) {
         leaves.push_back({completes(f) ? nullptr : message(exact(f)), f.name, f.weight, f.fixedPrefixLengthWeight()});
       });
       auto* quote = api::build::allocMessage<SimpleQueryQuote>(arena);
@@ -1195,12 +1224,12 @@ private:
         return {.q = q, .fields = binding.fields, .text = unit.text, .caret = caretOffset};
       }
       bool speaks = false;
-      forFields(binding, unit.kind, unit.text, path, [&](const Field& f) {
+      forFields(read.fields, path, [&](const Field& f) {
         if (!speaks && completes(f)) speaks = speaksAtCaret(f, unit.text, caretOffset);
       });
-      return {q, false, !speaks && saysNothing(binding, unit.kind, unit.text)};
+      return {q, false, !speaks && read.silent};
     }
-    return perField(binding, unit.kind, unit.text, exact);
+    return perField(read, exact);
   }
 
   bool speaksAtCaret(const Field& f, std::string_view text, size_t caret) {
@@ -1216,8 +1245,10 @@ private:
   }
 
   // A word without quotes, '*' and '~'.  One with a space in it is meant as it is.
-  Lowered word(const Binding& binding, std::string_view text, const Unit& unit, const Scope& scope, size_t caret = 0) {
-    Lowered out = match(binding, text);
+  Lowered word(const ValueReading& read, const Unit& unit, const Scope& scope, size_t caret = 0) {
+    const Binding& binding = *read.binding;
+    auto text = read.text;
+    Lowered out = match(read);
     if (!opts.words || scope.excluded || unit.sign == Sign::PROHIBITED || binding.filter) return out;
     if (opts.literalOnly && opts.optionalBetween.empty() && !scoresCloseness(binding.fields)) return out;
     if (std::ranges::none_of(binding.fields, isText) && !hasValueSynonyms(binding.fields)
@@ -1239,10 +1270,13 @@ private:
   }
 
   // Words, or one exact value: a filter needs all the terms analysis makes of it.
-  Lowered match(const Binding& binding, std::string_view text) {
-    const api::Val* val = value(text);
-    auto op = binding.filter ? api::Match_::Operator::AND : opts.operator_;
-    return perField(binding, Kind::WORD, text, [&](const Field& f) { return matchLeaf(f, val, op); });
+  Lowered match(const ValueReading& read) {
+    auto op = read.binding->filter ? api::Match_::Operator::AND : opts.operator_;
+    const api::Val* plain = value(read.text);
+    const api::Val* year = read.year.empty() ? plain : value(read.year);
+    return perField(read, [&](const Field& f) {
+      return matchLeaf(f, f.type().type() == FieldType::DATE ? year : plain, op);
+    });
   }
 
   api::Match matchLeaf(const Field& field, const api::Val* val, api::Match_::Operator op) {
@@ -1264,7 +1298,8 @@ private:
   // field emits the leaf directly; several emit a group that scores as the tie
   // says, and none a group that matches nothing.
   template <typename Make>
-  Lowered perField(const Binding& binding, Kind kind, std::string_view text, Make&& make) {
+  Lowered perField(const ValueReading& read, Make&& make) {
+    const Binding& binding = *read.binding;
     auto weighted = [&](const Field& f) {
       api::Query leaf = asQuery(make(f));
       if (f.weight == 1.0f) return leaf;
@@ -1275,18 +1310,20 @@ private:
     };
     auto path = commonPath(binding.fields);
     boost::container::small_vector<api::Query, 8> leaves;
-    forFields(binding, kind, text, path, [&](const Field& f) { leaves.push_back(weighted(f)); });
+    forFields(read.fields, path, [&](const Field& f) { leaves.push_back(weighted(f)); });
     SimpleQueryNode q = node(anyField(leaves, binding.filter ? 1.0f : opts.tie));
     q.path = path;
-    return {q, binding.filter, saysNothing(binding, kind, text)};
+    return {q, binding.filter, read.silent};
   }
 
-  void forFields(const Binding& binding, Kind kind, std::string_view text,
-                 std::optional<std::string_view> path, auto&& visit) {
+  size_t namePrefix(std::optional<std::string_view> path) {
     size_t outer = resolver().path().size();
-    size_t prefix = path ? path->size() + 1 - (outer > 0 ? outer + 1 : 0) : 0;
-    for (Field f : binding.fields) {
-      if (!takes(f, text) || !holds(f, kind, text)) continue;
+    return path ? path->size() + 1 - (outer > 0 ? outer + 1 : 0) : 0;
+  }
+
+  void forFields(std::span<const Field> fields, std::optional<std::string_view> path, auto&& visit) {
+    size_t prefix = namePrefix(path);
+    for (Field f : fields) {
       f.name.remove_prefix(prefix);
       visit(f);
     }
@@ -1445,7 +1482,7 @@ private:
       field.synonyms = specified->synonyms;
       field.prefixLengthWeight = specified->prefixLengthWeight;
     }
-    return Binding{name, list({field}), qualifier->filter || !canScore(target)};
+    return Binding{name, list(std::span(&field, 1)), qualifier->filter || !canScore(target)};
   }
 
   // name:* as a query, or null (degrade to text).
@@ -1511,47 +1548,240 @@ private:
          fmt::format("field '{}' is neither indexed nor column-stored; field:* was treated as text", name));
   }
 
-  // Column numerics and fields without free-text expansion take exact-match
-  // literals only.
-  static bool exactOnly(FieldType& type) {
-    return columnMatchQueryable(type) || !type.supports(FieldType::FREE_TEXT);
-  }
-
-  static bool exactOnly(const Binding& binding) {
-    return binding.filter || std::ranges::any_of(binding.fields, [](const Field& f) { return exactOnly(f.type()); });
-  }
-
-  // What searches a unit without a name.  In name:( ... ) one that the name
-  // cannot read stays as it was typed, for what is around the group:
-  // year:(dune 1965) is the text dune and the year.
-  const Binding& readerOf(const Scope& scope, Kind kind, std::string_view text) {
-    const Scope* s = &scope;
-    while (s->outer && !reads(s->binding, kind, text)) s = s->outer;
-    return s->binding;
-  }
-
-  // Whether what a name searches can match a unit.  One that it cannot
-  // degrades to text with a warning, keeping simple_query build lenient.  A
-  // filter stays one for a value that no document can have, and finds nothing.
-  bool reads(const Binding& binding, Kind kind, std::string_view text) {
-    if ((kind == Kind::PREFIX || kind == Kind::FUZZY) && exactOnly(binding)) {
-      warn("numeric_field_syntax",
-           fmt::format("field '{0}' requires exact-match syntax; wildcard '*' and fuzzy '~' do not "
-                       "apply - use {0}:value for an exact match", binding.name));
-      return false;
+  static bool ordered(const Field& field) {
+    switch (field.type().type()) {
+      case FieldType::INT: case FieldType::FLOAT: case FieldType::DOUBLE: case FieldType::DECIMAL: case FieldType::DATE:
+        return true;
+      default: return false;
     }
-    if (std::ranges::none_of(binding.fields, [&](const Field& f) { return takes(f, text); })) {
-      warn("numeric_field_value",
-           fmt::format("'{}' is not a valid {} value for field '{}'; treated as text",
-                       text, literalTypeName(binding.fields[0].type().type()), binding.name));
-      return false;
-    }
-    return binding.filter || std::ranges::any_of(binding.fields, [&](const Field& f) { return holds(f, kind, text); });
   }
 
-  // Whether a field can read a typed value at all: year:dune is none.
-  bool takes(const Field& f, std::string_view text) {
-    return !exactOnly(f.type()) || coercible(f.type(), text);
+  static bool hasRange(const Binding& binding, const ParsedValue& typed) {
+    using Syntax = Unit::RangeSyntax;
+    return binding.filter && (typed.kind == Kind::WORD || typed.kind == Kind::PREFIX)
+        && (typed.range.comparison != Syntax::Comparison::NONE || typed.range.separator != Syntax::NO_SEPARATOR)
+        && std::ranges::all_of(binding.fields, ordered);
+  }
+
+  static std::optional<Bounds> rangeBounds(std::string_view text, const Unit::RangeSyntax& syntax) {
+    using Comparison = Unit::RangeSyntax::Comparison;
+    if (syntax.comparison != Comparison::NONE) {
+      bool inclusive = syntax.comparison == Comparison::GTE || syntax.comparison == Comparison::LTE;
+      auto end = text.substr(inclusive ? 2 : 1);
+      if (end.empty()) return std::nullopt;
+      if (syntax.comparison == Comparison::GT || syntax.comparison == Comparison::GTE) {
+        return Bounds{.lower = end, .lowerInclusive = inclusive};
+      }
+      return Bounds{.upper = end, .upperInclusive = inclusive};
+    }
+    auto lower = text.substr(0, syntax.separator);
+    auto upper = text.substr(syntax.separator + 2);
+    if (lower.empty() && upper.empty()) return std::nullopt;
+    if (lower == "*" && syntax.firstStar) lower = {};
+    if (upper == "*" && syntax.lastStar) upper = {};
+    return Bounds{lower, upper};
+  }
+
+  // Match and Range normally resolve through different operation classes.
+  // A selector pins a range to the field that supplies the qualifier's values.
+  std::optional<std::string_view> rangeField(const Field& field) {
+    const auto& search = *field.target;
+    auto sameField = [&](std::string_view spelling) {
+      auto* target = fieldFor(spelling, OpClass::VALUE);
+      return target && target->physicalName == search.physicalName && target->path == search.path
+          && target->flatPrefix == search.flatPrefix;
+    };
+    if (sameField(field.name)) return field.name;
+    auto spelling = std::string_view(search.physicalName);
+    size_t outer = resolver().path().size();
+    if (outer != 0) spelling.remove_prefix(outer + 1);
+    if (search.role == FieldRole::PRIMARY) {
+      spelling = api::build::arenaStr(arena, fmt::format("{}__self", spelling));
+    }
+    if (sameField(spelling)) return spelling;
+    return std::nullopt;
+  }
+
+  api::RangeQuery rangeLeaf(std::string_view field, const Bounds& bounds) {
+    api::RangeQuery range;
+    range.field = field;
+    if (!bounds.lower.empty()) (bounds.lowerInclusive ? range.gte : range.gt) = value(bounds.lower);
+    if (!bounds.upper.empty()) (bounds.upperInclusive ? range.lte : range.lt) = value(bounds.upper);
+    return range;
+  }
+
+  SimpleQueryNode readRanges(const Binding& binding, Bounds bounds) {
+    auto path = commonPath(binding.fields);
+    size_t prefix = namePrefix(path);
+    Bounds dates = bounds;
+    if (std::ranges::any_of(binding.fields, [](const Field& f) { return f.type().type() == FieldType::DATE; })) {
+      if (auto year = calendarYear(bounds.lower); !year.empty()) dates.lower = year;
+      if (auto year = calendarYear(bounds.upper); !year.empty()) dates.upper = year;
+    }
+    boost::container::small_vector<api::Query, 8> leaves;
+    bool empty = true;
+    for (const auto& field : binding.fields) {
+      auto name = rangeField(field);
+      if (!name) return {};
+      const auto& ends = field.type().type() == FieldType::DATE ? dates : bounds;
+      auto range = rangeLeaf(name->substr(prefix), ends);
+      auto ptr = [](const auto& val) -> const api::Val* { return val ? &*val : nullptr; };
+      auto literals = rangeBoundLiterals(ptr(range.gte), ptr(range.gt), ptr(range.lte), ptr(range.lt), field.name);
+      try {
+        auto window = foldRangeBounds(literals, {}, [&](const api::Val& val, FieldType::LiteralUse use) {
+          return field.type().coerceIntWindow(val, use, field.name, opts.coerceContext);
+        });
+        empty &= window.empty();
+      } catch (const RequestError& e) {
+        if (e.code != "invalid_value") throw;
+        continue;  // as for one value, the fields that can read the ends answer
+      }
+      leaves.push_back(asQuery(range));
+    }
+    if (leaves.empty()) return {};
+    if (empty && !opts.searchBox && !bounds.lower.empty() && !bounds.upper.empty()) {
+      warn("range_reversed", fmt::format("range '{}' to '{}' on '{}' has no values between its bounds",
+                                        bounds.lower, bounds.upper, binding.name));
+    }
+    SimpleQueryNode query = node(anyField(leaves, 1.0f));
+    query.path = path;
+    return query;
+  }
+
+  std::optional<std::vector<Bounds>> digitRanges(std::string_view text) {
+    bool negative = text.starts_with('-');
+    if (negative || text.starts_with('+')) text.remove_prefix(1);
+    if (text.empty() || !std::ranges::all_of(text, digit)) return std::nullopt;
+    std::vector<Bounds> ranges;
+    if (text.starts_with('0')) {
+      if (text.size() == 1 && !negative) ranges.push_back({"0", "0"});
+      return ranges;
+    }
+    uint64_t magnitude = 0;
+    if (std::from_chars(text.data(), text.data() + text.size(), magnitude).ec != std::errc()) return ranges;
+    __int128 limit = (__int128)INT64_MAX + negative;
+    for (__int128 lo = magnitude, hi = magnitude; lo <= limit; lo *= 10, hi = hi * 10 + 9) {
+      int64_t first = (int64_t)(negative ? -std::min(hi, limit) : lo);
+      int64_t last = (int64_t)(negative ? -lo : std::min(hi, limit));
+      ranges.push_back({api::build::arenaStr(arena, fmt::format("{}", first)),
+                        api::build::arenaStr(arena, fmt::format("{}", last))});
+    }
+    return ranges;
+  }
+
+  SimpleQueryNode readPrefix(const Binding& binding, std::string_view text) {
+    auto path = commonPath(binding.fields);
+    size_t prefix = namePrefix(path);
+    std::optional<std::vector<Bounds>> digits;
+    if (std::ranges::any_of(binding.fields, [](const Field& field) { return !field.valueWord(); })) {
+      digits = digitRanges(text);
+    }
+    boost::container::small_vector<api::Query, 8> leaves;
+    for (const auto& field : binding.fields) {
+      if (field.valueWord()) {
+        api::PrefixQuery leaf;
+        leaf.field = field.name.substr(prefix);
+        leaf.prefix = text;
+        leaves.push_back(asQuery(leaf));
+      } else if (digits) {
+        auto name = rangeField(field);
+        if (!name) return {};
+        for (const auto& bounds : *digits) leaves.push_back(asQuery(rangeLeaf(name->substr(prefix), bounds)));
+      }
+    }
+    if (leaves.empty() && !digits) return {};
+    SimpleQueryNode query = node(anyField(leaves, 1.0f));
+    query.path = path;
+    return query;
+  }
+
+  ParsedValue literal(ParsedValue typed) {
+    if (!typed.suffix.empty()) typed.text = api::build::arenaStr(arena, fmt::format("{}{}", typed.text, typed.suffix));
+    return {Kind::WORD, typed.text};
+  }
+
+  ValueReading readValue(const Scope& scope, ParsedValue typed) {
+    for (auto* s = &scope; s; s = s->outer) {
+      if (auto read = readValue(s->binding, typed)) return *read;
+      if (hasRange(s->binding, typed)) typed = literal(typed);
+    }
+    std::unreachable();  // the request's free-text fields always have a reading
+  }
+
+  static bool digit(char c) { return c >= '0' && c <= '9'; }
+
+  // Date math keeps a year a single literal with calendar boundaries in the request zone.
+  std::string_view calendarYear(std::string_view text) {
+    if (text.size() != 4 || !std::ranges::all_of(text, digit)) return {};
+    return api::build::arenaStr(arena, fmt::format("{}-01||/y", text));
+  }
+
+  void unreadable(const Binding& binding, std::string_view text) {
+    warn("numeric_field_value", fmt::format("'{}' is not a valid {} value for field '{}'; treated as text",
+                                           text, literalTypeName(binding.fields.front().type().type()), binding.name));
+  }
+
+  // A name may reject a value and let the enclosing field or request read it.
+  // A readable filter with no possible matches still restricts its clause list.
+  std::optional<ValueReading> readValue(const Binding& binding, ParsedValue typed) {
+    if (hasRange(binding, typed)) {
+      auto text = typed.kind == Kind::PREFIX ? literal(typed).text : typed.text;
+      if (auto bounds = rangeBounds(text, typed.range)) {
+        if (auto q = readRanges(binding, *bounds)) return ValueReading{&binding, typed.kind, text, {}, {}, q};
+      }
+      if (!opts.searchBox) unreadable(binding, text);
+      return std::nullopt;
+    }
+
+    if (typed.kind == Kind::PREFIX || typed.kind == Kind::FUZZY) {
+      bool filterPrefix = binding.filter && typed.kind == Kind::PREFIX &&
+          std::ranges::all_of(binding.fields, [](const Field& f) { return f.valueWord() || f.type().type() == FieldType::INT; });
+      if (!filterPrefix && (binding.filter || std::ranges::any_of(binding.fields, [](const Field& f) {
+            return !canScoreWords(f.target);
+          }))) {
+        warn("numeric_field_syntax",
+             fmt::format("wildcard '*' or fuzzy '~' does not apply to field '{}'; treated as text", binding.name));
+        return std::nullopt;
+      }
+      if (typed.kind == Kind::PREFIX && tooShort(binding, typed.text)) {
+        typed = literal(typed);
+      } else if (filterPrefix) {
+        if (auto q = readPrefix(binding, typed.text)) return ValueReading{&binding, typed.kind, typed.text, {}, {}, q};
+        unreadable(binding, typed.text);
+        return std::nullopt;
+      }
+    }
+
+    ValueReading read{&binding, typed.kind, typed.text, binding.fields};
+    if (typed.text.size() == 4 && std::ranges::any_of(binding.fields, [](const Field& f) { return f.type().type() == FieldType::DATE; })) {
+      read.year = calendarYear(typed.text);
+    }
+    boost::container::small_vector<Field, 8> selected;
+    bool excluded = false;
+    bool readable = false;
+    bool nonText = false;
+    for (const Field& f : binding.fields) {
+      auto text = read.literal(f);
+      bool accepts = canScoreWords(f.target) || coercible(f.type(), text);
+      readable |= accepts;
+      nonText |= accepts && !isText(f);
+      if (accepts && holds(f, typed.kind, text)) {
+        if (excluded) selected.push_back(f);
+      } else if (!excluded) {
+        excluded = true;
+        selected.assign(binding.fields.data(), &f);
+      }
+    }
+    if (!readable && !binding.name.empty()) {
+      unreadable(binding, typed.text);
+      return std::nullopt;
+    }
+    if (excluded) {
+      if (!binding.filter && selected.empty() && !binding.name.empty()) return std::nullopt;
+      read.fields = list(selected);
+    }
+    read.silent = saysNothing(binding, typed.kind, typed.text, nonText);
+    return read;
   }
 
   // Whether what was typed has no word for any text field that it would search,
@@ -1560,14 +1790,11 @@ private:
   // nothing over a title and a sku.  A filter does ask for that value.  A prefix
   // or fuzzy word is not analyzed when it is searched, so a filter that drops the
   // word does not count: the* can still find theater.
-  bool saysNothing(const Binding& binding, Kind kind, std::string_view text) {
-    if (!dropsSilent) return false;
+  bool saysNothing(const Binding& binding, Kind kind, std::string_view text, bool nonText) {
+    if (!dropsSilent || (binding.filter && nonText)) return false;
     bool any = false;
     for (const Field& f : binding.fields) {
-      if (f.type().type() != FieldType::Type::TEXT) {
-        if (binding.filter && takes(f, text)) return false;
-        continue;
-      }
+      if (!isText(f)) continue;
       any = true;
       if (kind == Kind::PREFIX || kind == Kind::FUZZY) {
         if (resolver().chain(*f.target)->hasWord(text)) return false;

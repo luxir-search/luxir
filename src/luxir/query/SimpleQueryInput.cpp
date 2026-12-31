@@ -299,6 +299,8 @@ private:
     bool escaped = false;
     bool star = false;
     bool fuzzy = false;
+    bool dot = false;
+    Unit::RangeSyntax tokenRange, valueRange;
     buf.clear();
     while (!cur.atEnd()) {
       char c = cur.peek();
@@ -306,6 +308,8 @@ private:
         if (c == '\\') {
           escaped = true;
           star = false;
+          dot = false;
+          tokenRange.lastStar = valueRange.lastStar = false;
           cur.advance();
           continue;
         }
@@ -334,6 +338,20 @@ private:
         }
         star = c == '*' && !buf.empty();
       }
+      auto markRange = [&](Unit::RangeSyntax& marks, size_t begin) {
+        using Comparison = Unit::RangeSyntax::Comparison;
+        marks.lastStar = !escaped && c == '*';
+        if (buf.size() == begin) {
+          marks.firstStar = marks.lastStar;
+          if (!escaped && c == '>') marks.comparison = cur.peekAt(1) == '=' ? Comparison::GTE : Comparison::GT;
+          if (!escaped && c == '<') marks.comparison = cur.peekAt(1) == '=' ? Comparison::LTE : Comparison::LT;
+        } else if (!escaped && c == '.' && dot && marks.separator == Unit::RangeSyntax::NO_SEPARATOR) {
+          marks.separator = buf.size() - begin - 1;
+        }
+      };
+      markRange(tokenRange, 0);
+      if (headSize > 0 && buf.size() >= headSize) markRange(valueRange, headSize);
+      dot = !escaped && c == '.';
       escaped = false;
       buf.push_back(c);
       cur.advance();
@@ -354,6 +372,7 @@ private:
     if (minus && headSize == 0) {
       start = valueStart = waitingStart;
       buf.insert(buf.begin(), '-');
+      if (tokenRange.separator != Unit::RangeSyntax::NO_SEPARATOR) tokenRange.separator++;
       dropWaiting();
     }
 
@@ -372,6 +391,8 @@ private:
     unit.raw = {start, cur.position()};
     unit.head = unit.token.substr(0, headSize);
     unit.text = unit.token.substr(headSize);
+    unit.tokenRange = tokenRange;
+    unit.valueRange = valueRange;
     add(unit);
     return true;
   }
