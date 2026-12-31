@@ -1,16 +1,19 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 // Required asks that find the cache's cap reached: they wait for room that reclaim, fills or other
-// requests can give back, and fail only when nothing but their own request's pins is in the way.
+// requests can give back, and only when nothing but their own request's pins is in the way are they
+// read past the cache, or fail when there is no overflow directory.
 #include "test/LuxirTest.h"
 
 #include <atomic>
+#include <filesystem>
 #include <future>
 #include <random>
 #include <thread>
 #include "luxir/store/CacheRound.h"
 #include "luxir/store/RAMReadSource.h"
 #include "luxir/store/cache/RangeCache.h"
+#include "luxir/util/Uuid.h"
 #include "test/ReadSources.h"
 
 namespace luxir::test {
@@ -223,6 +226,168 @@ TEST(CacheAdmission, TheRequestDeadlineEndsTheWait) {
   auto waited = std::chrono::steady_clock::now() - started;
   EXPECT_GE(waited, 150ms);
   EXPECT_LT(waited, 10s);
+}
+
+// With an overflow directory the same asks are read past the cache.
+class CacheOverflowReads : public ::testing::Test {
+protected:
+  static constexpr uint64_t capacity = 32 * CHUNK;
+  static constexpr uint64_t size = 4 * capacity;
+  std::filesystem::path directory = std::filesystem::temp_directory_path() / ("luxir-overflow-" + newUuid());
+  std::shared_ptr<cache::RangeCache> core;
+  std::shared_ptr<cache::FileState> file;
+
+  void open(cache::CacheOptions opts, std::shared_ptr<ReadSource> src) {
+    core = std::make_shared<cache::RangeCache>(opts);
+    EXPECT_TRUE(core->setOverflowDirectory("/nonexistent/fallback", true));
+    EXPECT_TRUE(core->setOverflowDirectory(directory));
+    file = core->open(src->identity(), src->size(), src, nullptr);
+  }
+  void TearDown() override {
+    file.reset();
+    auto stats = core->stats();
+    EXPECT_LE(stats.peakChargedBytes, capacity + cache::overdraftBytes(capacity));
+    EXPECT_EQ(0u, stats.overflowLiveBytes);
+    core.reset();
+    EXPECT_TRUE(std::filesystem::is_empty(directory)) << "overflow files have no names";
+    std::filesystem::remove_all(directory);
+  }
+  static void expectBytes(ReadView view, uint64_t offset) {
+    for (uint64_t i = 0; i < view.size(); ++i) {
+      if (view[i] != (char)((offset + i) % 251)) { FAIL() << "wrong byte at " << offset + i; }
+    }
+  }
+};
+
+TEST_F(CacheOverflowReads, OneReadLargerThanTheCap) {
+  open(options(capacity, 0), source(size, ReadDelay{.latency = 100us, .concurrency = 4}));
+  Request reads(core);
+  cache::Round round(core, reads.ledger, ReadRole::REQUEST, reads.pins);
+  size_t slot = round.require({file, ReadExtent(size, 100, size - 200), PartKind::TERM_BLOCKS});
+  round.submit();
+  round.wait();
+  ASSERT_TRUE(round.ok(slot)) << describe(round.error(slot));
+  auto view = round.view(slot);
+  round.adopt();
+  expectBytes(view, 100);  // Adopted by the request like pins.
+  EXPECT_LE(size - 200, core->stats().overflowLiveBytes);
+  // A second read of the request inside it takes no more space.
+  EXPECT_FALSE(reads.read(file, size, 7 * CHUNK, 40 * CHUNK));
+  EXPECT_EQ(1u, core->stats().overflowReads);
+}
+
+TEST_F(CacheOverflowReads, ARequestWhosePinsFillTheCapReadsOn) {
+  open(options(capacity, 0), source(size));
+  Request reads(core);
+  for (uint64_t offset = 0; offset < size; offset += CHUNK) {
+    auto error = reads.read(file, size, offset, CHUNK);
+    ASSERT_FALSE(error) << offset << ": " << describe(error);
+  }
+  auto stats = core->stats();
+  EXPECT_LT(0u, stats.overflowReads);
+  EXPECT_GT(size / CHUNK, stats.overflowReads) << "what fits is cached";
+  // The first directory stays, unless it was a fallback.
+  EXPECT_FALSE(core->setOverflowDirectory("/elsewhere"));
+  EXPECT_FALSE(core->setOverflowDirectory("/elsewhere", true));
+  // Another request goes on too, on a cache pinned full.
+  Request other(core);
+  EXPECT_FALSE(other.read(file, size, size - CHUNK, CHUNK));
+}
+
+TEST_F(CacheOverflowReads, ARoundWhoseReadsTogetherExceedTheCap) {
+  open(options(capacity, 0), source(size));
+  Request reads(core);
+  cache::Round round(core, reads.ledger, ReadRole::REQUEST, reads.pins);
+  size_t first = round.require({file, ReadExtent(size, 0, 24 * CHUNK), PartKind::DOCS});
+  size_t second = round.require({file, ReadExtent(size, 2 * capacity, 24 * CHUNK), PartKind::DOCS});
+  round.submit();
+  round.wait();
+  ASSERT_TRUE(round.ok(first)) << describe(round.error(first));
+  ASSERT_TRUE(round.ok(second)) << describe(round.error(second));
+  expectBytes(round.view(first), 0);
+  expectBytes(round.view(second), 2 * capacity);
+}
+
+TEST_F(CacheOverflowReads, ConcurrentRequestsPinningMoreThanTheCap) {
+  for (bool headroom : {false, true}) {
+    SCOPED_TRACE(headroom);
+    auto opts = options(capacity, 4 * CHUNK);
+    opts.headroom = headroom;
+    file.reset();
+    open(opts, source(size, ReadDelay{.latency = 100us, .concurrency = 16}));
+    std::vector<std::future<std::string>> clients;
+    for (uint32_t t = 0; t < 8; ++t) {
+      clients.push_back(std::async(std::launch::async, [&, t] {
+        std::mt19937_64 random(t);
+        for (int request = 0; request < 10; ++request) {
+          Request reads(core);
+          for (int i = 0; i < 12; ++i) {
+            uint64_t chunks = 1 + random() % 8;
+            uint64_t offset = (random() % (size / CHUNK - chunks)) * CHUNK;
+            if (auto error = reads.read(file, size, offset, chunks * CHUNK)) return describe(error);
+          }
+        }
+        return std::string();
+      }));
+    }
+    for (auto& client : clients) EXPECT_EQ("", client.get());
+    EXPECT_LT(0u, core->stats().overflowReads);
+  }
+}
+
+// Reports one error for the op at an offset, a number of times.
+class FailingReadSource final : public ReadSource {
+  std::shared_ptr<ReadSource> inner;
+  uint64_t offset;
+  std::errc error;
+  std::atomic<int> left;
+public:
+  FailingReadSource(std::shared_ptr<ReadSource> inner, uint64_t offset, std::errc error, int times)
+      : inner(std::move(inner)), offset(offset), error(error), left(times) {}
+  uint64_t size() const override { return inner->size(); }
+  const ReadIdentity& identity() const override { return inner->identity(); }
+  Shape shape() const override { return inner->shape(); }
+  void read(std::span<const ReadOp> ops, ReadDone done) noexcept override {
+    for (size_t i = 0; i < ops.size(); ++i) {
+      if (ops[i].offset <= offset && offset < ops[i].offset + ops[i].length && left-- > 0) {
+        done(i, std::make_exception_ptr(std::system_error(std::make_error_code(error))));
+      } else {
+        inner->read(ops.subspan(i, 1), [&done, i](size_t, std::exception_ptr failed) { done(i, std::move(failed)); });
+      }
+    }
+  }
+};
+
+TEST_F(CacheOverflowReads, SourceErrorsAreRetriedOrReported) {
+  auto bad = std::make_shared<FailingReadSource>(source(size), 50 * CHUNK, std::errc::resource_unavailable_try_again, 2);
+  open(options(capacity, 0), bad);
+  {
+    Request reads(core);
+    auto error = reads.read(file, size, 0, size);
+    EXPECT_FALSE(error) << describe(error);
+  }
+  file.reset();
+  open(options(capacity, 0), std::make_shared<FailingReadSource>(source(size), 50 * CHUNK, std::errc::io_error, 1));
+  Request reads(core);
+  auto error = reads.read(file, size, 0, size);
+  ASSERT_TRUE(error);
+  EXPECT_THROW(std::rethrow_exception(error), std::system_error);
+  error = reads.read(file, size, 0, size);
+  EXPECT_FALSE(error) << describe(error);
+}
+
+TEST_F(CacheOverflowReads, TheDeadlineEndsAnOverflowRead) {
+  open(options(capacity, 0), source(size, ReadDelay{.latency = 100ms, .concurrency = 1}));
+  RequestControl control;
+  control.bindCancellation({}, std::chrono::steady_clock::now() + 150ms);
+  {
+    Request reads(core, &control);
+    auto started = std::chrono::steady_clock::now();
+    EXPECT_THROW(reads.read(file, size, 0, size), RequestInterrupted);
+    EXPECT_LT(std::chrono::steady_clock::now() - started, 2s);
+  }
+  // The op left in flight holds its space until it reports.
+  for (int i = 0; i < 200 && core->stats().overflowLiveBytes; ++i) std::this_thread::sleep_for(10ms);
 }
 
 }  // namespace luxir::test

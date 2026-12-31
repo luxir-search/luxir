@@ -546,6 +546,9 @@ struct RangeCacheStats {
   uint64_t admission_failures = 0;
   uint64_t passes = 0;
   uint64_t discarded_chunks = 0;
+  uint64_t overflow_reads = 0;
+  uint64_t overflow_bytes = 0;
+  uint64_t overflow_live_bytes = 0;
 };
 struct MemoryPressureStats {
   std::string_view state;

@@ -6,6 +6,7 @@ find_package(Threads REQUIRED)
 set(LUXIR_CACHE_CORE_SOURCES
   luxir/store/cache/CacheEngine.cpp
   luxir/store/cache/CacheLoad.cpp
+  luxir/store/cache/CacheOverflow.cpp
   luxir/store/cache/CacheReclaim.cpp
   luxir/store/cache/CacheHeadroom.cpp
   luxir/store/cache/CoverSet.cpp

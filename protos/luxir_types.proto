@@ -3280,9 +3280,12 @@ message RangeCacheStats {
   uint64 advisory_dropped = 25; // Read advice not acted on: no room, or its request expired.
   uint64 admission_attempts = 26; // Reclaim attempts made for a required ask at the cap.
   uint64 admission_waits = 27; // Of those, attempts made after waiting for room.
-  uint64 admission_failures = 28; // Required asks refused for want of room, drain refusals included.
+  uint64 admission_failures = 28; // Required asks the cache refused for want of room, drain refusals included.
   uint64 passes = 29; // Eviction passes.
   uint64 discarded_chunks = 30; // Chunks evicted.
+  uint64 overflow_reads = 31; // Required reads served past the cache, which had no room for them.
+  uint64 overflow_bytes = 32; // Source bytes those reads took.
+  uint64 overflow_live_bytes = 33; // Disk space they hold now, outside the cap.
 }
 
 // The tables in memory that fuzzy queries find similar terms with, one for each

@@ -137,6 +137,9 @@ void fillMemoryStats(LuxirNode& node, api::MemoryStats& memory) {
     out.admission_attempts = stats.admissionAttempts;
     out.admission_waits = stats.admissionWaits;
     out.admission_failures = stats.admissionFailures;
+    out.overflow_reads = stats.overflowReads;
+    out.overflow_bytes = stats.overflowBytes;
+    out.overflow_live_bytes = stats.overflowLiveBytes;
     out.passes = stats.passes;
     out.discarded_chunks = stats.discardedChunks;
   }

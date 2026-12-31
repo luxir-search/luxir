@@ -58,6 +58,7 @@
 #include <unordered_map>
 #include <vector>
 #include "CacheOptions.h"
+#include "CacheOverflow.h"
 #include "PinPath.h"
 #include "Headroom.h"
 #include "luxir/store/FetchOutcome.h"
@@ -72,7 +73,18 @@ inline constexpr uint32_t kBlockShift = 12;  // Chunks per populated-count block
 class Engine;
 class FileImpl;
 struct Demand;
+struct OverflowRead;
 template <class T> struct ProtectionAllocator;
+
+// Chunks a ledger got past the cache. The handle keeps the file's id, which the views are found by.
+struct OverflowView {
+  std::shared_ptr<FileState> file;
+  std::shared_ptr<void> block;
+  const char* data;  // Where chunk `first` begins.
+  uint32_t first;
+  uint32_t last;
+};
+using OverflowViews = std::multimap<uint64_t, OverflowView>;  // By CoverIndex::key. A view handed out never goes early.
 
 // Allocated from the engine's pool of ledger blocks, which also counts it: the engine outlives every
 // ledger, whatever happens to the RangeCache object.
@@ -86,6 +98,7 @@ public:
   ReadRole role;
   bool released = false;  // Released, or adopted by a parent that now owns the nodes.
   bool unrecorded = false; // Immutable pin mode; protection may include either kind after adoption.
+  std::unique_ptr<OverflowViews> overflow; // Null until a read of the ledger overflows. Under overflowMu.
 #ifndef NDEBUG
   std::atomic<uint64_t> liveSubmissions = 0; // Live submissions borrowing this ledger, for tests.
 #endif
@@ -220,6 +233,8 @@ struct Demand {
   Node* node = nullptr;    // Where the slot's pending record sits; null when it needs none.
   uint32_t rec = 0;
   bool promised = false;   // The record holds a promise of room in the parent's index.
+  bool metadata = false;   // See isMetadata.
+  bool pastCache = false;  // The cache has no room for it: finish() reads it past the cache.
   uint8_t inlineSize = 0;  // Number of live inline entries, or spilled when overflow is active.
   Group* group = nullptr;  // The ledger's pin group, whose charge is what the request itself holds.
   Admission admission;     // Shared by fetch planning and settlement.
@@ -309,7 +324,7 @@ struct alignas(64) AccountBucket {
     return nullptr;
   }
   // The account is not present. Throws MetaFull when more room cannot be reserved.
-  void insert(PinAccount* account, Group* group, Budget& budget) {
+  void insert(PinAccount* account, Group* group, Budget& budget, bool overdraw) {
     for (Entry& entry : first) {
       if (!entry.account) {
         entry = Entry{account, group};
@@ -325,7 +340,7 @@ struct alignas(64) AccountBucket {
     // The whole new array is reserved: the old one exists until its entries are copied.
     uint32_t grown = moreCapacity ? moreCapacity * 2 : 4;
     uint64_t bytes = (uint64_t)grown * sizeof(Entry);
-    if (!budget.tryReserveMeta(bytes)) throw MetaFull(bytes);
+    if (!budget.tryReserveMeta(bytes) && !(overdraw && budget.tryOverdraftMeta(bytes))) throw MetaFull(bytes);
     Entry* next = new (std::nothrow) Entry[grown]();
     if (!next) {
       budget.releaseMeta(bytes);
@@ -382,6 +397,7 @@ class Engine {
     std::atomic<uint64_t> advisoryDropped = 0, admissionAttempts = 0, admissionWaits = 0, admissionFailures = 0, rescues = 0;
     std::atomic<uint64_t> passes = 0, passNs = 0, scanNs = 0, discardNs = 0, retiredChunks = 0, restoredChunks = 0;
     std::atomic<uint64_t> discardedChunks = 0, discardFailures = 0, scannedNodes = 0, scannedRecords = 0;
+    std::atomic<uint64_t> overflowReads = 0, overflowBytes = 0;
     std::atomic<uint64_t> files = 0, ledgerNodes = 0, ledgerGroups = 0, residentBytes = 0, staleChunks = 0;
   };
   // Stable tables that grow by whole blocks and are read without a lock: file id -> state, node id -> node.
@@ -487,8 +503,10 @@ class Engine {
   // Budget and admission.
   // Takes from `credit` first, when given: charge a pass handed to the asker. Says what refused.
   bool reserve(FileImpl& file, uint64_t bytes, uint64_t* credit = nullptr, Refusal* refusal = nullptr) noexcept;
+  bool overdraft(FileImpl& file, uint64_t bytes) noexcept;  // Per-file state, from the bookkeeping overdraft.
   void unreserve(FileImpl& file, uint64_t bytes) noexcept;
-  void reserveMeta(uint64_t bytes);  // With bounded reclaim attempts; throws CacheFullError.
+  // With bounded reclaim attempts, then from the overdraft; throws CacheFullError.
+  void reserveMeta(uint64_t bytes);
   // A reclaim attempt for a reservation of `needed` bytes that `refusal` refused, after waiting when it
   // is not the reservation's first: false when no attempt should be made and the reservation fails.
   // The pass frees up to `target` and, with `handOff`, keeps what the credit lacks of `needed` charged
@@ -553,9 +571,27 @@ class Engine {
   void onRead(Fetch* fetch, std::exception_ptr error) noexcept;
   void failFetch(FileImpl& file, Fetch* fetch, bool inFlight, const std::exception_ptr& error) noexcept;
   void deleteFetch(Fetch* fetch) noexcept;
-  bool settle(LedgerImpl& ledger, Demand& demand, CacheResult& result, RequestControl* caller) noexcept;
+  bool settle(LedgerImpl& ledger, Demand& demand, CacheResult& result, RequestControl* caller,
+              const ReadContextPtr& context) noexcept;
   void waitFreeing(const uint64_t* states, uint32_t chunk) noexcept;
   void wakeFreeing() noexcept;
+
+  // Required reads the cache has no room for. See OverflowFiles.
+  OverflowFiles overflow;
+  std::mutex overflowMu;  // Every ledger's views. Taken before protectionMu, and no other lock under it.
+  std::atomic<std::chrono::steady_clock::rep> crowdedUntil = 0;  // Until then an ask does not wait for others' pins.
+  std::atomic<uint64_t> overflowLedgers = 0;  // Ledgers with views: without any, nothing looks for one.
+  bool refusedForRoom(const std::exception_ptr& error) const noexcept;  // And an overflow read can serve it.
+  bool exceedsRoom(const Demand& demand) const noexcept;
+  void overflowLater(LedgerImpl& ledger, Demand& demand) noexcept;
+  const char* findOverflow(LedgerImpl& ledger, const FileImpl& file, uint32_t first, uint32_t last) noexcept;
+  OverflowFiles::Block allocateOverflow(uint64_t bytes, RequestControl* caller);
+  std::shared_ptr<OverflowRead> readOverflow(const Demand& demand, RequestControl* caller,
+                                             const ReadContextPtr& context);
+  bool serveOverflow(LedgerImpl& ledger, Demand& demand, CacheResult& result, RequestControl* caller,
+                     const ReadContextPtr& context) noexcept;
+  void keepOverflow(LedgerImpl& ledger, std::unique_ptr<OverflowViews> views) noexcept;
+  std::unique_ptr<OverflowViews> takeOverflow(LedgerImpl& ledger) noexcept;
 
   // Reclaim.
   PassResult pass(uint64_t neededBytes, uint64_t targetBytes, bool force, bool clockOnly = false) noexcept;
@@ -608,6 +644,7 @@ public:
   static void letGo(Engine* engine) noexcept;
   AccountBucket& bucketOf(const PinAccount* account) noexcept { return accounts[bucketIndex(account)]; }
 
+  bool setOverflowDirectory(const std::filesystem::path& path, bool fallback);
   CacheStats stats() const;
   void finishedReading(FileImpl& file, uint32_t first, uint32_t last) noexcept;
   uint64_t reclaimNow(uint64_t targetBytes, bool force);

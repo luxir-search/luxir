@@ -34,23 +34,24 @@ struct LoadSubmission final : CacheSubmission {
   size_t base;         // The first slot with a demand: every slot before it settled before this existed.
   size_t pending = 0;  // Slots with dependencies that have yet to finish.
   std::vector<Demand> demands;  // Slots from base on. Fixed at construction: live demand storage never moves.
+  ReadContextPtr context;       // For the slots that overflow.
 
-  LoadSubmission(LedgerImpl& ledger, uint64_t metaBytes, size_t base, size_t slots)
-      : ledger(ledger), metaBytes(metaBytes), base(base), demands(slots - base) {}
+  LoadSubmission(LedgerImpl& ledger, uint64_t metaBytes, size_t base, size_t slots, ReadContextPtr context)
+      : ledger(ledger), metaBytes(metaBytes), base(base), demands(slots - base), context(std::move(context)) {}
 
   Demand& demandOf(size_t slot) noexcept { return demands[slot - base]; }
 
   void finish(size_t slot, CacheResult& result, RequestControl* caller) override {
     if (slot < base) return;
     Demand& demand = demandOf(slot);
-    if (demand.dependencies().empty()) return;
+    if (demand.dependencies().empty() && !demand.pastCache) return;
     // Keep a planning error first, then the first failing dependency in extent order.
     for (const auto& dependency : demand.dependencies()) {
       auto error = dependency->wait(caller);
       if (!demand.error) demand.error = std::move(error);
     }
     if (caller) caller->check();
-    if (!ledger.engine->settle(ledger, demand, result, caller)) caller->check();
+    if (!ledger.engine->settle(ledger, demand, result, caller, context)) caller->check();
     demand.clearDependencies();
     demand.handle.reset();
     --pending;
@@ -152,7 +153,9 @@ bool Engine::reclaimDemand(Demand& demand, uint64_t needed, uint64_t target, boo
 }
 
 // All dependencies are ready. Only the owner may settle its pending record.
-bool Engine::settle(LedgerImpl& ledger, Demand& demand, CacheResult& result, RequestControl* caller) noexcept {
+bool Engine::settle(LedgerImpl& ledger, Demand& demand, CacheResult& result, RequestControl* caller,
+                    const ReadContextPtr& context) noexcept {
+  if (demand.pastCache) return serveOverflow(ledger, demand, result, caller, context);
   std::exception_ptr error = std::move(demand.error);
   if (demand.node) {
     FileImpl& file = *demand.file;
@@ -194,6 +197,7 @@ bool Engine::settle(LedgerImpl& ledger, Demand& demand, CacheResult& result, Req
     }
     if (demand.node) dropPending(ledger, demand);
   }
+  if (refusedForRoom(error)) return serveOverflow(ledger, demand, result, caller, context);
   if (!error && demand.length && ledger.unrecorded &&
       !demand.file->pin.rangeResident(demand.first, demand.last)) {
     error = std::make_exception_ptr(std::logic_error("cache: loaded headroom coverage is not resident"));
@@ -486,6 +490,7 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
     demand.file = file;
     demand.offset = read.extent.offset();
     demand.length = read.extent.length();
+    demand.metadata = isMetadata(read.kind);
     uint64_t protectedBytes = read.extent.protectedLength();
     if (!protectedBytes) return false;
     ChunkRange range = chunksOf(file->pin, demand.offset, protectedBytes);
@@ -515,7 +520,7 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
     } catch (...) {
       demand.error = std::current_exception();
     }
-    settle(*ledger, demand, results[base], caller);  // No record, so nothing to interrupt.
+    settle(*ledger, demand, results[base], caller, context);  // No record, so nothing to interrupt.
   }
   size_t misses = required.size() - base;
   if (!misses) {
@@ -553,7 +558,7 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
     askHold.bytes = askBytes;
     asks.reserve(misses + advisory.size());
     if (misses) {
-      auto fresh = std::make_unique<LoadSubmission>(*ledger, slotBytes, base, required.size());
+      auto fresh = std::make_unique<LoadSubmission>(*ledger, slotBytes, base, required.size(), context);
       owner = fresh.release();
 #ifndef NDEBUG
       ledger->liveSubmissions.fetch_add(1, std::memory_order_relaxed);
@@ -579,10 +584,13 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
     try {
       if (needsLoad(i, demand)) {
         demand.handle = required[i].file;
-        if (!ledger->unrecorded) {
-          demand.group = ledger->pin.group;
-          appendPending(*ledger, demand);
+        if (!ledger->unrecorded) demand.group = ledger->pin.group;
+        if (exceedsRoom(demand) || findOverflow(*ledger, *demand.file, demand.first, demand.last)) {
+          demand.pastCache = true;
+          ++owner->pending;
+          continue;
         }
+        if (!ledger->unrecorded) appendPending(*ledger, demand);
         asks.push_back(Ask{demand.file, demand.first, demand.last, (uint32_t)i, false, isMetadata(required[i].kind),
                            required[i].onePass});
         planned = true;
@@ -590,7 +598,7 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
     } catch (...) {
       demand.error = std::current_exception();
     }
-    if (!planned && !settle(*ledger, demand, results[i], caller)) {
+    if (!planned && !settle(*ledger, demand, results[i], caller, context)) {
       interrupted();
       return submitted;
     }
@@ -625,6 +633,11 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
         } catch (...) {
           if (demand) demand->error = std::current_exception();
         }
+        if (demand && refusedForRoom(demand->error)) {
+          lock.unlock();  // A group's lock is not taken under loadMu.
+          overflowLater(*ledger, *demand);
+          lock.lock();
+        }
       }
       for (Fetch* fetch = plan.head; fetch;) {
         Fetch* next = std::exchange(fetch->planNext, nullptr);
@@ -638,8 +651,8 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
       const Ask& ask = asks[k];
       if (ask.advisory) continue;
       Demand& demand = owner->demandOf(ask.index);
-      if (!demand.dependencies().empty()) ++owner->pending;
-      else if (!settle(*ledger, demand, results[ask.index], caller)) {
+      if (!demand.dependencies().empty() || demand.pastCache) ++owner->pending;
+      else if (!settle(*ledger, demand, results[ask.index], caller, context)) {
         interrupted();
         return submitted;
       }

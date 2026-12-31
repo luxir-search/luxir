@@ -1,10 +1,31 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "CacheDirFactory.h"
+#include <filesystem>
+#include <system_error>
+#ifdef __linux__
+#include <linux/magic.h>
+#include <sys/vfs.h>
+#endif
 #include "RangeCache.h"
 #include "luxir/util/log.h"
 
 namespace luxir {
+namespace {
+bool onMemoryFilesystem(std::filesystem::path path) {
+#ifdef __linux__
+  // The directory may not exist yet: its nearest existing parent has the filesystem.
+  struct statfs info;
+  while (::statfs(path.c_str(), &info) != 0) {
+    if (!path.has_relative_path()) return false;
+    path = path.parent_path();
+  }
+  return info.f_type == TMPFS_MAGIC;
+#else
+  return false;
+#endif
+}
+} // namespace
 
 CacheDirFactory::CacheDirFactory(std::unique_ptr<DirectoryFactory> inner, uint64_t bytes, uint64_t requestPinBytes,
     bool headroom, uint64_t reserve, uint64_t mergeGapBytes, uint64_t chunkBytes)
@@ -14,7 +35,7 @@ CacheDirFactory::CacheDirFactory(std::unique_ptr<DirectoryFactory> inner, uint64
   if (delegate->find<CacheDirFactory>()) throw std::invalid_argument("cache storage layer cannot be repeated");
   if (!bytes || bytes > INT64_MAX) throw std::invalid_argument("store layer 'cache': 'bytes' must be between 1 and INT64_MAX");
   auto account = delegate->memory();
-  if (!account) account = std::make_shared<StorageMemory>(bytes);
+  if (!account) account = std::make_shared<StorageMemory>(bytes + cache::overdraftBytes(bytes));
   cache::CacheOptions options;
   options.capacityBytes = bytes;
   options.headroom = headroom;
@@ -31,10 +52,30 @@ CacheDirFactory::CacheDirFactory(std::unique_ptr<DirectoryFactory> inner, uint64
   }
 }
 
+// The node's private directory, or the system's temporary one where the backend has none, as a reader of
+// an object store. The RAM backend promises to use no disk.
+void CacheDirFactory::overflowInto(const Directory& dir) {
+  if (!overflowForTests) return;
+  std::filesystem::path path = dir.privateTemps;
+  bool fallback = path.empty();
+  if (fallback) {
+    std::error_code error;
+    if (delegate->find<RAMDirFactory>()) return;
+    path = std::filesystem::temp_directory_path(error);
+    if (error) return;
+  }
+  if (!storage->engine()->setOverflowDirectory(path, fallback)) return;
+  if (onMemoryFilesystem(path)) {
+    LOG_WARN("store layer 'cache': {} is on tmpfs, so what searches read past a full cache takes memory. "
+             "Put {} on a disk", path.string(), fallback ? "TMPDIR" : "the node's private directory");
+  }
+}
+
 std::shared_ptr<Directory> CacheDirFactory::directory(StorageRoot root, std::string_view path, ViewOptions options) {
   auto account = options.account ? options.account : storage->memory();
   options.account = account;
   auto dir = delegate->directory(root, path, std::move(options));
+  overflowInto(*dir);
   return std::make_shared<CacheDirectory>(std::move(dir), storage, std::move(account));
 }
 

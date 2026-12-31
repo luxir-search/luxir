@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <atomic>
 #include "CacheDirectory.h"
 
 namespace luxir {
@@ -14,7 +15,13 @@ class CacheDirFactory final : public DelegatingDirFactory {
   bool headroom;
   uint64_t reserve;
   uint64_t mergeGap;  // Zero: each source's own gap.
+
+  void overflowInto(const Directory& dir);
 public:
+  // False makes new directory views leave the cache without a place to overflow to, as if the disk
+  // were full.
+  static inline std::atomic<bool> overflowForTests = true;
+
   CacheDirFactory(std::unique_ptr<DirectoryFactory> inner, uint64_t bytes, uint64_t requestPinBytes = 0,
       bool headroom = true, uint64_t reserve = 0, uint64_t mergeGapBytes = 0, uint64_t chunkBytes = 64 << 10);
   bool exclusive() const override { return delegate->exclusive(); }

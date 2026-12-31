@@ -673,6 +673,8 @@ TEST_P(MergeFaultTest, FailedMergeKeepsEveryDocument) {
     // The restart with the cache size under test.
     auto limited = config;
     limited.store.options["cache"]["bytes"] = fault.cacheBytes;
+    CacheDirFactory::overflowForTests = false;  // A small cache alone would only slow the merge down.
+    auto restore = scope_guard([] { CacheDirFactory::overflowForTests = true; });
     LuxirNode node(limited);
     CollectionHelper h(node);
     std::atomic<int> emitted = 0, opened = 0;

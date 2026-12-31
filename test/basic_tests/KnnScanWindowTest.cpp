@@ -822,7 +822,7 @@ TEST(KnnScanWindowTest, ivfRescoreRoundsAreBoundedAndFailCleanly) {
     }
     EXPECT_GT(KnnQuery::rescoreRoundsForTests.load() - rounds, 4 * (int64_t)kRescoreCases.size());
   }
-  // A cache too small to pin the k=40 search's second stage at once still
+  // A cache too small to pin the k=40 search's second stage at once
   // serves it in rounds of two chunks. Overlay lists are read in rounds of
   // two chunks too, so the rescore's rounds are what the cache bounds.
   const auto& wide = kRescoreCases.back();
@@ -836,8 +836,8 @@ TEST(KnnScanWindowTest, ivfRescoreRoundsAreBoundedAndFailCleanly) {
   }
   KnnQuery::tuning.rescoreRoundBytes = saved.rescoreRoundBytes;
   {
-    LuxirNode node(small);
-    EXPECT_FALSE(rescoreKnn(node, wide).ok);
+    LuxirNode node(small);  // Pinned at once it does not fit: the rest is read past the cache.
+    EXPECT_EQ(expected.back(), rescoreKnn(node, wide));
   }
   KnnQuery::tuning = saved;
   LuxirNode node(rescoreConfig(path, true));

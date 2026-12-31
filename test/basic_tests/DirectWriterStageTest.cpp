@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "luxir/server/Stats.h"
 #include "luxir/store/StorageReadError.h"
+#include "luxir/store/cache/CacheDirFactory.h"
 #include "test/ColdMergeFixture.h"
 #include "test/CollectionHelper.h"
 #include "test/NestedTestData.h"
@@ -548,6 +549,8 @@ TEST(DirectWriterTest, VersityBusyStagingDefersAutomaticButForcedUsesCache) {
       allowance = std::max(allowance, numberedBytes(inputInventory(writer, bucket.options.bucket, bucket.prefix, name)));
     }
   }
+  CacheDirFactory::overflowForTests = false;  // As with a full disk: the cache's refusal stands.
+  auto restore = scope_guard([] { CacheDirFactory::overflowForTests = true; });
   LuxirNode writer(bucket.config(cold, kTooSmallCache, allowance), Mode::PULL);
   auto main = CollectionHelper(writer).getIndexWriter();
   CollectionHelper otherHelper(writer, "other");
