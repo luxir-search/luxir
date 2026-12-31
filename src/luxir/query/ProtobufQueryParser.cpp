@@ -28,6 +28,7 @@
 #include "luxir/search/SearchRequest.h"
 #include "luxir/query/DisMaxQuery.h"
 #include "luxir/query/ExprParser.h"
+#include "luxir/query/FirstFoundQuery.h"
 #include "luxir/query/GeoBoxQuery.h"
 #include "luxir/query/GeoDistanceQuery.h"
 #include "luxir/query/GeoPolygonQuery.h"
@@ -507,6 +508,7 @@ luxir::Query* ProtobufQueryParser::parse(const SimpleQueryNode& node, StepSlot s
   auto lower = [&]() -> Query* {
     if (node.clauses) return parseBoolean(*node.clauses, {});
     if (node.unit) return parse(*node.unit);
+    if (node.readings) return parseReadings(*node.readings);
     if (node.quote) {
       const auto& quote = *node.quote;
       QueryBuilder builder(pool, schema, context.coerceContext, context.opName, context.warnings,
@@ -877,8 +879,33 @@ luxir::Query* ProtobufQueryParser::parseTyped(std::string_view q, const SimpleQu
   if (!result.root || (result.silent && options.searchBox)) return nullptr;
   int left = std::exchange(context.nestingBudget, SIMPLE_QUERY_UNIT_NESTING);
   auto restore = scope_guard([&]() noexcept { context.nestingBudget = left; });
+  std::span<FirstFoundQuery*> choices;
+  if (std::ranges::any_of(result.values, [](const api::TypedValue& v) {
+        return v.reading == api::TypedValue::Reading::NONE;
+      })) {
+    choices = pool.make_span<FirstFoundQuery*>(result.values.size());
+    std::ranges::fill(choices, nullptr);
+  }
+  box.choices = choices;
+  auto previous = std::exchange(typedChoices, choices);
+  auto restoreChoices = scope_guard([&]() noexcept { typedChoices = previous; });
   box.query = parse(result.root, steps);
   return box.query;
+}
+
+Query* ProtobufQueryParser::parseReadings(const SimpleQueryReadings& readings) {
+  auto* exact = parse(*readings.exact);
+  auto* req = context.view.owner();
+  if (!req || !context.view.get()) return exact;
+  auto* otherCase = readings.otherCase ? parse(*readings.otherCase) : nullptr;
+  if (otherCase && !FirstFoundQuery::hasAlternateCase(*otherCase)) otherCase = nullptr;
+  auto* beginning = readings.beginning ? parse(*readings.beginning) : nullptr;
+  if (!otherCase && !beginning && !readings.limitedBeginning) return exact;
+  auto& view = *req->createPlanningContext(*context.view.get());
+  auto* choice = pool.make<FirstFoundQuery>(exact, otherCase, beginning, readings.limitedBeginning,
+                                            view, req->firstFoundMemo());
+  typedChoices[readings.value] = choice;
+  return choice;
 }
 
 // Parse the expr string into an api::Query subtree, splice that expansion

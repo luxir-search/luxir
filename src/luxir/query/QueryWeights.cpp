@@ -392,6 +392,46 @@ Query::Weight* MultiTermQuery::createWeight(Context& context, int32_t flags,
   return context.pool.make<MultiTermQuery::Weight>(context, *this, flags, multiplier);
 }
 
+bool MultiTermQuery::findsAnyTerm(Context& context, std::optional<std::function_ref<void(std::string_view)>> visit) {
+  assert(!context.hasCatalogRestriction());
+  auto* field = context.getCachedFieldInfo(getField());
+  if (!field) return false;
+  context.bindDictionaries(*field);
+  auto& budget = context.multiTermBudget();
+  const auto& limits = budget.getLimits();
+  bool limited = limits.maxTermsExamined > 0 || limits.maxExpansions > 0 || limits.maxPostings > 0;
+  bool found = false;
+  for (auto& segment : context.topReader.segments()) {
+    pollReadRequest();
+    const auto* record = field->segInfos.at(segment);
+    if (!record || !record->terms()) continue;
+    MemPool scratch;
+    TermsEnum te(scratch, segment.postingsReader(), *record);
+    auto& terms = *createFilteredEnum(scratch, te);
+    terms.setAllowance(budget.scanAllowance());
+    ReadRequestPoll poll;
+    int32_t count = 0;
+    int64_t postings = 0;
+    auto charge = [&] {
+      if (!budget.chargePostings(std::exchange(postings, 0))) budget.throwPostings(describe());
+    };
+    while (terms.next()) {
+      found = true;
+      if (!limited && !visit) return true;
+      poll();
+      if (limits.maxExpansions > 0 && ++count > limits.maxExpansions) budget.throwTooManyExpansions(describe());
+      if (limits.maxPostings > 0) {
+        postings += te.docFreq();
+        if (postings >= MultiTermBudget::POSTINGS_SLICE) charge();
+      }
+      if (visit) (*visit)(terms.termView());
+    }
+    if (terms.stoppedAtVisitLimit()) budget.throwTermsExamined(describe());
+    if (limits.maxPostings > 0) charge();
+  }
+  return found;
+}
+
 Query::Weight* NumericPredicateQuery::createWeight(Context& context, int32_t flags,
                                                    float multiplier) {
   float score = constantWhenScored(flags, multiplier);

@@ -1636,6 +1636,180 @@ TEST_F(InstantQueryTest, documentsOfInitialsAreKept) {
   expectSame("jrr tolkien", 3);
 }
 
+TEST_F(InstantQueryTest, stringReadingChangesAcrossCachedSegments) {
+  helper.clear();
+  auto cache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0, .admissionThreshold = 2});
+  auto& readers = helper.getIndexWriter()->snapshots.readers;
+  readers.filterCache = cache;
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "shoe", "brand_s", "Nike"), flatdoc("id", "unbranded")},
+                             UpdateMessage::COMMIT).success);
+  auto search = [&](std::string_view q, int limit = -1) {
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("main").topDocs("q");
+    EXPECT_TRUE(api::read_json(top.rawOp(), R"({"top_docs":{"sort":["id asc"],"query":{
+        "instant_query":{"fields":["title_un"],"relax":false,
+        "qualifiers":{"brand":{"fields":["brand_s"],"filter":true}}}}}})", top.mr()));
+    top.fields({"id"}).limit(limit).countLimit();
+    std::get<api::InstantQuery>(top.rawQuery().kind).q = q;
+    req->execute();
+    EXPECT_OK(req);
+    return req;
+  };
+  auto ids = [](const LocalReq& req) {
+    std::vector<std::string> out;
+    for (const auto& doc : req.getAllDocs()) out.push_back(std::get<std::string>(*find(doc, "id")));
+    return out;
+  };
+  // One sighting per key does not admit a set.
+  auto admissions = cache->counters().admissions;
+  for (auto q : {"brand:n", "brand:ni", "brand:nik", "brand:nike"}) {
+    EXPECT_EQ(std::vector<std::string>{"shoe"}, ids(*search(q))) << q;
+  }
+  EXPECT_EQ(admissions, cache->counters().admissions);
+
+  for (int i = 0; i < 3; ++i) ASSERT_EQ(std::vector<std::string>{"shoe"}, ids(*search("brand:ni")));
+  auto hits = cache->counters().hits;
+  {
+    SkipStatsScope stats;
+    auto warm = search("brand:ni");
+    ASSERT_EQ(1, warm->getMatchCount());
+    ASSERT_EQ(1u, warm->docList()->typed_values.size());
+    EXPECT_EQ(api::TypedValue::Reading::BEGINNING, warm->docList()->typed_values.front().reading);
+    EXPECT_GT(cache->counters().hits, hits);
+    EXPECT_GT(SkipStats::cacheFirstQueryContextsOmitted, 0);
+  }
+  auto count = search("brand:ni", 0);
+  ASSERT_EQ(1, count->getMatchCount());
+  ASSERT_EQ(1u, count->docList()->typed_values.size());
+  EXPECT_EQ(api::TypedValue::Reading::BEGINNING, count->docList()->typed_values.front().reading);
+
+  auto before = readers.getReader();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "exact", "brand_s", "ni"),
+                               flatdoc("id", "other", "brand_s", "Puma")}, UpdateMessage::COMMIT).success);
+  auto after = readers.getReader();
+  ASSERT_EQ(before->segments().size() + 1, after->segments().size());
+  auto exact = search("brand:ni");
+  EXPECT_EQ(std::vector<std::string>{"exact"}, ids(*exact));
+  EXPECT_TRUE(exact->docList()->typed_values.empty());
+  for (int i = 0; i < 3; ++i) ASSERT_EQ(std::vector<std::string>{"exact"}, ids(*search("brand:ni")));
+
+  ASSERT_TRUE(helper.deleteById("exact", UpdateMessage::COMMIT).success);
+  EXPECT_EQ(after->coreGen(), readers.getReader()->coreGen());
+  // The term is still in the dictionary. The live-doc mask removes its hit.
+  auto deleted = search("brand:ni");
+  EXPECT_TRUE(ids(*deleted).empty());
+  EXPECT_TRUE(deleted->docList()->typed_values.empty());
+}
+
+TEST_F(InstantQueryTest, stringFiltersTryExactCaseAndBeginningInOrder) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({
+      flatdoc("id", "a", "title_un", "shoe", "brand_s", "Nike"),
+      flatdoc("id", "b", "title_un", "shoe", "maker_s", "NIKE"),
+      flatdoc("id", "c", "title_un", "camera", "brand_s", "Nikon"),
+      flatdoc("id", "d", "title_un", "shoe", "maker_s", "nik"),
+      flatdoc("id", "Part9", "title_un", "shoe", "brand_s", "Asics")}, UpdateMessage::COMMIT).success);
+  using Reading = api::TypedValue::Reading;
+  constexpr std::string_view settings = R"(,"relax":false,"qualifiers":{
+      "brand":{"fields":["brand_s","maker_s"],"filter":true},
+      "mixed":{"fields":["year_i","brand_s"],"filter":true},"part":{"fields":["id"],"filter":true}})";
+  auto check = [&](std::string_view q, std::string_view want, Reading reading = Reading::NONE,
+                   std::initializer_list<std::string_view> cases = {}, std::string_view extra = "") {
+    SCOPED_TRACE(q);
+    auto req = type(q, std::string(settings) + std::string(extra), true);
+    ASSERT_OK(req);
+    auto values = req->docList()->typed_values;
+    if (reading == Reading::NONE) {
+      EXPECT_TRUE(values.empty());
+    } else {
+      ASSERT_EQ(1u, values.size());
+      EXPECT_EQ(reading, values.front().reading);
+      EXPECT_TRUE(std::ranges::equal(cases, values.front().values));
+    }
+    std::string hits;
+    for (const auto& [id, score] : scores(std::move(req))) hits += id;
+    EXPECT_EQ(want, hits);
+  };
+  check("brand:nik", "d");
+  check("brand:Nike", "a");
+  check("brand:nike", "ab", Reading::OTHER_CASE, {"NIKE", "Nike"});
+  check("brand:ni ", "abcd", Reading::BEGINNING);
+  check("mixed:ni", "ac", Reading::BEGINNING);
+  check("brand:\"ni", "abcd", Reading::BEGINNING);
+  check("brand:\"ni\"", "");
+  check("brand:ni*", "abcd");
+  check("brand:never", "", Reading::NOTHING);
+  check("brand:\xff", "", Reading::NOTHING);
+  check("brand:ni", "", Reading::NOTHING, {}, R"(,"prefix":false)");
+  check("brand:nike", "ab", Reading::OTHER_CASE, {"NIKE", "Nike"}, R"(,"prefix":false)");
+  check("-(brand:nike)", "Part9cd", Reading::OTHER_CASE, {"NIKE", "Nike"});
+  check("-brand:ni", "Part9abcd", Reading::NOTHING);
+  check("part:Par", "Part9", Reading::BEGINNING);
+  check("part:par", "", Reading::NOTHING);
+  check("camera brand:nik", "");
+  check("camera brand:ni", "c", Reading::BEGINNING);
+
+  auto finishedField = run(R"({"instant_query":{"relax":false,"fields":[{"field":"brand_s","prefix":false}],
+      "qualifiers":{"brand":{"fields":["brand_s"],"filter":true}}}})", "brand:ni", true);
+  ASSERT_OK(finishedField);
+  EXPECT_EQ(0, finishedField->docList()->row_count);
+}
+
+TEST_F(InstantQueryTest, stringReadingsUseTheFieldsOwnRowSpaces) {
+  helper.clear();
+  SchemaBuilder schema;
+  schema.field("items").type = api::FieldDef::FieldClass::NESTED;
+  schema.field("items.brand").type = api::FieldDef::FieldClass::STRING;
+  schema.set(helper.collection());
+  CollectionHelper::UpdateBuilder input;
+  for (auto json : {R"({"id":"a","items":[{"brand":"Nike"}]})",
+                    R"({"id":"b","brand_s":"ni","items":[{"brand":"Nikon"}]})"}) {
+    input.addRaw([&](auto& doc, auto& arena) { ASSERT_TRUE(api::read_json(doc, json, arena)); });
+  }
+  input.commit();
+  ASSERT_TRUE(helper.submit(input).success);
+  constexpr std::string_view settings = R"(,"relax":false,"qualifiers":{
+      "brand":{"fields":["items.brand"],"filter":true},
+      "both":{"fields":["items.brand","brand_s"],"filter":true}})";
+  auto nested = type("brand:ni", settings, true);
+  ASSERT_OK(nested);
+  ASSERT_EQ(1u, nested->docList()->typed_values.size());
+  EXPECT_EQ(api::TypedValue::Reading::BEGINNING, nested->docList()->typed_values.front().reading);
+  EXPECT_EQ(2u, scores(std::move(nested)).size());
+
+  auto exact = type("both:ni", settings, true);
+  ASSERT_OK(exact);
+  EXPECT_TRUE(exact->docList()->typed_values.empty());
+  auto hits = scores(std::move(exact));
+  EXPECT_EQ(1u, hits.size());
+  EXPECT_TRUE(hits.contains("b"));
+}
+
+TEST_F(InstantQueryTest, onlyImplicitStringBeginningsFallBackAtLimits) {
+  using Reading = api::TypedValue::Reading;
+  constexpr std::string_view settings = R"(,"relax":false,"qualifiers":{"brand":{"fields":["brand_s"],"filter":true}})";
+  for (bool minimum : {false, true}) {
+    LuxirConfig config;
+    if (minimum) config.search.multiterm_min_prefix_length = 2;
+    else config.search.multiterm_max_expansions = 1;
+    LuxirNode node(config);
+    CollectionHelper limited(node);
+    searched = &limited;
+    ASSERT_TRUE(limited.indexAll({flatdoc("id", "shoe", "brand_s", "Nike"),
+                                 flatdoc("id", "camera", "brand_s", "Nikon")}, UpdateMessage::COMMIT).success);
+    auto req = type("brand:n", settings, true);
+    ASSERT_OK(req);
+    EXPECT_EQ(0, req->docList()->row_count);
+    ASSERT_EQ(1u, req->docList()->typed_values.size());
+    EXPECT_EQ(Reading::LIMITED, req->docList()->typed_values.front().reading);
+    if (!minimum) {
+      auto explicitPrefix = type("brand:n*", settings, true);
+      EXPECT_EQ("too_many_expansions", explicitPrefix->errorCode());
+    }
+    EXPECT_EQ(1u, scores(type("brand:Nike", settings, true)).size());
+  }
+}
+
 // Both words of "harry poter" are somewhere, but no document has both. Then the word that
 // stands beside harry so often counts as if it had been typed.
 TEST_F(InstantQueryTest, likelyCorrectionsAreFree) {
@@ -2822,6 +2996,27 @@ int32_t selectionStep(const LocalReq& req) {
   auto* root = static_cast<RootOp::Calc*>(req.rootCalc.get());
   const auto* step = static_cast<const TopDocsReq&>(*root->getOp().subOps.at("q")).step;
   return step ? step->step : 0;
+}
+
+TEST_F(InstantQueryTest, stringReadingSurvivesRelaxationWithinOneExpansionBudget) {
+  LuxirConfig config;
+  config.search.multiterm_max_postings = 3;
+  LuxirNode node(config);
+  CollectionHelper limited(node);
+  ASSERT_TRUE(limited.indexAll({flatdoc("id", "a", "title_un", "runner", "brand_s", "Nike"),
+                               flatdoc("id", "b", "title_un", "runer", "brand_s", "Nike"),
+                               flatdoc("id", "c", "title_un", "runner", "brand_s", "Nikon")},
+                              UpdateMessage::COMMIT).success);
+  auto req = runSelectionList(limited, R"({"fields":["id"],"limit":-1,"count_limit":-1,
+      "query":{"instant_query":{"q":"runner brand:ni","fields":["title_un"],"spacing":false,
+        "qualifiers":{"brand":{"fields":["brand_s"],"filter":true}},
+        "relax":{"typos_below":10,"max_missing":0}}}})", 1);
+  ASSERT_OK(req);
+  EXPECT_GT(selectionStep(*req), 0);
+  EXPECT_EQ(3, req->getMatchCount());
+  EXPECT_EQ(3u, req->getAllDocs().size());
+  ASSERT_EQ(1u, req->docList()->typed_values.size());
+  EXPECT_EQ(api::TypedValue::Reading::BEGINNING, req->docList()->typed_values.front().reading);
 }
 
 void expectSameCounts(const api::DocList& want, const api::DocList& got) {

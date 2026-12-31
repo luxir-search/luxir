@@ -86,6 +86,7 @@ struct SimpleQueryOptions {
 struct SimpleQueryClauses;
 struct SimpleQueryWords;
 struct SimpleQueryQuote;
+struct SimpleQueryReadings;
 
 // A query of the input: what one unit searches for, over all of its fields,
 // words that are looked up together, or a list of clauses.  Empty, it says
@@ -95,11 +96,20 @@ struct SimpleQueryNode {
   const SimpleQueryClauses* clauses = nullptr;
   const SimpleQueryWords* words = nullptr;
   const SimpleQueryQuote* quote = nullptr;
+  const SimpleQueryReadings* readings = nullptr;
   // The nested path where one row has to match a unit or words in all their
   // fields together.  Names in the unit are relative to it.
   std::optional<std::string_view> path = {};
 
-  explicit operator bool() const { return unit != nullptr || clauses != nullptr || words != nullptr || quote != nullptr; }
+  explicit operator bool() const { return unit || clauses || words || quote || readings; }
+};
+
+struct SimpleQueryReadings {
+  const api::Query* exact;
+  const api::Query* otherCase;
+  const api::Query* beginning;
+  size_t value;  // in the typed values of this box
+  bool limitedBeginning;
 };
 
 // A quoted leaf whose text ends at the caret. Its fields retain the choice

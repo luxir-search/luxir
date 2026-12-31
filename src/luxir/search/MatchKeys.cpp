@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "MatchKeys.h"
+#include "luxir/query/FirstFoundQuery.h"
 
 #include <algorithm>
 #include <format>
@@ -77,6 +78,27 @@ public:
 
 MatchKeys::MatchKeys(SearchRequest& req, std::string_view list, std::span<TypedBox> boxes)
     : req(req), list(list), boxes(req.requestPool.copy_span(boxes)), box(choose(this->boxes)) {}
+
+void MatchKeys::declareTypedValues(ReadDeclarer& reads) const {
+  if (!box) return;
+  for (const auto* choice : box->choices) if (choice) choice->declareReportReads(reads);
+}
+
+void MatchKeys::bindTypedValues() {
+  if (!box) return;
+  if (box->choices.empty()) {
+    values = box->values;
+    return;
+  }
+  auto resolved = req.requestPool.make_span<api::TypedValue>(box->values.size());
+  size_t reported = 0;
+  for (size_t i = 0; i < box->values.size(); ++i) {
+    auto value = box->values[i];
+    if (const auto* choice = box->choices[i]) choice->readReport(value, req.arena);
+    if (value.reading != api::TypedValue::Reading::NONE) resolved[reported++] = value;
+  }
+  values = resolved.first(reported);
+}
 
 void MatchKeys::note(std::string_view text) const {
   if (req.resolvedFields) req.resolvedFields->push_back(std::format("op {}: {}", list, text));

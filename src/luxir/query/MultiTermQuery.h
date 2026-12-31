@@ -91,6 +91,9 @@ public:
   Weight* createWeight(Context& context, int32_t flags,
                        float multiplier = 1.0f) override;
   PrefixFrequency declareFrequency(Context& context);
+  // A membership witness can stop at the first term. A visitor or an
+  // operator limit requires the full scan before the reading is admitted.
+  bool findsAnyTerm(Context& context, std::optional<std::function_ref<void(std::string_view)>> visit = {});
 
   // Iterates set bits of the membership bitset under a constant score.
   class Scorer final : public Query::ConstantScorer {

@@ -1173,6 +1173,7 @@ even on an empty list. Each entry gives the qualifier `name`, the `reading`
 (such as `beginning`, `open_end` or `left_out` in JSON), and `start` and `end`
 in Unicode code points of the original `q`. The span includes escapes and quotes.
 An open end marks just the upper end. A missing value has an empty span.
+For `other_case`, `values` lists the indexed spellings that the query searches.
 
 Three numbers say how a result has the text of an
 [`instant_query`](query-reference.md#instant-query) or a

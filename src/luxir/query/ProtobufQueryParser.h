@@ -31,6 +31,7 @@ namespace luxir {
 
 class MemPool;
 class Query;
+class FirstFoundQuery;
 class Schema;
 class ValueProgram;
 struct ParseContext;
@@ -38,6 +39,7 @@ struct RowReduction;
 struct ValueResult;
 struct ResolvedFieldHandle;
 struct SimpleQueryNode;
+struct SimpleQueryReadings;
 struct SimpleQueryOptions;
 struct TypedBox;
 class TypoSteps;
@@ -54,6 +56,7 @@ class ProtobufQueryParser {
   MemPool& pool;      // = context.pool (the parsed query tree's storage)
   Schema& schema;     // = context.schema
   TypoSteps* relaxing = nullptr;  // where the typed words of an instant_query go
+  std::span<FirstFoundQuery*> typedChoices = {};
 
   Query* parseMatch(const luxir::api::Match& matchQuery, const ResolvedFieldHandle& target);
   Query* parseAnyOf(const luxir::api::AnyOfQuery& anyOfQuery, const ResolvedFieldHandle& target);
@@ -88,6 +91,7 @@ class ProtobufQueryParser {
   Query* parseInstantQuery(const luxir::api::InstantQuery& iq, StepSlot steps);
   Query* parseTyped(std::string_view q, const SimpleQueryOptions& options, TypedBox& box, StepSlot steps = {});
   Query* parse(const SimpleQueryNode& node, StepSlot steps = {});
+  Query* parseReadings(const SimpleQueryReadings& reads);
   Query* parseExpr(const luxir::api::ExprQuery& exprQuery, const luxir::api::Query& node, StepSlot steps);
   Query* parseConstantScore(const luxir::api::ConstantScoreQuery& constantScoreQuery, StepSlot steps);
   Query* parseToParent(const luxir::api::ToParentQuery& query);

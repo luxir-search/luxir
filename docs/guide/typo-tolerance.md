@@ -169,12 +169,15 @@ value a second time. That is not meant for a box that searches while people type
 only [the title](instant-search.md#find-other-endings-of-a-word) should have such a
 variant.
 
-**String and id fields match as typed**, as a whole value. List them beside the text
+**String and id fields match whole values.** List them beside the text
 fields to let people paste a part number into the same box. With
 `"fields": ["title_name","sku_s"]`, `AB-1210` finds the one book, and
 `wify AB-1210` does too: only the word is corrected. While someone types, the
 beginning of a value is enough for `instant_query`: `AB-12` finds both books that have
 such a number.
+
+A named string filter in `instant_query` tries the exact value, other letter
+case, and a beginning in that order. A named ID filter uses the typed case.
 
 ## When a word is not there at all
 

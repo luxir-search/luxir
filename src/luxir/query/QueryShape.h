@@ -65,6 +65,7 @@ inline bool logicalConsumesDomain(const Query& query, DomainConsumer match) {
     case QueryKind::ALL:
     case QueryKind::NONE:
     case QueryKind::COMBINED_FIELDS:
+    case QueryKind::FIRST_FOUND:
     case QueryKind::TEST:
       return false;
   }
@@ -127,6 +128,7 @@ inline Query::ScoreProfile scoreProfile(const Query& query) {
     case QueryKind::MIN_SCORE:
     case QueryKind::DIS_MAX:
     case QueryKind::PLUGIN:
+    case QueryKind::FIRST_FOUND:
     case QueryKind::TEST:
       return Query::ScoreProfile::variable();
   }
@@ -192,6 +194,7 @@ inline bool canOmitWeightForCacheFirstMembership(const Query& query) {
     case QueryKind::RANGE_FIELD:
     case QueryKind::ALL:
     case QueryKind::NONE:
+    case QueryKind::FIRST_FOUND:
       return true;
     case QueryKind::FORCE_PREPARE:
     case QueryKind::MIN_SCORE:
@@ -243,6 +246,7 @@ inline bool exactDomainIdentity(const Query& query) {
     case QueryKind::MIN_SCORE:
     case QueryKind::TO_PARENT:
     case QueryKind::PLUGIN:
+    case QueryKind::FIRST_FOUND:
     case QueryKind::TEST:
       return false;
   }
@@ -296,6 +300,7 @@ inline bool directCountAvailable(const Query& query, IndexReader& reader) {
     case QueryKind::MIN_SCORE:
     case QueryKind::TO_PARENT:
     case QueryKind::PLUGIN:
+    case QueryKind::FIRST_FOUND:
     case QueryKind::TEST:
       return false;
   }
@@ -361,6 +366,7 @@ inline Query::VerificationWork membershipVerificationWork(const Query& query) {
     case QueryKind::RESCORE:
     case QueryKind::TO_PARENT:
     case QueryKind::PLUGIN:
+    case QueryKind::FIRST_FOUND:
     case QueryKind::TEST:
       return Query::VerificationWork::UNKNOWN;
   }

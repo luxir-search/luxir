@@ -57,6 +57,7 @@ public:
         fittedPolicy(fittedPolicy) {}
 
   bool hasScoredRewrite() const { return automatonKind == Kind::MATCH && caseInsensitive; }
+  bool hasAlternateCase() const { return hasScoredRewrite() && classification == automaton::ByteDfaKind::NORMAL; }
   bool accepts(std::string_view term) const override { return dfa.matches(term); }
 
   bool equalsSameKind(const Query& other) const override {

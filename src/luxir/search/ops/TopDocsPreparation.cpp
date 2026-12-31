@@ -338,6 +338,7 @@ void TopDocsReq::declareReads(ReadDeclarer& reads) const {
   int32_t membership = Query::membershipWeightFlags(selected.requestFlags);
   int32_t ranking = Query::rankingWeightFlags(selected.requestFlags);
   bool separateFilters = buildsFilterWeights();
+  matchKeys->declareTypedValues(reads);
   if (pins) for (const auto& id : pins->indexedIds()) reads.term(planning, "id", id, TERM_DOCS);
   if (preparation.quoteCountQuery) {
     reads.independentRoot(*preparation.quoteCountQuery, planning, membership, {WeightRole::QUOTE_COUNT});
@@ -413,6 +414,7 @@ void TopDocsReq::materialize() {
   }
   auto* weight = omitMainWeight
       ? nullptr : qcontext->createRootWeight(*query, mainWeightFlags, {WeightRole::MAIN});
+  matchKeys->bindTypedValues();
   Query::Weight* variantMembershipWeight = nullptr;
   if (preparation.routedFilters) {
     assert(weight != nullptr);

@@ -380,7 +380,7 @@ private:
       bool again = std::ranges::any_of(fields, [&](const Field& other) {
         return other.target->physicalName == target.physicalName && keyPath(*other.target) == keyPath(target);
       });
-      if (!again) fields.push_back({f.field, &target});
+      if (!again) fields.push_back({f.field, &target, 1.0f, !opts.caret || completes(target)});
     }
     return fields;
   }
@@ -1727,6 +1727,7 @@ private:
         api::PrefixQuery leaf;
         leaf.field = field.name.substr(prefix);
         leaf.prefix = text;
+        leaf.case_insensitive = caseable(field, normalized(field, text));
         leaves.push_back(asQuery(leaf));
       } else if (digits) {
         auto name = rangeField(field);
@@ -1762,13 +1763,14 @@ private:
     return typed;
   }
 
-  void report(const Binding& binding, const ParsedValue& typed, ValueChange change) {
+  size_t report(const Binding& binding, const ParsedValue& typed, ValueChange change) {
     assert(typed.source && typed.source->start >= reportedByte);
     reportedPoint += fuzzy_units::count(inputText.substr(reportedByte, typed.source->start - reportedByte));
     int32_t start = reportedPoint;
     reportedPoint += fuzzy_units::count(inputText.substr(typed.source->start, typed.source->end - typed.source->start));
     reportedByte = typed.source->end;
     values.emplace_back(api::TypedValue{start, reportedPoint, typed.name.empty() ? binding.name : typed.name, change});
+    return values.size() - 1;
   }
 
   bool canOmit(const Binding& binding, const ParsedValue& typed) const {
@@ -1787,6 +1789,64 @@ private:
 
   bool mayComplete(const Binding& binding, const ParsedValue& typed) const {
     return valueCaret && typed.source && binding.filter && !typed.excluded;
+  }
+
+  static bool caseable(const Field& field, std::string_view term) {
+    if (field.type().type() != FieldType::STRING || !field.target->flatPrefix.empty()
+        || !field.type().supports(FieldType::PATTERN)) return false;
+    if (term.empty() || term.size() > PackedTerm::MAX_LEN) return false;
+    for (size_t i = 0; i < term.size();) {
+      int width = fuzzy_units::sequenceAt(term, i);
+      if (!width) return false;
+      i += (size_t)width;
+    }
+    return true;
+  }
+
+  SimpleQueryNode stringReadings(const ValueReading& read, const ParsedValue& typed) {
+    const Binding& binding = *read.binding;
+    if (!opts.searchBox || !typed.source || !binding.filter || read.fields.empty()
+        || !std::ranges::all_of(read.fields, [](const Field& f) {
+          return f.valueWord() && f.type().indexed() && f.target->flatPrefix.empty();
+        })) {
+      return {};
+    }
+    const api::Val* literal = value(typed.text);
+    auto arm = [&](std::span<const Field> fields, auto&& make) -> const api::Query* {
+      if (fields.empty()) return nullptr;
+      ValueReading selected = read;
+      selected.fields = fields;
+      return perField(selected, make).q.unit;
+    };
+    boost::container::small_vector<Field, 8> caseless, prefixes;
+    bool mayBegin = mayComplete(binding, typed);
+    for (const auto& f : read.fields) {
+      auto term = normalized(f, typed.text);
+      if (caseable(f, term)) caseless.push_back(f);
+      if (mayBegin && f.prefix && f.type().supports(FieldType::PREFIX) && !term.empty()) {
+        prefixes.push_back(f);
+      }
+    }
+    if (caseless.empty() && prefixes.empty()) return {};
+    bool limited = !prefixes.empty() && tooShort({binding.name, prefixes, true}, typed.text);
+    const auto* otherCase = arm(caseless, [&](const Field& f) {
+      auto leaf = matchLeaf(f, literal, api::Match_::Operator::AND);
+      leaf.case_insensitive = true;
+      return leaf;
+    });
+    const auto* beginning = limited ? nullptr : arm(prefixes, [&](const Field& f) {
+      api::PrefixQuery leaf;
+      leaf.field = f.name;
+      leaf.prefix = typed.text;
+      leaf.case_insensitive = std::ranges::any_of(caseless, [&](const Field& eligible) {
+        return eligible.target == f.target;
+      });
+      return leaf;
+    });
+    auto exact = match(read).q;
+    auto* readings = api::build::allocMessage<SimpleQueryReadings>(arena);
+    *readings = {exact.unit, otherCase, beginning, report(binding, typed, ValueChange::NONE), limited};
+    return {.readings = readings, .path = exact.path};
   }
 
   static bool allOfType(const Binding& binding, FieldType::Type type) {
@@ -2049,6 +2109,7 @@ private:
       read.fields = list(selected);
     }
     read.silent = saysNothing(binding, typed.kind, typed.text, nonText);
+    if (!read.silent) read.predicate = stringReadings(read, typed);
     return read;
   }
 

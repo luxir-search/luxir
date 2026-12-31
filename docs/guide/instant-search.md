@@ -182,14 +182,16 @@ type, with the same request:
   each one searches. Without it, `actor:ford` is ordinary text, so no field is open to the
   box by accident. Everything else works in every `instant_query`.
 - **A name can forgive or filter.** `actor` searches a text field, so `actor:har` completes and
-  `actor:harison` is corrected. `genre` and `year` have `"filter": true`. Use
-  `genre:thr*` for a beginning or `year:1980..1989` for a range. Numbers and dates
+  `actor:harison` is corrected. `genre` and `year` have `"filter": true`. With a string
+  field, `genre:thr` finds thrillers if there is no exact `thr` in any letter case.
+  Use `genre:thr*` to ask for a beginning explicitly, or `year:1980..1989` for a range. Numbers and dates
   filter even if you leave out `"filter": true`. With years from 1982 to 2019,
   `year:19` finds the years in the 1900s. `year:1982` finds that exact year.
   `released:2012-04-1` finds dates from April 10 through 19.
 - **What is meant exactly stays exact.** Quoted words, exclusions, filters and patterns
   such as `run*` are [never corrected](typo-tolerance.md#what-is-never-corrected).
-  Only the last word of a quote that is still open is completed.
+  In a text phrase with an open quote, the last word can complete. An open
+  quote in a string filter holds one value.
 - **`+` keeps a word.** A list with few results goes on with films that lack a word.
   `+harison blaed` allows that for `blaed` only.
 - **Nobody has to know any of this.** The signs mean something only where a word begins or
@@ -569,7 +571,8 @@ POST /collections/films/_search
 
 While the caret is just after `blade year:` or `blade year:>`, the query leaves
 the year out. The list's [`typed_values`](searching.md#match-keys) tells the page
-when this happens and when a value was read as a beginning. A name that is
+when this happens or when a value was read as a beginning or in other letter
+case. A name that is
 not in `qualifiers` is a word like any
 other: `terminator: dark fate` finds the film. Conditions that no user may remove,
 such as a tenant or "in stock", belong into the

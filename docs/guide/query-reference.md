@@ -875,7 +875,8 @@ A date covers all that it leaves open: `released:2012` is the whole year,
 `released:>2012-04` starts in May. See [Dates](dates.md#request-flags-and-literal-units).
 
 A trailing `*` on a string or ID filter matches values beginning with those
-letters, using the field's normalization. On an integer filter it matches
+letters, using the field's normalization. String filters ignore letter case
+in the beginning. ID filters use the letters as typed. On an integer filter it matches
 numbers whose digits begin that way. `year:19*` includes `19`, `190` through
 `199`, `1900` through `1999`, and longer numbers beginning with `19`. The same
 minimum prefix length applies as for words.
@@ -1219,8 +1220,23 @@ always matches as a regular phrase.
 also open or close a phrase in any combination with each other or `"`.
 
 Filter qualifiers take exact values, ranges and explicit beginnings as in
-`simple_query`. With `prefix` on, they also read some values as beginnings,
-including away from the caret. An integer outside the least and greatest
+`simple_query`. For a bare or open-quoted string filter value, the query
+tries the exact value across the name's fields, then the same value in other
+letter case, then any value beginning with those letters in any case.
+`brand:ni` finds *Nike* and *Nikon* until the index has an exact `ni`. The
+choice asks the whole index, including terms outside the request's filters.
+A term in a retained segment can still decide the reading after its last
+document is deleted.
+ID fields take the typed letters for both the exact and beginning readings.
+A closed quote takes the exact value. An exclusion or `"prefix": false` can
+use other letter case for strings and turns off inferred beginnings. If an
+implicit expansion reaches a server limit, the query uses the exact value
+and the list reports `limited`.
+The automatic string readings apply when the fields that can read the value
+are all indexed string or ID fields. Flattened keys use literal values.
+
+With `prefix` on, filter values can also be read as numeric beginnings
+away from the caret. An integer outside the least and greatest
 values across the name's fields can stand for numbers beginning with those
 digits within those bounds. If the bounds are unknown, the integer stays exact.
 If the minimum prefix length refuses a beginning, the integer stays exact and

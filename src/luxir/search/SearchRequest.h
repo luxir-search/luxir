@@ -38,6 +38,7 @@
 namespace luxir {
 
 class FanoutScope;
+class FirstFoundMemo;
 class SearchEngine;
 class SearchOp;
 class SearchResponse;
@@ -202,6 +203,7 @@ public:
 private:
   // Lazy term facts for the root view, using requestPool.
   std::optional<TermFactsCache> termFacts;
+  FirstFoundMemo* foundReadings = nullptr;
   // Destroy the view caches and registries before the request pool and tracker.
   std::unique_ptr<std::map<std::string, ScopedState, std::less<>>> scopedStates;
 public:
@@ -289,6 +291,7 @@ public:
   const std::shared_ptr<IndexReader>& pinView(std::string_view path);
   OwnershipRelation& ownershipRelation(IndexReader& many, IndexReader& one);
   Query::PlanningContext* createPlanningContext(IndexReader& view);
+  FirstFoundMemo& firstFoundMemo();
   size_t scopedViewCountForTests() const noexcept { return scopedStates ? scopedStates->size() : 0; }
 
   void fillExecutionProfile(SearchResponse& response);

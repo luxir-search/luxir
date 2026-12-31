@@ -2015,7 +2015,7 @@ In JSON true or false, {"typos": true \| "whole" \| false} on the query, or {"le
 
 ### luxir.InstantQuery
 
-Input of a search box, with the syntax of SimpleQuery, for a page that shows results while someone types: every word is needed, in any field and also if it is spelled a little differently, and the best field of each word counts. What is typed never adds a warning, and it only fails the request where a prefix or a fuzzy word (r\*, roc~) exceeds the server's limits on expansions. Wrong settings fail it. An empty q, or one without any word, matches every document.
+Input of a search box, with the syntax of SimpleQuery, for a page that shows results while someone types: every word is needed, in any field and also if it is spelled a little differently, and the best field of each word counts. What is typed never adds a warning, and it only fails the request where a prefix or a fuzzy word (r\*, roc~) exceeds the server's limits on expansions. Wrong settings fail it. An empty q, or one without any word, matches every document. Named string filters try exact values, other letter case, then beginnings. The first reading with a term anywhere in the index wins.
 
 [Source](../../protos/luxir_types.proto)
 
@@ -4772,12 +4772,12 @@ Where the resource's bytes live. INLINE (the default) keeps them in the segment'
 |---|---|---|
 | <a id="value-luxir.typedvalue.reading.none"></a>[`NONE`](#value-luxir.typedvalue.reading.none) | 0 |  |
 | <a id="value-luxir.typedvalue.reading.beginning"></a>[`BEGINNING`](#value-luxir.typedvalue.reading.beginning) | 1 |  |
-| <a id="value-luxir.typedvalue.reading.other_case"></a>[`OTHER_CASE`](#value-luxir.typedvalue.reading.other_case) | 2 |  |
+| <a id="value-luxir.typedvalue.reading.other_case"></a>[`OTHER_CASE`](#value-luxir.typedvalue.reading.other_case) | 2 | The whole value in another letter case. |
 | <a id="value-luxir.typedvalue.reading.nearest"></a>[`NEAREST`](#value-luxir.typedvalue.reading.nearest) | 3 |  |
 | <a id="value-luxir.typedvalue.reading.open_end"></a>[`OPEN_END`](#value-luxir.typedvalue.reading.open_end) | 4 |  |
 | <a id="value-luxir.typedvalue.reading.left_out"></a>[`LEFT_OUT`](#value-luxir.typedvalue.reading.left_out) | 5 |  |
-| <a id="value-luxir.typedvalue.reading.limited"></a>[`LIMITED`](#value-luxir.typedvalue.reading.limited) | 6 |  |
-| <a id="value-luxir.typedvalue.reading.nothing"></a>[`NOTHING`](#value-luxir.typedvalue.reading.nothing) | 7 |  |
+| <a id="value-luxir.typedvalue.reading.limited"></a>[`LIMITED`](#value-luxir.typedvalue.reading.limited) | 6 | A limit refused an inferred expansion. The value stays exact. |
+| <a id="value-luxir.typedvalue.reading.nothing"></a>[`NOTHING`](#value-luxir.typedvalue.reading.nothing) | 7 | None of the readings found a term in the index. |
 
 <a id="enum-luxir.updateresponse.status"></a>
 

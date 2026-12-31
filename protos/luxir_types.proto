@@ -1321,6 +1321,8 @@ message FieldProximity {
 // is typed never adds a warning, and it only fails the request where a prefix or
 // a fuzzy word (r*, roc~) exceeds the server's limits on expansions. Wrong
 // settings fail it. An empty q, or one without any word, matches every document.
+// Named string filters try exact values, other letter case, then beginnings.
+// The first reading with a term anywhere in the index wins.
 message InstantQuery {
   // The raw user input. A quote that is not closed yet is a phrase to the end,
   // and a '-' before a digit, before '.' and a digit, or before a plain word
@@ -2051,12 +2053,12 @@ message TypedValue {
   enum Reading {
     NONE = 0;
     BEGINNING = 1;
-    OTHER_CASE = 2;
+    OTHER_CASE = 2; // The whole value in another letter case.
     NEAREST = 3;
     OPEN_END = 4;
     LEFT_OUT = 5;
-    LIMITED = 6;
-    NOTHING = 7;
+    LIMITED = 6; // A limit refused an inferred expansion. The value stays exact.
+    NOTHING = 7; // None of the readings found a term in the index.
   }
   int32 start = 1;
   int32 end = 2;

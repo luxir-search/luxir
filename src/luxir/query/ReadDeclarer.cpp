@@ -21,6 +21,7 @@ bool undeclaredKind(QueryKind kind) {
     case QueryKind::FUZZY:
     case QueryKind::TYPO:
     case QueryKind::AUTOMATON:
+    case QueryKind::FIRST_FOUND:
     case QueryKind::KNN:
     case QueryKind::PLUGIN:
     case QueryKind::TEST:
