@@ -4,6 +4,7 @@
 #pragma once
 
 #include <chrono>
+#include <string>
 #include <string_view>
 
 // The systemd service-manager notification protocol (sd_notify), without
@@ -11,7 +12,7 @@
 // NOTIFY_SOCKET.  Under Type=notify a unit becomes active on READY=1, and with
 // WatchdogSec= it must send WATCHDOG=1 more often than WATCHDOG_USEC or it is
 // aborted (SIGABRT by default, so a hang leaves a core) and restarted.
-// Outside systemd every call is a no-op.
+// Outside systemd, and on platforms other than Linux, every call is a no-op.
 namespace luxir::systemd {
 
 // Send `state` (newline-separated VAR=VALUE assignments, e.g. "READY=1").

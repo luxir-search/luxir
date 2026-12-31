@@ -468,7 +468,9 @@ TEST_F(BKDIndexTest, insideSubtreeCountsFromFullLeaves) {
           expected += relation.matches(point.dim0, point.dim1);
         }
         EXPECT_EQ(expected, reader.countIntersect(relation, scratch).exactCount);
-        auto estimate = reader.estimateIntersect(relation);
+        std::vector<BKDReader::LeafCells> cells;
+        auto estimate = reader.estimateIntersect(relation, [&](const auto& kept) { cells.push_back(kept); });
+        EXPECT_EQ(expected, reader.countIntersect(cells, relation, scratch).exactCount);
         EXPECT_LE(estimate.upperBound - estimate.crossingPoints, expected);
         EXPECT_GE(estimate.upperBound, expected);
         return estimate;

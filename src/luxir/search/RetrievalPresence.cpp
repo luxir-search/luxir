@@ -14,7 +14,7 @@ namespace luxir {
 bool RetrievalBatch::cachedSparseNumericPoints(PostingsReader& reader, const DecodedFieldRecord& field) {
   const auto* number = field.numberColumn();
   auto bitmap = field.docsBitmap();
-  return FieldType::isNumericColumn(field.type) && !(field.flags & FieldType::MULTI_VALUED) &&
+  return FieldType::isInt64Column(field.type) && !(field.flags & FieldType::MULTI_VALUED) &&
       number && bitmap && field.docsWithField == field.numValues && field.numValues < reader.maxDoc() &&
       !field.endValueRanks() && (reader.core().isCached(bitmap) || reader.core().isCached(number->index()));
 }

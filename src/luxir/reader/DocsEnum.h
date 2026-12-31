@@ -806,6 +806,19 @@ public:
   }
 
   template <typename Visitor>
+  void visitGroupImpactFrontier(int32_t group, Visitor&& kept) const {
+    auto header = groupImpactBounds(group);
+    if (header.frontierNorms.empty()) {
+      kept(header.spanMaxTf, header.spanMinNorm);
+      return;
+    }
+    for (uint32_t i = 0; i < (uint32_t)header.frontierNorms.size(); ++i) {
+      kept((int32_t)readPackedL1Tf(header.frontierTfBytes, header.frontierTfWidth, i),
+           header.frontierNorms[i]);
+    }
+  }
+
+  template <typename Visitor>
   void visitGroupBlockImpacts(int32_t groupIndex, GroupBlockImpactScratch& scratch,
                               Visitor&& visitor) const {
     if (headerless()) {
@@ -2900,6 +2913,10 @@ public:
     return advanceImpl<true>(target);
   }
 
+  LUXIR_INLINE int32_t advanceDocOnlyInline(int32_t target) {
+    return advanceImpl<true>(target);
+  }
+
   // The current decoded block begins at the already-positioned doc.  The
   // caller may inspect remaps before choosing beginPositionDeltaBatch() or the
   // ordinary per-doc position path.  The spans remain valid until the next
@@ -4000,6 +4017,7 @@ public:
 template<>
 class BasicDocsEnum<DocsEnumTier::POSITIONS> final : public DocsEnumImpl {
   using DocsEnumImpl::advanceDocOnly;
+  using DocsEnumImpl::advanceDocOnlyInline;
   using DocsEnumImpl::consumeDocOnlyBlock;
   using DocsEnumImpl::intoBitSet;
   using DocsEnumImpl::nextDocOnly;

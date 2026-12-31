@@ -377,6 +377,28 @@ TEST_F(BoostQueryTest, wireValidationRejectsInvalidValuesAndOverflow) {
   expectError(qb::boost(arena, inner, 2.0f));
 }
 
+// Boosts multiply only on the way to a score: a constant score starts again, and
+// zero absorbs the rest.
+TEST_F(BoostQueryTest, overflowCountsOnlyWhereBoostsMultiply) {
+  CollectionHelper helper("main");
+  helper.index(flatdoc("id", "one", "body_w", "alpha", "tag_s", "ok"), UpdateMessage::COMMIT);
+  auto score = [&](std::string_view json) {
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("main").topDocs("q");
+    std::string error;
+    EXPECT_TRUE(api::read_json(top.rawQuery(), json, top.mr(), &error)) << error;
+    top.fields({"id"}).getScores();
+    req->execute();
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    return req->ok() ? std::get<api::ColFloat>(req->docList()->columns.at("_score_").kind).v[0] : -1.0f;
+  };
+  EXPECT_FLOAT_EQ(1e30f, score(R"({"boolean":{"prohibited":[{"match":{"body_w":"beta"}}],"optional":[
+      {"boost":{"boost":1e30,"query":{"constant_score":{"score":1,"query":
+        {"boost":{"boost":1e30,"query":{"match":{"body_w":"alpha"}}}}}}}}]}})"));
+  EXPECT_FLOAT_EQ(0.0f, score(R"({"boost":{"boost":0,"query":{"boolean":{"filter":[{"match":{"tag_s":"ok"}}],"required":[
+      {"boost":{"boost":1e30,"query":{"multi_match":{"text":"alpha","fields":["body_w^1e30"],"mode":"per_field"}}}}]}}}})"));
+}
+
 TEST_F(ExprQueryTest, fieldedTermAndPhrase) {
   auto docs = search("title_un:blade");
   ASSERT_EQ(1u, docs.size());

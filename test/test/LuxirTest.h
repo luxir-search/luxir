@@ -84,6 +84,11 @@ public:
   static int32_t effort;
   static luxir::LuxirNode* luxirNode;
   static bool isDefaultSchema(const std::shared_ptr<Schema>& schema);
+  // The run's --store.layer puts the range cache, or its strict stand-in, under
+  // every directory of the shared node and of the test indexes. Tests of direct
+  // (RAM or mmap) behavior skip it, and searches then keep their term reads
+  // charged until the request is destroyed.
+  static bool cachedStorage();
 
   // Scale one independent work dimension linearly with effort.
   static int64_t scaleTestWork(int64_t atEffortOne);
@@ -92,6 +97,11 @@ public:
   // roughly linear total work. For example, with two dimensions and effort 4,
   // each side doubles.
   static int64_t scaleTestDimension(int64_t atEffortOne, int32_t dimensions);
+
+  // Whether to run one case of a large set: at effort 1 a random one in
+  // `oneIn` of them, at effort `oneIn` and above all. For checks whose cases
+  // overlap, not for ones that each cover something of their own.
+  static bool sampleTest(int32_t oneIn) { return effort >= oneIn || rng.rint(oneIn) < effort; }
 
   // This is called from a listener with a seed that is different for every test.
   inline static void init_test(uint64_t seed) {

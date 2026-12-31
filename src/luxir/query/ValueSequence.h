@@ -34,18 +34,8 @@ private:
   using BoolSpan = std::span<const bool>;
   using BinSpan = std::span<const ::hpp_proto::bytes_view>;
 
-  struct Unchecked {};
-
   std::variant<ValSpan, StrSpan, IntSpan, DoubleSpan,
                FloatSpan, BoolSpan, BinSpan> values = ValSpan{};
-
-  ValueSequence(ValSpan value, Unchecked) : values(value) {}
-  explicit ValueSequence(StrSpan value) : values(value) {}
-  explicit ValueSequence(IntSpan value) : values(value) {}
-  explicit ValueSequence(DoubleSpan value) : values(value) {}
-  explicit ValueSequence(FloatSpan value) : values(value) {}
-  explicit ValueSequence(BoolSpan value) : values(value) {}
-  explicit ValueSequence(BinSpan value) : values(value) {}
 
   static bool scalar(const api::Val& value) {
     return std::holds_alternative<std::string_view>(value.kind)
@@ -127,15 +117,6 @@ public:
   }
 
   bool empty() const { return size() == 0; }
-
-  ValueSequence element(size_t index) const {
-    return std::visit([&](const auto& viewed) -> ValueSequence {
-      using Viewed = std::decay_t<decltype(viewed)>;
-      if constexpr (std::is_same_v<Viewed, ValSpan>) {
-        return ValueSequence(viewed.subspan(index, 1), Unchecked{});
-      } else return ValueSequence(viewed.subspan(index, 1));
-    }, values);
-  }
 
   template<typename F>
   decltype(auto) visit(F&& visitor) const {

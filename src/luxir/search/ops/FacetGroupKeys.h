@@ -24,6 +24,7 @@ class FacetGroupPlan {
       const auto& ords = field.ordinalMap();
       return {true, 0, (uint64_t)(ords ? ords->numOrds() : 0)};
     }
+    if (field.owner) return {true, 0, (uint64_t)key.owners->maxDoc()};
     int64_t lo = INT64_MAX, hi = INT64_MIN;
     for (size_t segnum = 0; segnum < key.reader.segments().size(); segnum++) {
       auto* info = field.segments.at(segnum);

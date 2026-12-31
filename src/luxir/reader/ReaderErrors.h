@@ -40,6 +40,11 @@ SegmentReadContext segmentReadContext(const SegmentCore& core, const DecodedFiel
 [[noreturn]] void corruptSegment(std::string_view segment, std::string_view reason,
                                  std::string_view field = std::string_view(),
                                  uint32_t fileNumber = UINT32_MAX);
+// corruptSegment for a failure `cause` raised: the error is redacted when the
+// cause is, or is unclassified (its text can name paths), so its text reaches
+// the log only.
+[[noreturn]] void corruptSegmentFrom(const std::exception& cause, std::string_view segment,
+                                     std::string_view reason);
 // Reports a request to open a column the field does not have.
 [[noreturn]] void missingColumn(const DecodedFieldRecord& fieldInfo, std::string_view kind);
 

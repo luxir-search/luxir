@@ -11,6 +11,8 @@
 #include "ReadTypes.h"
 #include "RequestControl.h"
 
+namespace luxir { struct ReadOwnerStorage; }
+
 namespace luxir::cache {
 class ScopeOwner;
 
@@ -37,6 +39,9 @@ struct CacheRead {
   std::shared_ptr<FileState> file;
   ReadExtent extent;
   PartKind kind;
+  // The reader takes the data once, in order, and does not expect it back. The cache may evict it before
+  // other data once finishedReading() names it. Shared with an ordinary read, it is kept like any other.
+  bool onePass = false;
 };
 
 struct CacheResult {
@@ -75,11 +80,20 @@ public:
   virtual ~CacheCore() = default;
   // Capacity available to shared read planners. An opaque cache can decline speculation.
   virtual uint64_t dataCapacity() const noexcept { return 0; }
+  // The widest run of unasked bytes one fetch of the file reads through rather than issue a second
+  // request: the source's declared gap, or the store's override, within the file's fetch size. A
+  // planner may ask that much more to save a wave. Zero for none.
+  virtual uint64_t readThroughBytes(FileState&) const noexcept { return 0; }
   // Construct the selected root ownership once. The caller owns it through joined destruction.
   // The default uses a recorded ledger; cores with another protection mode may specialize it.
   // Transparent decorators forward admission with self retaining the outermost decorator.
   virtual ScopeOwner* admit(const std::shared_ptr<CacheCore>& self, ReadRole role,
       const std::shared_ptr<PinAccount>& account);
+  // As admit, but an engine may construct the owner in `storage`; the scope then destroys it in place.
+  virtual ScopeOwner* admitInto(const std::shared_ptr<CacheCore>& self, ReadRole role,
+      const std::shared_ptr<PinAccount>& account, ReadOwnerStorage&) {
+    return admit(self, role, account);
+  }
   // Validate identity and size against source; reject conflicting repeated opens.
   virtual std::shared_ptr<FileState> open(const ReadIdentity& identity, uint64_t size,
       std::shared_ptr<ReadSource> source, std::shared_ptr<AllocationAccount> account) = 0;
@@ -93,13 +107,17 @@ public:
   // Fill immediate results and return the owner handle for unresolved slots, if any.
   // Provide one fresh, value-initialized result slot per required declaration, in declaration order.
   // Borrow spans and caller only for this call. Advice retains neither a ledger nor a submission.
+  // A fill this call starts carries `context` (which may be null) to its source ops; see ReadContext.
   virtual SubmitResult submit(Ledger& round, std::span<const CacheRead> required,
-      std::span<const CacheRead> advisory, std::span<CacheResult> results, RequestControl* caller = nullptr) noexcept = 0;
+      std::span<const CacheRead> advisory, std::span<CacheResult> results, RequestControl* caller = nullptr, const ReadContextPtr& context = {}) noexcept = 0;
   // Transfer stable nodes without allocation or accounting changes; same role/account/engine only.
   // A child with a declared parent can only be adopted by that parent, after its own children finish.
   virtual void adopt(Ledger& parent, Ledger& round) noexcept = 0;
   // Once, after users and submissions finish or discard, for an unadopted ledger or an owning parent.
   virtual void release(Ledger& ledger) noexcept = 0;
+  // A CacheRead::onePass reader is done with these bytes. A hint, after which reading them again is still
+  // correct: the cache may take them before anything else when it needs room, and keeps them otherwise.
+  virtual void finishedReading(FileState& file, ReadExtent extent) noexcept {}
 };
 
 } // namespace luxir::cache

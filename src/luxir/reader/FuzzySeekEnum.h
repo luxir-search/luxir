@@ -5,17 +5,23 @@
 
 #include "AutomatonSeekEnum.h"
 #include "LevenshteinAutomaton.h"
+#include "SimilarPattern.h"
 
 namespace luxir {
 
-// Fuzzy-specific policy over the shared automaton seek driver: exact-prefix
-// bound, matchability guard, and edit-distance score.
+// Walks the dictionary for a SimilarPattern, which must outlive the walk:
+// steps the pattern's automaton over each term's bytes and seeks past the
+// terms it proves out of reach.
 class FuzzySeekEnum final : public AutomatonSeekEnum<LevenshteinAutomaton> {
   using Base = AutomatonSeekEnum<LevenshteinAutomaton>;
-  int n;
-  bool prefixMode;
   bool matchable;
-  float score = 1.0f;
+  int edits = 0;
+
+  static LevenshteinAutomaton::State after(const LevenshteinAutomaton& automaton, std::string_view bytes) {
+    auto state = automaton.start();
+    for (char c : bytes) state = automaton.step(state, (uint8_t)c);
+    return state;
+  }
 
 protected:
   bool seekStart() override {
@@ -24,24 +30,30 @@ protected:
   }
 
   // An accepted term was stepped to its end, so its final state is the top of
-  // the stack and the score denominator measures the whole term.
+  // the stack.
   void scoreCurrent() override {
-    int suffixLen = (int)(termView().size() - prefix.size());
-    int distance = automaton.matchDistance(stack[suffixLen]);
-    int denominator = prefixMode ? (int)prefix.size() + n
-        : (int)prefix.size() + std::min(n, suffixLen);
-    score = denominator != 0 ? 1.0f - (float)distance / (float)denominator : 1.0f;
+    edits = automaton.matchDistance(stack[termView().size() - prefix.size()]);
   }
 
 public:
-  FuzzySeekEnum(MemPool& pool, TermsEnum& te, std::string_view prefix,
-                std::string_view suffix, int maxEdits, bool prefixMode = false)
-      : Base(pool, te, prefix, LevenshteinAutomaton(suffix, maxEdits, prefixMode)),
-        n((int)suffix.size()), prefixMode(prefixMode),
+  FuzzySeekEnum(MemPool& pool, TermsEnum& te, const SimilarPattern& pattern)
+      : Base(pool, te, pattern.exactLead(), pattern.automaton()),
+        // A term has at most as many units after the lead as bytes.
         matchable(prefix.size() <= PackedTerm::MAX_LEN
-            && n <= ((int)PackedTerm::MAX_LEN - (int)prefix.size()) + maxEdits) {}
+            && (int)pattern.units().size()
+                <= ((int)PackedTerm::MAX_LEN - (int)prefix.size()) + pattern.maxEdits()) {}
 
-  float currentScore() const override { return score; }
+  // Walks only the terms that begin with `run`, which must outlive the walk and
+  // has at least as many units as the pattern's exact lead.
+  FuzzySeekEnum(MemPool& pool, TermsEnum& te, const SimilarPattern& pattern, std::string_view run)
+      : Base(pool, te, run, pattern.automaton(),
+             after(pattern.automaton(), run.substr(std::min(run.size(), pattern.exactLead().size())))),
+        matchable(run.starts_with(pattern.exactLead()) && automaton.canMatch(initialState)) {
+    assert(run.size() <= PackedTerm::MAX_LEN);
+  }
+
+  // Distance of the current term.
+  int currentEdits() const { return edits; }
 };
 
 } // namespace luxir

@@ -88,6 +88,27 @@ TEST_P(CacheHeadroomModes, WarmViewsHaveTheSameIdentityWithNoHeadroomLedgerOrCha
 }
 INSTANTIATE_TEST_SUITE_P(Protection, CacheHeadroomModes, ::testing::Bool());
 
+TEST(CacheHeadroomTest, AStageBorrowsItsRequestsEnrollment) {
+  auto core = std::make_shared<cache::RangeCache>(options());
+  CachedInputFile file(core, source(), {});
+  warm(file);
+  auto pins = std::make_shared<Pins>();
+  ReadScope request(ReadRole::REQUEST, pins);
+  {
+    ReadScope early(ReadScope::Stage{}, request); // Nothing to borrow yet.
+    ASSERT_TRUE(early.tryPin(range(file)));
+    EXPECT_EQ(1u, core->stats().headroomRequests);
+  }
+  ASSERT_TRUE(request.tryPin(range(file)));
+  ReadScope stage(ReadScope::Stage{}, request);
+  auto view = stage.tryPin(range(file, CHUNK, 4));
+  ASSERT_TRUE(view);
+  EXPECT_EQ(request.pin(range(file, CHUNK, 4)).data(), view->data());
+  EXPECT_STREQ("headroom", stage.protection());
+  EXPECT_EQ(1u, core->stats().headroomRequests);
+  EXPECT_EQ(0u, pins->charges);
+}
+
 TEST(CacheHeadroomTest, ColdMaterializationAfterSwitchKeepsTheOriginalTicket) {
   auto core = std::make_shared<cache::RangeCache>(options());
   CachedInputFile file(core, source(), {});
@@ -234,11 +255,12 @@ TEST(CacheHeadroomTest, RequiredAndAdvisoryRoundsShareTheTicketAndDrainTheirFail
   ReadRound demand(reads);
   auto ok = demand.require(range(file)), failed = demand.require(range(file, 2 * CHUNK));
   demand.submit();
-  ASSERT_TRUE(waitForCache([&] { return gate->pending().size() == 1; }));
+  // The advice holds the file's one slot, so the demand's own read goes out beside it.
+  ASSERT_TRUE(waitForCache([&] { return gate->pending().size() == 2; }));
   EXPECT_EQ(0u, core->reclaim(CHUNK, true));
-  gate->complete(gate->pending()[0]);
-  ASSERT_TRUE(waitForCache([&] { return gate->pending().size() == 1; }));
-  gate->complete(gate->pending()[0], readSourceError(gate->identity(), EIO));
+  auto pending = gate->pending();
+  gate->complete(pending[0]);
+  gate->complete(pending[1], readSourceError(gate->identity(), EIO));
   demand.wait();
   ASSERT_TRUE(demand.ok(ok)); EXPECT_FALSE(demand.ok(failed));
   demand.adopt();

@@ -28,6 +28,7 @@
 #include "luxir/search/DocSet.h"
 #include "luxir/query/ExecutionWarnings.h"
 #include "luxir/reader/Space.h"
+#include "luxir/reader/TermFreqStats.h"
 #include "luxir/search/FilterKey.h"
 #include "luxir/search/RequestMemTracker.h"
 #include "luxir/util/Clock.h"
@@ -36,6 +37,8 @@
 namespace luxir {
 
 class IndexReader;
+class PrefixFrequency;
+struct PrefixUseStats;
 
 struct FilterCacheConfig {
   size_t maxBytes = 64ULL * 1024 * 1024;
@@ -52,11 +55,13 @@ struct FilterCacheConfig {
   int32_t minSegmentDocs = 3;
   #endif
   size_t admissionHistorySize = 4096;
-  // Zero inherits admissionHistorySize so both lanes have equal defaults
+  // Zero inherits admissionHistorySize so all lanes have equal defaults
   // while remaining independently configurable.
   size_t wholeAdmissionHistorySize = 0;
   uint32_t admissionThreshold = 2;
   uint64_t recentWorkEpochs = 4096;
+  // Entries without a set, which only remember that they were asked for. The
+  // others are paid for by their bytes. A sweep trims to 90%.
   size_t maxMetadataEntries = 8192;
   size_t maxMetadataBytes = 0;
   // A metadata sweep started by exceeding maxMetadataBytes trims to this
@@ -101,9 +106,12 @@ public:
   class ExistingCandidate;
   class SegmentCandidate;
 
+  // Each lane has a history of its own, so that the many keys of one kind of
+  // traffic do not push out another's. Entries and values are shared.
   enum class AdmissionLane : uint8_t {
     CLAUSE,
-    WHOLE
+    WHOLE,
+    EXPANSION  // A multi-term clause in any role, such as every step of a typed prefix.
   };
 
   class Work {
@@ -192,10 +200,18 @@ public:
     }
   }
 
+  // Something small that a request found out about the reader, beside any documents. The entry
+  // of its key keeps it as a part of the metadata: with a READER_STABLE key for one version of
+  // the reader, otherwise as long as the reader has the same postings, whatever is deleted.
+  struct Fact {
+    virtual ~Fact() = default;
+    virtual size_t ramBytesUsed() const = 0;
+  };
+
   class SegmentValue {
     friend class FilterCache;
 
-    std::unique_ptr<DocSet> docs;
+    std::shared_ptr<DocSet> docs;
     // DocSet payload charge only - key bytes are deliberately excluded
     // (entry-lifetime metadataBytes budget, not value lifetime).
     uint32_t charge;
@@ -209,7 +225,7 @@ public:
     #endif
 
   public:
-    SegmentValue(std::unique_ptr<DocSet> docs,
+    SegmentValue(std::shared_ptr<DocSet> docs,
                  SegmentIdentity identityForTest, uint64_t buildCostNanos,
                  bool claimedBuild);
 
@@ -464,14 +480,13 @@ public:
     std::shared_ptr<const ReaderValue> existingReaderCandidate;
     bool existingAccepted = false;
     bool existingCounts = false;
-    // One allocation per Use; RequestSlot holds a mutex, so it is sized once
-    // and never moved.
-    std::unique_ptr<RequestSlot[]> requestSlots;
-    size_t requestSlotCount;
-    std::vector<SegmentIdentity> readerSegments;
+    // One for each segment, made when the first is needed: a use of a key that
+    // the cache does not know often needs none.
+    std::atomic<RequestSlot*> requestSlots{nullptr};
+    std::span<const SegmentIdentity> readerSegments;  // the registry's
     uint64_t readerCoreGen;
     uint64_t readerVersion;
-    bool admitted;
+    bool admitted = false;
     std::mutex readerStateMutex;
     std::shared_ptr<const ReaderValue> readerPin;
     bool readerPinRequestOwned = false;
@@ -484,17 +499,25 @@ public:
     uint8_t readerAdmissionRecordedLanes = 0;
     // One recency epoch for every hit this Use accepts.
     uint64_t epoch;
+    std::shared_ptr<const Fact> factPin;
 
-    // This Use's remembered raw count while its segment slot identity holds.
-    std::atomic<int32_t>* cardinalityFact(size_t segmentOrd) const;
+    std::unique_ptr<PrefixUseStats> prefixStats;
+    friend class PrefixFrequency;
+
+    RequestSlot& requestSlotAt(size_t segmentOrd) {
+      assert(segmentOrd < readerSegments.size());
+      auto* slots = requestSlots.load(std::memory_order_acquire);
+      return (slots != nullptr ? slots : makeRequestSlots())[segmentOrd];
+    }
+    LUXIR_NOINLINE RequestSlot* makeRequestSlots();
+    SegmentSlot* segmentSlot(size_t segmentOrd) const;
     bool matchesSegment(size_t segmentOrd, IndexReader& reader) const;
 
     Use(FilterCache* cache, FilterKey key, FilterKeyScope scope,
         std::shared_ptr<FilterEntry> entry,
         std::vector<std::shared_ptr<SegmentSlot>> slotsByOrd,
-        std::vector<SegmentIdentity> readerSegments, uint64_t readerCoreGen,
-        uint64_t readerVersion, bool admitted,
-        uint8_t observedAdmissionLanes);
+        std::span<const SegmentIdentity> readerSegments, uint64_t readerCoreGen,
+        uint64_t readerVersion);
 
     friend class FilterCache;
     friend class Probe;
@@ -504,10 +527,14 @@ public:
     void pinValue(size_t segmentOrd,
                   std::shared_ptr<const SegmentValue> value,
                   bool requestOwned = false);
+    // Under the reader state mutex. Returns whether it made the entry.
+    bool admitReaderStable();
+    uint64_t factVersion() const { return scope_ == FilterKeyScope::READER_STABLE ? readerVersion : readerCoreGen; }
     void pinReaderValue(
         const std::shared_ptr<const ReaderValue>& value,
         bool requestOwned = false);
     void releaseRequestClaim(size_t segmentOrd);
+    Probe probe(size_t segmentOrd, Work work, std::optional<double> remainingNanos);
     bool allowsSegmentPopulation(int32_t maxDoc) const;
     void ordinaryUse(size_t segmentOrd, bool populationAllowed);
     void ordinaryReaderUse(bool populationAllowed);
@@ -524,18 +551,33 @@ public:
     std::optional<int32_t> cardinality(size_t segmentOrd) const;
     bool recordCardinality(size_t segmentOrd, int32_t count);
     // Whether this use has metadata that can remember a count for the segment.
-    bool tracksCardinality(size_t segmentOrd) const { return cardinalityFact(segmentOrd) != nullptr; }
+    bool tracksCardinality(size_t segmentOrd) const { return segmentSlot(segmentOrd) != nullptr; }
+    std::optional<TermFreqStats> loadPrefixTerms(size_t segmentOrd) const;
+    void storePrefixTerms(size_t segmentOrd, const TermFreqStats& terms);
+    // What an earlier request has found out, for as long as this Use lives. For the thread
+    // that has the registry.
+    const Fact* loadFact();
+    // Whether a fact can be kept, once it was not there.
+    bool takesFact() const { return entry != nullptr; }
+    void storeFact(std::shared_ptr<const Fact> fact);
 
     // Look only pins existing membership. Acceptance has the same hit and
     // request-local deduplication effects as probe(), including late hits.
     std::optional<SegmentCandidate> look(size_t segmentOrd);
-    Probe accept(SegmentCandidate&& candidate, Work work = Work::assumed());
+    // Without wait, a segment that is being resolved is a BYPASS.
+    Probe accept(SegmentCandidate&& candidate, Work work = Work::assumed(), bool wait = true);
 
     // Known work is charged once before checking the population threshold.
     // Pending work is finalized afterward with charge() or credit().
     // Observation-only work outside a timed scope cannot charge or claim;
     // a resident serve still repays its production as an assumed credit.
     Probe probe(size_t segmentOrd, Work work = Work::assumed());
+    // For an execution that is under way and could finish the set for
+    // remainingNanos more. BUILD says the requests that stopped short have
+    // paid that much. Otherwise a BYPASS: the execution goes on as it is, so a
+    // set that came meanwhile earns no credit. Never waits, as a caller up the
+    // stack may be resolving this very segment; that one then provides the set.
+    Probe probeUnfinished(size_t segmentOrd, Work work, double remainingNanos);
     ReaderProbe probeReaderStable(
         IndexReader& reader, std::span<DocSet* const> domainPerSeg,
         Work work = Work::assumed());
@@ -553,6 +595,14 @@ public:
     std::shared_ptr<const SegmentValue> publishRawByproduct(
         size_t segmentOrd, Probe& probe, std::unique_ptr<DocSet> raw,
         uint64_t buildCostNanos);
+    // Whether an offer has a place for this segment's set.
+    bool takesOffer(size_t segmentOrd) const;
+    // Offers a complete set that the caller keeps and has charged to its
+    // request. The cache shares it, and a set it refuses leaves nothing behind
+    // in the request, so an offer cannot run out of request memory. With a
+    // BUILD probe the set was finished for the cache.
+    void offerShared(size_t segmentOrd, std::shared_ptr<DocSet> raw,
+                     uint64_t buildCostNanos, Probe* probe = nullptr);
     std::shared_ptr<const SegmentValue> offerRaw(
         size_t segmentOrd, std::unique_ptr<DocSet> raw,
         uint64_t buildCostNanos);
@@ -586,6 +636,11 @@ public:
         size_t segmentOrd, RequestMemTracker& tracker,
         std::string_view detail);
     bool wasAdmitted() const { return admitted; }
+    // Whether the cache, or a reader of another lane in this request, may have
+    // something for the key. Otherwise there is nothing to look up or to charge.
+    bool known(AdmissionLane lane) const {
+      return entry != nullptr || observedAdmissionLanes != (uint8_t)(1U << (uint8_t)lane);
+    }
     bool hasAcceptedExisting() const { return existingAccepted; }
     std::optional<int32_t> acceptedCardinality(size_t segmentOrd) const;
     FilterKeyScope scope() const { return scope_; }
@@ -634,16 +689,25 @@ public:
     static thread_local Observation* timedObservation;
     static thread_local size_t timedSegment;
 
+    friend class PrefixFrequency;
+
     static void recordProduction();
+    Use* keep(std::unique_ptr<Use> use);
     UseRegistry(FilterCache* cache, IndexReader& reader, const UseRegistry* related);
 
     friend class FilterCache;
     friend class Use;
     #ifndef NDEBUG
-    std::thread::id owningThread;
+    std::thread::id owningThread;  // The planning thread of the request's round.
     #endif
 
   public:
+    // This thread plans the next round.
+    void adopt() {
+      #ifndef NDEBUG
+      owningThread = std::this_thread::get_id();
+      #endif
+    }
     class SegmentScope {
       UseRegistry& registry;
       size_t segmentOrd;
@@ -682,6 +746,11 @@ public:
     Use* get(const FilterKey& key,
              FilterKeyScope scope = FilterKeyScope::SEGMENT_STABLE,
              AdmissionLane lane = AdmissionLane::CLAUSE);
+    Use* find(const FilterKey& key) const {
+      auto found = uses.find(key);
+      return found == uses.end() ? nullptr : found->second.get();
+    }
+
     // An inert complete-source preflight. countsOnly requires a canonical,
     // delete-free domain and accepts slot facts instead of resident values.
     // acceptExisting commits it; only resident values apply shared-hit effects.
@@ -769,6 +838,9 @@ private:
     std::atomic<bool> building{false};
     std::atomic<std::shared_ptr<const SegmentValue>> value;
     Ledger ledger;
+    // Immutable after installation under the ledger lock. Accounted in the
+    // slot's metadata and retained independently of its membership value.
+    std::optional<TermFreqStats> prefixTerms;
 
     SegmentSlot(uint64_t segId, int32_t maxDoc, SpaceOrdinal space)
       : segId(segId), maxDoc(maxDoc), space(space) {}
@@ -792,6 +864,7 @@ private:
     const FilterKeyScope scope;
     std::atomic<std::shared_ptr<const SlotVector>> slots;
     std::atomic<std::shared_ptr<const ReaderValue>> readerValue;
+    std::atomic<int32_t> values{0};  // Sets it holds, the reader's included.
     std::atomic<bool> readerBuilding{false};
     Ledger ledger;
     std::mutex mutex;
@@ -800,6 +873,10 @@ private:
     size_t slotsCharge = 0;
     bool resident = true;
     std::atomic<bool> readerValueEverPublished{false};
+    // Protected by mutex. factCharge is a share of the metadata like slotsCharge.
+    std::shared_ptr<const Fact> fact;
+    uint64_t factVersion = 0;
+    size_t factCharge = 0;
 
     FilterEntry(FilterKeyScope scope, size_t metadataCharge, uint64_t epoch)
       : scope(scope), slots(std::make_shared<const SlotVector>()),
@@ -882,9 +959,11 @@ private:
       FilterKey, std::shared_ptr<FilterEntry>, FilterKeyHash> entries;
   AdmissionRing clauseAdmission;
   AdmissionRing wholeAdmission;
+  AdmissionRing expansionAdmission;
   std::atomic<std::shared_ptr<const ActiveSnapshot>> activeSegments;
   std::atomic<size_t> residentBytes{0};
   std::atomic<size_t> metadataBytes{0};
+  std::atomic<int64_t> entriesWithoutSet{0};
   std::atomic<uint64_t> epoch{1};
   // Publication joins the list only after releasing its entry and ledger locks.
   std::mutex residentsMutex;
@@ -914,7 +993,6 @@ private:
       + 2 * sizeof(std::shared_ptr<SegmentSlot>);
 
   uint64_t nextEpoch();
-  size_t residentValueCount(const FilterEntry& entry) const;
   double effectiveValueBytes(const FilterEntry& entry, size_t payloadBytes,
                              size_t residentValueCount) const;
   bool isActive(const ActiveSnapshot& snapshot,
@@ -925,15 +1003,13 @@ private:
       const SegmentIdentity& identity);
   std::shared_ptr<FilterEntry> findOrCreateEntry(const FilterKey& key,
                                                  FilterKeyScope scope);
+  // Under the entry's mutex, while it is resident.
+  void chargeFact(FilterEntry& entry, size_t bytes);
   bool eraseEntry(const FilterKey& key,
                   const std::shared_ptr<FilterEntry>& entry);
   std::vector<std::shared_ptr<SegmentSlot>> alignSlots(
       const std::shared_ptr<FilterEntry>& entry,
       std::span<const SegmentIdentity> readerSegments);
-  std::unique_ptr<Use> beginUse(const FilterKey& key, FilterKeyScope scope,
-                                uint64_t readerCoreGen, uint64_t readerVersion,
-                                std::span<const SegmentIdentity> readerSegments,
-                                AdmissionLane lane);
   std::unique_ptr<Use> lookupExisting(
       const FilterKey& key, FilterKeyScope scope,
       uint64_t readerCoreGen, uint64_t readerVersion,
@@ -954,8 +1030,8 @@ private:
   void recordReaderCapacityEviction(
       const std::shared_ptr<const ReaderValue>& value);
   std::shared_ptr<const SegmentValue> publish(
-      Use& use, size_t segmentOrd, Probe* probe, std::unique_ptr<DocSet> raw,
-      bool byproduct, uint64_t buildCostNanos);
+      Use& use, size_t segmentOrd, Probe* probe, std::shared_ptr<DocSet> raw,
+      bool byproduct, uint64_t buildCostNanos, bool keepRefused = true);
   std::shared_ptr<const ReaderValue> publishReaderValue(
       Use& use, ReaderProbe& probe,
       std::vector<std::unique_ptr<DocSet>> liveExact,
@@ -972,10 +1048,17 @@ private:
       const std::shared_ptr<SegmentSlot>& slot,
       const std::shared_ptr<const SegmentValue>& segment,
       const std::shared_ptr<const ReaderValue>& reader);
+  // Every set an entry holds is counted before it is visible, and released by
+  // whoever detaches it.
+  void chargeValue(FilterEntry& entry, size_t bytes);
+  void releaseValue(FilterEntry& entry, size_t bytes);
   template<class Value>
   std::shared_ptr<const Value> detachValue(
-      std::atomic<std::shared_ptr<const Value>>& source, Ledger& ledger,
+      FilterEntry& entry, std::atomic<std::shared_ptr<const Value>>& source, Ledger& ledger,
       std::shared_ptr<const Value> expected = {});
+  bool tooManyEntries() const {
+    return entriesWithoutSet.load(std::memory_order_relaxed) > (int64_t) config.maxMetadataEntries;
+  }
   void maybeSweep();
   void sweepMetadata();
 

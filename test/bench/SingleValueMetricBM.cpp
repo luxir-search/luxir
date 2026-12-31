@@ -83,6 +83,40 @@ void BM_SingleValueMetric(benchmark::State& state, std::string_view metric, bool
   state.counters["docs"] = (double)fixture.numDocs;
 }
 
+// A histogram with a stats sub-aggregation, as a gateway sends it: a
+// bounds:data range facet of fifty buckets whose children are reducers over
+// the metric field. Over the multi-valued fields the reducers join the count
+// pass in every segment, as the plain metrics over the single-valued ones do.
+void BM_SingleValueHistogram(benchmark::State& state, bool multi) {
+  SingleValueFixture fixture;
+  std::string json = multi
+      ? R"j({"limit":0,"ops":{"h":{"range_facet":{"field":"qty_is","bounds":"data","gap":20,"ops":{)j"
+        R"j("lo":"min(min(qty_is))","hi":"max(max(qty_is))","total":"sum(sum(qty_is))",)j"
+        R"j("n":"sum(count(qty_is))","mean":"sum(sum(qty_is)) / sum(count(qty_is))"}}}}})j"
+      : R"j({"limit":0,"ops":{"h":{"range_facet":{"field":"qty_i","bounds":"data","gap":20,"ops":{)j"
+        R"j("lo":"min(qty_i)","hi":"max(qty_i)","total":"sum(qty_i)",)j"
+        R"j("n":"sum(count(qty_i))","mean":"avg(qty_i)"}}}}})j";
+  auto run = [&]() {
+    auto req = localReq(fixture.helper.getSearchEngine());
+    parseQueryRequest(json, req->rawRequest(), req->mr);
+    req->collection(SingleValueFixture::collectionName);
+    req->execute(false);
+    return req;
+  };
+  {
+    auto req = run();
+    if (!req->ok()) {
+      state.SkipWithError(req->errorMsg());
+      return;
+    }
+  }
+  for (auto _ : state) {
+    auto req = run();
+    benchmark::DoNotOptimize(req->responses[0]->proto);
+  }
+  state.counters["docs"] = (double)fixture.numDocs;
+}
+
 void BM_SingleValueProgram(benchmark::State& state, std::string_view expression, bool rescore) {
   SingleValueFixture fixture;
   auto run = [&]() {
@@ -117,6 +151,8 @@ LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, root_avg_multi, "sum(sum(price_ds)
 LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, root_avg_single, "avg(price_d)", false);
 LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, root_max_multi, "max(max(price_ds))", false);
 LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, root_max_single, "max(price_d)", false);
+LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, root_min_int_multi, "min(min(qty_is))", false);
+LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, root_min_int_single, "min(qty_i)", false);
 LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, root_sum_int_multi, "sum(sum(qty_is))", false);
 LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, root_sum_int_single, "sum(qty_i)", false);
 LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, terms_avg_multi, "sum(sum(price_ds)) / sum(count(price_ds))", true);
@@ -125,6 +161,8 @@ LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, terms_max_multi, "max(max(price_ds
 LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, terms_max_single, "max(price_d)", true);
 LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, terms_sum_int_multi, "sum(sum(qty_is))", true);
 LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, terms_sum_int_single, "sum(qty_i)", true);
+LUXIR_BENCHMARK_CAPTURE(BM_SingleValueHistogram, stats_multi, true);
+LUXIR_BENCHMARK_CAPTURE(BM_SingleValueHistogram, stats_single, false);
 LUXIR_BENCHMARK_CAPTURE(BM_SingleValueProgram, sort_max_multi, "max(price_ds) * 2", false);
 LUXIR_BENCHMARK_CAPTURE(BM_SingleValueProgram, sort_max_single, "price_d * 2", false);
 LUXIR_BENCHMARK_CAPTURE(BM_SingleValueProgram, rescore_max_multi, "max(price_ds) * 2", true);

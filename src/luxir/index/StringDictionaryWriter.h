@@ -7,6 +7,7 @@
 
 #include "luxir/codec/StringDictionary.h"
 #include "luxir/index/IntColWriter.h"
+#include "luxir/index/OrdColWriter.h"
 #include "luxir/index/PostingsWriter.h"
 #include "luxir/reader/FieldParts.h"
 
@@ -14,9 +15,9 @@ namespace luxir {
 
 // Writes a finished dictionary as a bytes column: the sorted entries, their
 // end offsets when their sizes differ, and the entry ordinal of every value
-// rank, which `forEachOrd` hands its visitor in rank order. It always runs,
-// though a single entry keeps no ordinals. `plainBytes` is the size of the
-// values as a plain column.
+// rank, which `forEachOrd` hands its visitor in rank order, as an ord column
+// of PREDICTED blocks (ordinals stored from 1). `plainBytes` is the size of
+// the values as a plain column.
 template <class ForEachOrd>
 field_parts::BytesColumn writeStringDictionary(PostingsWriter& postingsWriter, MemPool& pool,
                                                const StringDictionary& dictionary, uint64_t plainBytes,
@@ -40,15 +41,14 @@ field_parts::BytesColumn writeStringDictionary(PostingsWriter& postingsWriter, M
     column.endOffsets = endOffsets.finish(postingsWriter, std::move(out));
   }
 
-  if (entries.size() == 1) {
-    forEachOrd([](uint32_t) {});
-    return column;
-  }
   auto out = postingsWriter.getOutputStream();
-  DictionaryOrdsWriter ords(*out);
-  forEachOrd([&](uint32_t ord) { ords.add(ord); });
-  ords.finish();
-  column.ords = postingsWriter.finishStream(std::move(out));
+  uint64_t start = out->size();
+  PredictedOrdsWriter ords(*out);
+  forEachOrd([&](uint32_t ord) { ords.add(ord + 1); });
+  column.ords.valuesBytes = ords.finish();
+  column.ords.mode = field_parts::OrdMode::PREDICTED;
+  column.ords.indexing = field_parts::OrdIndexing::RANK;
+  column.ords.location = postingsWriter.finishStream(std::move(out)).location.addOffset(start);
   return column;
 }
 

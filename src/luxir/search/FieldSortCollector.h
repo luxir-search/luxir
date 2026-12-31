@@ -5,9 +5,11 @@
 
 #include "luxir/query/PostingsUnion.h"
 #include "luxir/search/Collector.h"
+#include "luxir/search/MatchKeyComparator.h"
 #include "luxir/search/SortField.h"
 #include "luxir/util/heap.h"
 #include "luxir/util/luxir_util.h"
+#include "luxir/value/PluginValueFunction.h"
 #include "luxir/value/ValueExpr.h"
 #include <algorithm>
 #include <bit>
@@ -36,6 +38,7 @@ class FieldCollector : public FieldSortControls {
   int64_t keys[KEY_BUFFER_SIZE];
 
 public:
+  using SegmentKeys = FieldComparator::SegmentKeys;
   [[no_unique_address]] std::conditional_t<Collapsed,
       std::unique_ptr<Admission>, NoCollapseAdmission> groups;
 
@@ -87,6 +90,13 @@ public:
       bool cacheValid = false;
       bool isDouble = false;
       bool desc = false;
+      bool missingFirst = false;
+      // A missing literal makes every slot valid: missing values take it.
+      bool hasLiteral = false;
+      ExprSlot literal;
+      // The primary clause's pruner, for a sort on a bare plugin call
+      // (FieldCollector::primaryPruner).
+      std::unique_ptr<SortKeyPruner> pruner;
     };
     std::unique_ptr<ExprState> expr;
 
@@ -94,6 +104,8 @@ public:
       : descriptor(descriptor) {
       if (descriptor.getKind() == SortClause::COLUMN) {
         comparator = descriptor.getSortField().createComparator(*reader);
+      } else if (descriptor.getKind() == SortClause::MATCH) {
+        comparator = std::make_unique<MatchKeyComparator>(descriptor.getMatchOrder(), descriptor.getOrder() == SortField::DESC);
       } else if (descriptor.getKind() == SortClause::EXPR) {
         expr = std::make_unique<ExprState>();
         expr->fields.resize(descriptor.getValueProgram().nodes.size());
@@ -101,7 +113,26 @@ public:
         expr->isDouble =
             descriptor.getValueProgram().root().type == ValueType::DOUBLE;
         expr->desc = descriptor.getOrder() == SortField::DESC;
+        const SortClause::ExprMissing& missing = descriptor.getExprMissing();
+        expr->missingFirst = missing.edge == FieldComparator::MISSING_FIRST;
+        expr->hasLiteral = missing.hasLiteral;
+        if (missing.hasLiteral) {
+          expr->literal.valid = true;
+          if (expr->isDouble) expr->literal.value.doubleValue = missing.doubleValue;
+          else expr->literal.value.intValue = missing.intValue;
+        }
       }
+    }
+
+    ExprSlot slotOf(const ValueResult& result) const {
+      if (!result.valid && expr->hasLiteral) return expr->literal;
+      ExprSlot slot;
+      slot.valid = result.valid;
+      if (result.valid) {
+        if (expr->isDouble) slot.value.doubleValue = result.doubleValue;
+        else slot.value.intValue = result.intValue;
+      }
+      return slot;
     }
 
     void resetCache() {
@@ -123,12 +154,7 @@ public:
     }
 
     LUXIR_NOINLINE void copyCurrent(int32_t slot, segdoc doc, float score) {
-      const ValueResult& result = current(doc, score);
-      ExprSlot& target = expr->slots[(size_t)slot];
-      target.valid = result.valid;
-      if (!result.valid) return;
-      if (expr->isDouble) target.value.doubleValue = result.doubleValue;
-      else target.value.intValue = result.intValue;
+      expr->slots[(size_t)slot] = slotOf(current(doc, score));
     }
 
     void copyFrom(int32_t slot, const RuntimeClause& other, int32_t otherSlot) {
@@ -136,7 +162,10 @@ public:
     }
 
     int compareValues(const ExprSlot& left, const ExprSlot& right) const {
-      if (left.valid != right.valid) return left.valid ? -1 : 1;
+      // Missing values sit at a fixed edge under either direction.
+      if (left.valid != right.valid) {
+        return (left.valid ? -1 : 1) * (expr->missingFirst ? -1 : 1);
+      }
       if (!left.valid) return 0;
       int cmp = expr->isDouble
           ? (left.value.doubleValue > right.value.doubleValue)
@@ -152,14 +181,7 @@ public:
     }
 
     LUXIR_NOINLINE int compareCurrent(int32_t left, segdoc doc, float score) const {
-      const ValueResult& result = current(doc, score);
-      ExprSlot candidate;
-      candidate.valid = result.valid;
-      if (result.valid) {
-        if (expr->isDouble) candidate.value.doubleValue = result.doubleValue;
-        else candidate.value.intValue = result.intValue;
-      }
-      return compareValues(expr->slots[(size_t)left], candidate);
+      return compareValues(expr->slots[(size_t)left], slotOf(current(doc, score)));
     }
   };
 
@@ -178,6 +200,20 @@ public:
   // (measured ~40% slower on match-all single-field sort benchmarks).
   FieldComparator* soleColumn = nullptr;
   RuntimeClause* soleExpr = nullptr;
+  // The primary column when it offers key gathers (KeyBatch) and the rest of
+  // the sort can be resolved without scores: the sole clause, or the lead of a
+  // multi-clause sort. Collapse keeps the group protocol on sole-clause sorts.
+  // tiedTail marks the latter: gathered keys settle everything but primary
+  // ties, which walk clauses 1..n against the bottom, and admissions copy
+  // those clauses into the slot beside the key. tailDoc is the doc those reads
+  // last positioned tail columns at (rewind on a backward read). The second
+  // clause can be ahead of it, at gatheredDoc, the last whose key was gathered.
+  // So a driver may go on behind gatheredDoc or go back before tailDoc, but not
+  // return to a doc between them, which positionTail asserts.
+  FieldComparator* keyColumn = nullptr;
+  bool tiedTail = false;
+  int32_t tailDoc = -1;
+  int32_t gatheredDoc = -1;
   bool hasExpr = false;
   bool needsScores = true;
   bool needsSort = true;
@@ -244,34 +280,66 @@ public:
   LeafDescent leafDescent = LeafDescent::UNDECIDED;
   int32_t nextProbeDoc = 0;
   bool candidatesDisabled = false;
+  // The primary clause's SortKeyPruner (a sort on a bare plugin call whose
+  // missing values sort last with no literal), owned by its ExprState; null
+  // for every other sort. It answers no more in this segment once it has
+  // said it has nothing for it.
+  SortKeyPruner* primaryPruner = nullptr;
+  bool prunerUnsupported = false;
+  // The primary column's keys in the current segment when its leaves cover
+  // value ranks (FieldComparator::rankedKeys): the best leaves seed the heap.
+  std::optional<FieldComparator::SegmentKeys> rankedKeys;
+  int64_t rankedSeedLeaves = 0;
+  // The current segment, to rebind the clauses after a seed round.
+  const IndexReader::Segment* currentSegment = nullptr;
+  // The runs of the current segment the seed windows of every round so far
+  // visited, sorted, disjoint and inside it (takeSeedWindows), and the last
+  // round's new runs.
+  std::vector<DocIdRun> seedRuns;
+  std::vector<DocIdRun> seedRoundRuns;
+  std::vector<DocIdRun> seedScratch;
+
+  class ExpressionBindings;
+  // The value programs bound to the current segment, while one is.
+  ExpressionBindings* activeBindings = nullptr;
 
   class ExpressionBindings {
   public:
     MemPool::ScopeGuard scope;
     FieldCollector& collector;
+    MemPool& pool;
+    IndexReader::Segment& segment;
 
     ExpressionBindings(FieldCollector& collector, MemPool& pool,
                        IndexReader::Segment& segment)
-        : scope(pool), collector(collector) {
+        : scope(pool), collector(collector), pool(pool), segment(segment) {
       try {
-        for (RuntimeClause& clause : collector.clauses) {
-          if (clause.descriptor.getKind() != SortClause::EXPR) continue;
-          clause.expr->expression =
-              clause.descriptor.getValueProgram().bind(pool, segment, clause.expr->fields);
-          clause.resetCache();
-        }
+        bind();
       } catch (...) {
         clearPointers();
         throw;
       }
+      collector.activeBindings = this;
     }
 
     ~ExpressionBindings() {
+      collector.activeBindings = nullptr;
       clearPointers();
     }
 
     ExpressionBindings(const ExpressionBindings&) = delete;
     ExpressionBindings& operator=(const ExpressionBindings&) = delete;
+
+    // Binds every value program to the segment again, from its start: after
+    // a seed round, before the next round or the sweep rewinds.
+    void bind() {
+      for (RuntimeClause& clause : collector.clauses) {
+        if (clause.descriptor.getKind() != SortClause::EXPR) continue;
+        clause.expr->expression =
+            clause.descriptor.getValueProgram().bind(pool, segment, clause.expr->fields);
+        clause.resetCache();
+      }
+    }
 
   private:
     void clearPointers() {
@@ -302,6 +370,13 @@ public:
     for (const auto& clause : clauses) {
       this->clauses.emplace_back(clause, reader);
     }
+    // A trailing ascending DOC clause only restates the final segdoc tie-break
+    // (compare); dropping it makes the sort its prefix.
+    while (this->clauses.size() > 1
+           && this->clauses.back().descriptor.getKind() == SortClause::DOC
+           && this->clauses.back().descriptor.getOrder() == SortField::ASC) {
+      this->clauses.pop_back();
+    }
     if (this->clauses.size() == 1 && this->clauses[0].comparator != nullptr) {
       soleColumn = this->clauses[0].comparator.get();
     } else if (this->clauses.size() == 1
@@ -310,6 +385,30 @@ public:
     }
     for (const RuntimeClause& clause : this->clauses) {
       hasExpr |= clause.descriptor.getKind() == SortClause::EXPR;
+    }
+    bool sole = this->clauses.size() == 1;
+    bool resolvableUnscored = !needsScores && !Collapsed
+        && std::none_of(this->clauses.begin(), this->clauses.end(),
+            [](const RuntimeClause& clause) {
+              return clause.descriptor.getKind() == SortClause::SCORE;
+            });
+    if ((sole || resolvableUnscored) && this->clauses[0].comparator != nullptr
+        && this->clauses[0].comparator->keyBatch() != nullptr) {
+      keyColumn = this->clauses[0].comparator.get();
+      tiedTail = !sole;
+    }
+    RuntimeClause& primary = this->clauses[0];
+    if (topCount > 0 && primary.descriptor.getKind() == SortClause::EXPR) {
+      const ValueNode& root = primary.descriptor.getValueProgram().root();
+      const SortClause::ExprMissing& missing = primary.descriptor.getExprMissing();
+      // A pruner never sees a missing key: docs without a value must lose
+      // to every bottom that has one.
+      if (root.plugin != nullptr && missing.edge == FieldComparator::MISSING_LAST
+          && !missing.hasLiteral) {
+        primary.expr->pruner = root.plugin->createPruner(
+            *reader, {primary.expr->desc, (ValueCallMode)root.intValue});
+        primaryPruner = primary.expr->pruner.get();
+      }
     }
   }
 
@@ -340,6 +439,13 @@ public:
     segmentSourceCost = sourceCost;
     segmentWalkCard = 0;
     segmentMaxDoc = segment.maxDoc();
+    tailDoc = -1;
+    gatheredDoc = -1;
+    currentSegment = &segment;
+    seedRuns.clear();
+    seedRoundRuns.clear();
+    prunerUnsupported = false;
+    if (primaryPruner != nullptr) primaryPruner->setSegment(segment);
     for (auto& clause : clauses) {
       clause.resetCache();
       if (clause.comparator != nullptr) {
@@ -360,6 +466,10 @@ public:
       leavesBeforeKeyFloor =
           primaryKeys->leavesBoundedBefore(primaryKeys->keyFloor());
       leavesOutsideValues = primaryKeys->leavesOutside();
+    }
+    rankedKeys.reset();
+    if (topCount > 0 && clauses[0].comparator != nullptr && !disableKeyGatherForTests) {
+      rankedKeys = clauses[0].comparator->rankedKeys(primaryValues);
     }
     if (topCount > 0 && pq.size() == (size_t)topCount) setBottom();
   }
@@ -410,11 +520,14 @@ public:
   // still needed at that key - the tie rule skips a leaf whose best key ties
   // the bottom once the heap's tied entries come first in segdoc order, so
   // a heavily tied bottom needs its first few tied leaves, not all of them.
+  // A later sort clause breaks ties instead of segdoc (tieSkips false): every
+  // leaf bounded at the bottom must be visited.
   static int64_t visitFloorAt(const FieldComparator::SegmentKeys& segment,
-                              int64_t bottom, int64_t card, int64_t topCount) {
+                              int64_t bottom, int64_t card, int64_t topCount,
+                              bool tieSkips = true) {
     int64_t strict = segment.leavesBoundedBefore(bottom);
     int64_t tied = segment.leavesBoundedAtOrBefore(bottom) - strict;
-    if (tied <= 1) return strict + tied;
+    if (tied <= 1 || !tieSkips) return strict + tied;
     double before = segment.fractionBefore(bottom);
     double through = bottom == std::numeric_limits<int64_t>::max()
         ? 1.0 : segment.fractionBefore(bottom + 1);
@@ -435,14 +548,20 @@ public:
   // heap read as holding the same share of it.
   int64_t predictedVisitFloor(int64_t card, int64_t depth = 0) const {
     assert(primaryKeys.has_value());
-    if (card <= 0 || primaryKeys->values() <= 0) return 0;
+    return predictedVisitFloor(*primaryKeys, card, depth);
+  }
+
+  // The same for a segment not yet bound.
+  int64_t predictedVisitFloor(const FieldComparator::SegmentKeys& keys,
+                              int64_t card, int64_t depth = 0) const {
+    if (card <= 0 || keys.values() <= 0) return 0;
     if (depth <= 0) depth = topCount;
     int64_t bottomKey = heapFull() ? bottomPrimaryKey() : 0;
     int64_t heapSize = (int64_t)pq.size() * depth / topCount;
-    auto bottom = predictBottom(*primaryKeys, card, depth, heapSize,
-                                bottomKey);
-    return bottom.has_value() ? visitFloorAt(*primaryKeys, *bottom, card, depth)
-                              : primaryKeys->leafCount();
+    auto bottom = predictBottom(keys, card, depth, heapSize, bottomKey);
+    return bottom.has_value()
+        ? visitFloorAt(keys, *bottom, card, depth, clauses.size() == 1)
+        : keys.leafCount();
   }
 
   // Where a doc-order walk of the current segment meets its best keys: the
@@ -483,8 +602,26 @@ public:
   // bound a per-segment estimate cannot see.
   int64_t leavesWithinBottom() const {
     assert(primaryKeys.has_value());
-    if (!heapFull()) return primaryKeys->leafCount();
-    return primaryKeys->leavesBoundedAtOrBefore(bottomPrimaryKey());
+    return leavesWithinBottom(*primaryKeys);
+  }
+
+  int64_t leavesWithinBottom(const FieldComparator::SegmentKeys& keys) const {
+    if (!heapFull()) return keys.leafCount();
+    return keys.leavesBoundedAtOrBefore(bottomPrimaryKey());
+  }
+
+  // Whether a domain that is exactly the docs inside the envelope of `keys`,
+  // `card` of them, is served off the column (ValueRangeSortDomain) rather
+  // than produced first. Producing costs at least a scanned doc per match, and
+  // the leaves bound order visits inside the envelope cost kRangeLeafCost each.
+  // The floor needs no caution here: domain and key are the same column.
+  bool rangeSortPays(const FieldComparator::SegmentKeys& keys, int64_t card) const {
+    if (card <= 0 || keys.values() <= 0) return false;
+    auto outside = keys.leavesOutside();
+    int64_t visits = std::min({predictedVisitFloor(keys, card), leavesWithinBottom(keys),
+                               keys.leafCount() - outside.worst}) - outside.best;
+    return (double)std::max<int64_t>(0, visits) * ExactDomainSortCosts::kRangeLeafCost
+        < (double)card;
   }
 
   // The current segment, whole, as the field-sort costs read it
@@ -538,17 +675,18 @@ public:
                                                 Query::ExecutionUse::MATCH_WINDOWS);
   }
 
-  // COLUMN comparators bake direction into their stored values (sortMultiplier).
+  // COLUMN and MATCH comparators bake direction into their stored values.
   // SCORE, DOC, and EXPR apply direction in this clause walk.
   template <bool Member = false>
   int compareRank(const SortDoc& docA, const SortDoc& docB,
               CompareSource source = CompareSource::LOCAL,
-              const FieldCollector* other = nullptr) const {
-    for (size_t i = 0; i < clauses.size(); i++) {
+              const FieldCollector* other = nullptr, size_t from = 0) const {
+    for (size_t i = from; i < clauses.size(); i++) {
       const auto& clause = clauses[i];
       int cmp = 0;
       switch (clause.descriptor.getKind()) {
         case SortClause::COLUMN:
+        case SortClause::MATCH:
           if (source == CompareSource::CURRENT_DOC) {
             if constexpr (Member) {
               cmp = clause.comparator->compareCurrent(docA.slot, docA.doc, docB.doc);
@@ -596,8 +734,8 @@ public:
   template <bool Member = false>
   int compare(const SortDoc& docA, const SortDoc& docB,
               CompareSource source = CompareSource::LOCAL,
-              const FieldCollector* other = nullptr) const {
-    int cmp = compareRank<Member>(docA, docB, source, other);
+              const FieldCollector* other = nullptr, size_t from = 0) const {
+    int cmp = compareRank<Member>(docA, docB, source, other, from);
     if (cmp != 0) return cmp;
     return (docA.doc > docB.doc) - (docA.doc < docB.doc);
   }
@@ -623,6 +761,7 @@ public:
       cmp = soleExpr->compareCurrent(bottom.slot, doc, score);
       if (cmp == 0) cmp = (bottom.doc > doc) - (bottom.doc < doc);
     } else {
+      if (tiedTail) positionTail(docid);
       cmp = compareCurrentDoc(bottom, doc, score);
     }
     // Losing to the floor cannot enter a new group or improve a retained
@@ -665,6 +804,7 @@ public:
   // slot storage, without constructing a heap or collector for every bucket.
   void fold(int32_t slot, std::optional<SortDoc>& head, segdoc doc, float score) {
     SortDoc candidate(doc, score, slot);
+    if (tiedTail) positionTail(doc.docId());
     if (head && compare<true>(*head, candidate, CompareSource::CURRENT_DOC) <= 0) return;
     ensureSlotCapacity((int64_t)slot + 1);
     copy(slot, doc, score);
@@ -714,7 +854,7 @@ public:
     assert(heapFull());
     return classifyKeyBlock(segment, firstUnseenDoc, best,
                             batch->slotKeys[pq.top().slot], pq.top().doc,
-                            soleColumn != nullptr);
+                            clauses.size() == 1);
   }
 
   bool heapFull() const {
@@ -736,14 +876,15 @@ public:
 
   using KeyBlockPlan = FieldSortKeyBlockPlan;
 
-  // Non-null batch only when ranking is active and the sole primary clause
-  // offers order-independent masked leaf gathers (dense single-valued
-  // numeric column) with two-level bounds.
+  // Non-null batch only when ranking is active and the primary clause offers
+  // order-independent masked leaf gathers (dense single-valued numeric column)
+  // with two-level bounds. Secondary clauses are resolved at admission
+  // (keyColumn, tiedTail); bounds only ever speak for the primary.
   KeyBlockPlan maskedKeyBlockPlan() {
     KeyBlockPlan plan;
     FieldComparator::KeyBatch* batch;
-    if (topCount > 0 && !disableKeyGatherForTests && soleColumn != nullptr
-        && (batch = soleColumn->keyBatch()) != nullptr
+    if (topCount > 0 && !disableKeyGatherForTests && keyColumn != nullptr
+        && (batch = keyColumn->keyBatch()) != nullptr
         && batch->supportsMaskedLeafGather() && batch->leafBlockSize() != 0) {
       plan = {batch, batch->keyBlockSize(), batch->keyBlockCount(),
               batch->leafBlockSize(), batch->leafBlockCount()};
@@ -780,10 +921,15 @@ public:
     if (blockSize == 0) {
       if (topCount > 0 && clauses[0].comparator != nullptr && !disableKeyGatherForTests) {
         bool full = heapFull();
+        if (full && rankedKeys.has_value()) {
+          clauses[0].comparator->splitByLeaves(rankedKeysDescend());
+        }
         if (auto range = clauses[0].comparator->competitiveBlocks(
                 full ? pq.top().slot : -1, full ? pq.top().doc : segdoc(segment, 0), segment, from, clauses.size() == 1)) {
-          return {range->begin, range->end};
+          return clampedRange(*range, from);
         }
+      } else if (primaryPruner != nullptr && !disableKeyGatherForTests) {
+        return prunerRange(from);
       }
       return candidateRange(segment, from);
     }
@@ -856,6 +1002,224 @@ public:
     return {doc, blockEnd(block, blockSize)};
   }
 
+  // A competitive-doc hook's answer (competitiveBlocks, competitiveDocs) as
+  // a range the drivers can follow: it starts at or after `from` and holds a
+  // doc. An answer before from would revisit collected docs, an empty one
+  // would stall the query on the same doc.
+  static CompetitiveRange clampedRange(DocIdRun run, int32_t from) {
+    if (run.begin == PostingsReader::END) return {PostingsReader::END, PostingsReader::END};
+    int32_t begin = std::max(run.begin, from);
+    return {begin, std::max(run.end, begin + 1)};
+  }
+
+  // The primary pruner's next competitive range from `from`. Until the heap
+  // fills it has no bound, so the collector asks again about topCount docs
+  // on; under a missing bottom every doc with a value competes.
+  CompetitiveRange prunerRange(int32_t from) {
+    if (prunerUnsupported) return {from, PostingsReader::END};
+    auto later = [&](int64_t docs) {
+      return CompetitiveRange{from, (int32_t)std::min<int64_t>(
+          (int64_t)from + docs, (int64_t)PostingsReader::END)};
+    };
+    if (!heapFull()) return later(std::max<int64_t>(topCount, 16));
+    const RuntimeClause& primary = clauses[0];
+    const typename RuntimeClause::ExprSlot& bottom = primary.expr->slots[(size_t)pq.top().slot];
+    if (!bottom.valid) return later(CANDIDATE_PROBE_INTERVAL);
+    ValueResult key = primary.expr->isDouble ? ValueResult::floating(bottom.value.doubleValue)
+                                             : ValueResult::integer(bottom.value.intValue);
+    auto run = primaryPruner->competitiveDocs(key, from, sourceDocsFrom(from));
+    if (!run.has_value()) {
+      prunerUnsupported = true;
+      return {from, PostingsReader::END};
+    }
+    if (run->begin == PostingsReader::END) skipCount(SkipStats::fieldSortPrunerTerminations);
+    return clampedRange(*run, from);
+  }
+
+  // The docs the source still produces in the current segment from `from`
+  // on, assuming they spread evenly over it; the docs left when its cost is
+  // unknown.
+  int64_t sourceDocsFrom(int32_t from) const {
+    int64_t left = std::max<int64_t>(0, (int64_t)segmentMaxDoc - from);
+    if (segmentSourceCost > 0 && segmentMaxDoc > 0) {
+      left = std::min<int64_t>(segmentSourceCost, segmentMaxDoc) * left / segmentMaxDoc;
+    }
+    return left;
+  }
+
+  // Whether the current segment has seed windows: the primary pruner's
+  // (SortKeyPruner::seedWindows), or the best leaves of rankedKeys.
+  bool offersSeedWindows() const {
+    if (topCount == 0) return false;
+    if (primaryPruner != nullptr) return primaryPruner->offersSeedWindows();
+    return rankedKeys.has_value() && rankedKeys->values() > 0;
+  }
+
+  // The docs of the segment a walk collects that have a value, as an estimate.
+  // An envelope is a fact about every doc collected: each one has a value.
+  int64_t rankedCard() const {
+    int64_t source = segmentWalkCard > 0 ? segmentWalkCard : segmentSourceCost;
+    source = source > 0 ? std::min<int64_t>(source, segmentMaxDoc) : segmentMaxDoc;
+    if (primaryValues.has_value()) return std::max<int64_t>(1, source);
+    return std::max<int64_t>(1, (int64_t)((double)source * rankedKeys->values()
+                                          / std::max(1, segmentMaxDoc)));
+  }
+
+  // descendsToLeaves for rankedKeys: the same price, with the leaves the
+  // current bottom admits.
+  bool rankedKeysDescend() {
+    if (leafDescent == LeafDescent::UNDECIDED) {
+      bool descend = false;
+      if (forceLeafDescentForTests.has_value()) {
+        descend = *forceLeafDescentForTests;
+      } else if (rankedKeys->values() > 0) {
+        assert(heapFull());
+        const FieldComparator::SegmentKeys& keys = *rankedKeys;
+        int64_t card = rankedCard();
+        int64_t leaves = keys.leafCount();
+        auto outside = keys.leavesOutside();
+        int64_t inside = leaves - std::min(leaves, outside.best + outside.worst);
+        int64_t bottomKey = bottomPrimaryKey();
+        auto predicted = predictBottom(keys, card, topCount, (int64_t)pq.size(), bottomKey);
+        int64_t floor = visitFloorAt(keys, predicted.value_or(bottomKey), card, topCount,
+                                     clauses.size() == 1);
+        descend = ExactDomainSortCosts::walkDescends(
+            {card, leaves, floor, keys.leavesBoundedAtOrBefore(bottomKey),
+             outside.best, inside, 0, topCount});
+      }
+      leafDescent = descend ? LeafDescent::ON : LeafDescent::OFF;
+    }
+    return leafDescent == LeafDescent::ON;
+  }
+
+  // At most this share of a segment's leaves is worth visiting out of order,
+  // so a segment of fewer leaves is not seeded.
+  static constexpr int64_t kRankedSeedShare = 8;
+
+  // The docs of the leaves a bound-driven traversal is expected to visit: with
+  // them in the heap, the sweep skips nearly every other leaf from its start.
+  // Later rounds double them, for a query sparser there than overall. None when
+  // docs without a value outrank the predicted bottom, since those lie anywhere.
+  void rankedSeedWindows(int32_t round, std::vector<DocIdRun>& out) {
+    const auto& column = *clauses[0].comparator;
+    const FieldComparator::SegmentKeys& keys = *rankedKeys;
+    int64_t leaves = keys.leafCount();
+    // Bound order starts with the leaves past the envelope's best edge.
+    int64_t past = std::min(leaves, keys.leavesOutside().best);
+    if (round == 0) {
+      rankedSeedLeaves = 0;
+      int64_t card = rankedCard();
+      auto bottom = predictBottom(keys, card, topCount, (int64_t)pq.size(),
+                                  heapFull() ? bottomPrimaryKey() : 0);
+      if (!bottom.has_value() || column.missingKey() <= *bottom) return;
+      rankedSeedLeaves =
+          visitFloorAt(keys, *bottom, card, topCount, clauses.size() == 1) - past;
+    } else {
+      rankedSeedLeaves *= 2;
+    }
+    if (rankedSeedLeaves > leaves / kRankedSeedShare) return;
+    for (int64_t i = 0; i < std::min(rankedSeedLeaves, leaves - past); i++) {
+      int64_t leaf = keys.leafAt(past + i);
+      if (keys.leafIntersectsValues(leaf)) out.push_back(column.leafDocs(leaf));
+    }
+  }
+
+  // Seed rounds after the first one, asked while the heap is not full.
+  static constexpr int32_t kMaxSeedWindowRounds = 4;
+
+  // The primary pruner's seed windows of `round` for the current segment
+  // (round 0 starts over), sorted, merged where they overlap or touch,
+  // clamped to the segment, without empty ones and without the runs earlier
+  // rounds visited: whatever the pruner answers, each doc is in at most one
+  // window of all rounds and a round's windows ascend, as window production
+  // needs. The answer joins the visited runs (seededRuns).
+  std::span<const DocIdRun> takeSeedWindows(int32_t round) {
+    if (round == 0) seedRuns.clear();
+    seedRoundRuns.clear();
+    if (!offersSeedWindows()) return {};
+    if (primaryPruner == nullptr) {
+      rankedSeedWindows(round, seedRoundRuns);
+    } else {
+      SortKeyPruner::SeedRequest request;
+      request.matches = topCount;
+      request.sourceDocs = segmentSourceCost > 0
+          ? std::min<int64_t>(segmentSourceCost, segmentMaxDoc) : segmentMaxDoc;
+      if (heapFull()) {
+        const auto& bottom = clauses[0].expr->slots[(size_t)pq.top().slot];
+        if (bottom.valid) {
+          request.bottom = clauses[0].expr->isDouble ? ValueResult::floating(bottom.value.doubleValue)
+                                                     : ValueResult::integer(bottom.value.intValue);
+        }
+      }
+      request.round = round;
+      request.collected = (int64_t)pq.size();
+      primaryPruner->seedWindows(request, seedRoundRuns);
+    }
+    normalizeSeedRuns(seedRoundRuns);
+    if (!seedRuns.empty() && !seedRoundRuns.empty()) {
+      // Both lists are sorted and disjoint: cut the visited runs out.
+      seedScratch.clear();
+      size_t run = 0;
+      for (DocIdRun window : seedRoundRuns) {
+        while (run < seedRuns.size() && seedRuns[run].end <= window.begin) run++;
+        for (size_t i = run; i < seedRuns.size() && seedRuns[i].begin < window.end; i++) {
+          if (seedRuns[i].begin > window.begin) {
+            seedScratch.push_back({window.begin, seedRuns[i].begin});
+          }
+          window.begin = std::max(window.begin, seedRuns[i].end);
+        }
+        if (window.begin < window.end) seedScratch.push_back(window);
+      }
+      seedRoundRuns.swap(seedScratch);
+    }
+    seedRuns.insert(seedRuns.end(), seedRoundRuns.begin(), seedRoundRuns.end());
+    normalizeSeedRuns(seedRuns);
+    return seedRoundRuns;
+  }
+
+  // Whether to ask the pruner for seed round `round` (> 0): the earlier
+  // rounds left the heap short, so pruning could not start.
+  bool wantsSeedRound(int32_t round) const {
+    return round <= kMaxSeedWindowRounds && !heapFull();
+  }
+
+  // Every run the seed rounds of the current segment visited, for the sweep
+  // to jump.
+  std::span<const DocIdRun> seededRuns() const { return seedRuns; }
+
+  void normalizeSeedRuns(std::vector<DocIdRun>& runs) const {
+    for (DocIdRun& window : runs) {
+      window.begin = std::clamp(window.begin, 0, segmentMaxDoc);
+      window.end = std::clamp(window.end, 0, segmentMaxDoc);
+    }
+    std::erase_if(runs, [](const DocIdRun& w) { return w.begin >= w.end; });
+    std::sort(runs.begin(), runs.end(),
+              [](const DocIdRun& a, const DocIdRun& b) { return a.begin < b.begin; });
+    size_t kept = 0;
+    for (const DocIdRun& window : runs) {
+      if (kept > 0 && window.begin <= runs[kept - 1].end) {
+        runs[kept - 1].end = std::max(runs[kept - 1].end, window.end);
+      } else {
+        runs[kept++] = window;
+      }
+    }
+    runs.resize(kept);
+  }
+
+  // After a seed round, before the next round or the sweep rewinds to the
+  // segment start: the clauses may read through forward-only cursors, so the
+  // comparators and value programs are bound to the segment again (slot
+  // values survive) and given the bottom.
+  void rebindAfterSeeding() {
+    assert(currentSegment != nullptr);
+    for (auto& clause : clauses) {
+      clause.resetCache();
+      if (clause.comparator != nullptr) clause.comparator->setSegment(*currentSegment);
+    }
+    if (activeBindings != nullptr) activeBindings->bind();
+    if (heapFull()) setBottom();
+  }
+
   // Attribution only (no-op unless SkipStats::enabled): count blocks whose
   // best key strictly undercuts the final bottom (fieldSortIrreducibleBlocks)
   // and blocks a fresh traversal at the final bottom would still have to
@@ -907,8 +1271,8 @@ public:
 
   void collectWindow(int32_t segment, std::span<const int32_t> docs) {
     FieldComparator::KeyBatch* batch = nullptr;
-    if (disableKeyGatherForTests || soleColumn == nullptr
-        || (batch = soleColumn->keyBatch()) == nullptr) {
+    if (disableKeyGatherForTests || keyColumn == nullptr
+        || (batch = keyColumn->keyBatch()) == nullptr) {
       for (int32_t doc : docs) {
         collect(segment, doc, 0.0f);
       }
@@ -994,11 +1358,18 @@ private:
         int32_t slot = (int32_t)pq.size();
         ensureSlotCapacity(slot + 1);  // re-points batch->slotKeys on growth
         batch->slotKeys[slot] = keys[i];
-        pq.insert(SortDoc(segdoc(segment, docs[i]), 0.0f, slot));
+        segdoc doc(segment, docs[i]);
+        if (tiedTail) {
+          positionTail(docs[i]);
+          copyTail(slot, doc);  // the heap's compares read the slot
+        }
+        pq.insert(SortDoc(doc, 0.0f, slot));
         recordAdmission(docs.size(), i);
         i++;
       }
+      if (tiedTail && i != 0 && pq.size() == (size_t)topCount) setBottom();
       if (i == docs.size()) return;
+      if (tiedTail) return admitTied(segment, docs, keys, batch, i);
 
       int64_t bottomKey = batch->slotKeys[pq.top().slot];
       for (; i < docs.size(); i++) {
@@ -1016,6 +1387,90 @@ private:
         recordAdmission(docs.size(), i);
       }
     }
+  }
+
+  // The replacement loop for a sort with a tail, from docs[i]. The second clause is
+  // gathered as well, if it can be, for the docs whose first key does not lose: most
+  // of them may tie the bottom.
+  LUXIR_NOINLINE void admitTied(int32_t segment, std::span<const int32_t> docs,
+                                std::span<const int64_t> keys,
+                                FieldComparator::KeyBatch* batch, size_t i) {
+    constexpr size_t BATCH = 128;
+    int32_t entering[BATCH];
+    int32_t at[BATCH];  // in docs
+    int64_t secondKeys[BATCH] = {};
+    auto* second = clauses[1].comparator != nullptr ? clauses[1].comparator->keyBatch() : nullptr;
+    size_t from = second != nullptr ? 2 : 1;
+    int64_t bottomKey = batch->slotKeys[pq.top().slot];
+    while (true) {
+      while (i < docs.size() && keys[i] > bottomKey) i++;
+      size_t n = 0;
+      for (; i < docs.size() && n < BATCH; i++) {
+        entering[n] = docs[i];
+        at[n] = (int32_t)i;
+        n += keys[i] <= bottomKey;
+      }
+      if (n == 0) return;
+      positionTail(entering[0]);
+      if (second != nullptr) {
+        second->gatherKeys({entering, n}, {secondKeys, n});
+        gatheredDoc = entering[n - 1];
+      }
+      for (size_t c = 0; c < n; c++) {
+        int64_t key = keys[(size_t)at[c]];
+        if (key > bottomKey) continue;
+        segdoc doc(segment, entering[c]);
+        SortDoc& bottom = pq.top();
+        int32_t slot = bottom.slot;
+        if (key == bottomKey) {
+          int64_t bottomSecond = second != nullptr ? second->slotKeys[slot] : secondKeys[c];
+          if (secondKeys[c] > bottomSecond) continue;
+          if (secondKeys[c] == bottomSecond && !beatsBottomOnTail(doc, from)) continue;
+        }
+        positionTail(entering[c], from);
+        batch->slotKeys[slot] = key;
+        if (second != nullptr) second->slotKeys[slot] = secondKeys[c];
+        copyTail(slot, doc, from);
+        bottom = SortDoc(doc, 0.0f, slot);
+        pq.updateTop();
+        setBottom();
+        bottomKey = batch->slotKeys[pq.top().slot];
+        recordAdmission(docs.size(), (size_t)at[c]);
+      }
+    }
+  }
+
+  // Tail clause state is keyed by the doc last read in this segment: every
+  // read of a tail column at a doc (window admissions, per-doc collect, folds)
+  // goes through here first, or a forward-only cursor left past the doc reads
+  // it as missing. Clauses before `from` are not read at it.
+  void positionTail(int32_t doc, size_t from = 1) {
+    if (doc < tailDoc) {
+      for (size_t i = 1; i < clauses.size(); i++) {
+        if (clauses[i].comparator != nullptr) clauses[i].comparator->rewind();
+      }
+      gatheredDoc = -1;
+    }
+    assert(from > 1 || doc > gatheredDoc);
+    tailDoc = doc;
+  }
+
+  void copyTail(int32_t slot, segdoc doc, size_t from = 1) {
+    for (size_t i = from; i < clauses.size(); i++) {
+      RuntimeClause& clause = clauses[i];
+      if (clause.comparator != nullptr) clause.comparator->copy(slot, doc);
+      else if (clause.descriptor.getKind() == SortClause::EXPR) {
+        clause.copyCurrent(slot, doc, 0.0f);
+      }
+    }
+  }
+
+  // A doc that ties the bottom on the clauses before `from`: whether it outranks
+  // the bottom on the remaining clauses, then segdoc (the full sort order).
+  LUXIR_NOINLINE bool beatsBottomOnTail(segdoc doc, size_t from) {
+    positionTail(doc.docId(), from);
+    SortDoc candidate(doc, 0.0f, -1);
+    return compare(pq.top(), candidate, CompareSource::CURRENT_DOC, nullptr, from) > 0;
   }
 
   // Attribution only: the gathered-doc index of this heap change, doc-precise
@@ -1295,6 +1750,7 @@ private:
   // covered it; every caller is on a path that just did so (or reuses a slot
   // already in the heap).
   void copy(int32_t slot, segdoc doc, float score) {
+    if (tiedTail) positionTail(doc.docId());
     for (auto& clause : clauses) {
       if (clause.comparator != nullptr) clause.comparator->copy(slot, doc);
       else if (clause.descriptor.getKind() == SortClause::EXPR) {

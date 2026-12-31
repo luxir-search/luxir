@@ -24,7 +24,7 @@ struct RangeBoxRelation {
   int64_t lo[2];
   int64_t hi[2];
 
-  BKDRelation compare(int64_t min0, int64_t max0, int64_t min1, int64_t max1) const {
+  LUXIR_INLINE BKDRelation compare(int64_t min0, int64_t max0, int64_t min1, int64_t max1) const {
     int64_t cellLo[2] = {min0, min1};
     int64_t cellHi[2] = {max0, max1};
     bool inside = true;
@@ -126,6 +126,8 @@ public:
     return filterKeyScope;
   }
 
+  void declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
+                    float multiplier) const override;
   Query::Weight* createWeight(Context& context, int32_t flags,
                               float multiplier = 1.0f) override;
 };

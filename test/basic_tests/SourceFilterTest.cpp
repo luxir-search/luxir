@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "luxir/source/MapOrder.h"
 #include "luxir/source/SourceFilter.h"
 
 namespace luxir::test {
@@ -67,6 +68,18 @@ TEST(SourceFilterTest, mapPathMatchesJsonPath) {
                              includes({"id"}), excludes({"*"})}) {
     EXPECT_EQ(json(filter, doc), map(filter, doc));
   }
+}
+
+// Keys sort in every object, duplicates keep their order, and a sorted Map is not copied.
+TEST(SourceFilterTest, sortKeysOrdersNestedObjects) {
+  std::pmr::monotonic_buffer_resource arena;
+  api::Map in;
+  ASSERT_TRUE(api::read_json(in, R"({"b":[{"z":1,"a":2},3],"a":{"y":1,"x":{"n":1,"m":2}},"b":0})", arena));
+  auto sorted = source::sortKeys(in, arena);
+  std::string out;
+  ASSERT_TRUE(api::write_json(sorted, out));
+  EXPECT_EQ(R"({"a":{"x":{"m":2,"n":1},"y":1},"b":[{"a":2,"z":1},3],"b":0})", out);
+  EXPECT_EQ(sorted.fields.data(), source::sortKeys(sorted, arena).fields.data());
 }
 
 TEST(SourceFilterTest, rejectsBothListsAndEmptyPatterns) {

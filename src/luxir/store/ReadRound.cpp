@@ -31,6 +31,8 @@ struct ReadRound::Impl {
   std::vector<Group> groups;
   std::vector<Slot> slots;
   std::vector<ReadRange> directAdvice;  // Borrows files through submission, like direct required views.
+  uint64_t cachedRanges = 0;  // Required slots handed to a cache, for the scope's ReadCounts.
+  uint64_t cachedBytes = 0;
   explicit Impl(ReadScope& scope) : scope(scope) {}
   void building() const {
     if (phase != Phase::BUILDING) throw std::logic_error("round already submitted");
@@ -56,7 +58,7 @@ struct ReadRound::Impl {
     if (!batch.round) {
       auto& owner = *batch.owner;
       batch.round = std::make_unique<cache::Round>(owner.core, owner.getLedger(scope.scopeRole, scope.account),
-                                                   scope.scopeRole, scope.account, caller);
+                                                   scope.scopeRole, scope.account, caller, scope.readContext);
     }
     return *batch.round;
   }
@@ -80,8 +82,10 @@ size_t ReadRound::require(ReadRange range) try {
   }
   impl->slots.push_back(slot);
   if (slot.round) {
-    try { impl->slots.back().index = slot.round->require({file.imageState, extent, range.kind()}); }
+    try { impl->slots.back().index = slot.round->require({file.imageState, extent, range.kind(), range.onePass()}); }
     catch (...) { impl->slots.pop_back(); throw; }
+    impl->cachedRanges++;
+    impl->cachedBytes += extent.length();
   }
   return impl->slots.size() - 1;
 } catch (...) { rethrowStorageReadError(); }
@@ -90,6 +94,7 @@ void ReadRound::advise(ReadRange range) {
   impl->building();
   auto& file = range.file();
   if (!range.extent().length()) return;
+  if (!impl->scope.takeAdvice(range.extent().length())) return;  // Over the cap: read on demand.
   if (file.directImage) {
     try { impl->directAdvice.push_back(range); }
     catch (...) { /* Advice is optional, including its plan allocation. */ }
@@ -97,7 +102,7 @@ void ReadRound::advise(ReadRange range) {
   }
   impl->captureCaller();
   file.checkRead(range.extent(), range.kind());
-  try { impl->group(file).advice.push_back({file.imageState, range.extent(), range.kind()}); }
+  try { impl->group(file).advice.push_back({file.imageState, range.extent(), range.kind(), range.onePass()}); }
   catch (...) { /* Advisory admission, including ledger allocation, never fails demand. */ }
 }
 
@@ -125,10 +130,12 @@ void ReadRound::submit() noexcept {
       group.round->submit();
     } else {
       auto& owner = *group.owner;
-      owner.advise(group.advice, impl->caller);
+      owner.advise(group.advice, impl->caller, impl->scope.readContext);
     }
     if (stopped()) return;
   }
+  // A round discarded for a stopped request returned above and is not counted.
+  if (impl->cachedRanges && impl->scope.counts) impl->scope.counts->count(impl->cachedRanges, impl->cachedBytes);
 }
 
 void ReadRound::discard() noexcept {

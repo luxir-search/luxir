@@ -191,6 +191,9 @@ ObjectStore::Page RamObjectStore::list(std::string_view prefix, char delimiter, 
 
 ObjectStore::Mutation RamObjectStore::put(std::string_view key, std::span<const std::byte> bytes,
                                            Condition condition, std::stop_token stop) {
+  if (condition.crc64nvme && *condition.crc64nvme != Crc64Nvme::digest(bytes)) {
+    throw ObjectStoreError(Kind::DAMAGED, "bad RAM PUT checksum for " + std::string(key));
+  }
   std::unique_lock lock(state->mutex);
   checkStop(stop);
   state->request(lock, *closing, PUT, key, 0, bytes.size());
@@ -206,14 +209,14 @@ ObjectStore::Mutation RamObjectStore::put(std::string_view key, std::span<const 
   return result;
 }
 
-ObjectStore::Upload RamObjectStore::beginUpload(std::string_view key, std::stop_token stop) {
+ObjectStore::Upload RamObjectStore::beginUpload(std::string_view key, std::stop_token stop, Condition::Admission lane) {
   std::unique_lock lock(state->mutex);
   checkStop(stop);
   state->request(lock, *closing, BEGIN_UPLOAD, key);
   checkStop(stop);
   auto id = std::to_string(++state->revision);
   state->uploads.emplace(id, State::Pending{std::string(key), {}});
-  return {std::string(key), std::move(id)};
+  return {std::string(key), std::move(id), lane};
 }
 
 ObjectStore::Part RamObjectStore::putPart(const Upload& upload, uint32_t number, std::span<const std::byte> bytes,
@@ -272,13 +275,14 @@ void RamObjectStore::abortUpload(const Upload& upload, std::stop_token stop) {
   if (it != state->uploads.end() && it->second.key == upload.key) state->uploads.erase(it);
 }
 
-std::optional<ObjectStore::Checksum> RamObjectStore::checksum(std::string_view key, std::stop_token stop) {
+std::expected<ObjectStore::Checksum, ObjectStore::ChecksumMiss> RamObjectStore::checksum(std::string_view key,
+                                                                                       std::stop_token stop) {
   checkStop(stop);
   std::unique_lock lock(state->mutex);
   state->request(lock, *closing, CHECKSUM, key);
-  if (!state->reportChecksum) return {};
   auto it = state->keys.find(key);
-  if (it == state->keys.end()) return {};
+  if (it == state->keys.end()) return std::unexpected(ChecksumMiss::ABSENT);
+  if (!state->reportChecksum) return std::unexpected(ChecksumMiss::UNAVAILABLE);
   const auto& bytes = it->second.bytes;
   return Checksum{bytes.size(), Crc64Nvme::digest(std::as_bytes(std::span(bytes)))};
 }

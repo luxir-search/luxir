@@ -15,6 +15,7 @@ api::Collapse diversifyKeySpec(const api::TopDocs& spec) {
   }
   api::Collapse keys;
   keys.field = cap.field;
+  keys.owner = cap.owner;
   keys.missing = cap.missing;
   return keys;
 }
@@ -49,20 +50,18 @@ struct DiversifyCounts::State {
   }
 };
 
-DiversifyCounts::DiversifyCounts(const DiversifyPlan& plan) {
-  if (plan.keys.getNumber) state = std::make_unique<State>(plan);
-}
+DiversifyCounts::DiversifyCounts(const DiversifyPlan& plan)
+    : state(std::make_unique<State>(plan)) {}
 DiversifyCounts::~DiversifyCounts() = default;
-void DiversifyCounts::count(const CollapseKey& key) { if (state) state->add(key, 1); }
+void DiversifyCounts::count(const CollapseKey& key) { state->add(key, 1); }
 void DiversifyCounts::merge(const DiversifyCounts& other) {
-  if (!state) return;
   state->singletons += other.state->singletons;
   state->total += other.state->singletons;
   for (const auto& [key, count] : other.state->counts) state->add(key, count);
 }
-int64_t DiversifyCounts::documents() const { return state ? state->total : 0; }
+int64_t DiversifyCounts::documents() const { return state->total; }
 int64_t DiversifyCounts::groups() const {
-  return state ? state->singletons + (int64_t)state->counts.size() : 0;
+  return state->singletons + (int64_t)state->counts.size();
 }
 
 } // namespace luxir

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gtest/gtest.h>
+#include <array>
 #include <thread>
 
 #include "test/LuxirTest.h"
@@ -102,6 +103,15 @@ TEST_F(DocSetTest, domainVariantOffersCostRankingAndProductionTogether) {
       10000, 10000, {}, filters, false, false, false);
   EXPECT_EQ(DomainVariantPlan::Offer::SHARED_M,
             rankedParent.offers[0].offer);
+  EXPECT_FALSE(rankedParent.offers[0].materializeSharedMatches);
+
+  auto separate = plan.selectOffer(
+      10000, 10000, {}, filters, false, false, false, 10000);
+  EXPECT_EQ(DomainVariantPlan::Offer::INDEPENDENT, separate.offers[0].offer);
+  EXPECT_EQ(4000 + 5000 + 4000, separate.offers[0].cpuCost);  // "sideways" leaves out the first filter
+  EXPECT_EQ(DomainVariantPlan::Offer::SHARED_M, separate.offers[1].offer);
+  EXPECT_EQ(10000 + 4000, separate.offers[1].cpuCost);
+  EXPECT_TRUE(separate.offers[1].materializeSharedMatches);
 }
 
 TEST_F(DocSetTest, unionTwoArrays) {
@@ -297,6 +307,44 @@ TEST_F(DocSetTest, andNotNullBaseAndRanges) {
   EXPECT_THROW(DocSet::andNot(nullptr, exclusions, 64), std::invalid_argument);
 }
 
+// Windows that follow a filter keep exactly its docs, start at one of them if it
+// is an array, and leave no doc behind.
+TEST_F(DocSetTest, domainWindowsKeepTheDocsOfTheFilter) {
+  constexpr int32_t kMaxDoc = 2000, kWidth = 256;
+  for (int round = 0; round < 50; round++) {
+    std::vector<int32_t> docs;
+    RAMBitDocSet bits(kMaxDoc);
+    int32_t gap = (int32_t) rng.rint(1, 400);
+    for (int32_t doc = (int32_t) rng.rint(gap); doc < kMaxDoc; doc += (int32_t) rng.rint(1, gap + 1)) {
+      docs.push_back(doc);
+      bits.mutableBits().set(doc);
+    }
+    ArrDocSet array(std::vector<int32_t>{docs});
+    for (DocSet* filter : {(DocSet*) &array, (DocSet*) &bits, (DocSet*) nullptr}) {
+      DomainWindow domain;
+      std::vector<int32_t> kept;
+      int32_t start = 0;
+      while ((start = domain.next(filter, start)) < kMaxDoc) {
+        int32_t end = domain.end(filter, start, std::min(start + kWidth, kMaxDoc));
+        ASSERT_GT(end, start);
+        std::array<uint64_t, kWidth / 64> words;
+        words.fill(~0ULL);
+        domain.intersect(filter, words, start, end);
+        for (int32_t doc = start; doc < end; doc++) {
+          if ((words[(size_t) (doc - start) >> 6] >> ((doc - start) & 63)) & 1) kept.push_back(doc);
+        }
+        if (filter == &array) {
+          ASSERT_EQ(start, domain.arrayDocs().front());
+          ASSERT_EQ(end - 1, domain.arrayDocs().back());
+        }
+        start = end;
+      }
+      if (filter != nullptr) ASSERT_EQ(docs, kept);
+      else ASSERT_EQ((size_t) kMaxDoc, kept.size());
+    }
+  }
+}
+
 TEST_F(DocSetTest, builderAddWindowWordsMasksFinalPartialWord) {
   DocSetBuilder builder(130);
   std::array<uint64_t, 2> words{};
@@ -309,6 +357,20 @@ TEST_F(DocSetTest, builderAddWindowWordsMasksFinalPartialWord) {
   ASSERT_EQ(set->type, DocSet::ARRAY);
   EXPECT_EQ(set->card(), 5);
   EXPECT_EQ(collect(*set, 130), (std::vector<int32_t>{3, 4, 66, 67, 71}));
+}
+
+TEST_F(DocSetTest, builderAddWindowWordsPassesOverEmptyWords) {
+  constexpr int32_t maxDoc = 64 * 50 + 3;
+  std::vector<int32_t> expected{0, 1023, 1024, 2048 + 64 * 15 + 63, 64 * 48, maxDoc - 1};
+  std::vector<uint64_t> words((maxDoc + 63) / 64);
+  for (int32_t doc : expected) words[(size_t) doc / 64] |= 1ULL << (doc % 64);
+  words.back() |= 1ULL << 40;  // Beyond the window.
+
+  DocSetBuilder builder(maxDoc);
+  builder.addWindowWords(words.data(), 0, maxDoc, 90);
+  auto set = builder.build();
+  ASSERT_EQ(set->type, DocSet::ARRAY);
+  EXPECT_EQ(collect(*set, maxDoc), expected);
 }
 
 TEST_F(DocSetTest, builderAddWindowWordsPromotesAtAddBoundary) {
@@ -395,6 +457,21 @@ TEST_F(DocSetTest, builderAddRangeAcrossPromotion) {
   for (int32_t doc = 192; doc < 200; doc++) expected.push_back(doc);
   EXPECT_EQ(set->card(), (int32_t)expected.size());
   EXPECT_EQ(collect(*set, 200), expected);
+}
+
+// A thread takes the words that it released, cleared, for a set of about the
+// same size. A set in use keeps its own.
+TEST_F(DocSetTest, releasedWordsAreUsedAgain) {
+  auto set = std::make_unique<RAMBitDocSet>(300000);
+  uint64_t* words = set->mutableBits().words;
+  std::fill_n(words, FixedBitSet::sizeInWords(300000), ~0ULL);
+  set.reset();
+  RAMBitDocSet next(299000), other(299000);
+#ifndef __SANITIZE_ADDRESS__
+  EXPECT_EQ(words, next.bits().words);
+#endif
+  EXPECT_EQ(0, next.card());
+  EXPECT_NE(next.bits().words, other.bits().words);
 }
 
 TEST_F(DocSetTest, lazyCardinalityIsSafeForConcurrentReaders) {

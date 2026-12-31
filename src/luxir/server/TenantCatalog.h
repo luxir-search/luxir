@@ -3,6 +3,7 @@
 #pragma once
 
 #include <atomic>
+#include <span>
 #include "luxir/store/DirectoryFactory.h"
 #include "luxir/store/CollectionId.h"
 #include "luxir/store/IncarnationState.h"
@@ -53,7 +54,7 @@ private:
   bool removalDue(const Entry& entry);
   std::shared_ptr<StorageMemory> account(std::string_view id);
   void requireOwner(const Entry& entry) const;
-  void requireLifetime(const State& state);
+  void requireLifetime(const State& state, bool diagnose = true);
 public:
   TenantCatalog(DirectoryFactory& factory, std::string_view tenant = CollectionId::kDefaultTenant,
                 std::string_view node = {}, std::string_view lifetime = {}, Now now = Clock::now);
@@ -65,7 +66,7 @@ public:
   // the desired map has not assigned elsewhere.
   static Names projectNames(const Names& desired, const Names& current,
                             const std::function<bool(const std::string&)>& ready);
-  static void initialize(DirectoryFactory& factory, bool writable);
+  static void initialize(DirectoryFactory& factory, bool writable, std::string_view reservation = {});
   static std::vector<CollectionId> collections(DirectoryFactory& factory);
   static void recover(DirectoryFactory& factory, bool follower, std::string_view node, std::string_view lifetime);
   static std::vector<std::string> tenants(DirectoryFactory& factory);
@@ -84,6 +85,7 @@ public:
   void adopt();
   bool assign(std::string_view id, std::string_view expectedNode, std::string_view node);
   std::optional<Entry> find(std::string_view name);
+  std::optional<Entry> findForWriter(std::string_view name);
   Entry owned(std::string_view id);
   // Read STATE before confirming the entry, then claim only that version.
   IncarnationState claim(std::string_view name, std::string_view id, std::string_view state);
@@ -99,12 +101,14 @@ public:
   // A supplied source id resumes a follower candidate or its active incarnation.
   std::string reserve(std::string_view name, std::string_view sourceId = {}, bool exclusive = false);
   void activate(std::string_view name, std::string_view id, std::string_view replacing = {});
+  // Selects reserved incarnations of free names, by name, in one update.
+  void activate(std::span<const std::pair<std::string, std::string>> names);
   void retire(std::string_view name, std::string_view id = {});
   void remove(std::string_view name);
   void removeIncarnation(std::string_view id);
   void expire(const std::function<bool(const Entry&)>& canRemove = {});
   void cleanup(bool follower);
-  std::shared_ptr<Directory> directory(std::string_view id);
+  std::shared_ptr<Directory> directory(std::string_view id, bool writer = false);
   uint64_t bytes(std::string_view id);
 };
 

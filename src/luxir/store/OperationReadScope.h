@@ -10,6 +10,8 @@ namespace luxir {
 class OperationReadScope final : public ResourceReadScope {
 public:
   OperationReadScope() : ResourceReadScope(ReadRole::OPERATION) {}
+  // An operation with a deadline, stop token or counters for its sources; see ReadContext.
+  explicit OperationReadScope(ReadContextPtr context) : ResourceReadScope(ReadRole::OPERATION, std::move(context)) {}
 };
 
 } // namespace luxir

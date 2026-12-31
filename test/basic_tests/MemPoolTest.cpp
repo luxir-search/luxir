@@ -48,6 +48,18 @@ public:
 };
 
 
+#ifndef MEMPOOL_MALLOC
+TEST_F(MemPoolTest, refusesWhatNoBlockCanHold) {
+  MemPool pool;
+  pool.alloc(1000);
+  auto size = pool.allocatedSize();
+  EXPECT_THROW(pool.alloc(1u << 31), std::length_error);  // with a header, 2^32 bytes of block
+  EXPECT_THROW(pool.alloc(1u << 31, 16), std::length_error);
+  EXPECT_EQ(size, pool.allocatedSize());
+  memset(pool.alloc(1000), 0, 1000);
+}
+#endif
+
 // Object-lifecycle / functional test for MemPool with allocator-aware containers:
 // objects construct and destruct correctly and each container operates against
 // the pool allocator. Heap-avoidance (that none of this touches the heap) is
@@ -334,6 +346,33 @@ TEST_F(MemPoolTest, randRewind) {
   }
 }
 
+#ifndef MEMPOOL_MALLOC
+TEST_F(MemPoolTest, rewindKeepsLargest) {
+  MemPool pool;
+  auto start = pool.getSavePoint();
+  auto work = [&] { for (int i = 0; i < 100; i++) pool.alloc(1000); };
+  work();
+  ASSERT_GT(pool.bufferIdx, 2);
+  char* last = pool.buffer;
+  pool.rewind(start);
+  work();
+  EXPECT_EQ(pool.buffers[1], last);
+  EXPECT_LE(pool.bufferIdx, 2);  // the blocks before the last hold less than it does
+
+  // A block above the cap goes back, and takes the place of none that stays.
+  for (bool first : {true, false}) {
+    pool.rewind(start);
+    char* spare = pool.buffers.back();
+    if (first) pool.alloc(MemPool::MAX_RESERVED_SIZE);
+    work();
+    if (!first) pool.alloc(MemPool::MAX_RESERVED_SIZE);
+    pool.rewind(start);
+    ASSERT_EQ(pool.buffers.size(), 2u);
+    EXPECT_EQ(pool.buffers[1], spare);
+  }
+}
+#endif
+
 TEST_F(MemPoolTest, align) {
   MemPool pool;
 
@@ -347,7 +386,22 @@ TEST_F(MemPoolTest, align) {
   p = myalloc.allocate(MemPool::STATIC_BUFFER_SIZE);
   ASSERT_EQ((size_t)p % 8, 0);
 
+  for (size_t size : {128, 100000, 128}) {
+    pool.alloc(4);
+    EXPECT_EQ((uintptr_t) pool.make_arr<float>(size) % 64, 0);
+    pool.alloc(4);
+    EXPECT_EQ((uintptr_t) pool.make_span_zeroed<int32_t>(size).data() % 64, 0);
+  }
 }
+
+#ifndef NDEBUG
+// What was forgotten to be set shows in whatever is added to it.
+TEST_F(MemPoolTest, poisonShowsInSums) {
+  MemPool pool;
+  EXPECT_LT(*pool.make_arr<float>(1) + 1e30f, 0.0f);
+  EXPECT_LT(*pool.make_arr<double>(1) + 1e30, 0.0);
+}
+#endif
 
 #ifndef MEMPOOL_MALLOC
 TEST_F(MemPoolTest, blockSizeIncludesHeader) {
@@ -430,8 +484,29 @@ TEST_F(MemPoolTest, rewindToFullBlockWithAdjacentNextBlock) {
     uint32_t nextSize = pool.bufferSize(pool.buffers[fullBlock + 1]);
     char* p = pool.alloc(8);
     std::memset(p, 0xff, 8);
-    EXPECT_EQ(end + MemPool::HEADER_SIZE, p);
+    EXPECT_EQ(pool.buffers[fullBlock + 1] + MemPool::HEADER_SIZE, p);
     EXPECT_EQ(nextSize, pool.bufferSize(pool.buffers[fullBlock + 1]));
   }
 }
 #endif
+TEST_F(MemPoolTest, scopedObjectsAreDestroyedByRewindAndPoolExit) {
+  int constructed = 0, destroyed = 0;
+  {
+    MemPool pool;
+    pool.make_scoped<X>(constructed, destroyed);
+    auto checkpoint = pool.getSavePoint();
+    {
+      auto scope = pool.rewindScopeGuard();
+      pool.alloc(2 * MemPool::STATIC_BUFFER_SIZE);
+      pool.make_scoped<X>(constructed, destroyed);
+      pool.make_scoped<X>(constructed, destroyed);
+      EXPECT_EQ(0, destroyed);
+    }
+    EXPECT_EQ(2, destroyed);
+    pool.make_scoped<X>(constructed, destroyed);
+    pool.rewind(checkpoint);
+    EXPECT_EQ(3, destroyed);
+  }
+  EXPECT_EQ(constructed, destroyed);
+  EXPECT_EQ(4, destroyed);
+}

@@ -87,6 +87,45 @@ Multi-valued text fields place a position gap of 100 between values. This
 discourages accidental cross-value phrases but does not make values an
 absolute boundary: a phrase can cross adjacent values at slop 100 or more.
 
+### Phrases at value boundaries
+
+On a text field with [value ends enabled](schema.md#value-ends), put
+`\u0002` at the start of a JSON phrase string, `\u0003` at the end, or
+both. For example, with `title` using a whitespace analyzer:
+
+```json
+{"phrase":{"field":"title","text":"\u0002red fox\u0003"}}
+```
+
+| Phrase text in JSON | Which values can match |
+|---|---|
+| `"\u0002red fox\u0003"` | A whole value such as `red fox`. |
+| `"\u0002red fox"` | A value beginning with `red fox`, such as `red fox hardcover`. |
+| `"red fox\u0003"` | A value ending with `red fox`, such as `wild red fox`. |
+| `"\u0002\u0003"` | A value with zero positions, such as an empty string. |
+| `"\u0002"` or `"\u0003"` | Any supplied value, including an empty string. |
+
+The empty pair and a lone mark require zero slop and score zero. A missing
+field and an empty array supply no value. For a field with several values,
+the whole marked phrase must match within one value, even with high slop.
+
+With `{"phrase":{"field":"title","text":"red fox\u0003","slop":1}}`,
+one extra position may follow `fox`, as in `red fox hardcover`. A stop
+word removed at an edge still takes a position. If the analyzer removes
+`the`, `the red fox` does not match a phrase anchored at the beginning
+with `red fox`. Inside a phrase, a removed word leaves a hole that can
+match any word at that position. A marked phrase on a field without
+`endpos` fails with `value_ends_disabled`.
+
+Quoted text phrases in `expr` accept the same marks. In `phrase.words` or
+`phrase.terms`, each mark is a separate outer element. `terms_bin` treats
+every byte literally. In `match_phrase_prefix`, the last analyzed word
+expands within the marks, so `"\u0002red fo\u0003"` can match the whole
+value `red fox`. A `multi_match` in `per_field` phrase mode applies the
+marks to each selected TEXT field, all of which must have value ends.
+`simple_query` treats the controls as spaces. In `match` and non-phrase
+`multi_match`, the field's analyzer handles them as ordinary input.
+
 ## Exact values
 
 `:=` is exact membership, equivalent to structured `any_of`. It uses the value
@@ -306,6 +345,11 @@ The same positional rule applies to match-all, numeric and geo ranges, prefix,
 wildcard, regex, and term-range queries: their default constant is `1` and a
 required clause contributes `0`. Filter and prohibited clauses never score.
 
+The filters of a request can make its main query such a required clause, so a
+main query like `rating_i:5` scores `1` without filters and may score `0` with
+them. Hits and counts are the same. If something uses the score, such as a sort
+expression or a fusion of lists, set it: `rating_i:5^=1`.
+
 Prefix and fuzzy text is folded the way the field folds - `title_t:Runn*`
 finds what "Runner" indexed - but never split into words. On unanalyzed
 string fields a configured normalizer applies without splitting the value;
@@ -313,10 +357,23 @@ otherwise the text is used exactly as written, so `author_s:Herbet~1` finds
 `Herbert` while `author_s:herbet~1` does not on a string field with no
 normalizer.
 
-Fuzzy matching currently requires the first byte to match exactly (the
+Fuzzy distance counts characters (Unicode code points), and swapping two
+adjacent characters is one edit, so `teh~1` finds "the" and `cafe~1` finds
+"caf&eacute;". Fuzzy matching requires the first character to match exactly (the
 default `prefix_length` is 1, which bounds the scan); `hte~1` will not find
 "the". Pass `prefix_length=0` through the `fuzzy(...)` function to trade a
-wider scan for first-position typos.
+wider scan for first-position typos. The function form also takes
+Elasticsearch-style `fuzziness` (`AUTO`, `AUTO:low,high`, `0`, `1`, `2`),
+`transpositions=false`, and a `rewrite`:
+
+```
+fuzzy(herbet, field=author_s, fuzziness="AUTO:4,7", transpositions=false)
+fuzzy(herbet, field=author_s, rewrite=constant_score)
+match(quikc brwon, field=title_t, operator=AND, fuzziness=AUTO)
+```
+
+Quote `AUTO:low,high` in a function argument, since `,` separates arguments.
+See [Fuzzy](query-reference.md#fuzzy) for the options.
 
 ## Wildcards and regular expressions
 
@@ -414,7 +471,9 @@ reference:
 match(dune messiah, field=title_t, operator=AND, min_match=2)
 phrase(dune messiah, field=title_t)
 phrase(dune messiah, field=title_t, slop=2)
+match_phrase_prefix(dune mess, field=title_t)
 fuzzy(smith, field=name_s, max_edits=2, prefix_length=0)
+match(smiht jon, field=name_t, fuzziness=AUTO)
 prefix(mess, field=title_t)
 prefix(m, field=title_t, max_expansions=50)
 wildcard(du*, field=title_t)
@@ -426,7 +485,8 @@ boost(title_t:dune, boost=2)
 constant_score(status_s:active AND year_i:>=1960, score=1.0)
 rescore(title_t:dune, expr=score * log1p(popularity_i))
 boolean(required=[status_s:active], optional=[title_t:dune, title_t:messiah], min_match=1)
-simple_query($user_input, fields=[title_t, body_t], operator=AND)
+simple_query($user_input, fields=[title_t^2, body_t], operator=AND)
+simple_query($user_input, fields=[title_t^2, body_t], qualifiers=[author_s, "*_attr"])
 multi_match(dune messiah, fields=[title_t^2, description_t], operator=and)
 multi_match(dune, fields=[title_t^2, description_t], mode=per_field, tie=0)
 dis_max(queries=[title_t:dune, description_t:dune], tie=0.3)
@@ -461,6 +521,11 @@ multi_match(dune messiah, fields=[title_t^2, description_t], mode=per_field, phr
 Objects can nest; `phrase={}` supplies a present message with its default
 values, requesting an exact phrase. Unknown and duplicate members are errors.
 Query arguments take sub-expressions, as in `boost(title_t:dune, boost=2)`.
+
+The [`qualifiers`](query-reference.md#qualifiers) of `simple_query`, the names
+that can be typed in its input, are a list here, as in
+`qualifiers=[title_t, "*_attr"]`. Names with `fields` or `filter` need the
+structured form of the query.
 
 Quoting an argument protects it from the grammar but does not change what
 it means: `match("foo bar")` and `match(foo bar)` search the same text. Use

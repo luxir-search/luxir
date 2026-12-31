@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string_view>
 
+#include "luxir/api/build.h"
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/util/NumericUtils.h"
 #include "luxir/value/AggregateFunctionRegistry.h"
@@ -101,7 +102,11 @@ void AggregateStateView::init(std::pmr::memory_resource* resource) {
   size_t initialized = 0;
   try {
     for (const AggregateProducer& producer : program->producers) {
-      producer.resolved.state.init(producerState(producer), producer.arguments, resource);
+      if (producer.resolved.state.initProducer) {
+        producer.resolved.state.initProducer(producerState(producer), producer, resource);
+      } else {
+        producer.resolved.state.init(producerState(producer), producer.arguments, resource);
+      }
       initialized++;
     }
   } catch (...) {
@@ -156,10 +161,11 @@ void AggregateStateView::addOrdBatch(
 }
 
 bool AggregateStateView::addColumnRange(
-    uint32_t producerIndex, NumBlockZone bounds, uint64_t count, std::optional<__int128> sum) {
+    uint32_t producerIndex, FieldType::Type columnType, NumBlockZone bounds, uint64_t count,
+    std::optional<__int128> sum) {
   const AggregateProducer& producer = program->producers[producerIndex];
   return failed() || producer.resolved.state.accumulateColumnRange(
-      producerState(producer), producer.input->root().columnType, bounds, count, sum);
+      producerState(producer), columnType, bounds, count, sum);
 }
 
 void AggregateStateView::fail(AggregateFailure reason) {
@@ -180,7 +186,8 @@ BucketScalar AggregateStateView::evaluate(AggregateEvalScratch& scratch) const {
     const AggregateNode& node = program->nodes[i];
     switch (node.kind) {
       case AggregateNodeKind::CONSTANT:
-        scratch.nodes[i] = node.type == BucketValueType::DOUBLE
+        scratch.nodes[i] = node.value != nullptr ? *node.value
+            : node.type == BucketValueType::DOUBLE
             ? BucketScalar::floating(node.doubleValue, node.nature)
             : BucketScalar::integer(node.intValue, node.nature);
         break;
@@ -270,9 +277,10 @@ void AggregateAccumulator::addRawBatch(
 }
 
 bool AggregateAccumulator::addColumnRange(
-    uint32_t producerIndex, NumBlockZone bounds, uint64_t count, std::optional<__int128> sum) {
+    uint32_t producerIndex, FieldType::Type columnType, NumBlockZone bounds, uint64_t count,
+    std::optional<__int128> sum) {
   return AggregateStateView(*program, states.data()).addColumnRange(
-      producerIndex, bounds, count, sum);
+      producerIndex, columnType, bounds, count, sum);
 }
 
 void AggregateAccumulator::addOrdBatch(
@@ -318,7 +326,18 @@ AggregateAccumulator* AggregateAccumulator::merge(
   return target;
 }
 
+void writeAggregateValue(api::Val& target, const BucketScalar& value,
+                         std::pmr::memory_resource& mr) {
+  if (value.valid && value.type == BucketValueType::BYTES) {
+    target.kind.emplace<::hpp_proto::bytes_view>(api::build::arenaBytes(
+        mr, std::as_bytes(std::span<const char>(value.bytes.data(), value.bytes.size()))));
+    return;
+  }
+  writeAggregateValue(target, value);
+}
+
 void writeAggregateValue(api::Val& target, const BucketScalar& value) {
+  assert(!value.valid || value.type != BucketValueType::BYTES);
   if (!value.valid) {
     target.kind.emplace<google::protobuf::NullValue>(
         google::protobuf::NullValue::NULL_VALUE);
@@ -342,13 +361,18 @@ std::span<AggregateFieldInfos> resolveAggregateFields(
   return fields;
 }
 
-void bindAggregateOrdinals(const AggregateProgram& program, IndexReader& reader,
+void bindAggregateOrdinals(AggregateProgram& program, IndexReader& reader,
     std::span<AggregateFieldInfos> fields) {
   assert(fields.size() == program.producers.size());
   for (size_t i = 0; i < fields.size(); i++) {
-    const ValueProgram& input = *program.producers[i].input;
-    if (input.root().type == ValueType::COLUMN_ONLY) {
-      fields[i].ords = (input.root().source ? *input.root().source : reader).getOrdMap(input.root().text).get();
+    AggregateProducer& producer = program.producers[i];
+    const ValueProgram& input = *producer.input;
+    // A value count reads only the column shape, never an ordinal.
+    if (input.root().type == ValueType::COLUMN_ONLY && !producer.countsColumnValues()) {
+      IndexReader& source = input.root().source ? *input.root().source : reader;
+      OrdMap* ords = source.getOrdMap(input.root().text).get();
+      fields[i].ords = ords;
+      producer.ordinalSource = {&source, ords, input.root().text};
     }
   }
 }
@@ -364,7 +388,10 @@ namespace {
 // the column's bounds rule out non-finite values.
 bool rawSingleValue(const AggregateProducer& producer, const BoundValueProgram& values) {
   uint32_t column = values.nodes[producer.input->rootNode].singleValueColumn;
-  if (column == UINT32_MAX || producer.resolved.state.accumulateRawPoint == nullptr
+  // A counting state (countsValues, such as value_count) reads every raw
+  // input as a value count, never as a value.
+  if (column == UINT32_MAX || producer.resolved.state.countsValues
+      || producer.resolved.state.accumulateRawPoint == nullptr
       || producer.resolved.state.accumulateRawBatch == nullptr) {
     return false;
   }
@@ -408,13 +435,21 @@ BoundAggregateInput bindAggregateInput(const AggregateProducer& producer, uint32
     columnType = producer.input->nodes[columnNode].columnType;
     columnScan = bareColumn = true;
   }
+
+  BoundValueCounts* valueCounts = nullptr;
+  if (producer.countsColumnValues()) {
+    valueCounts = bindValueCounts(pool, *producer.input, *values, segment, fields.values);
+    bareColumn = true;
+  }
   BoundValueNode& columnBinding = values->nodes[columnNode];
+  bool rankedScalar = bareColumn && columnBinding.column && columnBinding.column->multiValued();
   return {
       .values = values,
       .producer = &producer,
       .ordMapping = ordMapping,
-      .columnIterator = bareColumn && columnBinding.bulkIterator
+      .columnIterator = bareColumn && !valueCounts && !rankedScalar && columnBinding.bulkIterator
           ? &*columnBinding.bulkIterator : nullptr,
+      .valueCounts = valueCounts,
       .accumulateRawPoint = producer.resolved.state.accumulateRawPoint,
       .arguments = producer.arguments,
       .producerStateOffset = (uint32_t)sizeof(AggregateFailure)
@@ -422,7 +457,7 @@ BoundAggregateInput bindAggregateInput(const AggregateProducer& producer, uint32
       .producerIndex = index,
       .columnNode = columnNode,
       .columnType = columnType,
-      .columnScan = columnScan,
+      .columnScan = columnScan && !rankedScalar,
       .bareColumn = bareColumn
   };
 }

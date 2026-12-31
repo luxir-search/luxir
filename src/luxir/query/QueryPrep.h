@@ -14,7 +14,9 @@
 #include <vector>
 #include "Query.h"
 #include "DocSetBulkScorer.h"
+#include "WindowFillBulkScorer.h"
 #include "luxir/search/DocSet.h"
+#include "luxir/store/ReadScopeBinding.h"
 
 namespace luxir::QueryPrep {
 
@@ -38,6 +40,9 @@ inline std::optional<int64_t> supplierCount(Query::ScorerSupplier* supplier) {
 // Count one unscored segment under its effective domain without retaining matches.
 int64_t countSegment(MemPool& pool, Query::ScorerSupplier* supplier,
                      DocSet* domain, int32_t maxDoc);
+// The same with the supplier's plan for COUNT_WINDOWS already made.
+int64_t countSegment(MemPool& pool, Query::ScorerSupplier& supplier, const Query::ScorerSupplier::BulkPlan& plan,
+                     DocSet* domain, int32_t maxDoc, DocSetBuilder* builder = nullptr);
 
 // A probe stops before a crossing-leaf walk. Execution may resolve that level
 // too, using the resolver's supplier rather than constructing a composite.
@@ -176,21 +181,22 @@ inline std::span<Query::ScorerSupplier*> collectSuppliers(MemPool& targetPool,
   return {suppliers, sources.size()};
 }
 
-// ConstantScorer(0) base: exact zero score, max-score, and score bounds in
-// one place, so any formation's bound math can trust this clause regardless
-// of how it entered the plan. The base's min-competitive exhaust hint stays
-// at its no-op default: a filter clause scores nothing, but its membership
-// still gates the conjunction, so it must never self-exhaust.
+// ConstantScorer base: exact score, max-score, and score bounds in one place,
+// so any formation's bound math can trust this clause regardless of how it
+// entered the plan. A filter clause scores 0, but its membership still gates
+// the conjunction, so only a set that scores ends itself at the
+// min-competitive hint.
 class DocSetScorer final : public Query::ConstantScorer {
   DocSet* docs;
   int32_t maxDoc;
+  int32_t endDoc;  // maxDoc, or 0 once no later doc can compete
   int32_t doc = -1;
   std::span<int32_t> arrDocs;
   int32_t arrIdx = -1;
   int32_t windowArrIdx = 0;
 
   int32_t seekBitSet(int32_t target) {
-    if (target >= maxDoc) {
+    if (target >= endDoc) {
       return doc = PostingsReader::END;
     }
     const auto& bits = ((BitDocSet*) docs)->bits();
@@ -199,15 +205,22 @@ class DocSetScorer final : public Query::ConstantScorer {
         ? PostingsReader::END : found;
   }
 
+protected:
+  [[gnu::cold]] void exhaust() override {
+    if (!(constantScore > 0.0f)) return;
+    endDoc = 0;
+    arrDocs = arrDocs.first(std::min(arrDocs.size(), (size_t) std::max(arrIdx + 1, windowArrIdx)));
+  }
+
 public:
   DocSetScorer(DocSet* docs, int32_t maxDoc, float score = 0.0f)
       : ConstantScorer(score), docs(docs), maxDoc(maxDoc) {
-    if (docs->type == DocSet::ARRAY) {
-      arrDocs = ((ArrDocSet*)docs)->docs();
-    }
+    reset();
   }
 
   [[gnu::cold]] void reset() override {
+    endDoc = maxDoc;
+    if (docs->type == DocSet::ARRAY) arrDocs = ((ArrDocSet*)docs)->docs();
     doc = arrIdx = -1;
     windowArrIdx = 0;
   }
@@ -265,19 +278,14 @@ public:
   void fillWindowBits(std::span<uint64_t> windowBits, int32_t windowStart,
                       int32_t windowEnd) override {
     assert(windowStart >= 0 && windowEnd >= windowStart && windowEnd <= maxDoc);
-    if (windowEnd <= windowStart) return;
+    if (windowEnd <= windowStart || windowStart >= endDoc) return;
     if (docs->type == DocSet::ARRAY) {
       const int32_t* base = arrDocs.data();
       const int32_t* end = base + arrDocs.size();
-      const int32_t* it = screaming::gallopLowerBound(
+      const int32_t* first = screaming::gallopLowerBound(
           base + windowArrIdx, end, windowStart);
-      while (it != end && *it < windowEnd) {
-        int32_t relative = *it - windowStart;
-        windowBits[(size_t) (relative >> 6)]
-            |= 1ULL << (relative & 63);
-        ++it;
-      }
-      windowArrIdx = (int32_t) (it - base);
+      const int32_t* last = orArrayWindow(windowBits, windowStart, windowEnd, first, end);
+      windowArrIdx = (int32_t) (last - base);
       return;
     }
 
@@ -577,8 +585,25 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
                                            DocSet* domain,
                                            MaterializeMode materializeMode = MaterializeMode::ORDINARY) {
   DocSetBuilder builder(segment.maxDoc());
+  auto drain = [&](BulkScorer& bulk) {
+    int64_t count = 0;
+    ReadRequestPoll poll;
+    for (int32_t cursor = 0;
+         cursor != PostingsReader::END && cursor < segment.maxDoc(); ) {
+      poll();
+      int32_t next = bulk.countNextWindow(
+          count, &builder, domain, cursor, segment.maxDoc());
+      if (next == PostingsReader::END) break;
+      assert(next > cursor);
+      cursor = next;
+    }
+    assert(count == builder.card());
+    return builder.build();
+  };
   if (supplier != nullptr) {
-    if (materializeMode == MaterializeMode::ORDINARY) {
+    bool domainLeads = materializeMode == MaterializeMode::DOMAIN_DRIVEN
+        && domain != nullptr && domain->card() < supplier->cost();
+    if (!domainLeads) {
       Query::ScorerSupplier::BulkScorerContext bulkContext;
       auto plan = supplier->planBulk(
           Query::ScorerSupplier::BulkUse::COUNT_WINDOWS, bulkContext);
@@ -596,30 +621,22 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
             && bulk->appendDocs(builder)) {
           return builder.build();
         }
-        int64_t count = 0;
-        for (int32_t cursor = 0;
-             cursor != PostingsReader::END && cursor < segment.maxDoc(); ) {
-          int32_t next = bulk->countNextWindow(
-              count, &builder, domain, cursor, segment.maxDoc());
-          if (next == PostingsReader::END) break;
-          assert(next > cursor);
-          cursor = next;
-        }
-        assert(count == builder.card());
-        return builder.build();
+        return drain(*bulk);
       }
     }
 
     Query::Demand demand = Query::Demand::fromLeadCost(
-        materializeMode == MaterializeMode::DOMAIN_DRIVEN
-                && domain != nullptr
-            ? domain->card()
-            : std::numeric_limits<int64_t>::max());
+        domainLeads ? domain->card() : std::numeric_limits<int64_t>::max());
     Query::ScorerPlan* scorerPlan = supplier->resolve(
         scratch, supplier->makePlanContext(demand));
     auto* scorer = scorerPlan->build(scratch);
     if (scorer == nullptr) {
       return builder.build();
+    }
+    // Without a bulk plan, such as a range that all values are in.
+    if (!domainLeads && scorerPlan->shape().windowFillClause == Query::ClauseShape::DIRECT
+        && (domain == nullptr || domain->type == DocSet::Type::BITSET)) {
+      return drain(*scratch.make<WindowFillBulkScorer>(scratch, scorer, segment.maxDoc(), 0.0f));
     }
     if (domain == nullptr) {
       for (;;) {
@@ -627,8 +644,7 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
         if (doc == PostingsReader::END) break;
         builder.add(doc);
       }
-    } else if (domain->type == DocSet::Type::BITSET
-               && materializeMode == MaterializeMode::ORDINARY) {
+    } else if (!domainLeads && domain->type == DocSet::Type::BITSET) {
       const FixedBitSet& bits = ((BitDocSet*) domain)->bits();
       for (;;) {
         auto doc = scorer->next();
@@ -641,7 +657,9 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
       // Domain-driven materialization makes the selective eligibility set the
       // lead for either representation. The ordinary ARRAY path is already
       // filter-driven and shares this implementation.
+      ReadRequestPoll poll;
       auto consume = [&](int32_t target) {
+        poll();
         if (scorer->docId() < target && scorer->advance(target) == PostingsReader::END) {
           return false;
         }
@@ -1328,10 +1346,9 @@ inline Query::ScorerSupplier* filterSupplier(
     use = nullptr;
   }
   if (use != nullptr && use->scope() == FilterKeyScope::READER_STABLE) {
-    if (executionMode == Query::SupplierExecutionMode::RAW_MEMBERSHIP) {
-      throw std::logic_error(
-          "raw membership cannot consume reader-stable live membership");
-    }
+    // The scope is about the cached value, which is live and is only read by
+    // prepareFilterSources. A source can have raw membership all the same: the
+    // spellings of a text depend on the reader, their documents do not.
     return segmentSource.scorerSupplier(
         targetPool, segment, executionMode);
   }

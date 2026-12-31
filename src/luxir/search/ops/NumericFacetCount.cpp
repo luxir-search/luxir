@@ -93,6 +93,46 @@ void LUXIR_NOINLINE countFromTerms(
   }
 }
 
+// Counts a single-valued column zone by zone (forEachIntColZone): a zone of
+// one value adds its in-domain count at once, as do the runs of a RUNS
+// block, a one-bit block counts 64 values at a time, and a DICT block counts
+// its codes before mapping them to values; other blocks decode a frame at a
+// time. add(value, count) is called with
+// positive counts.
+template <class Add>
+struct TermZoneCounter {
+  static constexpr bool needsDocs() { return false; }
+  Add& add;
+  int64_t zoneValue = 0;
+
+  IntZoneVerdict zone(int64_t min, int64_t max) {
+    zoneValue = min;
+    return min == max ? IntZoneVerdict::WHOLE : IntZoneVerdict::VALUES;
+  }
+  void run(const IntZoneRun& run) { add(zoneValue, run.count); }
+  LUXIR_INLINE void value(int64_t, int64_t value) { add(value, 1); }
+  void valueCount(int64_t value, int64_t count) { add(value, count); }
+};
+
+// False, having counted nothing, for a column the zone walk does not cover,
+// and under an array domain, whose docs the zone walk would point-read one
+// by one as the doc walk does.
+bool countZones(IntFacetReq& facet, int32_t segnum, DocSet* domain, int64_t& missing,
+                auto&& add) {
+  const auto* info = facet.numberFieldInfo(segnum);
+  if (info == nullptr || !FacetReq::valuesAreDocuments(*info)
+      || (domain != nullptr && domain->type == DocSet::Type::ARRAY)
+      || IntFacetReq::disableZoneTermFacetForTests) {
+    return false;
+  }
+  TermZoneCounter<std::remove_reference_t<decltype(add)>> counter{add};
+  bool walked = false;
+  facet.withIntColumn(domain, segnum, missing, [&](IntColReader& column, int32_t maxDoc) {
+    walked = forEachIntColZone(domain, column, maxDoc, missing, counter);
+  });
+  return walked;
+}
+
 } // namespace
 
 void IntFacetReq::Calc::countSegment(MergeableIntFacet& data, int32_t segnum, DocSet* domain,
@@ -130,6 +170,10 @@ void IntFacetReq::Calc::countSegment(MergeableIntFacet& data, int32_t segnum, Do
     // All-docs walk / column, normalized per term: ~6 on both dense 64K
     // values (vector output) and 2M distinct values (hash output).
     constexpr double WALK_TERM_COST = 6;
+    // At most two values on a dense single-valued column: every mixed block
+    // packs a bit a value, which the zone walk counts by the word.
+    bool byWords = totals.numTerms <= 2 && view.bits != nullptr && !info->endValueRanks()
+        && info->docsWithField == maxDoc;
     double stageCost = denseSlots ? 1.0 : HASH_VALUE_COST;
     auto plan = FieldFacetCountPlan::select({
         .maxDoc = maxDoc,
@@ -146,7 +190,8 @@ void IntFacetReq::Calc::countSegment(MergeableIntFacet& data, int32_t segnum, Do
         .complementTermCost = WALK_TERM_COST + stageCost,
         .complementValueWork = view.compCard * pairsPerDoc * stageCost,
         // Words inverted in the domain and zeroed in the int32 staging array.
-        .complementSetupWork = (double)FixedBitSet::sizeInWords(maxDoc) + (double)denseSlots / 2
+        .complementSetupWork = (double)FixedBitSet::sizeInWords(maxDoc) + (double)denseSlots / 2,
+        .columnByWords = byWords
     }, forcedFieldFacetStrategy);
     if (profile != nullptr) {
       profile->wire.cardinality = totals.numTerms;
@@ -171,6 +216,12 @@ void IntFacetReq::Calc::countSegment(MergeableIntFacet& data, int32_t segnum, Do
   }
   if (auto* countVec = std::get_if<MergeableIntFacet::CountVector>(&data.counts)) {
     int64_t minVal = data.minValue;
+    if (countZones(facet, segnum, domain, data.missing_num,
+                   [countVec, minVal](int64_t value, int64_t count) LUXIR_INLINE {
+                     (*countVec)[value - minVal] += count;
+                   })) {
+      return;
+    }
     facet.facetSegIntDistinct(domain, segnum, data.missing_num,
       [countVec, minVal](int32_t docid, int64_t val) LUXIR_INLINE {
         unused(docid);
@@ -178,6 +229,12 @@ void IntFacetReq::Calc::countSegment(MergeableIntFacet& data, int32_t segnum, Do
       });
   } else {
     auto* countMap = &std::get<MergeableIntFacet::IntHash>(data.counts);
+    if (countZones(facet, segnum, domain, data.missing_num,
+                   [countMap](int64_t value, int64_t count) LUXIR_INLINE {
+                     (*countMap)[value] += count;
+                   })) {
+      return;
+    }
     facet.facetSegIntDistinct(domain, segnum, data.missing_num,
       [countMap](int32_t docid, int64_t val) LUXIR_INLINE {
         unused(docid);

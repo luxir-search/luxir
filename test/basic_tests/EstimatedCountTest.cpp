@@ -11,6 +11,7 @@
 
 #include "luxir/api/RequestFlags.h"
 #include "luxir/reader/SkipStats.h"
+#include "luxir/search/SearchOverrides.h"
 #include "luxir/server/JsonRequest.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
@@ -25,7 +26,7 @@ using namespace luxir::test;
 class EstimatedCountTest : public LuxirTest {
 protected:
   struct Result {
-    std::optional<int64_t> found;
+    std::optional<int64_t> found = {};
     bool gte = false;
     bool estimated = false;
   };
@@ -109,8 +110,10 @@ TEST_F(EstimatedCountTest, estimatesRespectKnownBounds) {
     std::string body = "filler";
     if (position < 64) body += " hot hotterm";
     if (position < 1024) body += " warm warmterm";
+    if (position < 2048) body += " warmcap warmcapterm";
     if (position >= 64) body += " cold coldterm";
-    docs.push_back(flatdoc("id", "d" + std::to_string(doc), "body_w", body));
+    docs.push_back(flatdoc("id", "d" + std::to_string(doc), "body_w", body,
+        "scope_s", position >= 800 && position < 900 ? "inside" : "outside"));
   }
   ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
 
@@ -119,6 +122,22 @@ TEST_F(EstimatedCountTest, estimatesRespectKnownBounds) {
   ASSERT_TRUE(warm.found.has_value());
   EXPECT_TRUE(warm.estimated);
   EXPECT_EQ(32768, *warm.found);
+
+  // The sample sees no document of the filter, which fits the budget. The pin
+  // keeps the filter out of the query.
+  auto filtered = json(collection, R"({"query":{"match":{"body_w":"warm warmterm"}},"filter":["scope_s:inside"],
+      "count_limit":-2,"pins":[{"id":"d3000","ignore":"filters"}],"fields":["id"]})", -2);
+  ASSERT_OK(filtered);
+  EXPECT_FALSE(filtered->docList()->found_estimated);
+  EXPECT_FALSE(filtered->docList()->found_gte);
+  EXPECT_EQ(1601, filtered->docList()->found);
+
+  auto pinned = json(collection, R"({"query":{"match":{"body_w":"warmcap warmcapterm"}},
+       "count_limit":-2,"pins":["d3000"],"fields":["id"]})", -2);
+  ASSERT_OK(pinned);
+  EXPECT_EQ(1, pinned->docList()->found_pinned);
+  EXPECT_TRUE(pinned->docList()->found_estimated);
+  EXPECT_LE(pinned->docList()->found.value_or(65537), 65536);
 
   // The sample undercounts. One clause's df is a floor.
   Result cold = match(collection, "cold coldterm", -2);
@@ -141,15 +160,19 @@ TEST_F(EstimatedCountTest, workStaysWithinBudgetOnLowYieldPhrases) {
   for (int32_t doc = 0; doc < nDocs; doc++) {
     // Every doc holds both terms; the phrase matches 1 doc in 512.
     docs.push_back(flatdoc("id", "d" + std::to_string(doc), "body_w",
-                           (doc % 512) == 0 ? "alpha beta" : "alpha middle beta"));
+                           (doc % 512) == 0 ? "alpha beta" : "alpha middle beta",
+                           "scope_s", doc % 8 == 0 ? "inside" : "outside"));
   }
   ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
 
-  auto run = [&](int64_t countLimit, int64_t limit) {
+  SearchOverridesGuard guard(disableTopDocsFilterFold);
+  auto run = [&](int64_t countLimit, int64_t limit, bool filtered = false) {
+    disableTopDocsFilterFold = filtered;
     auto req = localReq(luxirNode->getSearchEngine());
     req->collection(collection);
     auto& cur = req->topDocs("q").fields({"id"}).limit(limit).countLimit(countLimit);
     cur.rawQuery() = qb::phraseText(cur.mr(), "body_w", "alpha beta");
+    if (filtered) cur.matchFilter("scope_s", "inside");
     SkipStatsScope stats;
     req->execute(false);
     return std::pair(resultOf(*req), SkipStats::phraseVerifies);
@@ -174,6 +197,18 @@ TEST_F(EstimatedCountTest, workStaysWithinBudgetOnLowYieldPhrases) {
   EXPECT_GE(*budgeted.found, 1);
   EXPECT_LE(*budgeted.found, 128);
   EXPECT_LE(budgetedVerifies - rankedVerifies, nDocs / 8 + 64);
+
+  // The thin sample and the exact filter pass each verify at most 1/8 of
+  // the segment. The filter keeps every match and few of the candidates.
+  auto [filteredRanked, filteredRankedVerifies] = run(1, 1, true);
+  auto [filteredEstimate, filteredEstimateVerifies] = run(-2, 1, true);
+  auto exact = run(-1, 1, true).first;
+  EXPECT_TRUE(filteredRanked.gte);
+  expectExact(exact, 128);
+  ASSERT_TRUE(exact.found);
+  expectExact(filteredEstimate, *exact.found);
+  EXPECT_GT(filteredEstimateVerifies, filteredRankedVerifies);
+  EXPECT_LE(filteredEstimateVerifies - filteredRankedVerifies, 2 * (nDocs / 8) + 64);
 }
 
 TEST_F(EstimatedCountTest, sumsAcrossSegmentsAndStreams) {

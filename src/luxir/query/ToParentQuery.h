@@ -43,6 +43,8 @@ public:
       : Query(QueryKind::TO_PARENT), child(child), source(source), relation(relation), reduction(reduction) {}
 
   Query* getChild() const { return child; }
+  PlanningContext& getSource() const { return source; }
+  RowRelation& getRelation() const { return relation; }
   std::string_view sourcePath() const { return source.topReader.path(); }
   const RowReduction& getReduction() const { return reduction; }
   bool recoverableAsPredicate() const noexcept override { return child->recoverableAsPredicate(); }

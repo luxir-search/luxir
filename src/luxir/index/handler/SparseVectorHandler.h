@@ -23,6 +23,10 @@ class SparseVectorHandler final : public Inverter::IndexHandler {
     else if (auto* d = std::get_if<double>(&kind)) weight = *d;
     else unsupportedValue("sparse vector weight (expected number)");
     sparse::checkWeight<DocumentError>(weight, std::string_view(fieldName));
+    if (weight > MAX_BINARY16) {
+      throw DocumentError(fmt::format("Field '{}': sparse vector weight {} exceeds the maximum {}",
+                                      std::string_view(fieldName), weight, MAX_BINARY16));
+    }
     return weight == 0 ? 0 : encodePositiveBinary16(weight);
   }
 

@@ -55,6 +55,7 @@ class ObservedCore final : public cache::CacheCore {
 public:
   ObservedCore(std::shared_ptr<cache::CacheCore> inner, std::shared_ptr<StrictReadObserver> observer)
       : inner(std::move(inner)), observer(std::move(observer)) {}
+  uint64_t readThroughBytes(cache::FileState& file) const noexcept override { return inner->readThroughBytes(file); }
   cache::ScopeOwner* admit(const std::shared_ptr<cache::CacheCore>& self, ReadRole role,
       const std::shared_ptr<PinAccount>& account) override {
     ++observer->ledgers;
@@ -75,7 +76,8 @@ public:
     return inner->tryPin(ledger, file, extent, kind);
   }
   cache::SubmitResult submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
-      std::span<const cache::CacheRead> advisory, std::span<cache::CacheResult> results, RequestControl* caller) noexcept override {
+      std::span<const cache::CacheRead> advisory, std::span<cache::CacheResult> results, RequestControl* caller,
+      const ReadContextPtr& context) noexcept override {
     try {
       ++observer->rounds;
       std::lock_guard lock(observer->mutex);
@@ -88,10 +90,11 @@ public:
     } catch (...) {
       return {{}, std::current_exception()};
     }
-    return inner->submit(ledger, required, advisory, results, caller);
+    return inner->submit(ledger, required, advisory, results, caller, context);
   }
   void adopt(cache::Ledger& parent, cache::Ledger& round) noexcept override { inner->adopt(parent, round); }
   void release(cache::Ledger& ledger) noexcept override { inner->release(ledger); }
+  void finishedReading(cache::FileState& file, ReadExtent extent) noexcept override { inner->finishedReading(file, extent); }
 };
 }
 
@@ -261,14 +264,7 @@ class StrictInputFile : public InputFile {
   std::shared_ptr<StrictFileState> state;
 
   void checkRead(ReadExtent extent, PartKind kind) const override {
-    bool metadata = false;
-    switch (kind) {
-      case PartKind::HEADER: case PartKind::CATALOG: case PartKind::CONTROL:
-      case PartKind::TERM_OFFSETS: case PartKind::TERM_TRIE: case PartKind::TERM_GUIDE: case PartKind::COLUMN_INDEX:
-      case PartKind::POINTS_INDEX: case PartKind::STORED_INDEX: case PartKind::ID_FILTER:
-      case PartKind::VERSIONS: metadata = true; break;
-      default: break;
-    }
+    bool metadata = isMetadata(kind);
     state->checkClass(extent.offset(), extent.length(), metadata);
     if (state->readsWholeFile(extent.offset(), extent.length(), extent.fileSize())) state->wholeFile();
     state->checked(extent, kind, metadata);
