@@ -4,6 +4,7 @@
 #include "luxir/query/QueryPrep.h"
 #include "luxir/search/Collector.h"
 #include "luxir/search/SearchOverrides.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/util/thread.h"
 
 namespace luxir::QueryPrep {
@@ -130,6 +131,9 @@ int64_t countMatches(FanoutScope* tg, Query::Weight* weight, IndexReader::Segmen
   task_group_fanout(&scope, (size_t)parts, FanoutKind::EXHAUSTIVE,
       [](size_t) { return FanoutSize{(uint64_t)segmentPartDocs, REOPEN_DOCS}; }, makeTask);
   scope.join();
+  // If the enclosing task was cancelled, ranges were dropped and join() did not
+  // throw. Callers remember the total, so a partial one must not be returned.
+  pollReadRequest();
   if (builder) builder->finishRanges((int32_t)total.load());
   return total;
 }
