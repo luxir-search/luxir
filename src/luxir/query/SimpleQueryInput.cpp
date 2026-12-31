@@ -199,6 +199,7 @@ private:
   // quote without a partner has the rest of the input, or is extraneous: the
   // cursor then stands after it, and what follows reparses as tokens.
   std::optional<Unit> readQuoted(size_t opening) {
+    size_t quoteStart = cur.position();
     cur.advance(opening);
     size_t start = cur.position();
     buf.clear();
@@ -212,6 +213,7 @@ private:
       if (size_t closing = escaped ? 0 : quoteLen(cur, c)) {
         Unit phrase{.kind = Kind::PHRASE, .value = {start, cur.position()}, .text = readSince(start)};
         cur.advance(closing);
+        phrase.quote = {quoteStart, cur.position()};
         if (cur.consume('~')) readSlop(phrase);
         return phrase;
       }
@@ -219,7 +221,8 @@ private:
       buf.push_back(c);
     }
     if (syntax.searchBox) {
-      return Unit{.kind = Kind::PHRASE, .openQuote = true, .value = {start, cur.position()}, .text = readSince(start)};
+      return Unit{.kind = Kind::PHRASE, .openQuote = true, .value = {start, cur.position()},
+                  .quote = {quoteStart, cur.position()}, .text = readSince(start)};
     }
     cur.seek(start);
     return std::nullopt;
@@ -347,6 +350,7 @@ private:
           if (!escaped && c == '<') marks.comparison = cur.peekAt(1) == '=' ? Comparison::LTE : Comparison::LT;
         } else if (!escaped && c == '.' && dot && marks.separator == Unit::RangeSyntax::NO_SEPARATOR) {
           marks.separator = buf.size() - begin - 1;
+          marks.separatorAt = cur.position() - 1;
         }
       };
       markRange(tokenRange, 0);

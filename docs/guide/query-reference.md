@@ -883,6 +883,8 @@ minimum prefix length applies as for words.
 A value that the fields cannot read, such as `year:dune`, becomes literal text.
 `simple_query` warns. The same rule applies to `year:1965~1` and to a trailing
 `*` on a filter that cannot search a beginning. `year:1965~0` matches `1965`.
+[Instant query](#instant-query) can read a number or date as a beginning, or
+leave out a value that is still being typed.
 
 If several entries fit a typed name, one of your own comes first, then the name
 itself, then the longest pattern, and of equally long ones the first in byte
@@ -1142,7 +1144,7 @@ group, a word with `*` or `~`, or `name:` with a name that `qualifiers` has.
 | `fields` | As in `simple_query`, but without weights the order says which field counts more: `["title_t","cast_t","description_t"]` is `title_t^1`, `cast_t^0.33`, `description_t^0.2`. Put the most important field first, usually the title. As soon as one field has a weight, those without one count `1`: `["title_t","cast_t^2"]` is `title_t^1`, `cast_t^2`. [`?explain=resolved`](http-api.md#explain-modes) shows the weights. |
 | `qualifiers`, `analyzer` | As in `simple_query`. The weights of a qualifier's `fields` follow the rule for `fields` here. |
 | `operator` | `and` (default) or `or`. |
-| `prefix` | `true` by default. With `false` every word is finished. A field entry such as `{"field":"sku_t","prefix":false}` makes the word at the caret finished in that field. If several entries name the same field, an explicit `false` wins. On the query, `{"typos": true}` allows both whole-word and beginning corrections at the caret, `{"typos": "whole"}` only allows whole-word corrections, and `{"typos": false}` keeps the letters as typed in every field. |
+| `prefix` | `true` by default. With `false` every word is finished and the query reads numbers, dates and booleans as typed. A field entry such as `{"field":"sku_t","prefix":false}` makes the word at the caret finished in that field. If several entries name the same field, an explicit `false` wins. On the query, `{"typos": true}` allows both whole-word and beginning corrections at the caret, `{"typos": "whole"}` only allows whole-word corrections, and `{"typos": false}` keeps the letters as typed in every field. |
 | Field `prefix.length_weight` | TEXT fields only. A number from `0` to `1` scales BM25 `b` for every completion. `0` ignores length, `0.5` gives it half its usual weight, and `1` gives it the same weight as for a finished word. `"adaptive"` needs `popularity`. While the input is one unfinished word, such as `har`, it uses the number of documents that have the typed letters as a word, divided by the estimated number that have a word beginning with them, but at most `0.5`. For anything else it uses `0.5`: several words, `year:1999 har`, an open quote, and input that the field's analyzer splits, such as `spider-m`. Conflicting entries for the same field are an error. |
 | `caret` | An offset in Unicode code points from the start of `q`. Unset or past the end uses the end. Negative offsets are an error. With `prefix:false` the caret has no effect. |
 | `typos` | Letter corrections. `true` (default), `false`, or [length and protection settings](#typos). |
@@ -1161,9 +1163,9 @@ settings fail it.
 
 Inside or directly after a word, the caret makes that whole word unfinished, so
 `ultra` and `(ultra` find `ultrasonic`. Behind a space or a closing quote or parenthesis there
-is no unfinished word. A word after the caret is finished. Filter qualifiers
-take exact values, ranges and typed beginnings as in `simple_query`. Given `typos.lengths` apply as written to the word at the
-caret too. With default lengths a corrected beginning needs one more letter
+is no unfinished word. A word after the caret is finished. Given
+`typos.lengths` apply as written to the word at the caret too. With default
+lengths a corrected beginning needs one more letter
 than a whole-word correction. The word at the caret also gets the usual
 whole-word corrections, splits and marks. The query's `prefix.typos` only
 changes letter corrections at the caret. For `bladr`, `true` can find
@@ -1215,6 +1217,25 @@ count the phrase alone.
 always matches as a regular phrase.
 `U+201C`, `U+201D`, `U+201E`, `U+201F`, `U+00AB`, `U+00BB` and `U+FF02` can
 also open or close a phrase in any combination with each other or `"`.
+
+Filter qualifiers take exact values, ranges and explicit beginnings as in
+`simple_query`. With `prefix` on, they also read some values as beginnings,
+including away from the caret. An integer outside the least and greatest
+values across the name's fields can stand for numbers beginning with those
+digits within those bounds. If the bounds are unknown, the integer stays exact.
+If the minimum prefix length refuses a beginning, the integer stays exact and
+the list reports `limited`.
+An integer upper bound below the least value can extend to the largest matching
+number, keeping its comparison. `price:100..5` searches from 100 up while the
+upper end is below 100.
+
+`released:2012-04-1` covers April 10 through 19. An unfinished date in a range
+supplies the widest end of its window. `active:F` matches false. A closed
+quote, an exclusion, or `"prefix": false` keeps these values as typed.
+While the caret is in or just after an unreadable value such as `year:>`, the
+query leaves that clause and its adjoining pipes out. A name that searches any
+text field keeps the value. The list reports changes in
+[`typed_values`](searching.md#match-keys).
 
 Prefer `simple_query` where nothing should be corrected, completed or left out
 unless asked for, where a page shows warnings about the syntax, where any of the words is

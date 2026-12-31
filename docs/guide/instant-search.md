@@ -184,7 +184,9 @@ type, with the same request:
 - **A name can forgive or filter.** `actor` searches a text field, so `actor:har` completes and
   `actor:harison` is corrected. `genre` and `year` have `"filter": true`. Use
   `genre:thr*` for a beginning or `year:1980..1989` for a range. Numbers and dates
-  filter even if you leave out `"filter": true`.
+  filter even if you leave out `"filter": true`. With years from 1982 to 2019,
+  `year:19` finds the years in the 1900s. `year:1982` finds that exact year.
+  `released:2012-04-1` finds dates from April 10 through 19.
 - **What is meant exactly stays exact.** Quoted words, exclusions, filters and patterns
   such as `run*` are [never corrected](typo-tolerance.md#what-is-never-corrected).
   Only the last word of a quote that is still open is completed.
@@ -565,8 +567,10 @@ POST /collections/films/_search
 }
 ```
 
-While the value is still missing, as in `blade year:`, the name is left out of the
-search and the list stays. A name that is not in `qualifiers` is a word like any
+While the caret is just after `blade year:` or `blade year:>`, the query leaves
+the year out. The list's [`typed_values`](searching.md#match-keys) tells the page
+when this happens and when a value was read as a beginning. A name that is
+not in `qualifiers` is a word like any
 other: `terminator: dark fate` finds the film. Conditions that no user may remove,
 such as a tenant or "in stock", belong into the
 [`filter`](query-reference.md#filters-routing-and-domains) of the request, not into

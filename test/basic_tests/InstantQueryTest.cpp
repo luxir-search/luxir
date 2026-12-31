@@ -11,6 +11,7 @@
 #include <random>
 #include <set>
 
+#include "luxir/api/padded_input.h"
 #include "luxir/codec/NumColumnFormat.h"
 #include "luxir/index/NormsWriter.h"
 #include "luxir/query/BooleanQuery.h"
@@ -26,6 +27,7 @@
 #include "luxir/search/ops/RootOp.h"
 #include "luxir/search/ops/TopDocsReq.h"
 #include "luxir/server/JsonRequest.h"
+#include "luxir/server/JsonResponse.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
@@ -1798,6 +1800,161 @@ TEST_F(InstantQueryTest, nothingTypedFindsEverything) {
   for (auto q : {"", "  ", "&", "\"", "\"&", "()", "-", "+ | -", "\\"}) EXPECT_EQ("123", ids(q)) << q;
   EXPECT_EQ("1", ids("& runner"));
   EXPECT_EQ("2", ids("(-blade)"));
+}
+
+TEST_F(InstantQueryTest, typingFilterValuesNarrowsResults) {
+  ASSERT_TRUE(helper.indexAll({
+      flatdoc("id", "a", "year_i", 1979, "price_i", 80, "released_dt", "2009-12-31", "historic_dt", "1500-01-01"),
+      flatdoc("id", "b", "year_i", 1982, "price_i", 100, "released_dt", "2010-01-01"),
+      flatdoc("id", "c", "year_i", 1983, "price_i", 199, "released_dt", "2012-04-10"),
+      flatdoc("id", "d", "year_i", 1991, "price_i", 450, "released_dt", "2012-04-15T10:30:00Z"),
+      flatdoc("id", "e", "year_i", 2019, "price_i", 520, "released_dt", "2012-04-16"),
+      flatdoc("id", "f", "year_i", 2020, "price_i", 600, "released_dt", "2012-05-01")},
+      UpdateMessage::COMMIT).success);
+  constexpr std::string_view settings = R"(,"relax":false,"qualifiers":{
+    "year":{"fields":["year_i"]},"price":{"fields":["price_i"]},"released":{"fields":["released_dt"]},
+    "mixed":{"fields":["year_i","historic_dt"]}})";
+  auto found = [&](std::string_view q) {
+    std::string hits;
+    for (const auto& [id, score] : scores(type(q, settings, true))) hits += id;
+    return hits;
+  };
+  auto narrow = [&](std::string_view start, std::string_view end, std::string_view expected) {
+    std::string previous = found(start);
+    for (size_t len = start.size() + 1; len <= end.size(); ++len) {
+      auto q = end.substr(0, len);
+      auto next = found(q);
+      EXPECT_TRUE(std::ranges::includes(previous, next)) << q << " " << previous << " -> " << next;
+      previous = std::move(next);
+    }
+    EXPECT_EQ(expected, previous);
+  };
+  narrow("year:", "year:<1983", "ab");
+  narrow("price:100..", "price:100..500", "bcd");
+  narrow("released:", "released:2012-04-15", "d");
+  narrow("released:2010..", "released:2010..2012-04", "bcde");
+  EXPECT_EQ("d", found("released:2012-04-15T1"));
+  EXPECT_EQ("abcd", found("year:19 "));
+  EXPECT_EQ("", found("year:1984"));  // Exact inside the bounds, even if absent.
+  EXPECT_EQ("a", found("mixed:1000..1"));  // Year 1000 precedes the date at epoch tick 1.
+}
+
+TEST_F(InstantQueryTest, typedFilterValuesReportWhatChanged) {
+  ASSERT_TRUE(helper.indexAll({
+      flatdoc("id", "a", "title_un", "caf\u00e9", "year_i", 1982, "price_i", 100,
+              "offset_i", -1982, "active_b", false, "released_dt", "2012-04-15"),
+      flatdoc("id", "b", "title_un", "caf\u00e9", "year_i", 1990, "price_i", 400, "offset_i", -1990,
+              "active_b", true, "released_dt", "2012-05-01"),
+      flatdoc("id", "c", "year_i", 2019, "price_i", 600, "offset_i", -2019, "short_i", 19)},
+      UpdateMessage::COMMIT).success);
+  using Reading = api::TypedValue::Reading;
+  constexpr std::string_view settings = R"(,"relax":false,"typos":false,"spacing":false,"qualifiers":{
+    "year":{"fields":["year_i"]},"price":{"fields":["price_i"]},"released":{"fields":["released_dt"]},
+    "offset":{"fields":["offset_i"]},"active":{"fields":["active_b"]},
+    "pooled":{"fields":["year_i","short_i"]},"unused":{"fields":["year_i","absent_i"]},
+    "mixed":{"fields":["year_i","title_un"],"filter":true}})";
+  auto check = [&](std::string_view q, std::string_view ids, Reading reading = Reading::NONE,
+                   int start = 0, int end = 0, std::string_view options = "") {
+    SCOPED_TRACE(q);
+    auto req = type(q, std::string(settings) + std::string(options), true);
+    ASSERT_OK(req);
+    ASSERT_NE(nullptr, req->docList());
+    auto values = req->docList()->typed_values;
+    if (reading == Reading::NONE) {
+      EXPECT_TRUE(values.empty());
+    } else {
+      ASSERT_EQ(1u, values.size());
+      EXPECT_EQ(reading, values.front().reading);
+      EXPECT_EQ(start, values.front().start);
+      EXPECT_EQ(end, values.front().end);
+      EXPECT_EQ(q.substr(0, q.find(':')).substr(q.front() == '-' ? 1 : 0), values.front().name);
+    }
+    std::string hits;
+    for (const auto& [id, score] : scores(std::move(req))) hits += id;
+    EXPECT_EQ(ids, hits);
+  };
+  check("year:19", "ab", Reading::BEGINNING, 5, 7);
+  check("year:1982", "a");
+  check("pooled:19", "c");
+  check("unused:19", "ab", Reading::BEGINNING, 7, 9);  // no document has the second field
+  check("offset:-19", "ab", Reading::BEGINNING, 7, 10);
+  check("active:F", "a", Reading::BEGINNING, 7, 8);
+  check("year:19.", "ab", Reading::BEGINNING, 5, 8);  // on the way to 19..
+  check("released:2012-05.", "b");
+  check("released:2012-04-1.", "a", Reading::BEGINNING, 9, 19);
+  check("active:false", "a");
+  check("year:<1900", "");
+  check("price:100..5", "abc", Reading::OPEN_END, 11, 12);
+  check("released:2012-04..2010", "ab", Reading::OPEN_END, 18, 22);
+  check("released:\"2012-04-1", "a", Reading::BEGINNING, 9, 19);
+  check("released:\"2012-04-1\"", "");
+  check("year:", "123abc", Reading::LEFT_OUT, 5, 5);
+  check("year:>", "123abc", Reading::LEFT_OUT, 5, 6);
+  check("year:-", "123abc", Reading::LEFT_OUT, 5, 6);
+  check("-year:>", "123abc", Reading::LEFT_OUT, 6, 7);
+  check("released:2012-13", "123abc", Reading::LEFT_OUT, 9, 16);
+  check("year:> runner", "");
+  check("mixed:> runner", "1");  // The text analyzer ignores the punctuation.
+  check("mixed:weapons runner", "");
+  check("-(year:19)", "123abc");
+  check("-(price:100..5)", "123abc");
+  check("year:19", "", Reading::NONE, 0, 0, R"(,"prefix":false)");
+  check("year:>", "", Reading::NONE, 0, 0, R"(,"prefix":false)");
+
+  auto middle = type("runner | year:> | weapons", std::string(settings) + R"(,"caret":15)", true);
+  ASSERT_OK(middle);
+  ASSERT_EQ(0, middle->docList()->row_count);
+  ASSERT_EQ(1u, middle->docList()->typed_values.size());
+  EXPECT_EQ(Reading::LEFT_OUT, middle->docList()->typed_values.front().reading);
+  EXPECT_TRUE(renderSearchResponseBody(middle->responses.front()->proto).contains(R"("reading":"left_out")"));
+
+  constexpr std::string_view first = R"({"instant_query":{"q":"cafe year:19","fields":["title_un"],
+      "qualifiers":{"year":{"fields":["year_i"]}}}})";
+  constexpr std::string_view second = R"({"instant_query":{"q":"offset:-19","fields":["title_un"],
+      "relax":false,"qualifiers":{"offset":{"fields":["offset_i"]}}}})";
+  auto selected = run(std::format(R"({{"boolean":{{"required":[{},{}]}}}})", first, second));
+  ASSERT_OK(selected);
+  ASSERT_NE(nullptr, selected->docList());
+  ASSERT_EQ(1u, selected->docList()->typed_values.size());
+  EXPECT_EQ("year", selected->docList()->typed_values.front().name);
+}
+
+TEST_F(InstantQueryTest, typedFilterValuesAreInFirstBatch) {
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "title_un", "caf\u00e9", "year_i", 1982),
+                               flatdoc("id", "b", "title_un", "caf\u00e9", "year_i", 1990)},
+                              UpdateMessage::COMMIT).success);
+  auto req = localReq(helper.getSearchEngine());
+  auto& list = req->collection("main").topDocs("q").fields({"id"}).limit(-1).batchSize(1);
+  ASSERT_TRUE(api::read_json(list.rawQuery(), R"({"instant_query":{
+    "q":"caf\u00e9 year:\\1\\9","fields":["title_un"],"relax":false,"qualifiers":{"year":{"fields":["year_i"]}}
+  }})", list.mr()));
+  req->execute();
+  ASSERT_OK(req);
+  auto& first = req->responses.front()->proto;
+  ASSERT_EQ(1, req->docList()->row_count);
+  EXPECT_EQ(2u, req->getAllDocs().size());
+  constexpr auto json = R"("typed_values":[{"start":10,"end":14,"name":"year","reading":"beginning"}])";
+  EXPECT_TRUE(renderSearchResponseBody(first).contains(json));
+  for (size_t i = 1; i < req->responses.size(); ++i) {
+    EXPECT_FALSE(renderSearchResponseBody(req->responses[i]->proto).contains("typed_values"));
+  }
+  DocLinesState state;
+  std::string marker;
+  auto runs = renderDocRuns(first);
+  ASSERT_EQ(1u, runs.size());
+  EXPECT_TRUE(frameDocRun(runs.front(), state, {}, marker));
+  EXPECT_TRUE(marker.contains(json));
+  std::vector<std::byte> wire;
+  ASSERT_TRUE(api::encode(*req->docList(), wire));
+  api::DocList decoded;
+  std::pmr::monotonic_buffer_resource memory;
+  ASSERT_TRUE(api::decode(decoded, api::copyToPaddedInput(wire, memory), memory));
+  ASSERT_EQ(1u, decoded.typed_values.size());
+  const auto& value = decoded.typed_values.front();
+  EXPECT_EQ(10, value.start);
+  EXPECT_EQ(14, value.end);
+  EXPECT_EQ("year", value.name);
+  EXPECT_EQ(api::TypedValue::Reading::BEGINNING, value.reading);
 }
 
 TEST_F(InstantQueryTest, minusOfAWord) {

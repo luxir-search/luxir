@@ -48,6 +48,7 @@ struct SimpleQueryUnit {
     static constexpr size_t NO_SEPARATOR = std::string_view::npos;
 
     size_t separator = NO_SEPARATOR;  // first unescaped '..', in decoded bytes
+    size_t separatorAt = 0;           // its byte offset in the original input
     Comparison comparison = Comparison::NONE;
     bool firstStar = false;
     bool lastStar = false;
@@ -63,6 +64,7 @@ struct SimpleQueryUnit {
   size_t members = 0;              // GROUP: how many of the next units are inside
   SourceSpan raw{};                // with sign, name, quotes and suffix
   SourceSpan value{};              // what `text` was read from
+  SourceSpan quote{};              // the value including its quote delimiters
   std::string_view head{};         // "name:" before the value, if any
   std::string_view text{};         // the value without escapes
   std::string_view token{};        // WORD, PREFIX, FUZZY: head and text together

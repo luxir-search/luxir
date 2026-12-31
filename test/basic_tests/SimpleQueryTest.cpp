@@ -1093,8 +1093,8 @@ protected:
     bool unfinished = false;
   };
   struct Book { std::string title, kind; int year; };
-  // What a unit says of one book.  Only `filter` is the same for all of them.
-  struct Says { bool holds, filter; };
+  // Which books a clause admits, and whether it supplies a filter or no clause.
+  struct Says { bool holds, filter; bool empty = false; };
   struct Part : Says { bool plus = false, pipe = false; };
 
   static constexpr std::string_view WORDS[] = {"dune", "messiah", "herbert", "site"};
@@ -1141,6 +1141,13 @@ protected:
   // Whether the name of a unit has a meaning.
   bool named(const Unit& u) const {
     return names != Names::NONE && (u.name == "t" || u.name == "k" || u.name == "y" || u.name == "p");
+  }
+
+  bool omits(const Unit& u, std::span<const std::string> scope) const {
+    if (!completes || !u.unfinished) return false;
+    bool own = named(u);
+    if (own ? u.name != "y" : scope.empty() || scope.back() != "y") return false;
+    return (!own && !u.name.empty()) || u.value.find_first_not_of("-0123456789") != std::string::npos;
   }
 
   void write(std::vector<Unit>& units, std::string& out, std::vector<std::pair<Unit*, size_t>>& carets,
@@ -1230,12 +1237,15 @@ protected:
       if (u.name == "y" && !u.value.contains("1965") && !u.value.contains("2000")) named = false;
     }
     if (named || u.name.empty()) {
-      parts.push_back({inside(), plus, pipe});
+      Says says = inside();
+      if (!says.empty) parts.push_back({says, plus, pipe});
     } else if (u.members.empty() && u.value[0] != '"') {
       parts.push_back({value(book, names, u.name + ":" + u.value), plus, pipe});
     } else {
       Says name = value(book, names, u.name), rest = inside();
-      if (all || u.sign != ' ') {  // one unit, as if in parentheses
+      if (rest.empty) {
+        parts.push_back({name, plus, pipe});
+      } else if (all || u.sign != ' ') {  // one unit, as if in parentheses
         parts.push_back({judge({{name}, {rest}}, false, false, 0), plus, pipe});
       } else {
         parts.push_back({name, false, pipe});
@@ -1246,7 +1256,7 @@ protected:
 
   Says eval(const Book& book, std::vector<std::string>& names, const std::vector<Unit>& units, int least) const {
     std::vector<Part> parts;
-    bool excluded = false, excludesValue = false, reaches = false;
+    bool excluded = false, excludesValue = false, hasExclusion = false, reaches = false;
     auto collect = [&](this auto&& self, const std::vector<Unit>& list) -> void {
       for (size_t i = 0; i < list.size(); i++) {
         const Unit& u = list[i];
@@ -1256,12 +1266,18 @@ protected:
           reaches = false;
           self(u.members);
           reaches = false;
+        } else if (omits(u, names)) {
+          // An unfinished year that cannot be read consumes both adjacent pipes.
+          reaches = false;
         } else if (u.sign != '-') {
+          size_t before = parts.size();
           add(book, names, u, pipe, parts);
-          reaches = true;
+          reaches |= parts.size() != before;
         } else {
           std::vector<Part> one;
           add(book, names, u, false, one);
+          if (one.empty()) continue;
+          hasExclusion = true;
           excluded |= one[0].holds;
           excludesValue |= one[0].filter;
           reaches = pipe;
@@ -1269,6 +1285,7 @@ protected:
       }
     };
     collect(units);
+    if (parts.empty() && !hasExclusion) return {true, false, true};
     return judge(parts, excluded, excludesValue, all ? 0 : least);
   }
 

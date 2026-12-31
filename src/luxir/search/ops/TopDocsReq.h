@@ -213,6 +213,9 @@ public:
   Query::ScoreProfile scoreProfile;
   bool requestNeedsScores;
   MatchKeys* matchKeys = nullptr;
+  std::span<const api::TypedValue> typedValues() const {
+    return matchKeys ? matchKeys->typedValues() : std::span<const api::TypedValue>();
+  }
 
   // Contexts, weights and routes bound during materialization.
   Query::Context* weightContext = nullptr;

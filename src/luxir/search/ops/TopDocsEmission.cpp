@@ -22,12 +22,6 @@ ExtraColumn pinColumn(auto rows) {
   }};
 }
 
-void emitPinResults(api::DocList& list, SearchResponse& response, std::span<const api::PinResult> results) {
-  if (results.empty()) return;
-  if (response.last) list.pins = results;
-  else std::ranges::copy(results, build::allocArray(list.pins, results.size(), response.mr));
-}
-
 // A ranked source supplies member rows and exact keys/totals. Selection is
 // complete; enrichment and streaming preserve the same page/group protocol.
 template <bool Pinned = false, typename RankedSource>
@@ -36,11 +30,12 @@ void emitPage(const CollapsedPageSettings& settings,
               std::optional<int64_t> addedGroups = {}, int64_t addedDocs = 0,
               std::span<api::PinResult> pinResults = {}) {
   auto& qr = settings.owner;
-  auto getDocList = [&calc, addedGroups, results = std::span<const api::PinResult>(pinResults)](
+  auto getDocList = [&calc, addedGroups, values = settings.typedValues, results = std::span<const api::PinResult>(pinResults)](
       SearchResponse* resp) mutable -> api::DocList& {
     auto& list = *calc.slotArm<api::DocList>(resp);
     list.found_pinned = addedGroups;
-    emitPinResults(list, *resp, std::exchange(results, {}));
+    emitBatchMetadata(list.pins, *resp, std::exchange(results, {}));
+    emitBatchMetadata(list.typed_values, *resp, std::exchange(values, {}));
     return list;
   };
   DocEmission emission = calc.onlyInFinalResponse() ? DocEmission::FINAL_RESPONSE : DocEmission::STREAM;
@@ -310,7 +305,7 @@ void emitPage(const CollapsedPageSettings& settings,
     &settings.sort);
 }
 CollapsedPageSettings pageSettings(TopDocsReq& op, TopDocsReq::CalcBase& calc) {
-  return {op, *op.collapse, *op.topDocsProto.collapse, op.sortPlan,
+  CollapsedPageSettings settings{op, *op.collapse, *op.topDocsProto.collapse, op.sortPlan,
       op.headSort, op.groupOps, op.topDocsProto.fields, op.topDocsProto.batch_size,
       op.topDocsProto.offset, op.pageEnd, op.reportCount, op.topDocsProto.get_scores,
       op.topDocsProto.document_format,
@@ -319,6 +314,8 @@ CollapsedPageSettings pageSettings(TopDocsReq& op, TopDocsReq::CalcBase& calc) {
       calc.memberReplay ? std::span<const DomainHandle>(calc.memberReplay->domains)
                         : std::span<const DomainHandle>{}, calc.pageGroups, false,
       [](SearchOp::Calculator& base) { static_cast<TopDocsReq::CalcBase&>(base).memberReplay.reset(); }};
+  settings.typedValues = op.typedValues();
+  return settings;
 }
 }  // namespace
 
@@ -341,6 +338,7 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
       auto& docListProto = *calc.slotArm<luxir::api::DocList>(nullptr);
       docListProto.offset = qr.topDocsProto.offset;
       docListProto.pins = pinResults;
+      docListProto.typed_values = typedValues();
       // found is opt-in (see emitDocsResponse): only populate it when the
       // count was requested, so an empty index matches the non-empty contract.
       if (qr.reportCount) {
@@ -379,12 +377,13 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
     }
     auto complete = calc.foundComplete();
     if (complete) *complete += addedComplete;
-    auto getDocList = [&calc, added, complete, results = std::span<const api::PinResult>(pinResults)](
+    auto getDocList = [&calc, added, complete, values = typedValues(), results = std::span<const api::PinResult>(pinResults)](
         SearchResponse* resp) mutable -> luxir::api::DocList& {
       auto& list = *calc.slotArm<luxir::api::DocList>(resp);
       list.found_complete = complete;
       list.found_pinned = added;
-      emitPinResults(list, *resp, std::exchange(results, {}));
+      emitBatchMetadata(list.pins, *resp, std::exchange(results, {}));
+      emitBatchMetadata(list.typed_values, *resp, std::exchange(values, {}));
       return list;
     };
     DocEmission emission = calc.onlyInFinalResponse()
@@ -481,6 +480,7 @@ void TopDocsReq::fillMetricGroupResponse(CalcBase& calc) {
   } else {
     auto& list = *calc.slotArm<api::DocList>(nullptr);
     list.offset = topDocsProto.offset;
+    list.typed_values = typedValues();
     if (reportCount) { list.found = 0; list.found_docs = 0; }
   }
 }

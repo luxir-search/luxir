@@ -26,6 +26,7 @@
 #include "luxir/query/TypedLayout.h"
 #include "luxir/query/TypedText.h"
 #include "luxir/query/TypoQuery.h"
+#include "luxir/reader/LevenshteinAutomaton.h"
 #include "luxir/schema/FieldPattern.h"
 #include "luxir/schema/RangeBounds.h"
 #include "luxir/search/IndexReader.h"
@@ -39,6 +40,7 @@ class SimpleQueryLowering {
   using Unit = SimpleQueryUnit;
   using Kind = Unit::Kind;
   using Sign = Unit::Sign;
+  using ValueChange = api::TypedValue::Reading;
 
   using Field = ResolvedWeightedField;
 
@@ -62,16 +64,20 @@ class SimpleQueryLowering {
     std::string_view text;
     Unit::RangeSyntax range{};
     std::string_view suffix{};
+    std::optional<SourceSpan> source = {};  // only bare and open-quoted values can still be typed
+    std::string_view name{};          // the spelling in the input, if it names its own field
+    bool excluded = false;
   };
 
   struct ValueReading {
     const Binding* binding;
     Kind kind;
     std::string_view text;
-    std::span<const Field> fields;
+    std::span<const Field> fields = {};
     std::string_view year{};
     SimpleQueryNode predicate{};
     bool silent = false;
+    bool omitted = false;
 
     std::string_view literal(const Field& field) const {
       return !year.empty() && field.type().type() == FieldType::DATE ? year : text;
@@ -82,6 +88,15 @@ class SimpleQueryLowering {
     std::string_view lower{}, upper{};
     bool lowerInclusive = true, upperInclusive = true;
   };
+
+  struct RangeReading {
+    SimpleQueryNode query;
+    bool reversed = false;
+  };
+
+  enum class RangeOrder { AS_TYPED, OPEN_IF_REVERSED, OPEN };
+
+  using IntWindows = boost::container::small_vector<FieldType::IntWindow, 8>;
 
   struct Lowered {
     SimpleQueryNode q;
@@ -137,6 +152,11 @@ class SimpleQueryLowering {
   bool dropsSilent = true;  // otherwise nobody asks whether a unit says something
   std::span<const Operand> source;
   api::build::SpanBuilder<api::Warning> warnings;
+  api::build::SpanBuilder<api::TypedValue> values;
+  std::string_view inputText;
+  std::optional<size_t> valueCaret;  // byte offset, also inside excluded values
+  size_t reportedByte = 0;
+  int32_t reportedPoint = 0;
   Scope request;
   bool overridesProximity = false;
   bool gatheredQuote = false;
@@ -151,7 +171,7 @@ class SimpleQueryLowering {
 public:
   SimpleQueryLowering(const SimpleQueryOptions& opts, std::pmr::memory_resource& arena)
       : opts(opts), arena(arena), defaultAnd(opts.operator_ == api::Match_::Operator::AND),
-        captureLayout(false), warnings(arena) {
+        captureLayout(false), warnings(arena), values(arena) {
     assert(!opts.fields.empty() || !opts.instantFields.empty());
     assert(opts.schema != nullptr);
     if (!opts.fieldResolver) localFields.emplace(*opts.schema);
@@ -187,6 +207,8 @@ public:
   }
 
   SimpleQueryResult run(std::string_view q, std::optional<size_t> caret) {
+    inputText = q;
+    if (opts.searchBox && !opts.excluded && caret) valueCaret = std::min(*caret, q.size());
     auto input = parseSimpleQueryInput(q, arena, {opts.searchBox}, caret);
     const Unit* single = onlyUnit(input.units);
     // Beside the only unit there is nothing that could stand without it.  With a
@@ -202,7 +224,7 @@ public:
     // indistinguishable downstream, so the decision lives here).
     Lowered root = lower(input.units, request, defaultAnd ? 0 : opts.min_match);
     if (captureLayout && resolver().explains()) noteLayout(root.q);
-    return {root.filter ? withoutScore(root.q) : root.q, root.silent, warnings.finish()};
+    return {root.filter ? withoutScore(root.q) : root.q, root.silent, warnings.finish(), values.finish()};
   }
 
 private:
@@ -375,9 +397,10 @@ private:
     return unit.kind == Kind::GROUP && unit.sign == Sign::NONE && unit.head.empty();
   }
 
-  bool nameWithoutValue(const Unit& unit) {
-    if (unit.head.empty() || unit.kind == Kind::PREFIX) return false;
-    return (unit.kind == Kind::GROUP ? unit.members == 0 : unit.text.empty()) && bindingOf(unit.name());
+  std::optional<Binding> nameWithoutValue(const Unit& unit) {
+    if (unit.head.empty() || unit.kind == Kind::PREFIX) return std::nullopt;
+    bool empty = unit.kind == Kind::GROUP ? unit.members == 0 : unit.text.empty();
+    return empty ? bindingOf(unit.name()) : std::nullopt;
   }
 
   const Unit* onlyUnit(std::span<const Unit> units) {
@@ -403,10 +426,17 @@ private:
     for (size_t i = 0; i < units.size();) {
       const Unit& unit = units[i];
       i++;
-      if (nameWithoutValue(unit)) {
+      if (auto named = nameWithoutValue(unit)) {
         if (!opts.searchBox) warn("qualifier_without_value", fmt::format("qualifier '{}' has no value", unit.name()));
         // A pipe at an empty value cannot use the next word in its place.
         level.pipe = false;
+        if (unit.kind != Kind::GROUP) {
+          auto typed = typedValue(unit, scope, true);
+          if (canOmit(*named, typed)) {
+            report(*named, typed, ValueChange::LEFT_OUT);
+            level.endRun();
+          }
+        }
         continue;
       }
       switch (unit.kind) {
@@ -1054,12 +1084,17 @@ private:
     } else if (unit.slopSuffix == Unit::Slop::CLAMPED) {
       warn("phrase_slop_clamped", "phrase slop overflow clamped to INT_MAX");
     }
-    ParsedValue typed{unit.kind, unit.text};
+    auto typed = typedValue(unit, scope, named.has_value());
     auto read = named && !unit.text.empty() ? readValue(*named, typed) : std::nullopt;
     bool canGather = unit.head.empty() || read.has_value();
+    if (!read && !unit.text.empty()) read = readValue(scope, typedValue(unit, scope, false));
+    if (read && read->omitted) {
+      level.endRun();
+      return;
+    }
     auto phrase = [&]() -> Lowered {
       if (unit.text.empty()) return {};
-      if (!read) read = readValue(scope, typed);
+      if (read->predicate) return {read->predicate, true};
       return quoted(*read, unit, scope.excluded, canGather);
     };
     if (!canGather) {
@@ -1119,6 +1154,8 @@ private:
     if (unit.minusUnlessNamed && !named) {
       Unit word{.kind = Kind::WORD};
       word.text = word.token = api::build::arenaStr(arena, fmt::format("-{}", unit.token));
+      word.raw = unit.raw;
+      word.value = unit.raw;
       word.tokenRange = unit.tokenRange;
       if (word.tokenRange.separator != Unit::RangeSyntax::NO_SEPARATOR) word.tokenRange.separator++;
       addWord(level, word, scope, caret != 0 ? caret + 1 : 0);
@@ -1126,11 +1163,10 @@ private:
     }
 
     // Unknown names and values their fields cannot read stay as literal text.
-    Kind kind = unit.kind == Kind::FUZZY && unit.edits == 0 ? Kind::WORD : unit.kind;
-    ParsedValue typed{kind, unit.token, unit.tokenRange, unit.suffix};
+    auto typed = typedValue(unit, scope, false);
     std::optional<ValueReading> read;
     if (named && !unit.text.empty()) {
-      read = readValue(*named, {kind, unit.text, unit.valueRange, unit.suffix});
+      read = readValue(*named, typedValue(unit, scope, true));
       if (!read) typed = literal(typed);
     } else if (!unit.head.empty() && unit.kind == Kind::PREFIX && unit.text.empty()) {
       if (Lowered exists = hasValue(unit.name()); exists.q) {
@@ -1145,11 +1181,15 @@ private:
     } else {
       read = readValue(scope, typed);
     }
+    if (read->omitted) {
+      level.endRun();
+      return;
+    }
     if (read->predicate) {
       add(level, unit.sign, {read->predicate, true});
       return;
     }
-    kind = read->kind;
+    Kind kind = read->kind;
     auto text = read->text;
     std::optional<int32_t> edits = unit.edits;
     if (edits == -1) edits = 0;
@@ -1610,7 +1650,7 @@ private:
     return range;
   }
 
-  SimpleQueryNode readRanges(const Binding& binding, Bounds bounds) {
+  RangeReading readRanges(const Binding& binding, Bounds bounds, RangeOrder order = RangeOrder::AS_TYPED) {
     auto path = commonPath(binding.fields);
     size_t prefix = namePrefix(path);
     Bounds dates = bounds;
@@ -1631,7 +1671,7 @@ private:
         auto window = foldRangeBounds(literals, {}, [&](const api::Val& val, FieldType::LiteralUse use) {
           return field.type().coerceIntWindow(val, use, field.name, opts.coerceContext);
         });
-        empty &= window.empty();
+        empty &= window.empty() && !window.granuleSkipped;
       } catch (const RequestError& e) {
         if (e.code != "invalid_value") throw;
         continue;  // as for one value, the fields that can read the ends answer
@@ -1639,22 +1679,26 @@ private:
       leaves.push_back(asQuery(range));
     }
     if (leaves.empty()) return {};
-    if (empty && !opts.searchBox && !bounds.lower.empty() && !bounds.upper.empty()) {
-      warn("range_reversed", fmt::format("range '{}' to '{}' on '{}' has no values between its bounds",
-                                        bounds.lower, bounds.upper, binding.name));
+    bool reversed = order == RangeOrder::OPEN || (empty && !bounds.lower.empty() && !bounds.upper.empty());
+    if (reversed && order != RangeOrder::AS_TYPED) {
+      for (auto& leaf : leaves) {
+        auto& range = std::get<api::RangeQuery>(leaf.kind);
+        range.lt.reset();
+        range.lte.reset();
+      }
     }
     SimpleQueryNode query = node(anyField(leaves, 1.0f));
     query.path = path;
-    return query;
+    return {query, reversed};
   }
 
-  std::optional<std::vector<Bounds>> digitRanges(std::string_view text) {
+  static std::optional<IntWindows> digitRanges(std::string_view text, FieldType::IntWindow domain = {}) {
     bool negative = text.starts_with('-');
     if (negative || text.starts_with('+')) text.remove_prefix(1);
     if (text.empty() || !std::ranges::all_of(text, digit)) return std::nullopt;
-    std::vector<Bounds> ranges;
+    IntWindows ranges;
     if (text.starts_with('0')) {
-      if (text.size() == 1 && !negative) ranges.push_back({"0", "0"});
+      if (text.size() == 1 && !negative && domain.lo <= 0 && domain.hi >= 0) ranges.push_back({0, 0});
       return ranges;
     }
     uint64_t magnitude = 0;
@@ -1663,19 +1707,20 @@ private:
     for (__int128 lo = magnitude, hi = magnitude; lo <= limit; lo *= 10, hi = hi * 10 + 9) {
       int64_t first = (int64_t)(negative ? -std::min(hi, limit) : lo);
       int64_t last = (int64_t)(negative ? -lo : std::min(hi, limit));
-      ranges.push_back({api::build::arenaStr(arena, fmt::format("{}", first)),
-                        api::build::arenaStr(arena, fmt::format("{}", last))});
+      first = std::max(first, domain.lo);
+      last = std::min(last, domain.hi);
+      if (first <= last) ranges.push_back({first, last});
     }
     return ranges;
   }
 
-  SimpleQueryNode readPrefix(const Binding& binding, std::string_view text) {
+  std::string_view integerText(int64_t n) {
+    return api::build::arenaStr(arena, fmt::format("{}", n));
+  }
+
+  SimpleQueryNode readPrefix(const Binding& binding, std::string_view text, const std::optional<IntWindows>& digits) {
     auto path = commonPath(binding.fields);
     size_t prefix = namePrefix(path);
-    std::optional<std::vector<Bounds>> digits;
-    if (std::ranges::any_of(binding.fields, [](const Field& field) { return !field.valueWord(); })) {
-      digits = digitRanges(text);
-    }
     boost::container::small_vector<api::Query, 8> leaves;
     for (const auto& field : binding.fields) {
       if (field.valueWord()) {
@@ -1686,7 +1731,9 @@ private:
       } else if (digits) {
         auto name = rangeField(field);
         if (!name) return {};
-        for (const auto& bounds : *digits) leaves.push_back(asQuery(rangeLeaf(name->substr(prefix), bounds)));
+        for (const auto& bounds : *digits) {
+          leaves.push_back(asQuery(rangeLeaf(name->substr(prefix), {integerText(bounds.lo), integerText(bounds.hi)})));
+        }
       }
     }
     if (leaves.empty() && !digits) return {};
@@ -1698,6 +1745,74 @@ private:
   ParsedValue literal(ParsedValue typed) {
     if (!typed.suffix.empty()) typed.text = api::build::arenaStr(arena, fmt::format("{}{}", typed.text, typed.suffix));
     return {Kind::WORD, typed.text};
+  }
+
+  ParsedValue typedValue(const Unit& unit, const Scope& scope, bool named) const {
+    Kind kind = unit.kind == Kind::FUZZY && unit.edits == 0 ? Kind::WORD : unit.kind;
+    bool phrase = unit.kind == Kind::PHRASE;
+    ParsedValue typed{kind, named || phrase ? unit.text : unit.token,
+                      named ? unit.valueRange : unit.tokenRange, unit.suffix};
+    bool rangeStar = unit.kind == Kind::PREFIX && typed.range.separator != Unit::RangeSyntax::NO_SEPARATOR;
+    if (unit.kind == Kind::WORD || rangeStar || (phrase && unit.openQuote)) {
+      typed.source = phrase ? unit.quote : named || unit.head.empty() ? unit.value : unit.raw;
+      if (rangeStar) typed.source->end = unit.raw.end;
+      if (named) typed.name = unit.name();
+    }
+    typed.excluded = scope.excluded || (unit.sign == Sign::PROHIBITED && (!unit.minusUnlessNamed || named));
+    return typed;
+  }
+
+  void report(const Binding& binding, const ParsedValue& typed, ValueChange change) {
+    assert(typed.source && typed.source->start >= reportedByte);
+    reportedPoint += fuzzy_units::count(inputText.substr(reportedByte, typed.source->start - reportedByte));
+    int32_t start = reportedPoint;
+    reportedPoint += fuzzy_units::count(inputText.substr(typed.source->start, typed.source->end - typed.source->start));
+    reportedByte = typed.source->end;
+    values.emplace_back(api::TypedValue{start, reportedPoint, typed.name.empty() ? binding.name : typed.name, change});
+  }
+
+  bool canOmit(const Binding& binding, const ParsedValue& typed) const {
+    return valueCaret && typed.source && *valueCaret >= typed.source->start && *valueCaret <= typed.source->end
+        && binding.filter && std::ranges::none_of(binding.fields, isText);
+  }
+
+  std::optional<ValueReading> unreadableValue(const Binding& binding, const ParsedValue& typed) {
+    if (canOmit(binding, typed)) {
+      report(binding, typed, ValueChange::LEFT_OUT);
+      return ValueReading{.binding = &binding, .kind = typed.kind, .text = typed.text, .omitted = true};
+    }
+    unreadable(binding, typed.text);
+    return std::nullopt;
+  }
+
+  bool mayComplete(const Binding& binding, const ParsedValue& typed) const {
+    return valueCaret && typed.source && binding.filter && !typed.excluded;
+  }
+
+  static bool allOfType(const Binding& binding, FieldType::Type type) {
+    return std::ranges::all_of(binding.fields, [type](const Field& f) { return f.type().type() == type; });
+  }
+
+  // From the least to the greatest value in any of the fields, if every segment
+  // that has values knows its own.
+  std::optional<FieldType::IntWindow> integerBounds(const Binding& binding) const {
+    if (!opts.reader || !allOfType(binding, FieldType::INT)) return std::nullopt;
+    FieldType::IntWindow pooled{INT64_MAX, INT64_MIN};
+    for (const Field& field : binding.fields) {
+      auto nested = field.target->path != opts.reader->path() ? opts.reader->view(field.target->path) : nullptr;
+      const auto* reader = nested ? nested.get() : opts.reader;
+      auto segments = reader->field(field.target->physicalName);
+      for (size_t i = 0; i < segments.size(); i++) {
+        const auto* record = segments.at(i);
+        if (!record || record->docsWithField == 0) continue;
+        const auto* bounds = record->scalarBounds();
+        if (!bounds || bounds->empty()) return std::nullopt;
+        pooled.lo = std::min(pooled.lo, bounds->min);
+        pooled.hi = std::max(pooled.hi, bounds->max);
+      }
+    }
+    if (pooled.lo > pooled.hi) return std::nullopt;  // no document has a value
+    return pooled;
   }
 
   ValueReading readValue(const Scope& scope, ParsedValue typed) {
@@ -1716,6 +1831,129 @@ private:
     return api::build::arenaStr(arena, fmt::format("{}-01||/y", text));
   }
 
+  // Every edge is a complete date literal in the request frame. In particular
+  // the last day of a month is determined before the zone is applied.
+  std::optional<Bounds> dateBeginning(std::string_view text) {
+    auto padded = [&](size_t width, char first, char last, std::string_view suffix) -> Bounds {
+      return {api::build::arenaStr(arena, fmt::format("{}{}{}", text, std::string(width, first), suffix)),
+              api::build::arenaStr(arena, fmt::format("{}{}{}", text, std::string(width, last), suffix))};
+    };
+    if (!text.empty() && text.size() < 4 && std::ranges::all_of(text, digit)) {
+      return padded(4 - text.size(), '0', '9', "-01||/y");
+    }
+    if (text.size() == 5 && text.back() == '-' && std::ranges::all_of(text.substr(0, 4), digit)) {
+      auto year = calendarYear(text.substr(0, 4));
+      return Bounds{year, year};
+    }
+    if (text.size() < 6 || text[4] != '-' || !std::ranges::all_of(text.substr(0, 4), digit)) return std::nullopt;
+    if (text.size() == 6) {
+      if (text.back() == '0') return padded(1, '1', '9', "");
+      if (text.back() == '1') return padded(1, '0', '2', "");
+      return std::nullopt;
+    }
+    if (text.size() < 8 || text[7] != '-') return std::nullopt;
+    if (text.size() == 8) return Bounds{text.substr(0, 7), text.substr(0, 7)};
+    if (text.size() == 9 && digit(text.back())) {
+      auto year = coerce::parseInt64(text.substr(0, 4));
+      auto month = coerce::parseInt64(text.substr(5, 2));
+      if (!year || !month || *month < 1 || *month > 12) return std::nullopt;
+      using namespace std::chrono;
+      auto lastDay = (unsigned)((std::chrono::year((int)*year) / (unsigned)*month / last).day());
+      unsigned int start = (unsigned int)(text.back() - '0') * 10;
+      if (start > lastDay) return std::nullopt;
+      auto date = [&](unsigned int day) {
+        return api::build::arenaStr(arena, fmt::format("{}{:02}", text.substr(0, 8), day));
+      };
+      return Bounds{date(std::max(start, 1u)), date(std::min(start + 9, lastDay))};
+    }
+    if (text.size() < 11 || (text[10] != 'T' && text[10] != 't')) return std::nullopt;
+    switch (text.size()) {
+      case 11:
+        return Bounds{text.substr(0, 10), text.substr(0, 10)};
+      case 12:
+        if (text.back() >= '0' && text.back() <= '2') {
+          return padded(1, '0', text.back() == '2' ? '3' : '9', "");
+        }
+        break;
+      case 14: case 17:
+        if (text.back() == ':') return Bounds{text.substr(0, text.size() - 1), text.substr(0, text.size() - 1)};
+        break;
+      case 15: case 18:
+        if (text[text.size() - 2] == ':' && text.back() >= '0' && text.back() <= '5') return padded(1, '0', '9', "");
+        break;
+      case 20:
+        if (text.back() == ',') return Bounds{text.substr(0, 19), text.substr(0, 19)};
+        break;
+      default: break;
+    }
+    return std::nullopt;
+  }
+
+  static std::optional<bool> reversedNumbers(const Bounds& bounds) {
+    if (bounds.lower.empty() || bounds.upper.empty()) return std::nullopt;
+    auto first = coerce::parseInt64(bounds.lower), last = coerce::parseInt64(bounds.upper);
+    if (first && last) return *first > *last;
+    auto lo = coerce::parseDouble(bounds.lower), hi = coerce::parseDouble(bounds.upper);
+    if (lo && hi) return *lo > *hi;
+    return std::nullopt;
+  }
+
+  std::optional<ValueReading> readRange(const Binding& binding, ParsedValue typed) {
+    if (typed.kind == Kind::PREFIX) typed.text = literal(typed).text;
+    auto bounds = rangeBounds(typed.text, typed.range);
+    if (!bounds) return unreadableValue(binding, typed);
+    ValueChange change = ValueChange::NONE;
+    bool complete = mayComplete(binding, typed);
+    bool dates = allOfType(binding, FieldType::DATE);
+    bool hasDate = dates || std::ranges::any_of(binding.fields, [](const Field& f) {
+      return f.type().type() == FieldType::DATE;
+    });
+    auto reversed = hasDate ? std::nullopt : reversedNumbers(*bounds);
+    auto order = RangeOrder::AS_TYPED;
+    if (complete && reversed.value_or(false)) {
+      order = RangeOrder::OPEN;
+    } else if (complete) {
+      if (!reversed) order = RangeOrder::OPEN_IF_REVERSED;
+      if (dates) {
+        if (auto window = dateBeginning(bounds->lower)) {
+          bounds->lower = window->lower;
+          change = ValueChange::BEGINNING;
+        }
+        if (auto window = dateBeginning(bounds->upper)) {
+          bounds->upper = window->upper;
+          change = ValueChange::BEGINNING;
+        }
+      } else if (auto upper = coerce::parseInt64(bounds->upper)) {
+        if (auto domain = integerBounds(binding); domain && *upper < domain->lo) {
+          auto ranges = digitRanges(bounds->upper, *domain);
+          if (ranges && !ranges->empty()) {
+            if (tooShort(binding, bounds->upper)) {
+              change = ValueChange::LIMITED;
+            } else {
+              bounds->upper = integerText(std::ranges::max(*ranges, {}, &FieldType::IntWindow::hi).hi);
+              change = ValueChange::BEGINNING;
+            }
+          }
+        }
+      }
+    }
+    auto read = readRanges(binding, *bounds, order);
+    if (!read.query) return unreadableValue(binding, typed);
+    if (read.reversed) {
+      if (order != RangeOrder::AS_TYPED) {
+        change = ValueChange::OPEN_END;
+      } else if (!opts.searchBox) {
+        warn("range_reversed", fmt::format("range '{}' to '{}' on '{}' has no values between its bounds",
+                                          bounds->lower, bounds->upper, binding.name));
+      }
+    }
+    if (change != ValueChange::NONE) {
+      if (change == ValueChange::OPEN_END) typed.source->start = typed.range.separatorAt + 2;
+      report(binding, typed, change);
+    }
+    return ValueReading{&binding, typed.kind, typed.text, {}, {}, read.query};
+  }
+
   void unreadable(const Binding& binding, std::string_view text) {
     warn("numeric_field_value", fmt::format("'{}' is not a valid {} value for field '{}'; treated as text",
                                            text, literalTypeName(binding.fields.front().type().type()), binding.name));
@@ -1724,13 +1962,42 @@ private:
   // A name may reject a value and let the enclosing field or request read it.
   // A readable filter with no possible matches still restricts its clause list.
   std::optional<ValueReading> readValue(const Binding& binding, ParsedValue typed) {
-    if (hasRange(binding, typed)) {
-      auto text = typed.kind == Kind::PREFIX ? literal(typed).text : typed.text;
-      if (auto bounds = rangeBounds(text, typed.range)) {
-        if (auto q = readRanges(binding, *bounds)) return ValueReading{&binding, typed.kind, text, {}, {}, q};
+    if (hasRange(binding, typed)) return readRange(binding, typed);
+
+    if (mayComplete(binding, typed)) {
+      // The first dot of the '..' that comes next says nothing yet.
+      if (typed.text.size() > 1 && typed.text.back() == '.' && std::ranges::all_of(binding.fields, ordered)) {
+        typed.text.remove_suffix(1);
       }
-      if (!opts.searchBox) unreadable(binding, text);
-      return std::nullopt;
+      if (allOfType(binding, FieldType::DATE)) {
+        if (auto bounds = dateBeginning(typed.text)) {
+          if (auto read = readRanges(binding, *bounds); read.query) {
+            report(binding, typed, ValueChange::BEGINNING);
+            return ValueReading{&binding, typed.kind, typed.text, {}, {}, read.query};
+          }
+        }
+      } else if (allOfType(binding, FieldType::BOOLEAN)) {
+        auto lower = smallLetters(typed.text);
+        for (std::string_view truth : {"true", "false"}) {
+          if (!lower.empty() && truth.starts_with(lower) && !coercible(binding.fields.front().type(), typed.text)) {
+            report(binding, typed, ValueChange::BEGINNING);
+            typed.text = truth;
+            break;
+          }
+        }
+      } else if (auto exact = coerce::parseInt64(typed.text.substr(typed.text.starts_with('+')))) {
+        if (auto domain = integerBounds(binding); domain && (*exact < domain->lo || *exact > domain->hi)) {
+          auto ranges = digitRanges(typed.text, *domain);
+          if (ranges && !ranges->empty()) {
+            if (tooShort(binding, typed.text)) {
+              report(binding, typed, ValueChange::LIMITED);
+            } else if (auto q = readPrefix(binding, typed.text, ranges)) {
+              report(binding, typed, ValueChange::BEGINNING);
+              return ValueReading{&binding, typed.kind, typed.text, {}, {}, q};
+            }
+          }
+        }
+      }
     }
 
     if (typed.kind == Kind::PREFIX || typed.kind == Kind::FUZZY) {
@@ -1746,7 +2013,9 @@ private:
       if (typed.kind == Kind::PREFIX && tooShort(binding, typed.text)) {
         typed = literal(typed);
       } else if (filterPrefix) {
-        if (auto q = readPrefix(binding, typed.text)) return ValueReading{&binding, typed.kind, typed.text, {}, {}, q};
+        auto digits = std::ranges::any_of(binding.fields, [](const Field& f) { return !f.valueWord(); })
+            ? digitRanges(typed.text) : std::nullopt;
+        if (auto q = readPrefix(binding, typed.text, digits)) return ValueReading{&binding, typed.kind, typed.text, {}, {}, q};
         unreadable(binding, typed.text);
         return std::nullopt;
       }
@@ -1773,8 +2042,7 @@ private:
       }
     }
     if (!readable && !binding.name.empty()) {
-      unreadable(binding, typed.text);
-      return std::nullopt;
+      return unreadableValue(binding, typed);
     }
     if (excluded) {
       if (!binding.filter && selected.empty() && !binding.name.empty()) return std::nullopt;

@@ -271,6 +271,7 @@ defaults and constraints are described in the comments and guides.
 - [`ToParentQuery`](#message-luxir.toparentquery)
 - [`TopDocs`](#message-luxir.topdocs)
 - [`TransportStats`](#message-luxir.transportstats)
+- [`TypedValue`](#message-luxir.typedvalue)
 - [`TypoLengths`](#message-luxir.typolengths)
 - [`Typos`](#message-luxir.typos)
 - [`UncleanExitStats`](#message-luxir.uncleanexitstats)
@@ -1173,6 +1174,7 @@ A batch of returned documents. Document i is the merge of columns row i and docs
 | <a id="field-luxir.doclist.found"></a>[`found`](#field-luxir.doclist.found) | 1 | `sint64` | optional | Match count before paging when count\_limit is nonzero or estimate\_count applies. With pins, includes the union of organic matches and eligible pins. With collapse, counts distinct groups in that union after applying the missing-key policy. Fusion counts the source-union documents, or their groups with collapse. |
 | <a id="field-luxir.doclist.found_pinned"></a>[`found_pinned`](#field-luxir.doclist.found_pinned) | 17 | `sint64` | optional | Increment to found from pins. With collapse this is the number of pinned groups absent from the organic matches. Only the leading pin of a group contributes to the union, even when it adds a document to an existing group. |
 | <a id="field-luxir.doclist.pins"></a>[`pins`](#field-luxir.doclist.pins) | 18 | [`PinResult`](#message-luxir.pinresult) | repeated | With explain\_pins, one result per written pin in order, in the first batch of the list even if the page is empty. |
+| <a id="field-luxir.doclist.typed_values"></a>[`typed_values`](#field-luxir.doclist.typed_values) | 19 | [`TypedValue`](#message-luxir.typedvalue) | repeated | Values read differently from what was typed, from the box whose match keys the list uses. First batch only, even if the page is empty. |
 | <a id="field-luxir.doclist.found_gte"></a>[`found_gte`](#field-luxir.doclist.found_gte) | 9 | `bool` | singular | True when found is a lower bound. Neither this nor found\_estimated means the count is exact. |
 | <a id="field-luxir.doclist.found_estimated"></a>[`found_estimated`](#field-luxir.doclist.found_estimated) | 16 | `bool` | singular | True when found was extrapolated from a sample of the index; it may be above or below the exact count, within what index statistics allow. |
 | <a id="field-luxir.doclist.found_docs"></a>[`found_docs`](#field-luxir.doclist.found_docs) | 2 | `sint64` | optional | Collapse only, with found: distinct organic documents and leading pinned documents before paging, excluding documents dropped by the missing policy. |
@@ -3891,6 +3893,22 @@ Request traffic on one transport. Replication routes are not counted.
 | <a id="field-luxir.transportstats.buffered_body_bytes"></a>[`buffered_body_bytes`](#field-luxir.transportstats.buffered_body_bytes) | 13 | `uint64` | singular | HTTP only: bytes reserved by buffered request bodies being read or served. |
 | <a id="field-luxir.transportstats.buffered_body_rejections"></a>[`buffered_body_rejections`](#field-luxir.transportstats.buffered_body_rejections) | 14 | `uint64` | singular | HTTP only: requests refused with 503 at server.http.max-buffered-body-bytes. |
 
+<a id="message-luxir.typedvalue"></a>
+
+### luxir.TypedValue
+
+How a search box read a filter value. Offsets are half-open code-point offsets in the original q, including escapes and quotes when present. OPEN\_END marks the upper end. A missing value has an empty span.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.typedvalue.start"></a>[`start`](#field-luxir.typedvalue.start) | 1 | `int32` | singular |  |
+| <a id="field-luxir.typedvalue.end"></a>[`end`](#field-luxir.typedvalue.end) | 2 | `int32` | singular |  |
+| <a id="field-luxir.typedvalue.name"></a>[`name`](#field-luxir.typedvalue.name) | 3 | `string` | singular |  |
+| <a id="field-luxir.typedvalue.reading"></a>[`reading`](#field-luxir.typedvalue.reading) | 4 | [`TypedValue.Reading`](#enum-luxir.typedvalue.reading) | singular |  |
+| <a id="field-luxir.typedvalue.values"></a>[`values`](#field-luxir.typedvalue.values) | 5 | `string` | repeated | Matched values for OTHER\_CASE or NEAREST. |
+
 <a id="message-luxir.typolengths"></a>
 
 ### luxir.TypoLengths
@@ -4184,6 +4202,7 @@ Matches an entire indexed term. \`\*\` matches any bytes, \`?\` matches one code
 - [`SortSpec.SortMode`](#enum-luxir.sortspec.sortmode)
 - [`StoredResourceDef.Codec`](#enum-luxir.storedresourcedef.codec)
 - [`StoredResourceDef.Layout`](#enum-luxir.storedresourcedef.layout)
+- [`TypedValue.Reading`](#enum-luxir.typedvalue.reading)
 - [`UpdateResponse.Status`](#enum-luxir.updateresponse.status)
 - [`VectorAnnDef.Codec`](#enum-luxir.vectoranndef.codec)
 - [`VectorEncoding`](#enum-luxir.vectorencoding)
@@ -4742,6 +4761,23 @@ Where the resource's bytes live. INLINE (the default) keeps them in the segment'
 |---|---|---|
 | <a id="value-luxir.storedresourcedef.layout.inline"></a>[`INLINE`](#value-luxir.storedresourcedef.layout.inline) | 0 |  |
 | <a id="value-luxir.storedresourcedef.layout.separated"></a>[`SEPARATED`](#value-luxir.storedresourcedef.layout.separated) | 1 |  |
+
+<a id="enum-luxir.typedvalue.reading"></a>
+
+### luxir.TypedValue.Reading
+
+[Source](../../protos/luxir_types.proto)
+
+| Value | Number | Description |
+|---|---|---|
+| <a id="value-luxir.typedvalue.reading.none"></a>[`NONE`](#value-luxir.typedvalue.reading.none) | 0 |  |
+| <a id="value-luxir.typedvalue.reading.beginning"></a>[`BEGINNING`](#value-luxir.typedvalue.reading.beginning) | 1 |  |
+| <a id="value-luxir.typedvalue.reading.other_case"></a>[`OTHER_CASE`](#value-luxir.typedvalue.reading.other_case) | 2 |  |
+| <a id="value-luxir.typedvalue.reading.nearest"></a>[`NEAREST`](#value-luxir.typedvalue.reading.nearest) | 3 |  |
+| <a id="value-luxir.typedvalue.reading.open_end"></a>[`OPEN_END`](#value-luxir.typedvalue.reading.open_end) | 4 |  |
+| <a id="value-luxir.typedvalue.reading.left_out"></a>[`LEFT_OUT`](#value-luxir.typedvalue.reading.left_out) | 5 |  |
+| <a id="value-luxir.typedvalue.reading.limited"></a>[`LIMITED`](#value-luxir.typedvalue.reading.limited) | 6 |  |
+| <a id="value-luxir.typedvalue.reading.nothing"></a>[`NOTHING`](#value-luxir.typedvalue.reading.nothing) | 7 |  |
 
 <a id="enum-luxir.updateresponse.status"></a>
 

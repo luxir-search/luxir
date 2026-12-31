@@ -307,8 +307,9 @@ Anywhere a query goes, it can be a structured object or an expression string.
   `wi fi`), ranked behind what was typed. Word lengths, digits that must not
   change and words to leave alone are configurable, for each field too.
 - [Instant search](guide/instant-search.md) with `instant_query`: the same syntax for
-  results while someone types. Completes the word at the caret, tolerates typos in it
-  too, needs all words, each in its best field, boosts by popularity and recency, and
+  results while someone types. Completes the word at the caret and unfinished
+  numbers, dates and booleans in filters. It tolerates typos, needs all words, each
+  in its best field, boosts by popularity and recency, and
   goes on with documents that lack a word if a list has few results.
 - [Precise searches that forgive typos](guide/instant-search.md#precise-searches-that-forgive-typos):
   both of these correct words inside groups, alternatives and named fields, and

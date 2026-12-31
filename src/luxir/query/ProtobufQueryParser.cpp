@@ -683,8 +683,9 @@ luxir::Query* ProtobufQueryParser::parseSimpleQuery(const luxir::api::SimpleQuer
     options.words->corrections.spacingOff = true;
   }
 
-  Query* typed = parseTyped(sq.q, options);
-  if (context.boxes) context.boxes->push_back({.query = typed, .required = steps.required});
+  TypedBox box{.required = steps.required};
+  Query* typed = parseTyped(sq.q, options, box);
+  if (context.boxes) context.boxes->push_back(box);
   if (typed) return typed;
   // nothing parsed (e.g. all-whitespace q)
   QueryBuilder builder(
@@ -762,6 +763,7 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
   if (options.operator_ == Operator::OPERATOR_UNSPECIFIED) options.operator_ = Operator::AND;
   options.tie = tieOf(iq.tie, options.query, 0.0f);
   options.searchBox = true;
+  options.excluded = context.prohibited;
   options.weighByOrder = true;
   options.hasPopularity = !iq.popularity.empty();
   if (iq.synonyms) options.synonyms = parseSynonyms(context.arena, schema, *iq.synonyms);
@@ -831,7 +833,7 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
   ValueProgram* rescore = factors.empty() ? nullptr
       : parseScore(api::build::arenaStr(pool, std::format("score * ({})", factors)), {});
 
-  Query* typed = nullptr;
+  TypedBox box{.instant = true, .required = steps.required};
   int32_t takers = steps.list ? steps.list->takers : 0;
   Query* query = TypoSteps::build(context, steps, options.query, relax, [&](TypoSteps& queries) -> Query* {
     // Who types has not asked for a syntax, so nothing here adds a warning, now or
@@ -842,7 +844,7 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
       context.warnings = warnings;
       relaxing = nullptr;
     });
-    typed = parseTyped(iq.q, options, steps);
+    auto* typed = parseTyped(iq.q, options, box, steps);
     if (!typed) return pool.make<luxir::AllQuery>();
     typed->planQuietly();
     // Filters and exclusions alone score 0, so multiplying could not order them.
@@ -851,8 +853,8 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
     return scoresNothing ? pool.make<luxir::ConstantScoreQuery>(typed, 1.0f) : typed;
   });
   if (context.boxes) {
-    context.boxes->push_back({.query = typed, .instant = true, .relaxes = steps.list && steps.list->takers > takers,
-                              .required = steps.required});
+    box.relaxes = steps.list && steps.list->takers > takers;
+    context.boxes->push_back(box);
   }
   if (rescore && steps.list && steps.list->openQuote.words) {
     auto& words = steps.list->openQuote.words;
@@ -867,13 +869,16 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
 // that a user types would fail a request, depending on the queries around it.
 // That is safe: its nesting is bounded, and as it holds no query of its own
 // kind, a path from the root of the request gets this allowance at most once.
-luxir::Query* ProtobufQueryParser::parseTyped(std::string_view q, const SimpleQueryOptions& options, StepSlot steps) {
+luxir::Query* ProtobufQueryParser::parseTyped(std::string_view q, const SimpleQueryOptions& options,
+                                             TypedBox& box, StepSlot steps) {
   SimpleQueryResult result = luxir::parseSimpleQuery(q, options, pool, options.caret);
+  box.values = result.values;
   for (const auto& w : result.warnings) context.warn(w.code, w.message);
   if (!result.root || (result.silent && options.searchBox)) return nullptr;
   int left = std::exchange(context.nestingBudget, SIMPLE_QUERY_UNIT_NESTING);
   auto restore = scope_guard([&]() noexcept { context.nestingBudget = left; });
-  return parse(result.root, steps);
+  box.query = parse(result.root, steps);
+  return box.query;
 }
 
 // Parse the expr string into an api::Query subtree, splice that expansion

@@ -71,6 +71,7 @@ struct SimpleQueryOptions {
   float tie = 1.0f;
   // See SimpleQuerySyntax.
   bool searchBox = false;
+  bool excluded = false;  // the box as a whole is used as an exclusion
   bool hasPopularity = false;
   std::optional<TypedProximity> proximity;
   IndexReader* reader = nullptr;
@@ -144,6 +145,7 @@ struct SimpleQueryResult {
   SimpleQueryNode root;  // empty = no effective clauses (empty/all-operator input)
   bool silent = false;   // nothing in it says what to search for: "&" in a text field
   std::span<const api::Warning> warnings;  // arena-backed
+  std::span<const api::TypedValue> values;
 };
 
 // Turns search box input into a query tree in `arena`.

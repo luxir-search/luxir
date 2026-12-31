@@ -45,6 +45,7 @@ struct TypedBox {
   bool instant = false;
   bool relaxes = false;    // the steps of the list are its own
   bool required = false;   // every result of the list matches it
+  std::span<const api::TypedValue> values = {};
 };
 
 // Request-scoped context threaded through query parsing and building: the

@@ -1612,10 +1612,23 @@ struct PinResult {
   DropReason dropped = DropReason::NONE;
   std::optional<int64_t> reserved;
 };
+namespace TypedValue_ {
+enum class Reading : int32_t { NONE = 0, BEGINNING = 1, OTHER_CASE = 2, NEAREST = 3,
+                               OPEN_END = 4, LEFT_OUT = 5, LIMITED = 6, NOTHING = 7 };
+}
+struct TypedValue {
+  using Reading = TypedValue_::Reading;
+  int32_t start = 0;
+  int32_t end = 0;
+  std::string_view name;
+  Reading reading = Reading::NONE;
+  std::span<const std::string_view> values = {};
+};
 struct DocList {                                                // needs Column (map by value)
   std::optional<std::int64_t> found;
   std::optional<std::int64_t> found_pinned;
   std::span<const PinResult> pins;
+  std::span<const TypedValue> typed_values = {};
   std::optional<std::int64_t> found_docs;
   std::optional<std::int64_t> found_groups;
   std::optional<std::int64_t> found_complete;

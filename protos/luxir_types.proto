@@ -2044,6 +2044,27 @@ message PinResult {
   optional int64 reserved = 4;
 }
 
+// How a search box read a filter value. Offsets are half-open code-point
+// offsets in the original q, including escapes and quotes when present.
+// OPEN_END marks the upper end. A missing value has an empty span.
+message TypedValue {
+  enum Reading {
+    NONE = 0;
+    BEGINNING = 1;
+    OTHER_CASE = 2;
+    NEAREST = 3;
+    OPEN_END = 4;
+    LEFT_OUT = 5;
+    LIMITED = 6;
+    NOTHING = 7;
+  }
+  int32 start = 1;
+  int32 end = 2;
+  string name = 3;
+  Reading reading = 4;
+  repeated string values = 5; // Matched values for OTHER_CASE or NEAREST.
+}
+
 // A batch of returned documents.  Document i is the merge of columns row i
 // and docs[i]; all-columns (docs absent) and all-docs (columns empty) are
 // just the degenerate cases.  Which fields land where follows the request's
@@ -2062,6 +2083,9 @@ message DocList {
   // With explain_pins, one result per written pin in order, in the first batch
   // of the list even if the page is empty.
   repeated PinResult pins = 18;
+  // Values read differently from what was typed, from the box whose match
+  // keys the list uses. First batch only, even if the page is empty.
+  repeated TypedValue typed_values = 19;
   // True when found is a lower bound. Neither this nor found_estimated means
   // the count is exact.
   bool found_gte = 9;
