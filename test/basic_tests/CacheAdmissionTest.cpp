@@ -294,6 +294,22 @@ TEST_F(CacheOverflowReads, ARequestWhosePinsFillTheCapReadsOn) {
   EXPECT_FALSE(other.read(file, size, size - CHUNK, CHUNK));
 }
 
+// A wait would only decide what is kept, and every read of the request would wait again.
+TEST_F(CacheOverflowReads, ReadsDoNotWaitForRoomOthersHold) {
+  auto opts = options(capacity, 0);
+  opts.admissionWaitMs = 60'000;
+  open(opts, source(size));
+  Request holder(core);
+  for (uint64_t offset = 0; offset < capacity; offset += CHUNK) ASSERT_FALSE(holder.read(file, size, offset, CHUNK));
+  Request reads(core);
+  for (uint64_t offset = capacity; offset < size; offset += CHUNK) {
+    auto error = reads.read(file, size, offset, CHUNK);
+    ASSERT_FALSE(error) << offset << ": " << describe(error);
+  }
+  EXPECT_LT(0u, core->stats().overflowReads);
+  EXPECT_EQ(0u, core->stats().admissionWaits);
+}
+
 TEST_F(CacheOverflowReads, ARoundWhoseReadsTogetherExceedTheCap) {
   open(options(capacity, 0), source(size));
   Request reads(core);

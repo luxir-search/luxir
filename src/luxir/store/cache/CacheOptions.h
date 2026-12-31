@@ -70,10 +70,9 @@ struct CacheOptions {
   // the headroom coordinator still services pressure drains and closed-file grace periods.
   uint64_t reclaimReserveBytes = 64 * 1024 * 1024;
   // How long a required ask that finds the cap reached keeps reclaiming and waiting for fills, pins
-  // and other asks to give room back before it fails, unless its request's deadline comes first.
+  // and other asks to give room back before it fails, unless its request's deadline comes first. A read
+  // that can go past the cache does not wait.
   uint64_t admissionWaitMs = 2000;
-  // The same once an overflow directory is set: the ask is then read past the cache, not failed.
-  uint64_t overflowWaitMs = 200;
   uint32_t restoredSkips = 8;  // Sweeps of the clock hand that pass over a chunk a scan found pinned.
   uint64_t maxReadBytes = 4 * 1024 * 1024;  // Size cap of one source op, merged runs included.
   double mergeAmplification = 1.25;  // Bytes read over bytes asked that a merge across a gap may reach.

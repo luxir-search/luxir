@@ -529,11 +529,9 @@ Choose a cap large enough for those owners plus simultaneous requests and fill
 bookkeeping. Unpinned chunks can be evicted; pinned chunks cannot.
 
 A full cache makes a search slower, not fail. A required read that finds no room
-evicts, then waits up to 200 ms for other requests to give room back (once a
-wait was in vain, reads of the next second do not wait again). If that
-does not help, or the request's own pins leave no room however much is evicted,
-the read goes past the cache: into an unlinked scratch file in the node's
-private directory (`node/tmp` under the data directory, or a remote store's
+evicts. If that does not help, because other requests or the request itself hold
+the room, the read does not wait but goes past the cache: into an unlinked
+scratch file in the node's private directory (`node/tmp` under the data directory, or a remote store's
 local directory; the system's temporary directory, `TMPDIR`, where the backend
 has none, as for a read-only node on an object store), mapped for as long as the request holds it. Its pages are
 ordinary page cache, which the kernel writes back and reclaims, so they are

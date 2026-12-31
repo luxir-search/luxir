@@ -206,6 +206,7 @@ enum class Refusal : uint8_t { CAP, ACCOUNT, UNKNOWN };
 struct Admission {
   uint32_t attempts = 0;        // Of every reservation.
   bool waiting = false;         // The current reservation already had its immediate attempt.
+  bool pastCache = false;       // The ask can read past the cache: it runs a few passes and does not wait.
   bool drainBlocked = false;    // The last attempt could not scan, even if the drain has since completed.
   bool retriedRoom = false;     // The current reservation retried once without a pass because room was there.
   uint64_t observedPinned = 0;  // What the last attempt's scan found pinned.
@@ -579,7 +580,6 @@ class Engine {
   // Required reads the cache has no room for. See OverflowFiles.
   OverflowFiles overflow;
   std::mutex overflowMu;  // Every ledger's views. Taken before protectionMu, and no other lock under it.
-  std::atomic<std::chrono::steady_clock::rep> crowdedUntil = 0;  // Until then an ask does not wait for others' pins.
   std::atomic<uint64_t> overflowLedgers = 0;  // Ledgers with views: without any, nothing looks for one.
   bool refusedForRoom(const std::exception_ptr& error) const noexcept;  // And an overflow read can serve it.
   bool exceedsRoom(const Demand& demand) const noexcept;

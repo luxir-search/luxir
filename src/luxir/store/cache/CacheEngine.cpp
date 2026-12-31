@@ -537,6 +537,8 @@ bool Engine::exceedsRoom(const Demand& demand) const noexcept {
   return own >= limit || demand.file->pin.chargeFor(demand.first, demand.last + 1) > limit - own;
 }
 
+constexpr uint32_t kPassesBeforeOverflow = 4;  // Of an ask that can be read past the cache.
+
 bool Engine::admit(Admission& admission, uint64_t needed, uint64_t target, bool handOff, Refusal refusal,
                    uint64_t ownPinned, uint64_t ownLoading, RequestControl* caller) noexcept {
   using Clock = std::chrono::steady_clock;
@@ -563,25 +565,22 @@ bool Engine::admit(Admission& admission, uint64_t needed, uint64_t target, bool 
     // (A pass sees one batch of victims, so a request pinning more than a batch on a cache pinned full
     // can still fail here: the old fast failure.)
     if (!othersLoading && !admission.freed && admission.observedPinned <= ownPinned) return false;
-    // With an overflow to turn to, a long wait costs more than the read it avoids.
-    uint64_t waitMs = overflow.enabled() ? std::min(opts.overflowWaitMs, opts.admissionWaitMs) : opts.admissionWaitMs;
-    auto limit = admission.started + std::chrono::milliseconds(waitMs);
+    auto limit = admission.started + std::chrono::milliseconds(opts.admissionWaitMs);
     if (caller) limit = std::min(limit, caller->stopDeadline());
-    // Asks that find the cache crowded one after another do not each wait: one of them waited in vain.
-    if (overflow.enabled() && !admission.freed && now.time_since_epoch().count() < crowdedUntil.load()) return false;
-    if (now >= limit) {
-      if (overflow.enabled()) {
-        crowdedUntil.store((now + std::chrono::milliseconds(5 * waitMs)).time_since_epoch().count());
-      }
-      return false;
-    }
+    if (now >= limit) return false;
     if (caller && caller->observe() != RequestControl::StopReason::NONE) return false;
     // Partial credit goes back first: an asker that sleeps holds nothing another could finish with.
     dropCredit(admission);
-    // Background passes and fills run meanwhile; the next attempt runs a pass of its own.
-    auto pause = std::chrono::microseconds(100 << std::min<uint32_t>(admission.attempts, 8));
-    std::this_thread::sleep_for(std::min<Clock::duration>(pause, limit - now));
-    counters.admissionWaits.fetch_add(1, std::memory_order_relaxed);
+    if (admission.pastCache) {
+      // Waiting would only decide whether what is read is kept, and the next ask would wait again. A pass
+      // sees one batch, which can be all pinned, so a few run before the ask gives up its place.
+      if (admission.attempts >= kPassesBeforeOverflow) return false;
+    } else {
+      // Background passes and fills run meanwhile; the next attempt runs a pass of its own.
+      auto pause = std::chrono::microseconds(100 << std::min<uint32_t>(admission.attempts, 8));
+      std::this_thread::sleep_for(std::min<Clock::duration>(pause, limit - now));
+      counters.admissionWaits.fetch_add(1, std::memory_order_relaxed);
+    }
   }
   admission.waiting = true;
   ++admission.attempts;
@@ -689,6 +688,7 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
       lock.lock();
       if (!again) break;
       refused = false;
+      overdraw = true;  // One pass, then the overdraft, before any wait.
       found = existing(refused);
       if (!refused) return found;
     }
@@ -723,6 +723,12 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
     credit -= from;
     return true;
   };
+  auto overdrawn = [&]() noexcept {
+    if (!budget.tryOverdraft(charge)) return false;
+    if (!account || account->tryReserve(charge)) return true;
+    budget.release(charge);
+    return false;
+  };
   uint64_t none = 0;
   if (!take(none)) {
     Admission admission;
@@ -730,11 +736,9 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
     while (!taken && admit(admission, charge, charge, true, refusal, 0, 0, nullptr)) {
       taken = take(admission.credit);
       dropCredit(admission);
+      if (!taken) taken = overdrawn();
     }
-    if (!taken && budget.tryOverdraft(charge)) {
-      taken = !account || account->tryReserve(charge);
-      if (!taken) budget.release(charge);
-    }
+    if (!taken) taken = overdrawn();
     if (!taken) throwFull(charge, admission);
   }
   uint64_t slotBytes = 0;  // Engine bookkeeping reserved for the slot this file may add to the table.
@@ -1291,6 +1295,7 @@ std::shared_ptr<Ledger> Engine::createLedger(ReadRole role, std::shared_ptr<PinA
         throw;
       }
       if (group) break;
+      if (admission.attempts && !std::exchange(overdraw, true)) continue;  // Before any wait.
       if (!admit(admission, needed, needed, false, Refusal::UNKNOWN, 0, 0, nullptr)) {
         if (!std::exchange(overdraw, true)) continue;
         putBack();
@@ -1418,6 +1423,7 @@ std::optional<ReadView> Engine::pinSlow(LedgerImpl& ledger, FileImpl& file, cons
   if (ledger.unrecorded) return tryPinHeadroom(&nodes, file.pin, extent);
   ChunkRange range = chunksOf(file.pin, extent.offset(), extent.protectedLength());  // Not empty: that was answered.
   Admission admission;
+  admission.pastCache = overflow.enabled();
   for (;;) {
     hook(HookPoint::PIN_SLOW);
     try {

@@ -147,6 +147,7 @@ bool Engine::reclaimDemand(Demand& demand, uint64_t needed, uint64_t target, boo
       own = ownPinnedLocked(demand);
     }
   }
+  demand.admission.pastCache = overflow.enabled();
   bool again = admit(demand.admission, needed, target, handOff, refusal, own, ownLoading, caller);
   lock.lock();
   return again;
