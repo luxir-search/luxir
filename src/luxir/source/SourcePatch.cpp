@@ -6,7 +6,9 @@
 #include <charconv>
 #include <cmath>
 #include <fmt/format.h>
+#include <memory_resource>
 
+#include "luxir/schema/ValCoerce.h"
 #include "luxir/source/SourceJson.h"
 
 namespace luxir::source {
@@ -194,9 +196,22 @@ std::string renderNumber(const Number& n) {
   return text;
 }
 
+bool integerText(std::string_view text) { return text.find_first_of(".eE") == std::string_view::npos; }
+
+// Compares two integer literals of any size (JSON allows no leading zeros).
+int compareIntegerText(std::string_view a, std::string_view b) {
+  bool negative = a.front() == '-';
+  if (negative != (b.front() == '-')) return negative ? -1 : 1;
+  int c = a.size() != b.size() ? (a.size() < b.size() ? -1 : 1) : a.compare(b);
+  c = c < 0 ? -1 : c > 0 ? 1 : 0;
+  return negative ? -c : c;
+}
+
 Number requireNumber(std::string_view json, std::string_view what) {
-  auto n = parseNumber(trimJson(json));
+  json = trimJson(json);
+  auto n = parseNumber(json);
   if (!n) throw PatchError(fmt::format("{} is not a number", what));
+  if (!n->isInt && integerText(json)) throw PatchError(fmt::format("{} does not fit a 64-bit integer", what));
   return *n;
 }
 
@@ -216,6 +231,8 @@ std::optional<int> compareJson(std::string_view a, std::string_view b) {
     auto na = parseNumber(a), nb = parseNumber(b);
     if (!na || !nb) return std::nullopt;
     if (na->isInt && nb->isInt) return na->i < nb->i ? -1 : na->i > nb->i ? 1 : 0;
+    // Past 64 bits a double would make different integers equal.
+    if (integerText(a) && integerText(b)) return compareIntegerText(a, b);
     double x = na->asDouble(), y = nb->asDouble();
     if (std::isnan(x) || std::isnan(y)) return std::nullopt;
     return x < y ? -1 : x > y ? 1 : 0;
@@ -581,12 +598,18 @@ namespace {
 using Status = api::PatchResult::Status;
 using Op = api::PatchOp::Op;
 
-// The id as the document's JSON would hold it.
+// Whether a document whose JSON holds `json` as its id is indexed under `id`:
+// ingest renders a number to its canonical text, so 7 is "7" and never "007".
 bool idMatches(std::string_view json, std::string_view id) {
-  json = trimJson(json);
-  if (kindOf(json) == JsonKind::STRING) return decodeString(json) == id;
-  // A numeric id: the same number, however it is spelled.
-  return json == id || equalJson(json, id);
+  std::pmr::monotonic_buffer_resource arena;
+  api::Val val;
+  if (!api::read_json(val, json, arena)) return false;
+  char buf[coerce::TEXT_BUF_SIZE];
+  try {
+    return coerce::idText(val, buf) == id;
+  } catch (const RequestError&) {
+    return false;  // an array or an object
+  }
 }
 
 bool holds(PatchDoc& doc, const api::PatchCondition& cond) {

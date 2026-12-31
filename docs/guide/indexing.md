@@ -389,7 +389,7 @@ key with `merge` (`{"op":"merge","value":{"meta.size":3}}`) or `replace`.
 | `remove_values` | Removes every element equal to `value` (or to an element of a list `value`). |
 
 Arithmetic works on single-valued integers and doubles; integers stay
-integers and an overflow fails the patch.
+integers, and an overflow or an integer outside 64 bits fails the patch.
 
 Preconditions decide whether a patch applies:
 
