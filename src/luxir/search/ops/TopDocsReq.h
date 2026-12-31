@@ -2247,10 +2247,13 @@ public:
     // all its matches, so none can end early on another's hits. Ranking may
     // still prune where the count is known or made apart; those routes share
     // the bound. A field sort with a known count prunes by its own collector's
-    // hits, and collapse keeps groups per collector: both keep caller order.
+    // hits, and collapse and diversify keep a map of all keys per collector:
+    // these keep caller order.
     FanoutKind exactCountFanout() const {
       const auto& op = static_cast<const TopDocsReq&>(this->op);
-      if (op.requirements.countLimit >= 0 || op.sortPlan.useFieldSort || op.collapse) return FanoutKind::SERIAL;
+      if (op.requirements.countLimit >= 0 || op.sortPlan.useFieldSort || op.collapse || op.diversify) {
+        return FanoutKind::SERIAL;
+      }
       bool mayPrune = (op.rankingWeight && op.rankingWeight->allowsPruning())
           || (op.wholeRankingWeight && op.wholeRankingWeight->allowsPruning());
       return mayPrune ? FanoutKind::PRUNED : FanoutKind::EXHAUSTIVE;
