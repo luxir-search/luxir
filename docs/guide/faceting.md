@@ -486,10 +486,10 @@ indexes terms: `prefix`, `include`, and `exclude` are normalized like the same
 values in a prefix or `any_of` query, `regex` and `exclude_regex` are compiled
 like a [regex query](query-reference.md) (field folding per character), and ID
 fields use them verbatim. A `regex` whose literal start is longer than a field
-keeps of a long value matches every term with the kept prefix, as the regex
-query does. Otherwise both regexes test a long value's indexed bytes (an
-`exclude_regex` never widens, since that would drop terms it does not match),
-and the response carries a `fitted_terms` warning when that can happen.
+keeps of a long value matches every term with the kept prefix. Otherwise both
+regexes test a long value's indexed bytes (an `exclude_regex` never widens,
+since that would drop terms it does not match), and the response carries a
+`fitted_terms` warning when that can happen.
 
 A `prefix`, the literal start of a `regex`, and the `include` and `exclude`
 lists resolve to ranges of terms once per request. Counters and bucket selection

@@ -65,6 +65,11 @@ public:
 
   // Build the per-segment filtered term iterator.
   virtual FilteredTermsEnum* createFilteredEnum(MemPool& pool, TermsEnum& te) = 0;
+  // The same for a query whose terms depend on what the segment holds.
+  virtual FilteredTermsEnum* createSegmentEnum(MemPool& pool, TermsEnum& te, IndexReader::Segment&,
+                                               const DecodedFieldRecord&) {
+    return createFilteredEnum(pool, te);
+  }
 
   // False when the terms come from the request itself (TermInSetQuery), so
   // the request size already bounds them; the scan budgets still apply.
@@ -902,7 +907,7 @@ public:
           if (declaredTerms.empty()) {
             auto* termsEnum = scratchPool.make<TermsEnum>(
                 scratchPool, segment.postingsReader(), *fieldInfo);
-            fenum = query.createFilteredEnum(scratchPool, *termsEnum);
+            fenum = query.createSegmentEnum(scratchPool, *termsEnum, segment, *fieldInfo);
             fenum->setAllowance(budget.scanAllowance());
           }
           int64_t unchargedPostings = 0;

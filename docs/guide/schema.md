@@ -1462,13 +1462,22 @@ What the policy means at query time:
 - Different long values keep distinct IDs, exact matches, and facet buckets
   except for hash collisions.
 - A prefix query longer than the kept prefix falls back to that prefix and
-  returns a superset. Wildcard and regex queries do the same when their common
-  leading literal prefix exceeds the limit; other patterns operate on the
-  stored term bytes, hash suffix included, so they can miss a long value or
-  match its hash characters. Fuzzy distance also compares transformed bytes,
-  so similarity between discarded tails is not measured. When a wildcard,
-  regex, or fuzzy query can reach a term of 252 bytes or more and a segment
-  holds one for that field, the response carries a `fitted_terms` warning.
+  returns a superset.
+- Wildcard and regex queries on a `string` field check long values against the
+  stored values, or against `_source_` for a field that is not stored. A value whose term is 252 bytes or more is
+  decided by the kept bytes where they settle the match, and otherwise read back
+  and normalized again, so the results are the same as for short values. The
+  cost grows with the number of long values the kept bytes leave open: a
+  `*text*` pattern reads nearly all of them. A document whose source was
+  filtered or remapped is judged by the kept bytes alone.
+- With neither stored values nor an unfiltered source (and for `text` and `id`
+  fields), wildcard and regex queries match the stored term bytes, hash suffix included, so they can miss a
+  long value or match its hash characters; with a leading literal longer than
+  the kept prefix they return a superset, as prefix queries do. Fuzzy distance
+  always compares transformed bytes, so similarity between discarded tails is
+  not measured. When a wildcard, regex, or fuzzy query can reach a term of 252
+  bytes or more that it cannot check, the response carries a `fitted_terms`
+  warning.
 - The stored source, when enabled, keeps the full bytes before normalization
   or hashing and is used to return the exact value if its column representation
   was truncated.

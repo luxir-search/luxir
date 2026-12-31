@@ -54,6 +54,7 @@ inline bool logicalConsumesDomain(const Query& query, DomainConsumer match) {
     case QueryKind::TYPO:
     case QueryKind::NUMERIC_PREDICATE:
     case QueryKind::AUTOMATON:
+    case QueryKind::SOURCE_VERIFIED:
     case QueryKind::PREFIX:
     case QueryKind::TERM_RANGE:
     case QueryKind::TERM_IN_SET:
@@ -106,6 +107,7 @@ inline Query::ScoreProfile scoreProfile(const Query& query) {
     }
     case QueryKind::NUMERIC_PREDICATE:
     case QueryKind::AUTOMATON:
+    case QueryKind::SOURCE_VERIFIED:
     case QueryKind::PREFIX:
     case QueryKind::TERM_RANGE:
     case QueryKind::TERM_IN_SET:
@@ -182,6 +184,7 @@ inline bool canOmitWeightForCacheFirstMembership(const Query& query) {
     case QueryKind::NUMERIC_PREDICATE:
     case QueryKind::KNN:
     case QueryKind::AUTOMATON:
+    case QueryKind::SOURCE_VERIFIED:
     case QueryKind::PREFIX:
     case QueryKind::TERM_RANGE:
     case QueryKind::TERM_IN_SET:
@@ -231,6 +234,7 @@ inline bool exactDomainIdentity(const Query& query) {
     case QueryKind::NUMERIC_PREDICATE:
     case QueryKind::KNN:
     case QueryKind::AUTOMATON:
+    case QueryKind::SOURCE_VERIFIED:
     case QueryKind::PREFIX:
     case QueryKind::TERM_RANGE:
     case QueryKind::TERM_IN_SET:
@@ -285,6 +289,7 @@ inline bool directCountAvailable(const Query& query, IndexReader& reader) {
     case QueryKind::NUMERIC_PREDICATE:
     case QueryKind::KNN:
     case QueryKind::AUTOMATON:
+    case QueryKind::SOURCE_VERIFIED:
     case QueryKind::PREFIX:
     case QueryKind::TERM_RANGE:
     case QueryKind::TERM_IN_SET:
@@ -348,6 +353,7 @@ inline Query::VerificationWork membershipVerificationWork(const Query& query) {
     case QueryKind::NUMERIC_PREDICATE:
     case QueryKind::KNN:
     case QueryKind::AUTOMATON:
+    case QueryKind::SOURCE_VERIFIED:
     case QueryKind::PREFIX:
     case QueryKind::TERM_RANGE:
     case QueryKind::TERM_IN_SET:

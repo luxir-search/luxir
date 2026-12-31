@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "FittedTerms.h"
+#include "LongValuePattern.h"
 #include "MultiTermQuery.h"
 #include "luxir/reader/DfaIntersectEnum.h"
 #include "luxir/util/automaton/ByteDfa.h"
@@ -29,6 +30,10 @@ public:
 class AutomatonQuery final : public MultiTermQuery, public TermPredicate {
 public:
   enum class Kind { WILDCARD, REGEX, MATCH, PREFIX };
+  // With long values to verify, a segment that may hold them is searched in two
+  // parts: the terms that decide the match themselves, and the long terms whose
+  // docs need their stored values checked.
+  enum class Part : uint8_t { WHOLE, DECIDED, CANDIDATES };
 
 private:
   // Kind distinguishes normalized literals from patterns that fold during
@@ -44,6 +49,9 @@ private:
   // hold fitted (hashed or truncated) long values, whose discarded bytes the
   // pattern cannot see; nullopt means no warning applies.
   std::optional<TermPolicy> fittedPolicy;
+  // Set for a pattern that can reach long values of a field with stored values.
+  const LongValuePattern* longValues = nullptr;
+  Part part = Part::WHOLE;
 
 public:
   AutomatonQuery(std::string_view field, Kind kind, bool caseInsensitive, std::string_view pattern,
@@ -56,6 +64,8 @@ public:
         scanPlan(scanPlan),
         fittedPolicy(fittedPolicy) {}
 
+  void verifyLongValues(const LongValuePattern* values) { longValues = values; }
+
   bool hasScoredRewrite() const { return automatonKind == Kind::MATCH && caseInsensitive; }
   bool accepts(std::string_view term) const override { return dfa.matches(term); }
 
@@ -63,6 +73,7 @@ public:
     const auto& rhs = static_cast<const AutomatonQuery&>(other);
     return automatonKind == rhs.automatonKind && caseInsensitive == rhs.caseInsensitive
         && field == rhs.field && pattern == rhs.pattern
+        && part == rhs.part && (longValues == nullptr) == (rhs.longValues == nullptr)
         && maxExpansions == rhs.maxExpansions;
   }
 
@@ -71,6 +82,7 @@ public:
     value = mixHash(value, caseInsensitive);
     value = mixHash(value, field);
     value = mixHash(value, pattern);
+    value = mixHash(value, part);
     return maxExpansions > 0 ? mixHash(value, maxExpansions) : value;
   }
 
@@ -94,12 +106,19 @@ public:
     // A general pattern is not fitted to the term length a one-byte prefix holds.
     out.appendString(pattern);
     out.appendInt32(maxExpansions);
+    out.appendByte((uint8_t)part);
+    out.appendByte((uint8_t)(longValues != nullptr));
+    if (longValues) {
+      out.appendString(longValues->storedField);
+      out.appendString(longValues->resource);
+    }
     unused(ctx);
     return FilterKeyScope::SEGMENT_STABLE;
   }
 
   // The literal every match starts with, or the only term that matches.
   MatchState mayMatch(const CatalogSummaryView& view) const override {
+    if (longValues) return proof::prefixMatch(view, field, longValues->keptPrefix);
     if (classification == automaton::ByteDfaKind::SINGLE) return proof::termMatch(view, field, exactOrPrefix);
     return proof::prefixMatch(view, field,
                               classification == automaton::ByteDfaKind::NORMAL ? scanPlan.prefix : exactOrPrefix);
@@ -113,6 +132,8 @@ public:
   void visitImpl(QueryVisitor& visitor, Context& context, float boost) const override;
 
   FilteredTermsEnum* createFilteredEnum(MemPool& pool, TermsEnum& te) override;
+  FilteredTermsEnum* createSegmentEnum(MemPool& pool, TermsEnum& te, IndexReader::Segment& segment,
+                                       const DecodedFieldRecord& fieldInfo) override;
   bool scansDictionary() const override { return true; }
 
   const DfaScanPlan& getScanPlan() const { return scanPlan; }
@@ -120,9 +141,21 @@ public:
 protected:
   // A scored case_insensitive match: the union of indexed case variants.
   Query* rewriteCaseVariants(Context& context);
+  // The decided terms, or the candidates that verify.
+  Query* rewriteLongValues(Context& context);
 
   void validateLogicalImpl(PlanningContext& context, float multiplier) const override {
     checkedBoostProduct(multiplier, 1.0f);
+    if (longValues) {
+      // Only segments without the stored values are left approximate.
+      auto source = context.topReader.field(field);
+      bool approximate = false;
+      for (auto& segment : context.topReader.segments()) {
+        const auto* info = source.at(segment.ord);
+        approximate |= info != nullptr && longValues->cannotVerify(segment, *info);
+      }
+      if (!approximate) return;
+    }
     if (!fittedPolicy) return;
     warnIfFittedTermsReachable(context, field, *fittedPolicy, [&] {
       return dfa.maxAcceptedLength() >= (int32_t)PackedTerm::MIN_FITTED_LEN;
