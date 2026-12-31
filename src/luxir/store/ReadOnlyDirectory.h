@@ -35,6 +35,9 @@ public:
       : delegate(std::move(inner)), name_(std::move(name)) {}
 
   void listFiles(std::vector<FileInfo>& target) override { delegate->listFiles(target); }
+  void listPrefix(std::string_view namePrefix, std::vector<FileInfo>& target) override {
+    delegate->listPrefix(namePrefix, target);
+  }
   std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override {
     return delegate->openFile(name, options);
   }
@@ -46,7 +49,7 @@ public:
     return delegate->openChecksum(name, direct);
   }
   Directory& underlying() override { return delegate->underlying(); }
-  Capabilities capabilities() const override { return delegate->capabilities(); }
+  Capabilities capabilities() const override { return delegate->capabilities() & ~STREAMING_OUTPUT; }
 
   // No writes reach the backend's disk, scratch included.
 
@@ -58,6 +61,9 @@ public:
     reject(std::string("createFile(") + std::string(name) + ")");
   }
 
+  ManifestRecovery manifestRecovery() const override { return delegate->manifestRecovery(); }
+  void abandonFile(const std::string&) override { reject("abandonFile"); }
+  void abandonPrefix(std::string_view) override { reject("abandonPrefix"); }
   bool deleteFile(std::string_view name) override {
     reject(std::string("deleteFile(") + std::string(name) + ")");
   }
@@ -113,7 +119,7 @@ public:
   std::shared_ptr<Directory> directory(StorageRoot root, std::string_view path, ViewOptions options = {}) override {
     return std::make_shared<ReadOnlyDirectory>(delegate->directory(root, path, std::move(options)), std::string(path));
   }
-  void removeTree(StorageRoot, std::string_view) override { throw ReadOnlyError("read-only data directory: cannot remove a subtree"); }
+  bool removeTree(StorageRoot, std::string_view) override { throw ReadOnlyError("read-only data directory: cannot remove a subtree"); }
 
 };
 

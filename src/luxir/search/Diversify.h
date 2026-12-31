@@ -31,16 +31,18 @@ public:
 };
 
 class DiversifyAdmission : public GroupAdmission<false, true> {
-  DiversifyCounts counts;
+  std::optional<DiversifyCounts> counts;
 public:
   using Plan = DiversifyPlan;
   static constexpr bool isDiversified = true;
   explicit DiversifyAdmission(const Plan& spec)
-      : GroupAdmission<false, true>(spec.keys, spec.perKey), counts(spec) {}
-  void count(const CollapseKey& key) { counts.count(key); }
-  void mergeCounts(const DiversifyAdmission& other) { counts.merge(other.counts); }
-  int64_t totalDocuments() const { return counts.documents(); }
-  int64_t totalGroups() const { return counts.groups(); }
+      : GroupAdmission<false, true>(spec.keys, spec.perKey) {
+    if (spec.keys.getNumber) counts.emplace(spec);
+  }
+  void count(const CollapseKey& key) { if (counts) counts->count(key); }
+  void mergeCounts(const DiversifyAdmission& other) { if (counts) counts->merge(*other.counts); }
+  int64_t totalDocuments() const { return counts ? counts->documents() : 0; }
+  int64_t totalGroups() const { return counts ? counts->groups() : 0; }
 };
 
 } // namespace luxir

@@ -45,7 +45,7 @@ struct DocLinesState {
   std::string_view currentOp;         // op of the last emitted run
   std::string_view requestId;         // echoed on the first header when set
   bool sourceOnly = false;            // each line carries the document source (?source=true)
-  bool anyHeaderEmitted = false;      // request warnings ride on the first header
+  bool anyHeaderEmitted = false;
   std::vector<std::string_view> headeredOps;  // ops whose first run was processed
 };
 
@@ -86,7 +86,7 @@ std::vector<DocRun> renderDocRuns(const luxir::api::SearchResponse& resp, bool s
 // Multi-op requests: ops' outputs may interleave in RUNS (batches are emitted
 // as each op's collection completes), and every run is introduced by a meta
 // record naming its op - the first run of an op also carries its
-// found value:
+// found value and warnings:
 //   {"_header_":{"op":"q1","found":N}}
 // Documents between markers belong to the named op.
 //

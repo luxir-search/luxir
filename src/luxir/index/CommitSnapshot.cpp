@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "CommitSnapshot.h"
+#include <algorithm>
 #include <charconv>
 #include <format>
 #include <atomic>
@@ -39,7 +40,15 @@ std::shared_ptr<const CommitSnapshot> CommitSnapshot::fromBytes(Bytes bytes, std
   return std::make_shared<const CommitSnapshot>(std::move(bytes),
       std::move(schema),
       CommitId{std::string(info.incarnation), info.index_gen}, info.commit_time, filesOf(info), populatedOf(info),
-      digest);
+      digest, std::vector<std::weak_ptr<SegmentCore>>{}, segmentKeysOf(info));
+}
+
+std::vector<CommitSnapshot::SegmentKey> CommitSnapshot::segmentKeysOf(const api::IndexInfo& info) {
+  std::vector<SegmentKey> keys;
+  keys.reserve(info.segments.size());
+  for (const auto& segment : info.segments) keys.emplace_back(segment.seg_id, segment.creator_epoch);
+  std::ranges::sort(keys);
+  return keys;
 }
 
 std::string CommitId::newIncarnation() {

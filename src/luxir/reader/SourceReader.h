@@ -48,19 +48,31 @@ public:
     int64_t block = -1;
     source::DecodedBlock decoded;
     // Blocks prefetch() pinned and fetch() has not read yet, and the scope
-    // holding their pins until the next prefetch.
+    // holding their pins until the next prefetch, shared by the cursors one
+    // prefetch() filled.
     struct Prefetched {
       uint32_t file = 0;
       int64_t block = -1;
       std::string_view bytes;
     };
     std::vector<Prefetched> prefetched;
-    std::unique_ptr<OperationReadScope> pins;
+    std::shared_ptr<OperationReadScope> pins;
+  };
+
+  // The documents of one segment a prefetch() over several reads for `cursor`.
+  struct Prefetch {
+    const SourceReader* reader;
+    std::span<const int32_t> docs;
+    Cursor* cursor;
   };
 
   // How many documents a caller prefetches at a time, which bounds the blocks
   // a cursor holds.
   static constexpr size_t kPrefetchDocs = 64;
+  // How many documents a prefetch over several segments covers in total.
+  static constexpr size_t kPrefetchRoundDocs = 4 * kPrefetchDocs;
+  // Bytes of blocks after which it takes no further segment.
+  static constexpr uint64_t kPrefetchRoundBytes = 8 << 20;
 
   enum class Status {
     OK,
@@ -99,6 +111,11 @@ public:
   // prefetched before.  A failure is left for the fetch, which reads the
   // block again.
   void prefetch(std::span<const int32_t> docs, Cursor& cursor) const;
+  // The same for the documents of several segments, each with its own cursor:
+  // the maps, the indexes of the files and the blocks, each step one read round
+  // over all segments.  Returns how many of the first segments it covered:
+  // the others' blocks would have made the round too large, or it failed.
+  static size_t prefetch(std::span<const Prefetch> segments);
 
   // Whether a file is read by range rather than whole: it is larger than what
   // reading its index takes.
@@ -159,6 +176,8 @@ private:
     // `seeds` is a scope where a caller pinned its indexRanges() already.
     const source::FileReader* get(const std::string& name, ReadScope* seeds = nullptr) const;
   };
+  static void loadMaps(std::span<const Prefetch> segments);
+  static void openFiles(std::span<const std::pair<const OpenFile*, const std::string*>> unread);
 
   // Reads the map and matches each file it names to an open handle, opening
   // the ones not opened yet.
@@ -166,7 +185,7 @@ private:
 
   const std::string mapName;
   const int32_t maxDoc;
-  mutable std::shared_ptr<InputFile> mapInput;  // released once the map is read
+  mutable std::atomic<std::shared_ptr<InputFile>> mapInput;  // released once the map is read
   bool opened = true;                   // every handle taken at construction opened
   mutable std::atomic<bool> failed{false};  // load() found the map or a file missing or unreadable
   // Source files opened at construction, by name, until load() claims them.

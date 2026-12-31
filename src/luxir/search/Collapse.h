@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <boost/container/small_vector.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
+#include <memory>
 #include <optional>
 #include <type_traits>
 #include <vector>
@@ -15,8 +16,10 @@
 #include "luxir/search/ValueOutput.h"
 #include "luxir/reader/IntColReader.h"
 #include "luxir/reader/OrdColReader.h"
+#include "luxir/reader/OwnershipMapper.h"
 #include "luxir/search/OrdMapStr.h"
 #include "luxir/search/ops/DomainIter.h"
+#include "luxir/util/RadixDistinctSet.h"
 #include "luxir/util/luxir_util.h"
 
 namespace luxir {
@@ -76,11 +79,29 @@ struct CollapsePlan {
       assert(ordinal() && (ords || !segments.exists() || segments.stats().sumDocFreq == 0));
       return ords;
     }
+
+    // A structural component: the ancestor row owning each row of a child
+    // view, as its row in the ancestor view (segment base + owner row). It
+    // reads the ownership maps, so no column is named, and it is never missing.
+    bool owner = false;
   };
+  // "/" cannot be a field name, so name comparisons tell owner keys apart.
+  static constexpr std::string_view OWNER_KEY = "/";
   std::vector<Field> fields;
   luxir::api::Collapse_::MissingPolicy missing;
   IndexReader& reader;
+  IndexReader* owners = nullptr;  // the ancestor view, when a component is the owner
   bool getNumber;
+
+  // Keys the rows of `reader`, a child view, by their owning row in
+  // `ancestor`, a strict ancestor view (the root view or an intermediate one).
+  void addOwnerKey(IndexReader& ancestor) {
+    assert(ancestor.path() != reader.path()
+        && (ancestor.path().empty() || reader.path().starts_with(std::string(ancestor.path()) + ".")));
+    owners = &ancestor;
+    fields.emplace_back(std::string(OWNER_KEY), luxir::api::GroupComponent_::Type::INT,
+        FieldType::Storage::INT64, nullptr, IndexReader::FieldSegments()).owner = true;
+  }
 
   CollapsePlan(IndexReader& reader, luxir::api::Collapse_::MissingPolicy missing,
                bool getNumber) : missing(missing), reader(reader), getNumber(getNumber) {}
@@ -100,15 +121,14 @@ struct CollapsePlan {
         (int64_t)(((uint64_t)(uint32_t)segment << 32) | (uint32_t)doc)};
   }
 
-  const CollapseKey* finishKey(CollapseKey& key, bool absent,
+  const CollapseKey* finishKey(const CollapseKey& key, CollapseKey& singleton, bool absent,
                                 int32_t segment, int32_t doc) const {
-    key.singleton.reset();
     if (absent) {
       auto identity = missingIdentity(segment, doc);
       if (identity.kind == GroupIdentity::DROP) return nullptr;
       if (identity.kind == GroupIdentity::SINGLETON) {
-        key.components.clear();
-        key.singleton = (uint64_t)identity.value;
+        singleton.singleton = (uint64_t)identity.value;
+        return &singleton;
       }
     }
     return &key;
@@ -155,15 +175,26 @@ struct CollapsePlan {
 class CollapseKeyReader {
   struct Column {
     std::optional<OrdColReader> ords;
+    // Reads `ords`; a run-encoded column through a run cursor.
+    std::optional<OrdColReader::PointOrds> ordValues;
     OrdMap::SegToGlobal mapping;
     std::optional<IntColReader> numbers;
     std::optional<IntColReader::Iterator> values;
+    // Owner component: arrivals in any order, siblings without a decode.
+    std::optional<OwnershipMapper::Cursor> owners;
+    int64_t ownerBase = 0;
     bool dense = false;
+    int64_t owner(int32_t doc) { return ownerBase + owners->owner(doc).owner; }
   };
   const CollapsePlan& plan;
   std::vector<Column> columns;
   CollapseKey scratch;
+  CollapseKey singleton;
+  std::unique_ptr<MemPool> ownerPool;  // the owner cursors' per-level state
   int32_t lastDoc = -1;
+
+  using ReadKey = const CollapseKey* (*)(CollapseKeyReader&, int32_t, int32_t, bool);
+  ReadKey readKey = &readImpl<false>;
 
 public:
   explicit CollapseKeyReader(const CollapsePlan& plan) : plan(plan) {}
@@ -173,10 +204,22 @@ public:
   LUXIR_NOINLINE void setSegment(int32_t segment) {
     lastDoc = -1;
     columns.clear();
+    ownerPool.reset();
     columns.resize(plan.fields.size());
     scratch.components.resize(plan.fields.size());
     auto& seg = plan.reader.segments()[(size_t)segment];
+    bool ranked = false;
     for (size_t i = 0; i < columns.size(); i++) {
+      if (plan.fields[i].owner) {
+        // A segment without rows on the path is never read.
+        if (!seg.hasSpace()) continue;
+        if (!ownerPool) ownerPool = std::make_unique<MemPool>();
+        columns[i].owners.emplace(
+            OwnershipMapper(seg.segmentCore(), plan.owners->path(), plan.reader.path()), *ownerPool);
+        columns[i].ownerBase = plan.owners->segments()[(size_t)segment].base;
+        columns[i].dense = true;
+        continue;
+      }
       auto* info = plan.fields[i].segments.at((size_t)segment);
       if (!info) continue;
       auto& postings = seg.postingsReader();
@@ -185,6 +228,7 @@ public:
         const auto* ord = info->ordColumn();
         if (!ord) continue;
         columns[i].ords.emplace(postings, *info);
+        columns[i].ordValues.emplace(*columns[i].ords);
         columns[i].mapping = plan.fields[i].ordinalMap()->getSegToGlobal(segment);
       } else {
         const auto* number = info->numberColumn();
@@ -192,10 +236,22 @@ public:
         columns[i].numbers.emplace(postings, *info);
         columns[i].values.emplace(*columns[i].numbers);
       }
+      ranked |= bool(info->endValueRanks());
     }
+    readKey = ranked ? &readImpl<true> : &readImpl<false>;
   }
 
-  LUXIR_NOINLINE const CollapseKey* read(int32_t segment, int32_t doc, bool localOrds = false) {
+  LUXIR_INLINE const CollapseKey* read(int32_t segment, int32_t doc, bool localOrds = false) {
+    return readKey(*this, segment, doc, localOrds);
+  }
+
+private:
+  template <bool Ranked>
+  static LUXIR_NOINLINE const CollapseKey* readImpl(CollapseKeyReader& reader, int32_t segment,
+                                                   int32_t doc, bool localOrds) {
+    auto& columns = reader.columns;
+    auto& scratch = reader.scratch;
+    auto& lastDoc = reader.lastDoc;
     // Bound-order and seeded field drivers may rewind within a segment.
     // Reset presence cursors only on an actual backward read; looking ahead
     // over a missing value must retain the future position.
@@ -205,15 +261,18 @@ public:
       }
     }
     lastDoc = doc;
-    scratch.singleton.reset();
-    scratch.components.resize(columns.size());
     bool missing = false;
     for (size_t i = 0; i < columns.size(); i++) {
       auto& column = columns[i];
       auto& component = scratch.components[i];
       component = {};
       if (column.ords) {
-        int32_t ord = column.ords->ordAt(doc);
+        int32_t ord;
+        if constexpr (Ranked) {
+          ord = column.ords->multiValued() ? column.ords->ordAt<true>(doc) : column.ordValues->ordAt(doc);
+        } else {
+          ord = column.ordValues->ordAt(doc);
+        }
         if (ord != 0) {
           int64_t value = (int64_t)ord - 1;
           if (!localOrds && column.mapping.bits != 0) {
@@ -221,17 +280,22 @@ public:
           }
           component = {true, value};
         }
+      } else if (column.owners) {
+        component = {true, column.owner(doc)};
       } else if (column.values) {
         // A missing doc can leave the sparse iterator on a future value.
-        // Its forward-seek contract requires target > current.
         if (column.values->docId() < doc) column.values->advance(doc);
-        if (column.values->docId() == doc) component = {true, column.values->value()};
+        if (column.values->docId() == doc) {
+          if constexpr (Ranked) component = {true, column.values->value()};
+          else component = {true, column.values->value<false>()};
+        }
       }
       missing |= !component.present;
     }
-    return plan.finishKey(scratch, missing, segment, doc);
+    return reader.plan.finishKey(scratch, reader.singleton, missing, segment, doc);
   }
 
+public:
   // Invert only the retained ords, in global order. Nothing proportional to
   // maxDoc or the segment dictionary is allocated. An absent component means
   // that retained tuple cannot occur in this segment, not that it is null.
@@ -313,6 +377,8 @@ private:
     int64_t seek(int32_t doc) {
       if (ended) return -1;
       while (position == batch.size || batch.docs[batch.size - 1] < doc) {
+        // A walk that starts mid-segment must not decode everything before it.
+        values.skipTo(doc);
         if (!values.next(batch)) { ended = true; return -1; }
         position = 0;
       }
@@ -332,7 +398,7 @@ private:
     }
   };
 
-  template <typename Iterator>
+  template <typename Iterator, bool Ranked>
   class NumberWalk {
     Iterator values;
     int32_t previous = -1;
@@ -345,7 +411,7 @@ private:
       previous = doc;
       saved = {};
       if (values.docId() < doc) values.advance(doc);
-      if (values.docId() == doc) saved = {true, values.value()};
+      if (values.docId() == doc) saved = {true, values.template value<Ranked>()};
       return saved;
     }
   };
@@ -353,18 +419,26 @@ private:
   template <typename Iterator>
   class WalkColumn {
     std::optional<OrdWalk> ords;
-    std::optional<NumberWalk<Iterator>> numbers;
+    std::variant<std::monostate, NumberWalk<Iterator, false>, NumberWalk<Iterator, true>> numbers;
+    Column* owners = nullptr;
   public:
     WalkColumn(Column& column, DocSet* domain, int32_t maxDoc) {
       if (column.ords) ords.emplace(column, domain, maxDoc);
-      else if (column.numbers) numbers.emplace(column);
+      else if (column.numbers) {
+        if (column.numbers->multiValued()) numbers.template emplace<2>(column);
+        else numbers.template emplace<1>(column);
+      }
+      else if (column.owners) owners = &column;
     }
     CollapseKey::Component read(int32_t doc) {
+      if (owners) return {true, owners->owner(doc)};
       if (ords) {
         int64_t value = ords->read(doc);
         return value >= 0 ? CollapseKey::Component{true, value} : CollapseKey::Component{};
       }
-      return numbers ? numbers->read(doc) : CollapseKey::Component{};
+      if (auto* unranked = std::get_if<1>(&numbers)) return unranked->read(doc);
+      if (auto* ranked = std::get_if<2>(&numbers)) return ranked->read(doc);
+      return {};
     }
   };
 
@@ -387,13 +461,19 @@ public:
         });
       } else if (info.numbers) {
         withIntColIteratorType(domain, [&]<typename Iterator>() {
-          NumberWalk<Iterator> column(info);
-          if (info.dense) visit([&](int32_t doc) LUXIR_INLINE { return column.read(doc).value; });
-          else visit([&](int32_t doc) LUXIR_INLINE -> GroupIdentity {
-            auto value = column.read(doc);
-            return value.present ? GroupIdentity{GroupIdentity::VALUE, value.value} : plan.missingIdentity(segment, doc);
-          });
+          auto open = [&]<bool Ranked>() {
+            NumberWalk<Iterator, Ranked> column(info);
+            if (info.dense) visit([&](int32_t doc) LUXIR_INLINE { return column.read(doc).value; });
+            else visit([&](int32_t doc) LUXIR_INLINE -> GroupIdentity {
+              auto value = column.read(doc);
+              return value.present ? GroupIdentity{GroupIdentity::VALUE, value.value} : plan.missingIdentity(segment, doc);
+            });
+          };
+          if (info.numbers->multiValued()) open.template operator()<true>();
+          else open.template operator()<false>();
         });
+      } else if (info.owners) {
+        visit([&](int32_t doc) LUXIR_INLINE -> int64_t { return info.owner(doc); });
       } else visit([&](int32_t doc) { return plan.missingIdentity(segment, doc); });
       return;
     }
@@ -406,13 +486,12 @@ public:
       visit([&](int32_t doc) -> const CollapseKey* {
         if (doc == previous) return saved;
         previous = doc;
-        scratch.components.resize(columns.size());
         bool absent = false;
         for (size_t i = 0; i < cursors.size(); i++) {
           scratch.components[i] = cursors[i].read(doc);
           absent |= !scratch.components[i].present;
         }
-        return saved = plan.finishKey(scratch, absent, segment, doc);
+        return saved = plan.finishKey(scratch, singleton, absent, segment, doc);
       });
     });
   }
@@ -426,13 +505,13 @@ public:
       if constexpr (std::is_same_v<Identity, const CollapseKey*>) visit(read);
       else {
         CollapseKey key;
+        key.components.resize(1);
         visit([&](int32_t doc) -> const CollapseKey* {
           auto identity = read(doc);
-          key.components.resize(1);
           if constexpr (std::is_same_v<Identity, int64_t>) key.components[0] = {true, identity};
           else key.components[0] = {identity.kind == GroupIdentity::VALUE,
               identity.kind == GroupIdentity::VALUE ? identity.value : 0};
-          return plan.finishKey(key, !key.components[0].present, segment, doc);
+          return plan.finishKey(key, singleton, !key.components[0].present, segment, doc);
         });
       }
     });
@@ -499,6 +578,11 @@ public:
   const CollapseKey& keyAt(size_t slot) const {
     if constexpr (Single) return keys[slot];
     else return keys[caps.entryKeys[slot]];
+  }
+
+  size_t perKey() const {
+    if constexpr (Single) return 1;
+    else return caps.perKey;
   }
 
   // Hash/equality callbacks point to the key vectors, whose addresses are stable.
@@ -699,6 +783,10 @@ public:
   using Plan = CollapsePlan;
   static constexpr bool isDiversified = false;
   std::vector<uint64_t> seenOrds;
+  // A single numeric key: present values, plus whether the null key occurred.
+  bool numericKey = false;
+  RadixDistinctSet<int64_t> seenValues;
+  bool seenNull = false;
   boost::unordered_flat_set<CollapseKey, CollapseKeyHash> seenKeys;
   int64_t singletons = 0;
 
@@ -706,7 +794,7 @@ public:
     if (plan.getNumber && plan.fields.size() == 1 && plan.fields[0].ordinal()) {
       const auto& ords = plan.fields[0].ordinalMap();
       seenOrds.resize((size_t)(((ords ? ords->numOrds() : 0) + 1 + 63) / 64));
-    }
+    } else numericKey = plan.getNumber && plan.fields.size() == 1;
   }
 
   void count(const CollapseKey& key) {
@@ -716,11 +804,14 @@ public:
       // Bit zero is the null key; present ord zero occupies bit one.
       int64_t ord = key.components[0].present ? key.components[0].value + 1 : 0;
       seenOrds[(size_t)(ord >> 6)] |= 1ULL << (ord & 63);
+    } else if (numericKey) {
+      if (key.components[0].present) seenValues.insert(key.components[0].value);
+      else seenNull = true;
     } else seenKeys.insert(key);
   }
 
   int64_t totalGroups() const {
-    int64_t count = singletons + (int64_t)seenKeys.size();
+    int64_t count = singletons + (int64_t)seenKeys.size() + (int64_t)seenValues.distinctCount() + seenNull;
     for (uint64_t word : seenOrds) count += std::popcount(word);
     return count;
   }
@@ -729,6 +820,8 @@ public:
     singletons += other.singletons;
     for (size_t i = 0; i < seenOrds.size(); i++) seenOrds[i] |= other.seenOrds[i];
     seenKeys.insert(other.seenKeys.begin(), other.seenKeys.end());
+    seenValues.merge(other.seenValues);
+    seenNull |= other.seenNull;
   }
 
 };

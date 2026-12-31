@@ -5,12 +5,14 @@
 
 #include "luxir/reader/SegmentCore.h"
 #include "luxir/store/OperationReadScope.h"
+#include "luxir/codec/PackedTail.h"
 #include "luxir/codec/StreamVByte.h"
 #include "PostingsReader.h"
 #include "Postings.h"
 #include "PostingsGroupTable.h"
 #include "ReaderErrors.h"
 #include "SkipStats.h"
+#include "TermFreqStats.h"
 #include "TrieReader.h"
 #include "luxir/util/screaming.h"
 
@@ -362,16 +364,106 @@ public:
   // The enum is therefore left in a state where only ord-indexed accessors are
   // meaningful: callers must not read term() afterwards, and must re-enter
   // through a seek (every one of which reloads a block) before advancing.
+  // Covers the terms in [firstOrd, endOrd) and reads only their blocks.
   template <class F>
-  void forEachDocFreq(F&& callback) {
-    for (termBlockIndex = 0; termBlockIndex < numTermBlocks; termBlockIndex++) {
-      readTermBlock();
+  void forEachDocFreq(int64_t firstOrd, int64_t endOrd, F&& callback) {
+    if (firstOrd >= endOrd || !seekBlockOf(firstOrd)) return;
+    for (;;) {
       decodeStats();
-      for (int32_t i = 0; i <= maxOrdInBlock; i++) {
+      int32_t first = (int32_t)std::max<int64_t>(firstOrd - startingOrd, 0);
+      int32_t last = (int32_t)std::min<int64_t>(endOrd - 1 - startingOrd, maxOrdInBlock);
+      for (int32_t i = first; i <= last; i++) {
         ordInBlock = i;
         callback(ord(), (int32_t)docFreqs[(size_t)ordInBlock]);
       }
+      if (startingOrd + maxOrdInBlock + 1 >= endOrd || ++termBlockIndex >= numTermBlocks) return;
+      readTermBlock();
     }
+  }
+
+  // Whether there is a term block `ahead` blocks after this one and its first
+  // term passes. The enum does not move.
+  template <class F>
+  bool laterBlockStarts(int32_t ahead, F&& passes) const {
+    return ahead < numTermBlocks - termBlockIndex
+        && passes((std::string_view) firstTermForNextBlock(termBlockIndex + ahead));
+  }
+
+  int32_t termsLeftInBlock() const { return maxOrdInBlock - ordInBlock + 1; }
+
+  // Read only the docFreqs of the next count terms, including the current one.
+  // Like addShortLists, advances to the last ordinal without reconstructing
+  // its text. A run of more than one term must finish the block.
+  TermFreqStats readDocFreqs(int32_t count) {
+    assert(count > 0 && count <= termsLeftInBlock());
+    decodeStats();
+    int32_t end = ordInBlock + count;
+    TermFreqStats result{.terms = count};
+    for (; ordInBlock < end; ++ordInBlock) {
+      int32_t freq = (int32_t) docFreqs[(size_t)ordInBlock];
+      result.sum += freq;
+      result.largest = std::max(result.largest, freq);
+    }
+    --ordInBlock;
+    return result;
+  }
+
+  // Visits the heavy terms of the run just consumed by readDocFreqs.
+  template <class F>
+  void forEachHeavyInRun(int32_t count, int32_t cutoff, F&& callback) const {
+    int32_t first = ordInBlock + 1 - count;
+    int64_t firstOrd = ord() + 1 - count;
+    for (int32_t i = first; i <= ordInBlock; ++i) {
+      int32_t freq = (int32_t)docFreqs[(size_t)i];
+      if (freq > cutoff) callback(firstOrd + (i - first), freq);
+    }
+  }
+
+  // Sets the docs of the next `count` terms of this block, the current one
+  // first, in a bitset over the segment. A list with full docs blocks is not
+  // read: its state goes to longList. Leaves the enum on the last of the terms,
+  // whose text exists only for a count of 1: past that, only leaving the block
+  // through nextTerm() or a seek is meaningful. Returns the docFreq sum.
+  template <class F>
+  int64_t addShortLists(int32_t count, std::span<uint64_t> bits, int32_t maxDoc, F&& longList) {
+    assert(count > 0 && count <= termsLeftInBlock());
+    assert(bits.size() * 64 >= (size_t) maxDoc);
+    decodeStats();
+    decodePostings();
+    int32_t end = ordInBlock + count;
+    uint32_t pulsedStride = FieldType::hasPositions(flags) ? 2 : 1;
+    const uint32_t* pulsed = pulsedValues.data() + pulsedStride
+        * (uint32_t) std::popcount(pulsedMask & ((1u << (uint32_t) ordInBlock) - 1));
+    std::array<int32_t, PackedTail::MAX_VALUES> docs;
+    int64_t sumDocFreq = 0;
+    for (int32_t i = ordInBlock; i < end; i++) {
+      uint32_t docFreq = docFreqs[(size_t) i];
+      sumDocFreq += docFreq;
+      if (pulsedMask & (1u << (uint32_t) i)) {
+        uint32_t doc = pulsedBase + *pulsed;
+        pulsed += pulsedStride;
+        if (doc >= (uint32_t) maxDoc) [[unlikely]] throw SegmentCorruptError("document of a term outside segment");
+        bits[doc >> 6] |= 1ULL << (doc & 63);
+        continue;
+      }
+      if (docFreq >= (uint32_t) Postings::DOCS_BLOCK_SIZE) {
+        ordInBlock = i;
+        longList(docsState());
+        continue;
+      }
+      if (!runDocsHeld) [[unlikely]] acquireRunStream(runDocs, run->docs, PartKind::DOCS, runDocsHeld);
+      auto* tail = (const uint8_t*) runDocs.ptr(
+          locOfDocsForTermBlock + (int64_t) (i == 0 ? 0 : docsEnds[(size_t) i - 1]));
+      PackedTail::decodeDocs(tail, PackedTail::readHeader(tail), docFreq, UINT32_MAX, docs.data());
+      uint32_t last = 0;
+      for (uint32_t j = 0; j < docFreq; j++) last = std::max(last, (uint32_t) docs[j]);
+      if (last >= (uint32_t) maxDoc) [[unlikely]] throw SegmentCorruptError("document of a term outside segment");
+      for (uint32_t j = 0; j < docFreq; j++) {
+        bits[(uint32_t) docs[j] >> 6] |= 1ULL << (docs[j] & 63);
+      }
+    }
+    ordInBlock = end - 1;
+    return sumDocFreq;
   }
 
   int64_t dictionaryBytes() const {
@@ -596,6 +688,9 @@ public:
     assert(termsIS.ptr() != nullptr);
     return capturePostings<true>();
   }
+
+  // The run holding the current term: the extent a windowed reader stays within.
+  const field_parts::TermRun& dictionaryRun() const { return *run; }
 
   // For docs-only consumers: the run's positions stream is neither read nor
   // bound, so the state supports only a DOCS-tier enum.
@@ -1123,6 +1218,12 @@ public:
     void adviseNext(const TermsEnum& terms);
   public:
     Scan(const TermsEnum& terms, uint64_t blockWindow);
+    // The window for each of `scans` side by side: a fraction of the cache,
+    // leaving room for prefetched windows, concurrent builds, point reads and
+    // physical chunk rounding.
+    static uint64_t windowFor(uint64_t cacheBytes, uint64_t scans) {
+      return std::min<uint64_t>(4 << 20, std::bit_floor(cacheBytes / 8 / scans));
+    }
     void adviseFirst(ReadRound& round);
   };
 
@@ -1319,9 +1420,14 @@ public:
 
   // An Exact cursor seeking by ordinal borrows offsets from the enclosing
   // read scope. Only its current dictionary block needs a replaceable pin.
+  // A forward walk sets `window` to pin that many dictionary bytes at a time
+  // instead of one block, so a cold file is not read block by block.
   struct OrdinalCursor {
     std::optional<OperationReadScope> pin;
     ReadView bytes;
+    uint64_t window = 0;
+    uint64_t windowStart = 0;  // dictionary offset of `windowed`
+    ReadView windowed;
   };
   void seekOrd(int64_t targetOrd, OrdinalCursor& block);
 

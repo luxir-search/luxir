@@ -71,6 +71,16 @@ class FanoutScope {
       : arena(arena), policy(policy), isolatedContext(isolatedContext),
         grain(grain == 0 && policy == FanoutPolicy::ADAPTIVE ? FANOUT_GRAIN_NEVER : grain) {}
 
+  oneapi::tbb::task_group_status drain() {
+    auto status = oneapi::tbb::complete;
+    enter([&] {
+      // TBB drains and resets its context even when wait rethrows a task error.
+      auto finish = scope_guard([&] { joined.store(true, std::memory_order_relaxed); });
+      status = group->wait();
+    });
+    return status;
+  }
+
 public:
   FanoutScope(oneapi::tbb::task_arena* arena, FanoutPolicy policy, bool isolatedContext = false)
       : FanoutScope(arena, policy, isolatedContext, fanoutGrainNs.load(std::memory_order_relaxed)) {}
@@ -133,19 +143,19 @@ public:
     });
   }
 
+  // Throws if the group was cancelled: a task that had not started never runs, so
+  // what the fan-out produced can be incomplete.
   void join() {
-    if (!group) return;
-    enter([&] {
-      // TBB drains and resets its context even when wait rethrows a task error.
-      auto finish = scope_guard([&] { joined.store(true, std::memory_order_relaxed); });
-      group->wait();
-    });
+    if (!group || drain() != oneapi::tbb::canceled) return;
+    if (auto* caller = currentReadFrame.caller) caller->taskCancelled();
+    throw RequestInterrupted(RequestControl::StopReason::SCHEDULER_CANCELLED);
   }
 
   ~FanoutScope() {
     if (!group || joined.load(std::memory_order_relaxed)) return;
     cancel();
-    try { join(); } catch (...) {}
+    // Not join(): this can unwind an error the request has not recorded yet.
+    try { drain(); } catch (...) {}
   }
 };
 
@@ -244,6 +254,13 @@ enum class FanoutKind {
 // True when the sized fan-out starts the caller at the last child.
 inline bool fanoutCallerStartsAtBack(const FanoutScope* tg) {
   return tg && (tg->publishesEvery() || tg->grainNs() != FANOUT_GRAIN_NEVER);
+}
+
+// Whether an adaptive fan-out would find a free core now. The siblings of busy ones do not
+// count, as they only get larger shares.
+inline bool fanoutFindsFreeCore(const FanoutScope* tg) {
+  return tg && !tg->publishesEvery() && tg->grainNs() != FANOUT_GRAIN_NEVER
+      && LoadRegistry::look() == LoadClass::IDLE_CORE;
 }
 
 /// Children are listed so the LAST is what the caller should run first.

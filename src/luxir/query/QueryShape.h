@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <limits>
 #include <utility>
 
 #include "Query.h"
@@ -48,7 +49,9 @@ inline bool logicalConsumesDomain(const Query& query, DomainConsumer match) {
       return match == DomainConsumer::ANY && static_cast<const PluginQueryBase&>(query).logicalConsumesDomain();
     case QueryKind::TERM:
     case QueryKind::PHRASE:
+    case QueryKind::PHRASE_PREFIX:
     case QueryKind::FUZZY:
+    case QueryKind::TYPO:
     case QueryKind::NUMERIC_PREDICATE:
     case QueryKind::AUTOMATON:
     case QueryKind::PREFIX:
@@ -117,6 +120,8 @@ inline Query::ScoreProfile scoreProfile(const Query& query) {
     case QueryKind::PHRASE:
     case QueryKind::COMBINED_FIELDS:
     case QueryKind::FUZZY:
+    case QueryKind::TYPO:
+    case QueryKind::PHRASE_PREFIX:
     case QueryKind::KNN:
     case QueryKind::NONE:
     case QueryKind::MIN_SCORE:
@@ -127,6 +132,25 @@ inline Query::ScoreProfile scoreProfile(const Query& query) {
   }
   assert(false);
   std::unreachable();
+}
+
+// Of how many scores that of a document is the sum, at most. Those in a nested Boolean count
+// each, as it may be scored as one with the clauses around it.
+inline size_t scoresAdded(const Query& query) {
+  switch (query.getKind()) {
+    case QueryKind::BOOLEAN:
+      return static_cast<const BooleanQuery&>(query).shapeScoresAdded();
+    case QueryKind::BOOST:
+      return scoresAdded(*static_cast<const BoostQuery&>(query).getChild());
+    case QueryKind::RESCORE:
+      return scoresAdded(*static_cast<const RescoreQuery&>(query).getChild());
+    case QueryKind::FORCE_PREPARE:
+      return scoresAdded(*static_cast<const ForcePrepareQuery&>(query).getChild());
+    case QueryKind::PLUGIN:
+      return std::numeric_limits<int32_t>::max();  // it does not say
+    default:
+      return 1;
+  }
 }
 
 inline bool canOmitWeightForCacheFirstMembership(const Query& query) {
@@ -153,6 +177,8 @@ inline bool canOmitWeightForCacheFirstMembership(const Query& query) {
     case QueryKind::PHRASE:
     case QueryKind::COMBINED_FIELDS:
     case QueryKind::FUZZY:
+    case QueryKind::TYPO:
+    case QueryKind::PHRASE_PREFIX:
     case QueryKind::NUMERIC_PREDICATE:
     case QueryKind::KNN:
     case QueryKind::AUTOMATON:
@@ -200,6 +226,8 @@ inline bool exactDomainIdentity(const Query& query) {
     case QueryKind::COMBINED_FIELDS:
     case QueryKind::DIS_MAX:
     case QueryKind::FUZZY:
+    case QueryKind::TYPO:
+    case QueryKind::PHRASE_PREFIX:
     case QueryKind::NUMERIC_PREDICATE:
     case QueryKind::KNN:
     case QueryKind::AUTOMATON:
@@ -252,6 +280,8 @@ inline bool directCountAvailable(const Query& query, IndexReader& reader) {
     case QueryKind::COMBINED_FIELDS:
     case QueryKind::FORCE_PREPARE:
     case QueryKind::FUZZY:
+    case QueryKind::TYPO:
+    case QueryKind::PHRASE_PREFIX:
     case QueryKind::NUMERIC_PREDICATE:
     case QueryKind::KNN:
     case QueryKind::AUTOMATON:
@@ -294,6 +324,7 @@ inline Query::VerificationWork membershipVerificationWork(const Query& query) {
   switch (query.getKind()) {
     case QueryKind::TERM:
     case QueryKind::COMBINED_FIELDS:
+    case QueryKind::TYPO:
       return Query::VerificationWork::ABSENT;
     case QueryKind::PHRASE:
       return Query::VerificationWork::PRESENT;
@@ -313,6 +344,7 @@ inline Query::VerificationWork membershipVerificationWork(const Query& query) {
           *static_cast<const DisMaxQuery&>(query).getMembership());
     case QueryKind::FORCE_PREPARE:
     case QueryKind::FUZZY:
+    case QueryKind::PHRASE_PREFIX:
     case QueryKind::NUMERIC_PREDICATE:
     case QueryKind::KNN:
     case QueryKind::AUTOMATON:

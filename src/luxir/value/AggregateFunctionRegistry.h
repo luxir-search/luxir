@@ -23,12 +23,15 @@ struct AggregateFunction {
   uint8_t minArguments = 0;
   uint8_t maxArguments = 0;
   Resolve resolve = nullptr;
-  // Set-valued aggregates flatten arrays and accept ordinal columns.
+  // Value-level aggregates flatten arrays, so every element counts, and may
+  // take ordinal (string) columns; resolve rejects inputs a function cannot use.
   bool acceptsValues = false;
   // Bits name trailing arguments used only by finish, starting at zero.
   uint32_t readoutArguments = 0;
   CanonicalArgument canonicalArgument = nullptr;
   NaturePolicy natures = NaturePolicy::NUMBER;
+  // Counts values without reading them, so a GEO_POINT input is valid.
+  bool acceptsGeoPoints = false;
 
   bool sameStateArguments(std::span<const AggregateConstant> left,
                           std::span<const AggregateConstant> right) const;
@@ -48,6 +51,8 @@ public:
 
 class AggregateFunctionRegistry {
 public:
+  // value_count, which sum(count(f)) over a bare column f lowers to.
+  static const AggregateFunction& valueCount();
   static const AggregateFunction* find(std::string_view name);
   static std::span<const AggregateFunction> entries();
 };

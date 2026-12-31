@@ -288,6 +288,7 @@ NumColumnFormat::LeafMeta readNumericLeafMeta(std::span<const char> index, int64
 
 const NumColumnFormat::LeafMeta* PostingsReader::openNumericLeafMeta(const DecodedFieldRecord& fieldInfo) {
   const auto* number = fieldInfo.numberColumn();
+  if (fieldInfo.ordinal < 0 && (fieldInfo.flags & FieldType::DERIVED)) return nullptr;
   if (!number || !FieldType::isNumericColumn(fieldInfo.type)
       || fieldInfo.docsWithField != maxDoc() || fieldInfo.endValueRanks()) return nullptr;
   auto* resource = acquire(openedField(fieldInfo), [&] {

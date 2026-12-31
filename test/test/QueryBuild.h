@@ -58,6 +58,20 @@ inline api::Query match(std::pmr::memory_resource& mr, std::string_view field,
   return q;
 }
 
+// any_of over string values, copied into `mr`.
+inline api::Query anyOf(std::pmr::memory_resource& mr, std::string_view field,
+                        std::span<const std::string> values) {
+  api::Query q;
+  auto& a = q.kind.emplace<api::AnyOfQuery>();
+  a.field = build::arenaStr(mr, field);
+  auto* v = (api::Val*)mr.allocate(sizeof(api::Val), alignof(api::Val));
+  new (v) api::Val();
+  auto* strings = build::allocArray(v->kind.emplace<api::ArrStr>().v, values.size(), mr);
+  for (size_t i = 0; i < values.size(); ++i) strings[i] = build::arenaStr(mr, values[i]);
+  a.values = v;
+  return q;
+}
+
 inline api::Query prefix(std::pmr::memory_resource& mr, std::string_view field,
                          std::string_view prefix) {
   api::Query q;
@@ -221,6 +235,18 @@ inline api::Query phraseWords(std::pmr::memory_resource& mr, std::string_view fi
   std::string_view* a = build::allocArray(p.words, words.size(), mr);
   std::size_t i = 0;
   for (auto w : words) a[i++] = build::arenaStr(mr, w);
+  return q;
+}
+
+inline api::Query matchPhrasePrefix(std::pmr::memory_resource& mr, std::string_view field,
+                                    std::string_view text, int32_t slop = 0,
+                                    int32_t maxExpansions = 0) {
+  api::Query q;
+  auto& p = q.kind.emplace<api::MatchPhrasePrefixQuery>();
+  p.field = build::arenaStr(mr, field);
+  p.text = build::arenaStr(mr, text);
+  p.slop = slop;
+  p.max_expansions = maxExpansions;
   return q;
 }
 

@@ -44,6 +44,11 @@ public:
   };
 
 private:
+  // On 3M docs in one segment, separate membership sped up common terms and
+  // unions, while sparse conjunctions took up to 23% longer. Split at an
+  // estimated match density of 1/512, including for count-only lists.
+  static constexpr int32_t kSharedMatchMaterializationDensityInverse = 512;
+
   struct QuerySource {
     Query* query;
     std::optional<FilterKey> key;
@@ -167,11 +172,13 @@ public:
   };
 
   static inline std::optional<Offer> forcedOfferForTests;
+  static inline bool disableSharedMatchMaterializationForTests = false;
 
   struct CostedOffer {
     Offer offer = Offer::IDENTITY;
     int64_t cpuCost = 0;
     size_t peakBytes = 0;
+    bool materializeSharedMatches = false;
   };
 
   struct Selection {
@@ -411,7 +418,8 @@ public:
   Selection selectOffer(
       int64_t rawQueryCost, int32_t maxDoc, DomainHandle base,
       std::span<const DomainHandle> filters, bool implicitMatches,
-      bool reusableRawArtifact, bool exactDomainsServeParent) const {
+      bool reusableRawArtifact, bool exactDomainsServeParent,
+      std::optional<double> estimatedMatches = std::nullopt) const {
     assert(needsInheritProduction());
     assert(filters.size() == filterCount);
     int64_t rawCost = std::max<int64_t>(0, rawQueryCost);
@@ -434,30 +442,27 @@ public:
     }
     size_t setBytes = estimatedSetBytes(maxDoc);
     size_t produced = inheritBaseCount();
+    int64_t rankingCost = exactDomainsServeParent ? 0 : defaultRankingCost;
     Selection selection;
     if (implicitMatches) {
       selection.offers[selection.count++] = {
-          Offer::IDENTITY,
-          exactDomainsServeParent ? 0 : defaultRankingCost,
+          Offer::IDENTITY, rankingCost,
           saturatedMultiply(produced + 1, setBytes)};
     }
-    int64_t sharedCost = reusableRawArtifact || implicitMatches
-        ? (exactDomainsServeParent ? 0 : defaultRankingCost)
-        : rawCost;
+    bool hasRawMatches = reusableRawArtifact || implicitMatches;
+    bool materializeSharedMatches = !hasRawMatches && !disableSharedMatchMaterializationForTests
+        && estimatedMatches && *estimatedMatches * kSharedMatchMaterializationDensityInverse >= maxDoc;
+    int64_t sharedCost = hasRawMatches ? rankingCost
+        : materializeSharedMatches ? saturatedAdd(rawCost, rankingCost) : rawCost;
     selection.offers[selection.count++] = {
         Offer::SHARED_M, sharedCost,
         saturatedMultiply(
             produced + 1
                 + (size_t) (!reusableRawArtifact
                             || base.get() != nullptr),
-            setBytes)};
-    int64_t independentCost = independentMembershipCost;
-    if (!exactDomainsServeParent) {
-      independentCost = saturatedAdd(
-          independentCost, defaultRankingCost);
-    }
+            setBytes), materializeSharedMatches};
     selection.offers[selection.count++] = {
-        Offer::INDEPENDENT, independentCost,
+        Offer::INDEPENDENT, saturatedAdd(independentMembershipCost, rankingCost),
         saturatedMultiply(produced + 2, setBytes)};
     auto less = [](const CostedOffer& left, const CostedOffer& right) {
       if (left.cpuCost != right.cpuCost) return left.cpuCost < right.cpuCost;

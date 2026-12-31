@@ -10,6 +10,8 @@
 
 namespace luxir {
 
+class TermMembership;
+
 // What the first use of a segment overlay does when the overlay's bytes are
 // invalid. Segment overlays open on first use, never with the segment, from
 // files the snapshot opened, and a kind's open reports invalid bytes as
@@ -35,9 +37,9 @@ enum class OverlayPolicy {
 /// so IndexReader can re-parse IndexInfo (the retry will see the new commit's
 /// aux list).
 ///
-/// Unknown kinds are tolerated.  IndexReader dispatches by `getKind()` and
-/// silently skips entries it doesn't recognize, so older binaries can read
-/// indexes that contain aux kinds added later.
+/// Unknown kinds are tolerated.  IndexReader looks an entry's kind up in the
+/// kind table (OverlayKinds.h) and silently skips entries no row names, so
+/// older binaries can read indexes that contain aux kinds added later.
 class AuxReader {
   uint64_t gen;
   uint64_t builtCoreGen;
@@ -50,6 +52,9 @@ public:
   virtual std::string_view getName() const = 0;
   uint64_t getGen() const noexcept { return gen; }
   uint64_t getBuiltCoreGen() const noexcept { return builtCoreGen; }
+
+  // Non-null when this overlay can prove terms absent from its segment.
+  virtual const TermMembership* termMembership() const noexcept { return nullptr; }
 
 protected:
   AuxReader(uint64_t gen, uint64_t builtCoreGen) noexcept

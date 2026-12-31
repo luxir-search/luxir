@@ -896,6 +896,51 @@ TEST_F(ReplicationFollowerTest, sourceCatalogNeverRegresses) {
   EXPECT_EQ(served, follower->getCollection("main")->getShard()->getSnapshots().snapshot()->id);
 }
 
+TEST_F(ReplicationFollowerTest, readyOnceTheFirstCatalogIsInstalled) {
+  startSource();
+  CollectionHelper h(*source, "main");
+  ASSERT_TRUE(h.index(flatdoc("id", "a"), UpdateMessage::COMMIT).success);
+  auto status = [](HttpServer& server) { return httpRequest(server.getPort(), http::verb::get, "/ready").result_int(); };
+  EXPECT_EQ(200, status(*sourceServer));
+  Signal::listen("snapshotRootDurable", [](void*, void*, void*) -> void* { throw std::runtime_error("interrupted root"); });
+  auto unlisten = scope_guard([] { Signal::unlisten("snapshotRootDurable"); });
+  startFollower(manualClock());
+  ASSERT_TRUE(until([&] { return stateIs("error"); }));
+  EXPECT_EQ(503, status(*followerServer));
+  Signal::unlisten("snapshotRootDurable");
+  advance(60s);  // past the sync retry
+  ASSERT_TRUE(until([&] { return status(*followerServer) == 200; }));
+  // Later lag does not take the follower out again.
+  Signal::listen("snapshotRootDurable", [](void*, void*, void*) -> void* { throw std::runtime_error("interrupted root"); });
+  ASSERT_TRUE(h.index(flatdoc("id", "b"), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(until([&] { return stateIs("error"); }));
+  EXPECT_EQ(200, status(*followerServer));
+}
+
+TEST_F(ReplicationFollowerTest, readyGivesUpOnACollectionThatKeepsFailing) {
+  startSource();
+  CollectionHelper h(*source, "main");
+  ASSERT_TRUE(h.index(flatdoc("id", "a"), UpdateMessage::COMMIT).success);
+  Signal::listen("snapshotRootDurable", [](void*, void*, void*) -> void* { throw std::runtime_error("interrupted root"); });
+  auto unlisten = scope_guard([] { Signal::unlisten("snapshotRootDurable"); });
+  startFollower(manualClock());
+  EXPECT_TRUE(until([&] {
+    advance(60s);
+    return httpRequest(followerServer->getPort(), http::verb::get, "/ready").result_int() == 200;
+  }));
+}
+
+TEST_F(ReplicationFollowerTest, restartedFollowerIsReadyWithoutItsSource) {
+  startSource();
+  CollectionHelper h(*source, "main");
+  ASSERT_TRUE(h.index(flatdoc("id", "a"), UpdateMessage::COMMIT).success);
+  startFollower();
+  ASSERT_TRUE(caughtUp());
+  stopFollower(); stopSource();
+  startFollower();
+  EXPECT_TRUE(until([&] { return httpRequest(followerServer->getPort(), http::verb::get, "/ready").result_int() == 200; }));
+}
+
 TEST_F(ReplicationFollowerTest, sweepKeepsInstalledRootAfterInterruptedNewerRoot) {
   startSource(); startFollower();
   CollectionHelper h(*source, "main");
@@ -1413,10 +1458,12 @@ TEST_P(ReplicationMatrixTest, snapshotsBarriersAndRestarts) {
   if (sourceConfig.store.backend == "ram") {
     ASSERT_TRUE(until([&] { return stateIs("waiting"); }));
     EXPECT_EQ(old, follower->getCollection("main")->getShard()->getSnapshots().snapshot()->id);
+    ASSERT_TRUE(until([&] { return source->getReplication().status().size() == 1; }));
   } else {
     ASSERT_TRUE(caughtUp());
+    // A follower is known before it says what it serves, and only then does a commit wait for it.
+    ASSERT_TRUE(acknowledged(CollectionId::of("main")));
   }
-  ASSERT_TRUE(until([&] { return source->getReplication().status().size() == 1; }));
   commitAndRead("restarted", sourceConfig.store.backend == "ram" ? 0 : 1);
   EXPECT_EQ(sourceConfig.store.backend == "ram", source->storageBytes() > 0);
   EXPECT_EQ(followerConfig.store.backend == "ram", follower->storageBytes() > 0);
@@ -2517,7 +2564,7 @@ TEST_F(ReplicationFollowerTest, incompatibleManifestKeepsLocalCopy) {
   startSource();
   CollectionHelper main(*source, "main"), healthy(*source, "healthy");
   ASSERT_TRUE(main.index(flatdoc("id", "old"), UpdateMessage::COMMIT).success);
-  startFollower(manualClock()); ASSERT_TRUE(caughtUp()); ASSERT_TRUE(caughtUp("healthy"));
+  startFollower(); ASSERT_TRUE(caughtUp()) << status(); ASSERT_TRUE(caughtUp("healthy")) << status();
   auto local = follower->getCollection("main")->getShard()->getSnapshots().snapshot();
   stopFollower();
   ASSERT_TRUE(main.index(flatdoc("id", "new"), UpdateMessage::COMMIT).success);
@@ -2541,8 +2588,8 @@ TEST_F(ReplicationFollowerTest, incompatibleManifestKeepsLocalCopy) {
   for (const auto& file : local->files) EXPECT_TRUE(installed.dir.openFile(file.name));
   snapshots.publish(valid, snapshots.readers.getReader());
   while (snapshots.testEvictOldest()) {} // discard pins of the incompatible bytes
-  advance(1s);
-  ASSERT_TRUE(caughtUp());
+  // A retry can still precede the new announcement, and then backs off again.
+  ASSERT_TRUE(until([&] { advance(1s); return installed.snapshot()->id == valid->id; })) << status();
   EXPECT_EQ(2, follower->getCollection("main")->getReaderManager().getReader()->liveDocs());
 }
 

@@ -18,6 +18,7 @@
 #include "luxir/util/proto.h"
 #include "luxir/reader/OrdColReader.h"
 #include "luxir/search/OrdMap.h"
+#include "luxir/value/ValueCounts.h"
 #include "luxir/value/ValueExpr.h"
 
 namespace luxir {
@@ -25,6 +26,9 @@ namespace luxir {
 enum class BucketValueType : uint8_t {
   INT128,
   DOUBLE,
+  // Serialized aggregate state (percentile_state, cardinality_state). Only
+  // valid as a whole expression: bucket functions take no bytes.
+  BYTES,
 };
 
 enum class AggregateFailure : uint8_t {
@@ -47,6 +51,9 @@ struct BucketScalar {
   bool valid = false;
   __int128 intValue = 0;
   double doubleValue = 0.0;
+  // BYTES: borrowed from the aggregate state; valid until the state changes
+  // or is destroyed.
+  std::string_view bytes;
 
   static BucketScalar missing(BucketValueType type, ValueNature nature) {
     BucketScalar value;
@@ -80,6 +87,14 @@ struct BucketScalar {
     value.nature = nature;
     return value;
   }
+
+  static BucketScalar serialized(std::string_view state) {
+    BucketScalar value;
+    value.type = BucketValueType::BYTES;
+    value.valid = true;
+    value.bytes = state;
+    return value;
+  }
 };
 
 struct AggregateConstant {
@@ -95,6 +110,22 @@ inline BucketScalar integerAggregateOutput(BucketScalar value) {
   }
   return value;
 }
+
+// The term dictionary behind a string column producer's global ordinals,
+// bound per request with the ordinal maps. A state that must be independent
+// of this reader (cardinality_state) resolves ordinals to terms through it.
+class AggregateTermHashCache;
+
+struct AggregateOrdinalSource {
+  IndexReader* reader = nullptr;
+  OrdMap* ords = nullptr;
+  std::string_view field;
+  // Request-scoped term hashes by global ordinal (AggregateSketchState.h),
+  // when the op provides them.
+  AggregateTermHashCache* hashes = nullptr;
+};
+
+struct AggregateProducer;
 
 struct AggregateStateOps {
   using Init = void (*)(void* state,
@@ -121,6 +152,10 @@ struct AggregateStateOps {
                          std::span<const AggregateConstant> arguments);
   using Finish = BucketScalar (*)(
       const void* state, std::span<const AggregateConstant> arguments);
+  // Replaces init when set, for states that depend on their producer: its
+  // input's value domain or bound ordinal source, which outlive the state.
+  using InitProducer = void (*)(void* state, const AggregateProducer& producer,
+                                std::pmr::memory_resource* resource);
   // accumulateRawPoint(states + keys[i] * stride, raw[i]) for every i: one
   // call folds a batch whose values belong to different keyed states.
   using AccumulateKeyedRawBatch = void (*)(
@@ -147,6 +182,11 @@ struct AggregateStateOps {
   using AccumulateColumnRange = bool (*)(void* state, FieldType::Type type,
       NumBlockZone bounds, uint64_t count, std::optional<__int128> sum);
   AccumulateColumnRange accumulateColumnRange = nullptr;
+  InitProducer initProducer = nullptr;
+  // The aggregate needs only how many values each document holds. A bare
+  // column input then binds to its shape (BoundValueCounts), and every raw
+  // input (point, batch, keyed) is a per-document value count, not a value.
+  bool countsValues = false;
 };
 
 // Optional packed state for a bare, single-valued column that is present on
@@ -187,8 +227,15 @@ struct AggregateProducer {
   ResolvedAggregate resolved;
   std::span<const AggregateConstant> arguments;
   uint32_t stateOffset = 0;
+  // Bound by bindAggregateOrdinals for a string column input.
+  AggregateOrdinalSource ordinalSource{};
 
   bool sameState(const AggregateProducer& other) const;
+
+  // Reads per-document value counts from a column shape (see countsValues).
+  bool countsColumnValues() const {
+    return resolved.state.countsValues && input->root().kind == ValueNodeKind::COLUMN;
+  }
 };
 
 struct AggregateLeaf {
@@ -213,6 +260,9 @@ struct AggregateNode {
   size_t sourcePos = 0;
   __int128 intValue = 0;
   double doubleValue = 0.0;
+  // A CONSTANT computed at parse time (a merge of serialized states), which
+  // may be missing or BYTES; owned by the request arena.
+  const BucketScalar* value = nullptr;
 };
 
 struct AggregateEvalScratch {
@@ -291,8 +341,11 @@ public:
                    FieldType::Type columnType);
   void addOrdBatch(uint32_t producer, std::span<const int64_t> ords,
                    int64_t numOrds, size_t maxSetBytes);
-  bool addColumnRange(uint32_t producer, NumBlockZone bounds, uint64_t count,
-                      std::optional<__int128> sum);
+  // Folds a range of a column's values from its bounds, count and sum; false
+  // when the state needs the values. columnType is the column's own type: the
+  // producer's input may be a reducer over it.
+  bool addColumnRange(uint32_t producer, FieldType::Type columnType, NumBlockZone bounds,
+                      uint64_t count, std::optional<__int128> sum);
   void fail(AggregateFailure reason);
   bool failed() const { return failure() != AggregateFailure::NONE; }
   void merge(const AggregateStateView& source);
@@ -320,8 +373,8 @@ public:
                    FieldType::Type columnType);
   void addOrdBatch(uint32_t producer, std::span<const int64_t> ords,
                    int64_t numOrds, size_t maxSetBytes);
-  bool addColumnRange(uint32_t producer, NumBlockZone bounds, uint64_t count,
-                      std::optional<__int128> sum);
+  bool addColumnRange(uint32_t producer, FieldType::Type columnType, NumBlockZone bounds,
+                      uint64_t count, std::optional<__int128> sum);
   void fail(AggregateFailure reason);
   bool failed() const;
   BucketScalar finish(AggregateEvalScratch& scratch) const;
@@ -333,11 +386,17 @@ public:
 };
 
 void writeAggregateValue(api::Val& target, const BucketScalar& value);
+// As above; BYTES values are copied into mr.
+void writeAggregateValue(api::Val& target, const BucketScalar& value,
+                         std::pmr::memory_resource& mr);
 struct BoundAggregateInput {
   BoundValueProgram* values = nullptr;
   const AggregateProducer* producer = nullptr;
   OrdMap::SegToGlobal ordMapping;
   IntColReader::BulkIterator* columnIterator = nullptr;
+  // Set for a countsColumnValues() producer, which is then a bareColumn whose
+  // raw point is the document's value count.
+  BoundValueCounts* valueCounts = nullptr;
   AggregateStateOps::AccumulateRawPoint accumulateRawPoint = nullptr;
   std::span<const AggregateConstant> arguments;
   uint32_t producerStateOffset = 0;
@@ -387,12 +446,17 @@ struct BoundAggregateInput {
   }
 
   bool readRawPoint(int32_t docid, int64_t& raw) {
-    assert(bareColumn && scalar());
-    if (columnIterator == nullptr) return false;
+    assert(bareColumn && (scalar() || valueCounts != nullptr));
+    if (columnIterator == nullptr) {
+      if (valueCounts == nullptr) return values->readColumnSequential(columnNode, docid, raw);
+      // A document without values counts 0: the state still sees it.
+      raw = valueCounts->count(docid);
+      return true;
+    }
     IntColReader::BulkIterator& iterator = *columnIterator;
     if (iterator.docId() < docid) iterator.advance(docid);
     if (iterator.docId() != docid) return false;
-    raw = iterator.value();
+    raw = iterator.value<false>();
     return true;
   }
 
@@ -406,7 +470,7 @@ struct BoundAggregateInput {
   }
 
   void accumulatePoint(void* aggregateState, int32_t docid) {
-    assert(scalar());
+    assert(scalar() || valueCounts != nullptr);
     void* producerState = static_cast<std::byte*>(aggregateState)
         + producerStateOffset;
     if (bareColumn) {
@@ -442,7 +506,7 @@ std::span<AggregateFieldInfos> resolveAggregateFields(
     const AggregateProgram& program, MemPool& pool, IndexReader& reader);
 
 // Bind the runtime ordinal maps for the producers that read string columns.
-void bindAggregateOrdinals(const AggregateProgram& program, IndexReader& reader,
+void bindAggregateOrdinals(AggregateProgram& program, IndexReader& reader,
     std::span<AggregateFieldInfos> fields);
 
 BoundAggregateInput bindAggregateInput(const AggregateProducer& producer, uint32_t index,

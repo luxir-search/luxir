@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/codec/LinearPack.h"
+#include "luxir/codec/PackedList.h"
 
 #include <random>
 #include <vector>
@@ -135,4 +136,22 @@ TEST(LinearPackTest, packedWindows) {
   EXPECT_THROW(LinearPack::window(8, 7, 9, 1), std::out_of_range);
   EXPECT_THROW(LinearPack::window(UINT64_MAX, 0, 1, 2), std::out_of_range);
   EXPECT_THROW(LinearPack::window(8, 1, 2, 58), std::out_of_range);
+}
+
+TEST(LinearPackTest, packedList) {
+  for (uint8_t bits : {0, 1, 7, 8, 13, 31, 56, 57}) {
+    for (uint32_t count : {0u, 1u, 3u, 9u, 200u}) {
+      SCOPED_TRACE(testing::Message() << (int)bits << " bits, " << count);
+      auto values = randomValues(count, bits);
+      std::string out = "x";
+      PackedList::append(out, count, LinearPack::mask64(bits), [&](auto&& add) { for (auto v : values) add(v); });
+      ASSERT_EQ(1 + PackedList::byteSize(count, LinearPack::mask64(bits)), out.size());
+      // An exact copy, so that a memory checker sees any read past the list.
+      std::vector<char> exact(out.begin() + 1, out.end());
+      const char* p = exact.data();
+      auto list = PackedList::read(p, count);
+      EXPECT_EQ(exact.data() + exact.size(), p);
+      for (uint32_t i = 0; i < count; ++i) EXPECT_EQ(values[i], list[i]);
+    }
+  }
 }

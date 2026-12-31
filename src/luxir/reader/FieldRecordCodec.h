@@ -27,16 +27,18 @@ namespace luxir {
 //   have options, a location and the predicted payload length when needed.
 //   Bytes columns have options, a values slice and optional end offsets.
 //   Points have a location, leaves length and leaf capacity.
-//   Norms have options and a location.
+//   Norms have a mode and a location, then the region size of a packed layout.
 //   Stored resources have chunk counts and maximum size, codec and chunk limits,
 //   location and three lengths, then first-doc and chunk-offset slices.
-//   The docs bitmap, end value ranks, owners and id filter are standalone slices.
+//   The docs bitmap, end value ranks, owners, id filter and frequent terms are standalone slices.
 // Counts and locations are unsigned varints. Slice locations give a file number
 // and absolute offset, followed by a byte length for a standalone slice.
 
 // The kinds of data a field can have. A record lists which are present.
 // FILTER is the id dictionary's membership filter (IdFilter.h).
-enum class FieldPart : uint8_t { TERMS, COLUMN, POINTS, NORMS, STORED, DOCS, VALUE_RANKS, OWNERS, FILTER, COUNT };
+enum class FieldPart : uint8_t {
+  TERMS, COLUMN, POINTS, NORMS, STORED, DOCS, VALUE_RANKS, OWNERS, FILTER, FREQUENT_TERMS, COUNT
+};
 
 // Tracks which parts a record has.
 class FieldPartSet {
@@ -81,18 +83,35 @@ struct FieldRecordHeader {
   int64_t numValues = 0;  // Values in the column, zero without a column.
   field_parts::IndexedTotals indexedTotals;  // Zero for an unindexed field.
   field_parts::Bounds bounds;  // Value range for pruning, if available.
+  uint64_t analysisFingerprint = 0;  // Unknown or mixed when zero.
+
+  static bool hasAnalysisFingerprint(FieldType::Type type, FieldType::flag_type flags) noexcept {
+    return type == FieldType::TEXT && (flags & FieldType::INDEX_DOCS);
+  }
+
+  field_parts::ColumnKind columnKind() const noexcept {
+    return parts.has(FieldPart::COLUMN) ? field_parts::columnKind(type, flags) : field_parts::ColumnKind::NONE;
+  }
 
   bool operator==(const FieldRecordHeader&) const = default;
 };
 
 // Segments sharing a schema field must agree on the persisted type and its parameters.
-inline void requireCompatibleType(const auto& field, const auto& other) {
-  if (field.type != other.type || field.typeParameters != other.typeParameters) {
+inline bool compatiblePersistedType(const auto& field, const auto& other) noexcept {
+  return field.type == other.type && field.typeParameters == other.typeParameters;
+}
+
+inline void requireCompatibleType(std::string_view name, const auto& field, const auto& other) {
+  if (!compatiblePersistedType(field, other)) {
     throw RequestError(std::format(
         "Incompatible persisted types for field '{}': {} and {}",
-        std::string_view(field.name), FieldType::describeType(field.type, field.typeParameters),
+        name, FieldType::describeType(field.type, field.typeParameters),
         FieldType::describeType(other.type, other.typeParameters)));
   }
+}
+
+inline void requireCompatibleType(const auto& field, const auto& other) {
+  requireCompatibleType(std::string_view(field.name), field, other);
 }
 
 // Byte offset from the start of the decoded record to one part.
@@ -112,6 +131,7 @@ FieldRecordHeader fieldHeader(std::span<const char> bytes, int32_t maxDoc, size_
 // The file inventory bounds each slice. The ordinal is the record's field table position.
 FieldRecordPtr decode(std::span<const char> bytes, int32_t maxDoc, field_parts::FileSizes fileSizes,
                       int32_t ordinal, SegmentReadContext context = SegmentReadContext());
+FieldRecordPtr projectValueEnds(PackedTerm name, const DecodedFieldRecord& source, FieldType::flag_type flags);
 } // namespace FieldRecordCodec
 
 // A field's record as readers use it ("fieldInfo"). One heap block of exactly the size
@@ -130,6 +150,7 @@ public:
   const int32_t ordinal;  // Position in the space's field table and key in the reader's per-field caches.
 
 private:
+  friend struct FieldRecordLayoutBuilder;
   friend FieldRecordPtr FieldRecordCodec::decode(std::span<const char>, int32_t, field_parts::FileSizes,
                                                 int32_t, SegmentReadContext);
   const FieldPartSet parts;  // Which parts have slots in the table.
@@ -143,16 +164,17 @@ private:
   DecodedFieldRecord(const FieldRecordHeader& header, int32_t ordinal);
   DecodedFieldRecord(const DecodedFieldRecord&) = delete;
 
-  // The table follows the fixed record. Totals and bounds require 8-byte alignment.
+  // The table follows the fixed record. Totals, fingerprints and bounds need 8-byte alignment.
   static uint32_t totalsOffset(FieldPartSet parts) noexcept {
     return (uint32_t)alignUp(sizeof(DecodedFieldRecord) + parts.size() * sizeof(PartOffset), alignof(uint64_t));
   }
 
-  static uint32_t boundsOffset(FieldPartSet parts, FieldType::flag_type flags) noexcept {
-    return totalsOffset(parts) + ((flags & FieldType::INDEX_DOCS) ? sizeof(field_parts::IndexedTotals) : 0);
+  static uint32_t boundsOffset(FieldPartSet parts, FieldType::Type type, FieldType::flag_type flags) noexcept {
+    return totalsOffset(parts) + ((flags & FieldType::INDEX_DOCS) ? sizeof(field_parts::IndexedTotals) : 0)
+        + (FieldRecordHeader::hasAnalysisFingerprint(type, flags) ? sizeof(uint64_t) : 0);
   }
 
-  uint32_t boundsOffset() const noexcept { return boundsOffset(parts, flags); }
+  uint32_t boundsOffset() const noexcept { return boundsOffset(parts, type, flags); }
 
   template <class T>
   const T& at(uint32_t offset) const noexcept {
@@ -173,7 +195,7 @@ private:
   // The column part holds exactly the kind the field's type and flags call for.
   template <class T>
   const T* columnAt(field_parts::ColumnKind kind) const noexcept {
-    return field_parts::columnKind(type, flags) == kind ? partAt<T>(FieldPart::COLUMN) : nullptr;
+    return columnKind() == kind ? partAt<T>(FieldPart::COLUMN) : nullptr;
   }
 
   // The bounds slot holds exactly the kind the field's type and flags call for.
@@ -190,6 +212,10 @@ public:
   const field_parts::IndexedTotals& indexedTotals() const noexcept {
     static constexpr field_parts::IndexedTotals empty;
     return (flags & FieldType::INDEX_DOCS) ? at<field_parts::IndexedTotals>(totalsOffset(parts)) : empty;
+  }
+
+  uint64_t analysisFingerprint() const noexcept {
+    return FieldRecordHeader::hasAnalysisFingerprint(type, flags) ? at<uint64_t>(boundsOffset() - sizeof(uint64_t)) : 0;
   }
 
   // Every doc with the field has exactly one term, so no doc is in two postings lists.
@@ -221,10 +247,16 @@ public:
   int32_t bytesStride() const noexcept;
 
   bool hasColumn() const noexcept { return parts.has(FieldPart::COLUMN); }
+  field_parts::ColumnKind columnKind() const noexcept {
+    return hasColumn() ? field_parts::columnKind(type, flags) : field_parts::ColumnKind::NONE;
+  }
 
   // The column, if the field has one of this kind. A field has at most one column.
   const field_parts::NumberColumn* numberColumn() const noexcept {
     return columnAt<field_parts::NumberColumn>(field_parts::ColumnKind::NUMBER);
+  }
+  const field_parts::ValueEnds* valueEnds() const noexcept {
+    return columnAt<field_parts::ValueEnds>(field_parts::ColumnKind::VALUE_ENDS);
   }
 
   const field_parts::OrdColumn* ordColumn() const noexcept {
@@ -246,6 +278,9 @@ public:
 
   // Blocks of an ID field's membership filter over its dictionary terms (IdFilter.h).
   field_parts::Slice idFilter() const noexcept { return partSlice(FieldPart::FILTER); }
+
+  // A present slice of length zero certifies an empty summary.
+  field_parts::Slice frequentTerms() const noexcept { return partSlice(FieldPart::FREQUENT_TERMS); }
 
   // Each accessor returns null unless the field has bounds of that kind.
   const field_parts::ScalarBounds* scalarBounds() const noexcept {

@@ -190,8 +190,9 @@ Documents that supply it, directly or through field mapping, are rejected
 with a document error. A [patch](indexing.md#partial-updates) with
 `if_version` applies only while the document's `_version_` is unchanged
 (optimistic concurrency). A writer that reopens an index continues its
-versions well past the last committed one, so a version is never handed out
-twice.
+versions well past the last committed one, so it does not hand out a version
+again. A promoted follower or a collection recovered from an older snapshot
+can; see [partial updates](indexing.md#partial-updates).
 
 ## Multi-valued fields
 
@@ -212,7 +213,7 @@ A multi-geo field uses an array of points in any
 point. A multi-vector field
 uses an array of number arrays; a bare number array is also accepted as a
 one-vector list. Enable a [multi-valued mode](schema.md#multi-valued-modes);
-the `_ss`, `_is`, `_fs`, `_ds`, `_dts`, `_ps`, and `_vs` suffixes already do.
+the `_ss`, `_is`, `_fs`, `_ds`, `_dts`, `_lds`, `_ps`, and `_vs` suffixes already do.
 
 ## What is returned
 
@@ -367,8 +368,9 @@ source-backed values into stored fields first.
 
 ## Limits
 
-- Nested objects and nested documents are not a field type. Model
-  relationships with IDs or flatten the fields in the producer.
+- An object value needs a [`nested`](nested.md) path or a
+  [`flattened`](schema.md#flattened-objects) field, which indexes its leaves
+  as strings under their key paths. Any other field rejects an object.
 - Binary is reserved in the wire/schema enum but is not a usable engine field
   type in the current release.
 

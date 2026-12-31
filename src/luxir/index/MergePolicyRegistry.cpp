@@ -3,6 +3,7 @@
 
 #include "luxir/index/MergePolicyRegistry.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 #include "luxir/api/padded_input.h"
@@ -38,7 +39,8 @@ std::vector<std::string> MergePolicyRegistry::names() const {
 }
 
 std::unique_ptr<MergePolicy> MergePolicyRegistry::make(std::string_view name, const ParamReader::Entries& params,
-                                                       int32_t nodeMergeFactor) const {
+                                                       int32_t nodeMergeFactor, const MergeLimits& limits) const {
+  if (name.empty()) name = DEFAULT_POLICY;
   auto it = makers.find(name);
   if (it == makers.end()) {
     std::string valid;
@@ -46,15 +48,51 @@ std::unique_ptr<MergePolicy> MergePolicyRegistry::make(std::string_view name, co
     throw std::invalid_argument("unknown merge policy '" + std::string(name) + "'; valid policies: " + valid);
   }
   ParamReader reader("merge_policy '" + it->first + "'", params);
-  auto policy = it->second(MergePolicyContext{reader, nodeMergeFactor});
+  auto policy = it->second(MergePolicyContext{reader, nodeMergeFactor, limits});
   reader.rejectUnknown();
   if (!policy) throw std::logic_error("merge policy maker '" + it->first + "' returned null");
   return policy;
 }
 
-std::unique_ptr<MergePolicy> MergePolicyRegistry::make(const MergePolicySpec* spec, int32_t nodeMergeFactor) const {
-  if (!spec) return make(DEFAULT_POLICY, {}, nodeMergeFactor);
-  return make(spec->def.name, spec->def.params, nodeMergeFactor);
+std::unique_ptr<MergePolicy> MergePolicyRegistry::make(const MergePolicySpec* spec, int32_t nodeMergeFactor,
+                                                       const MergeLimits& limits) const {
+  if (!spec) return make(DEFAULT_POLICY, {}, nodeMergeFactor, limits);
+  return make(spec->def.name, spec->def.params, nodeMergeFactor, limits);
+}
+
+MergeLimits resolveMergeLimits(const api::MergePolicyDef* def, bool remote, bool vectors,
+                               const MergeLimitDefaults& defaults) {
+  MergeLimits limits;
+  limits.maxMergedSegmentBytes = defaults.maxBytes;
+  limits.maxMergedSegmentDocs = defaults.maxDocs;
+  if (remote) {
+    limits.maxMergedSegmentBytes = defaults.remoteMaxBytes;
+    limits.maxMergedSegmentDocs = defaults.remoteMaxDocs;
+  } else if (vectors) {
+    limits.maxMergedSegmentBytes = defaults.vectorMaxBytes;
+    limits.maxMergedSegmentDocs = defaults.vectorMaxDocs;
+  }
+  if (def) {
+    if (def->max_merged_segment_bytes) limits.maxMergedSegmentBytes = *def->max_merged_segment_bytes;
+    if (def->max_merged_segment_docs) limits.maxMergedSegmentDocs = (int64_t)*def->max_merged_segment_docs;
+    if (def->deletes_pct_allowed) limits.deletesPctAllowed = (int32_t)*def->deletes_pct_allowed;
+    if (def->idle_merge_after_ms) {
+      limits.idleMergeAfterMs = (int64_t)std::min<uint64_t>(*def->idle_merge_after_ms, MergeLimits::MAX_IDLE_MERGE_AFTER_MS);
+    }
+  }
+  return limits;
+}
+
+void validateMergeLimits(const api::MergePolicyDef& def) {
+  if (def.max_merged_segment_docs && *def.max_merged_segment_docs > (uint64_t)INT32_MAX) {
+    throw std::invalid_argument("max_merged_segment_docs must be at most 2147483647 (0 = unlimited)");
+  }
+  if (def.deletes_pct_allowed && (*def.deletes_pct_allowed < 1 || *def.deletes_pct_allowed > 100)) {
+    throw std::invalid_argument("deletes_pct_allowed must be from 1 to 100 (100 never rewrites for deletes)");
+  }
+  if (def.idle_merge_after_ms && *def.idle_merge_after_ms > (uint64_t)MergeLimits::MAX_IDLE_MERGE_AFTER_MS) {
+    throw std::invalid_argument("idle_merge_after_ms must be at most 2592000000 (30 days; 0 = never)");
+  }
 }
 
 void MergePolicyRegistry::validate(std::string_view name, const ParamReader::Entries& params) const {
@@ -65,7 +103,7 @@ void registerBuiltinMergePolicies(MergePolicyRegistry& registry) {
   registry.add(std::string(LogMergePolicy::NAME), [](const MergePolicyContext& ctx) {
     int64_t factor = ctx.params.getInt("merge_factor", ctx.nodeMergeFactor);
     if (factor < 2 || factor > INT32_MAX) ctx.params.fail("merge_factor", "must be an integer from 2 to 2147483647");
-    return std::make_unique<LogMergePolicy>((int32_t)factor);
+    return std::make_unique<LogMergePolicy>((int32_t)factor, ctx.limits);
   });
 }
 

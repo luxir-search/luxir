@@ -384,9 +384,7 @@ public:
         capacity = std::min(capacity, ReadAdvice::dataCapacity(file));
       }
     }
-    // Each build uses a fraction of the cache, leaving room for prefetched
-    // windows, concurrent builds, point reads and physical chunk rounding.
-    auto width = cached ? std::min<uint64_t>(4 << 20, std::bit_floor(capacity / 8 / cached)) : 0;
+    auto width = cached ? TermsEnum::Scan::windowFor(capacity, cached) : 0;
     for (auto& entry : allTermsEnums) if (entry) entry->scan.emplace(entry->tenum, width);
     if (width) {
       try {
@@ -464,6 +462,8 @@ public:
     char packedTermData[PackedTerm::MAX_BYTES];
     PackedTerm packedTerm(packedTermData,0);  // the current term while iterating over all terms
 
+    // Point-read columns: IntColWriter's default keeps them FOR, without the
+    // field value columns' other block kinds.
     RAMFile firstSegsFile("firstSegs");
     OutputStream firstSegsOut(&firstSegsFile);
     IntColWriter firstSegs(firstSegsOut);

@@ -181,7 +181,21 @@ void TermsEnum::seekOrd(int64_t targetOrd, OrdinalCursor& block) {
     auto target = blockForOrd((int32_t)targetOrd);
     auto part = blockPart(target.ordinal);
     discardBlock();
-    block.bytes = block.pin.emplace().scope.pin(segmentCore.part(part.slice, PartKind::TERM_BLOCKS).whole());
+    if (block.window) {
+      auto dictionary = termData->dictionaryBlocks();
+      uint64_t start = part.slice.location.offset() - dictionary.location.offset();
+      if (!block.pin || start < block.windowStart
+          || start + part.slice.bytes > block.windowStart + block.windowed.size()) {
+        auto bytes = std::min(dictionary.bytes - start, std::max(block.window, part.slice.bytes));
+        block.windowed = {};
+        block.windowed = block.pin.emplace().scope.pin(
+            segmentCore.part(dictionary.subSlice(start, bytes), PartKind::TERM_BLOCKS).whole());
+        block.windowStart = start;
+      }
+      block.bytes = block.windowed.subspan(start - block.windowStart, part.slice.bytes);
+    } else {
+      block.bytes = block.pin.emplace().scope.pin(segmentCore.part(part.slice, PartKind::TERM_BLOCKS).whole());
+    }
     bindBlock(target, block.bytes);
   }
   seekOrdInBoundBlock(targetOrd);

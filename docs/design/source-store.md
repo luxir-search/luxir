@@ -36,21 +36,23 @@ encoding, which needs a frozen copy of its own before that.
   anywhere else (a second call for one doc, or one before `startDoc`).
 - **Merges move pointers, not bytes.** The merged map is the inputs' runs over
   the same files, following the merge's own document mapping
-  (`SegmentMerger::docMapping`), so a merge that reorders documents only produces
-  more runs. A file is referenced as it is while at least `min_live_ratio`
-  (default 0.5) of its documents is live, it is at least `min_file_bytes`
-  (default 4 MiB), and it holds at least `1/max_files` (default 32) of the
-  segment's live source bytes. Any other file has its live records copied into
-  one new file (`mergeSources` over a `SourceRelocation`): full blocks
-  compressed with the current codec and dictionary are copied without
-  recompression, and partial blocks (a flush's last block) and blocks of an
-  older codec or dictionary are repacked, so trickle ingest does not leave
-  files of tiny blocks and old blocks move to the dictionary. A segment
-  therefore references at most `max_files + 1` files (more only when a file
-  the cap would relocate cannot be verified and stays referenced), and space amplification
-  per referenced file is at most `1 / min_live_ratio`. When more than
-  `max_files` files qualify, the ones with the most live bytes stay referenced,
-  since they cost the most to copy.
+  (`SegmentMerger::docMapping`), so a merge that reorders documents only
+  produces more runs. A file is referenced as it is while at least
+  `min_live_ratio` (default 0.5) of its documents is live, it is at least
+  `min_file_bytes` (default 4 MiB), and it holds at least `1/max_files`
+  (default 32) of the segment's live source bytes. Any other file has its live
+  records copied into one new file (`mergeSources` over a `SourceRelocation`):
+  full blocks compressed with the current codec and dictionary are copied
+  without recompression, and partial blocks (a flush's last block) and blocks
+  of an older codec or dictionary are repacked. A block a flush wrote (its file
+  header's origin tells) is also recompressed, at a higher level: that happens
+  once, and source is written once and kept for as long as its documents.
+  Trickle ingest then does not leave files of tiny blocks and old blocks move
+  to the dictionary. A segment therefore references at most `max_files + 1`
+  files (more only when a file the cap would relocate cannot be verified and
+  stays referenced), and space amplification per referenced file is at most `1
+  / min_live_ratio`. When more than `max_files` files qualify, the ones with
+  the most live bytes stay referenced, since they cost the most to copy.
 - The layout code (`SourceMerge`) knows files, ordinals and runs; what a record
   holds is the source format's business, behind the relocation seam.
 - **Switching the store off deletes existing sources.** With
@@ -114,14 +116,20 @@ than 62.
 
 A file carries the dictionary its blocks were compressed with as a dictionary
 block. The id is derived from the dictionary bytes, so a block can be copied
-verbatim into another file that carries the same dictionary. The store keeps one
-dictionary (`StoredDictionaryRegistry`, slot `_source_`, the same epoch rules
-as the inline resources). The first merge whose inputs hold at least the sample
-budget of source trains it from bodies sampled across their blocks. Flushes and
-relocations after that use it, and a restart takes the latest dictionary of the
-largest live source file. With 16 KiB blocks a dictionary saves about as much as
-quadrupling the block size, without the fetch cost of decompressing larger
-blocks, so the block size stays 16 KiB. The format grows only through new codec ids, record flag bits and block
+verbatim into another file that carries the same dictionary. The store keeps
+one dictionary (`StoredDictionaryRegistry`, slot `_source_`, the same epoch
+rules as the inline resources). The first merge whose inputs hold 512 KiB of
+source trains it from bodies sampled across their blocks. Every file that uses
+the dictionary carries it, so it is at most a hundredth of its sample, and a
+merge that can sample twice as much trains a larger one until a sample fills
+the budget (a hundred times `zstd_dictionary_bytes`, at most 8 MiB). For the
+same reason a file uses it only from 16 times its size of uncompressed
+documents: a flush switches to it once it has written that much, and a merge,
+which knows what it will copy, uses it from the first block or not at all. A
+restart takes the latest dictionary of the largest live source file. With 16
+KiB blocks a dictionary saves about as much as quadrupling the block size,
+without the fetch cost of decompressing larger blocks, so the block size stays
+16 KiB. The format grows only through new codec ids, record flag bits and block
 kinds; a reader skips block kinds it does not know. The parser refuses a block
 whose claimed record count its payload cannot hold before allocating for it.
 
@@ -162,7 +170,10 @@ record are kept as the bytes that arrived, minus whitespace outside strings, so
 key order, duplicate keys and number spelling survive. A transport retains those
 bytes only for a collection whose schema (or, for a new collection, the node
 default) stores sources; anything else is serialized as a `Map`, which is
-value-exact rather than byte-exact. The same fallback covers a schema that turns
+value-exact rather than byte-exact. A `Map` has no key order (some gRPC clients
+write its keys in a different order for every document), so its keys are stored
+sorted (`source::sortKeys`): documents of one shape then serialize alike, which
+compresses better. Duplicate keys keep their relative order. The same fallback covers a schema that turns
 the store on between a request's parse and its admission; retaining every body
 for every collection would cost memory when the store is off. The record id is
 the document id as the index sees it (a numeric id renders canonically). The
@@ -208,9 +219,11 @@ scope (see the storage design's "Held ranges"), so on local storage they are
 views of the mapping and cost nothing. The hits of a response are prefetched in
 windows (`SourceReader::prefetch`): the first index read of each file not read
 yet (its head and tail), then the blocks, each step in one read round over all
-files; the cursor's scope keeps the blocks until the next window. A footer
-longer than the tail and each dictionary cost one more read each, made one
-after the other, once per file. A file at most the size of that first index
+files; the cursor's scope keeps the blocks until the next window. The first
+window of every segment is read together, source maps included, so a page of
+hits spread over many segments waits for the rounds of one segment. A footer
+longer than the tail and the dictionaries cost one more round each, once per
+file. A file at most the size of that first index
 read and a file whose footer does not verify (it is scanned) are read whole,
 pinned for the reader's lifetime. A restarted writer reads the dictionary it
 seeds from the same way.
@@ -269,10 +282,12 @@ request's own commit, which has applied every earlier update:
 
 Commits are serial, so steps 1 and 2 run first where the request is handled,
 beside other requests, against the published reader
-(`IndexWriter::speculatePatches`): it finds each id's base there, fetches and
-patches it, and keeps the outcomes with the base's birth and version (a
-source-only patch, below, replaces the record and its version but not the
-birth). It also decides there whether the change is source-only. The commit still
+(`IndexWriter::speculatePatches`): it finds each id's base there, fetches the
+records in windows of one read round each, patches them, and keeps the
+outcomes with each base's birth and version (a source-only patch, below,
+replaces the record and its version but not the birth). It also decides there
+whether the change is source-only. A collection that is not searched keeps no
+reader; the requests handled at once then share one that is not installed. The commit still
 finds every base itself (an id filter and a term seek per segment, no record
 fetch), and takes the speculation only when it finds the same base; when a
 write the published reader did not hold changed the id (an earlier patch
@@ -287,7 +302,8 @@ patched document reaches a segment, would otherwise retire its packet (a
 delete pass can run while the commit waits for its flushes) and leave the
 patched document live beside it; pinned, the packet stays pending and the
 commit's second application, or a later one, applies it to the patched
-document's segment. A commit that fails before it publishes fails the
+document's segment. A failed flush of the patched documents fails only the
+request: nothing in it was acknowledged. A commit that fails before it publishes fails the
 request; a patched segment it already flushed, and a source-only patch
 (below) already attached to its segment, are published by a later commit,
 like the documents of any request whose commit failed after its flush.
@@ -348,10 +364,16 @@ commit that fails later is published by the next commit.
 A source-only field is retrieved only when a request names it, by the same
 path as a source-backed stored field (`loadSourceBackedValues`).
 
-Writers start their update versions `2^32` past the manifest's when they reopen
-an index, so a version acknowledged before a crash, or by a primary a
-promoted follower never saw, is never handed out again: `if_version` compares
-against document births, and a reused version could match a different state.
+`if_version` compares against document births, so a version must not be handed
+out twice. A version acknowledged but not committed before a crash is in no
+manifest. A writer that opens an index therefore starts its update versions
+`2^32` past the manifest's for every open since that manifest, itself
+included. `STATE` counts them (`opens`): a claim adds one, and publishing a
+manifest that reaches the version the writer started from resets the count. A
+schema change published before the writer's first commit still carries the old
+version and keeps it. The count belongs to one incarnation. A promoted
+follower or a recovered snapshot starts a new one and cannot know what the
+lost primary handed out, so its versions can repeat.
 
 ## Not yet implemented
 

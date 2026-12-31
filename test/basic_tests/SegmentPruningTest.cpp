@@ -216,7 +216,8 @@ TEST_F(SegmentPruningTest, lexicalQueriesAndCollapseAcrossCacheStates) {
   // Only the missing field proves absence. The first dictionary admits kiwi
   // between its endpoints and a seek must discover the gap.
   auto filtered = topDocs(R"({"all":true})", R"(,"filter":["body_t:kiwi"])");
-  EXPECT_EQ(1, prunedBy(filtered));
+  // Cached term reads resolve before pruning, which then sees the gap too.
+  EXPECT_EQ(cachedStorage() ? 2 : 1, prunedBy(filtered));
   expectSameWithAndWithoutPruning(filtered);
   for (std::string_view query : {
          R"({"wildcard":{"field":"body_t","pattern":"ki?i"}})",
@@ -229,6 +230,46 @@ TEST_F(SegmentPruningTest, lexicalQueriesAndCollapseAcrossCacheStates) {
   expectSameWithAndWithoutPruning(topDocs(R"({"rescore":{"query":"body_t:kiwi","expr":"price_i"}})",
                                           R"(,"min_score":2.5)"));
   expectSameWithAndWithoutPruning(topDocs(R"("body_t:kiwi")", R"(,"collapse":{"field":"tag_s","get_count":true})"));
+}
+
+// Every match of a pattern or a fuzzy term starts with a known literal, so
+// the dictionary bounds exclude a segment as they do for a prefix query.
+TEST_F(SegmentPruningTest, patternsAndFuzzyTermsPruneByTheirLiteralPrefix) {
+  indexJson({R"({"id":"1","tag_s":"alpha"})", R"({"id":"2","tag_s":"azure"})"});
+  indexJson({R"({"id":"3","tag_s":"beta"})", R"({"id":"4","tag_s":"bronze"})"});
+  indexJson({R"({"id":"5","tag_s":"\u00e9clair"})", R"({"id":"6","tag_s":"\u00e9tude"})"});
+  auto pattern = [](std::string_view kind, std::string_view text, std::string_view extra = "") {
+    return topDocs(std::format(R"({{"{}":{{"field":"tag_s","pattern":"{}"{}}}}})", kind, text, extra));
+  };
+  auto fuzzy = [](std::string_view term, int prefix) {
+    return topDocs(std::format(R"({{"fuzzy":{{"field":"tag_s","term":"{}","max_edits":2,"prefix_length":{}}}}})",
+                               term, prefix));
+  };
+  struct Case {
+    std::string query;
+    int pruned;
+  };
+  const std::vector<Case> cases = {
+      {pattern("wildcard", "al*a"), 2},
+      {pattern("wildcard", "br?nze"), 2},
+      {pattern("wildcard", "ba*z"), 3},                              // below every term with a b
+      {pattern("wildcard", "beta"), 2},                              // one term
+      {pattern("wildcard", "b*"), 2},                                // a plain prefix
+      {pattern("wildcard", "*ta"), 0},                               // no literal prefix
+      {pattern("wildcard", "\u00e9*r"), 2},
+      {pattern("wildcard", "AL*A", R"(,"case_insensitive":true)"), 0},
+      {pattern("regex", "b(eta|ronze)"), 2},
+      {pattern("regex", "[ab].*"), 0},
+      {fuzzy("alpho", 2), 2},
+      {fuzzy("alpho", 0), 0},
+      {fuzzy("\u00e9tudo", 1), 2},                                  // counted in characters
+      {fuzzy("zzz", 1), 3},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.query);
+    EXPECT_EQ(c.pruned, prunedBy(c.query));
+    expectSameWithAndWithoutPruning(c.query);
+  }
 }
 
 TEST_F(SegmentPruningTest, geoQueriesCrossTheDateline) {
@@ -657,6 +698,7 @@ TEST_F(SegmentPruningTest, reportsPruningInProfileAndExplain) {
   req->execute();
   ASSERT_TRUE(req->ok()) << req->errorMsg();
   EXPECT_EQ(3u, req->getDocs("q").size());
+  req->fillExecutionProfile(*req->responses.back());  // The same once more.
   const auto& response = req->responses.back()->proto;
   ASSERT_TRUE(response.profile.has_value());
   const api::ExecutionProfileOp* pruning = nullptr;
@@ -770,6 +812,15 @@ TEST_F(SegmentPruningTest, booleanProofsFollowNormalizedMatchCounts) {
   check(R"({"boolean":{"optional":["tag_s:a","tag_s:a","tag_s:b"],"min_match":2}})", 1);
   check(R"({"boolean":{"optional":["tag_s:a","tag_s:a","tag_s:b","body_t:common"],"min_match":2}})", 1);
   check(R"({"boolean":{"required":["tag_s:b"]}})", 2);
+}
+
+TEST_F(SegmentPruningTest, filtersBelowAScoreFactorProveSegmentsEmpty) {
+  indexThreeSegments();
+  for (std::string_view filter : {"price_i:[11 TO 13]", "tag_s:b"}) {
+    SCOPED_TRACE(filter);
+    EXPECT_EQ(2, prunedBy(std::format(R"({{"query":{{"instant_query":{{"q":"common ","fields":["body_t"],"relax":false,
+        "popularity":{{"field":"price_i","reference":20}}}}}},"filter":["{}"],"limit":10,"count_limit":0}})", filter)));
+  }
 }
 
 TEST_F(SegmentPruningTest, routedAnyProvesOnlySegmentsWithoutAnySource) {

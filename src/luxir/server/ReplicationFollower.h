@@ -6,6 +6,7 @@
 #include <memory>
 #include <memory_resource>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 #include "Collections.h"
@@ -37,5 +38,10 @@ public:
   void repair(const CollectionId& id, const std::shared_ptr<Collection>& collection, const std::string& reason,
               std::span<const FileDescriptor> suspects);
   void stats(api::ReplicationStatus& out, std::pmr::memory_resource& arena);
+  // Whether the node may take traffic (GET /ready): every collection of the
+  // first source catalog read has installed the commit that catalog announced,
+  // or cannot; or the source is unreachable and installed copies can serve.
+  // Once true it stays true. When false, `pending` says what is missing.
+  bool ready(std::string& pending);
 };
 }

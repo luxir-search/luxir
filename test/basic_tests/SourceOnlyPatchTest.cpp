@@ -105,6 +105,9 @@ protected:
 
   static uint64_t maxDocs(IndexWriter& iw) { return iw.stats(false).maxDocs; }
 
+  // The generation of the last publication: each commit adds one.
+  static uint64_t published(IndexWriter& iw) { return iw.lastSnapshot.load()->id.index_gen; }
+
   // Patches the writer's node wrote without reindexing.
   static uint64_t sourceOnly(IndexWriter& iw) {
     return iw.metrics->counts().counters[(size_t)MetricCounter::PATCHES_SOURCE_ONLY];
@@ -121,12 +124,12 @@ TEST_F(SourceOnlyPatchTest, replacesTheRecordWithoutReindexing) {
   ASSERT_TRUE(helper.index(flatdoc("id", "a", "n_i", 1, "note", "x"), UpdateMessage::COMMIT).success);
   ASSERT_EQ(1u, maxDocs(*iw));
   auto birth = docs(helper)[0].version;
-  uint64_t commits = iw->stats(false).commits;
+  uint64_t generation = published(*iw);
 
   auto out = patch(*iw, R"({"patches":[{"id":"a","ops":[{"op":"set","path":"note","value":["y","z"]}]}]})");
   ASSERT_EQ(1u, out.size());
   EXPECT_EQ(Status::UPDATED, out[0].status);
-  EXPECT_EQ(commits + 1, iw->stats(false).commits);
+  EXPECT_EQ(generation + 1, published(*iw));
   EXPECT_GT(out[0].version, (uint64_t)birth);
   // No document was indexed: the segment and its postings are as they were.
   EXPECT_EQ(1u, maxDocs(*iw));
@@ -216,13 +219,13 @@ TEST_F(SourceOnlyPatchTest, aMergeInProgressMakesThePatchReindex) {
   JsonUpdate merge(R"({"commit":{"max_segments":1}})");
   ASSERT_TRUE(iw->submitUpdate(&merge));
   ASSERT_EQ(std::future_status::ready, started.get_future().wait_for(5s));
-  uint64_t commits = iw->stats(false).commits;
+  uint64_t generation = published(*iw);
 
   auto out = patch(*iw, R"({"patches":[{"id":"a","ops":[{"op":"set","path":"note","value":"y"}]}]})");
   EXPECT_EQ(Status::UPDATED, out[0].status);
   EXPECT_EQ(0u, sourceOnly(*iw) - counted);
   // Reindexed in the patch's own commit, which publishes it.
-  EXPECT_EQ(commits + 1, iw->stats(false).commits);
+  EXPECT_EQ(generation + 1, published(*iw));
   EXPECT_EQ(R"({"id":"a","note":"y"})", docs(helper)[0].source);
   release.count_down();
   ASSERT_TRUE(merge.waitFor(10s));

@@ -107,7 +107,7 @@ StructuralConstraint::Finish SearchOp::Calculator::structuralFinish(
     const std::shared_ptr<IndexReader>& view, const StructuralConstraint* path) const {
   if (!path || !path->hasSelection()) return {};
   return [this, view, path](std::vector<DomainHandle> domains) {
-    return path->finish(*view, std::move(domains), &op.req, op.req.memoryTracker);
+    return path->finish(*view, std::move(domains), &op.record, op.req.memoryTracker);
   };
 }
 

@@ -73,13 +73,13 @@ TEST_F(SourceHttpTest, keepsTheBytesOfBufferedNdjsonAndInlineDocs) {
   post("/collections/src_capture/_update?commit=true", std::string(R"({"docs":[ )") + kOdd + R"(, {"id":"b","title_t":"hello  world"}]})");
   post("/collections/src_capture/_update?commit=true",
        "{\"id\":\"c\",\"k_is\": [1, 2]}\n"
-       R"({"_update_":{"docs":[{"id":"d", "y_i":2, "x_i":1}]}})" "\n",
+       R"({"_update_":{"docs":[{"id":"d", "y_i":2, "x_i":1, "f_f":1.50}]}})" "\n",
        "application/x-ndjson");
   auto lines = exportSources("src_capture");
   EXPECT_EQ(R"({"id":"a","n_i":"0042","z_i":1,"b_i":2,"b_i":3})" "\n"
             R"({"id":"b","title_t":"hello  world"})" "\n"
             R"({"id":"c","k_is":[1,2]})" "\n"
-            R"({"id":"d","y_i":2,"x_i":1})" "\n", lines);
+            R"({"id":"d","y_i":2,"x_i":1,"f_f":1.50})" "\n", lines);
   // The projection splices the same bytes into the response, unquoted.
   auto projected = post("/collections/src_capture/_search?format=docs",
                         R"({"query":{"match":{"id":"a"}},"fields":["_source"]})");

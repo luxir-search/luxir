@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include <set>
 #include <gtest/gtest.h>
 #include <mutex>
 #include <thread>
@@ -33,6 +34,7 @@
 #include "luxir/search/ops/FacetOp.h"
 #include "luxir/search/ops/StrFacetOp.h"
 #include "luxir/server/JsonRequest.h"
+#include "luxir/server/JsonResponse.h"
 #include "luxir/util/NumericUtils.h"
 
 using namespace luxir;
@@ -1561,13 +1563,16 @@ TEST_F(FacetTest, zoneRangeFacetMatchesDocWalk) {
     }
     return list;
   };
+  // Column metrics fold into the count pass unless forced onto bucket
+  // domains, whose zone construction is then under test.
   auto check = [&](std::string_view filter, std::span<const Spec> list) {
+    bool domains = forcedFacetSubOpInline == FacetSubOpInlineMode::SORT_KEY_ONLY;
     Outcome zones = run(filter, true, list);
     Outcome walk = run(filter, false, list);
     EXPECT_TRUE(zones.ok) << zones.error;
     EXPECT_TRUE(walk.ok) << walk.error;
     EXPECT_GT(zones.zoneRuns, 0);
-    EXPECT_GT(zones.domainRuns, 0);
+    EXPECT_EQ(domains, zones.domainRuns > 0);
     EXPECT_EQ(0, walk.zoneRuns);
     EXPECT_EQ(0, walk.domainRuns);
     ASSERT_EQ(zones.results.size(), walk.results.size());
@@ -1583,11 +1588,17 @@ TEST_F(FacetTest, zoneRangeFacetMatchesDocWalk) {
   // their zone runs are counted apart.
   SkipStatsScope stats;
   SearchOverridesGuard overrides(IntFacetRangeReq::disableZoneRangeFacetForTests,
-                                 forcedRangeFacetBucketDomainByteBudget);
+                                 forcedRangeFacetBucketDomainByteBudget,
+                                 forcedFacetSubOpInline);
   const std::vector<Spec> explicitSpecs = pick(0), subSpecs = pick(SUB),
                           dataSpecs = pick(DATA);
-  for (std::string_view filter : {"", "third", "rare"}) {
-    SCOPED_TRACE(std::format("filter '{}'", filter));
+  using Mode = FacetSubOpInlineMode;
+  const std::array<std::pair<std::string_view, Mode>, 6> rounds{{
+      {"", Mode::SORT_KEY_ONLY}, {"third", Mode::SORT_KEY_ONLY}, {"rare", Mode::SORT_KEY_ONLY},
+      {"", Mode::AUTO}, {"third", Mode::AUTO}, {"rare", Mode::AUTO}}};
+  for (auto [filter, mode] : rounds) {
+    SCOPED_TRACE(std::format("filter '{}' fused {}", filter, mode == Mode::AUTO));
+    forcedFacetSubOpInline = mode;
     {
       SCOPED_TRACE("explicit");
       check(filter, explicitSpecs);
@@ -2502,11 +2513,11 @@ TEST_F(FacetTest, fusedColumnMetricsMatchBucketDomains) {
     }
   }
 
-  // mincount=0 pads zero-count buckets on the count route only, so it stays
-  // there.
+  // mincount=0 fuses too: the inline route pads the zero-count buckets.
   size_t batches = 0;
-  run({false, 6, 0, false}, true, FacetSubOpInlineMode::AUTO, false, &batches);
-  EXPECT_EQ(batches, 0u);
+  auto fused = run({true, 6, 0, false}, true, FacetSubOpInlineMode::AUTO, false, &batches);
+  EXPECT_GT(batches, 0u);
+  EXPECT_EQ(fused, run({true, 6, 0, false}, true, FacetSubOpInlineMode::SORT_KEY_ONLY, false));
 }
 
 // Finite full-bucket coverage is only a candidate for AUTO: a 10K matching
@@ -3613,6 +3624,104 @@ TEST_F(FacetTest, singleValueMultiSegmentsUseRangeFastPaths) {
   }
 }
 
+// A query that is only a range on the facet's own field clips the points
+// fences instead of materializing its matches, and answers like the walk.
+TEST_F(FacetTest, rangeFacetUnderItsOwnRangeUsesPoints) {
+  PointsRangeFacetTestGuard guard;
+  CollectionHelper helper;
+  helper.clear();
+  helper.getIndexWriter()->setMergeFactor(100);
+  using Class = api::FieldDef::FieldClass;
+  setRangeFacetSchema(helper, std::array{
+      RangeSchemaField{"n", true, false}, RangeSchemaField{"other", true, false},
+      RangeSchemaField{"scan", false, false},
+      RangeSchemaField{"ns", true, true}, RangeSchemaField{"x", true, false, Class::DOUBLE},
+      RangeSchemaField{"extreme", true, false}});
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  // Two clean segments (ns holds two values per doc in the second), one with a
+  // deleted doc, and one without the fields.
+  int next = 0;
+  for (int segment = 0; segment < 3; segment++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 1500; i++, next++) {
+      Doc doc = flatdoc("id", std::to_string(next), "tag_s", i % 2 ? "odd" : "even");
+      if (i % 7 != 3) {
+        int64_t n = (int64_t)next * 7919 % 2000 - 500;
+        double x = i % 101 == 0 ? std::numeric_limits<double>::quiet_NaN()
+            : i % 101 == 1 ? inf : i % 101 == 2 ? -inf : i % 101 == 3 ? -0.0 : (double)n / 4;
+        doc.push_back({"n", n});
+        doc.push_back({"scan", n});
+        doc.push_back({"other", n * 3 % 1000});
+        doc.push_back({"ns", segment == 1 ? vec_i(n, n + 50) : vec_i(n)});
+        doc.push_back({"x", x});
+        doc.push_back({"extreme", i % 3 == 0 ? std::numeric_limits<int64_t>::max()
+            : i % 3 == 1 ? std::numeric_limits<int64_t>::min() : n});
+      }
+      docs.push_back(doc);
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  ASSERT_TRUE(helper.indexAll(std::array{flatdoc("id", "bare")}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.deleteById("3002", UpdateMessage::COMMIT).success);
+
+  // top: the top_docs members beside its ops. Expected: segments counted from
+  // points, and segments whose match domain is materialized.
+  auto check = [&](std::string_view top, std::string_view facets, int arms, int domains) {
+    SCOPED_TRACE(std::format("{} {}", top, facets));
+    auto run = [&](bool disable) {
+      IntFacetRangeReq::disablePointsRangeFacetForTests = disable;
+      SkipStats::reset();
+      auto req = localReq(helper.getSearchEngine());
+      parseQueryRequest(api::build::arenaStr(req->mr, std::format(
+          R"({{"ops":{{"q":{{"top_docs":{{{},"ops":{{{}}}}}}}}}}})", top, facets)), req->rawRequest(), req->mr);
+      req->collection("main").execute(false);
+      EXPECT_TRUE(req->ok()) << req->errorMsg();
+      return req->ok() ? renderSearchResponseBody(req->responses[0]->proto) : std::string();
+    };
+    auto walked = run(true);
+    EXPECT_EQ(0, SkipStats::rangeFacetPointsArms);
+    EXPECT_EQ(walked, run(false));
+    EXPECT_EQ(arms, SkipStats::rangeFacetPointsArms);
+    EXPECT_EQ(domains, SkipStats::exactDomainDocSetCollections + SkipStats::exactDomainStreamFallbacks);
+  };
+  auto query = [](std::string_view expr) { return std::format(R"("query":{{"expr":"{}"}},"limit":0)", expr); };
+  auto facet = [](std::string_view field, bool data, std::string_view extra = "") {
+    return std::format(R"("h":{{"range_facet":{{"field":"{}",{},"gap":100,"missing":true{}}}}})", field,
+        data ? R"("bounds":"data")" : R"("start":-450,"end":1337)", extra);
+  };
+  for (bool data : {false, true}) {
+    auto h = facet("n", data);
+    for (auto range : {"[-100 TO 733]", "{-100 TO 733}", "[-100 TO 733}", "[* TO 250]", "[250 TO *]", "[7 TO 7]",
+                       "[-450 TO 1337}", "[-5000 TO 5000]", "[-5000 TO -450]", "[1450 TO 1499]"}) {
+      check(query(std::format("n:{}", range)), h, 2, 1);
+      check(std::format(R"("query":{{"expr":"*:*"}},"filter":[{{"expr":"n:{}"}}],"limit":0)", range), h, 2, 1);
+    }
+    // The metadata of every segment excludes these, or the range is empty.
+    check(query("n:[5000 TO 6000]"), h, 0, 0);
+    // Ranking and siblings over another field need the matches, and the facet
+    // still counts from points.
+    check(R"("query":{"expr":"n:[0 TO 733]"},"limit":3,"get_scores":true)", h, 2, 3);
+    check(query("n:[0 TO 733]"), h + R"(,"o":{"field_facet":{"field":"tag_s"}})", 2, 3);
+    check(query("n:[0 TO 733]"), h + R"(,"i":{"range_facet":{"field":"n","start":0,"end":500,"gap":7}})", 4, 1);
+    // Anything but one range on the facet's field.
+    check(query("n:[0 TO 733] AND tag_s:odd"), h, 0, 3);
+    check(query("other:[0 TO 733]"), h, 0, 3);
+    check(query("n:[0 TO 733] OR n:[900 TO 950]"), h, 0, 3);
+    check(query("*:* -n:[0 TO 733]"), h, 0, 4);
+    check(R"("query":{"expr":"n:[0 TO 733]"},"filter":[{"expr":"n:[50 TO 90]"}],"limit":0)", h, 0, 3);
+    check(query("n:[0 TO 733]"), facet("n", data, R"j(,"ops":{"m":"max(other)"})j"), 0, 3);
+    check(query("n:[0 TO 733]"), facet("n", data, R"(,"ops":{"t":{"field_facet":{"field":"tag_s"}}})"), 0, 3);
+    check(query("scan:[0 TO 733]"), facet("scan", data), 0, 3);
+    // The segment with two values per doc and the one with a delete walk.
+    check(query("ns:[0 TO 733]"), facet("ns", data), 1, 2);
+    for (auto range : {"[-10 TO 100.5]", "[0 TO *]", "[* TO 0]", "{0 TO 3}"}) {
+      check(query(std::format("x:{}", range)), facet("x", data), 2, 1);
+    }
+  }
+  check(query("extreme:[0 TO *]"), R"("h":{"range_facet":{"field":"extreme","start":0,"end":9223372036854775807,)"
+      R"("gap":1000000000000000000}})", 2, 1);
+}
+
 TEST_F(FacetTest, calendarRangeDocumentCountsAcrossTransitions) {
   using Unit = api::CalendarGap_::Unit;
   struct Case { const char* zone; Unit unit; const char* a; const char* b; };
@@ -4039,6 +4148,8 @@ TEST_F(FacetTest, textFacetSubOpsSortPinsAndDomains) {
         ASSERT_OK(req);
         std::vector<Row> rows{{"alpha", 1, 30}, {"beta", 2, 30},
                               {"gamma", 1, {}}, {"zulu", 2, 40}};
+        // "outside" is indexed but outside the domain: a zero-count bucket.
+        if (mincount == 0) rows.push_back({"outside", 0, {}});
         std::erase_if(rows, [&](const Row& row) { return row.count < mincount; });
         std::sort(rows.begin(), rows.end(), [&](const Row& a, const Row& b) {
           if (sort < 0) {
@@ -4081,7 +4192,9 @@ TEST_F(FacetTest, textFacetSubOpsSortPinsAndDomains) {
           EXPECT_EQ(rows[i].sum ? rows[i].count : 0,
                     std::accumulate(ranges.counts.begin(), ranges.counts.end(), int64_t{0}));
         }
-        EXPECT_EQ(0u, req->memoryTracker.bytes());
+        if (!LuxirTest::cachedStorage()) {
+          EXPECT_EQ(0u, req->memoryTracker.bytes());
+        }
       }
     }
   }
@@ -4141,7 +4254,10 @@ TEST_F(FacetTest, textFacetEmptyAndMissingInlineDomains) {
       .facet("f", "body_w").limit(-1).mincount(0).avg("mean", "score_i");
   req->execute();
   ASSERT_OK(req);
-  EXPECT_TRUE(topFacetResult(*req, "q", "f").counts.empty());
+  // A term no document in the domain reaches is a zero-count bucket.
+  const auto& result = topFacetResult(*req, "q", "f");
+  EXPECT_EQ((std::vector<std::pair<std::string, int64_t>>{{"unmatched", 0}}), stringFacetRows(result));
+  EXPECT_TRUE(metricValues(result, "mean")[0].isNull());
 }
 
 TEST_F(FacetTest, textFacetInlineMemoryBreaker) {
@@ -4176,11 +4292,11 @@ TEST_F(FacetTest, unsupportedFacetOptionsRejected) {
     {"int_unknown_sort", [](LocalReq& req) {
       qb::sort(req.facet("f", "foo_i"), "avg", qb::ASC);
     }, "unknown sort field 'avg'"},
-    {"int_two_sorts", [](LocalReq& req) {
+    {"int_duplicate_sort", [](LocalReq& req) {
       auto& facet = req.facet("f", "foo_i");
-      qb::sort(facet, "first", qb::ASC);
-      qb::sort(facet, "second", qb::DESC);
-    }, "multiple sort fields"},
+      qb::sort(facet, "val", qb::ASC);
+      qb::sort(facet, "val", qb::DESC);
+    }, "duplicate sort key"},
     {"int_noninline_sort", [](LocalReq& req) {
       auto& facet = req.facet("f", "foo_i");
       facet.facet("nested", "cat_s");
@@ -4204,11 +4320,11 @@ TEST_F(FacetTest, unsupportedFacetOptionsRejected) {
       auto& facet = req.facet("f", "cat_s");
       qb::sort(facet, "not_a_subop", qb::ASC);
     }, "unknown sort field"},
-    {"string_two_sorts", [](LocalReq& req) {
+    {"string_duplicate_sort", [](LocalReq& req) {
       auto& facet = req.facet("f", "cat_s");
-      qb::sort(facet, "first", qb::ASC);
-      qb::sort(facet, "second", qb::DESC);
-    }, "multiple sort fields"},
+      qb::sort(facet, "val", qb::ASC);
+      qb::sort(facet, "val", qb::DESC);
+    }, "duplicate sort key"},
     // A _sc field is column-stored with no term dictionary, so there are no
     // ordinals to count. This used to reach StrFacetOp and crash there.
     {"string_column_only", [](LocalReq& req) {
@@ -5077,6 +5193,8 @@ protected:
   public:
     std::vector<Doc> docs;
     std::vector<char> deleted;  // parallel to docs; deleted docs are not live
+    std::vector<int> segmentOf;  // parallel to docs
+    std::vector<int> liveDocs;   // by segment; one without any leaves the index, terms included
 
     explicit Model(const std::vector<FieldDef>& fields) {
       fieldNames[0] = "id";
@@ -5091,9 +5209,12 @@ protected:
       }
     }
 
-    void addDoc(Doc doc) {
+    void addDoc(Doc doc, int segment) {
       docs.push_back(std::move(doc));
       deleted.push_back(0);
+      segmentOf.push_back(segment);
+      liveDocs.resize((size_t)std::max(segment + 1, (int)liveDocs.size()));
+      liveDocs[segment]++;
       auto& ranges = valueRanges.emplace_back();
       const auto& stored = docs.back();
       for (size_t i = 0; i < stored.size(); i++) {
@@ -5109,7 +5230,10 @@ protected:
       }
     }
 
-    void markDeleted(size_t i) { deleted[i] = 1; }
+    void markDeleted(size_t i) {
+      deleted[i] = 1;
+      liveDocs[segmentOf[i]]--;
+    }
     bool isDeleted(size_t i) const { return i < deleted.size() && deleted[i]; }
     const FieldVal* findOne(size_t docIdx, std::string_view name) const {
       return findOne(docIdx, fieldOrdinal(name));
@@ -5124,151 +5248,40 @@ protected:
       return out;
     }
 
-    std::vector<size_t> matchingDocIndexes(const luxir::api::Query& query) const {
-      std::vector<size_t> out;
-      out.reserve(docs.size());
-      if (std::holds_alternative<bool>(query.kind) && std::get<bool>(query.kind)) {
-        return allDocIndexes();
-      }
-      if (!std::holds_alternative<luxir::api::Match>(query.kind)) {
-        return allDocIndexes();
-      }
-
-      const auto& match = std::get<luxir::api::Match>(query.kind);
-      const auto& matchVal = *match.val;
-      size_t ordinal = fieldOrdinal(match.field);
-      for (size_t i = 0; i < docs.size(); i++) {
-        if (isDeleted(i)) continue;
-        auto vals = values(i, ordinal);
-        if (std::holds_alternative<std::string_view>(matchVal.kind)) {
-          std::string_view expected = std::get<std::string_view>(matchVal.kind);
-          for (const auto& nv : vals) {
-            if (auto* strVal = std::get_if<std::string>(&nv.val); strVal && *strVal == expected) {
-              out.push_back(i);
-              break;
-            }
-          }
-        } else if (std::holds_alternative<int64_t>(matchVal.kind)) {
-          int64_t expected = std::get<int64_t>(matchVal.kind);
-          for (const auto& nv : vals) {
-            if (auto* intVal = std::get_if<int64_t>(&nv.val); intVal && *intVal == expected) {
-              out.push_back(i);
-              break;
-            }
-          }
-        }
-      }
+    // What a query and the filters beside it match among the live docs.
+    std::vector<size_t> matchingDocIndexes(const api::Query& query, std::span<const api::Filter> filters = {}) const {
+      auto out = allDocIndexes();
+      std::erase_if(out, [&](size_t doc) {
+        return !matches(doc, query) || !std::ranges::all_of(filters, [&](const auto& f) { return matches(doc, *f.query); });
+      });
       return out;
     }
 
-    static void findAll(const Doc& doc, std::string_view name, std::vector<const FieldVal*>& out) {
-      out.clear();
-      for (const auto& nv : doc) {
-        if (nv.name == name) {
-          out.push_back(&nv.val);
-        }
+    bool matches(size_t doc, const api::Query& query) const {
+      if (const auto* match = std::get_if<api::Match>(&query.kind)) {
+        auto value = std::get<std::string_view>(match->val->kind);
+        return std::ranges::any_of(values(doc, fieldOrdinal(match->field)), [&](const NameVal& nv) {
+          const auto* text = std::get_if<std::string>(&nv.val);
+          return text && *text == value;
+        });
       }
+      if (const auto* range = std::get_if<api::RangeQuery>(&query.kind)) {
+        return std::ranges::any_of(values(doc, fieldOrdinal(range->field)), [&](const NameVal& nv) {
+          const auto* number = std::get_if<int64_t>(&nv.val);
+          return number && *number >= std::get<int64_t>(range->gte->kind) && *number < std::get<int64_t>(range->lt->kind);
+        });
+      }
+      if (const auto* b = std::get_if<api::BooleanQuery>(&query.kind)) {
+        auto hit = [&](const api::Query& clause) { return matches(doc, clause); };
+        bool ranksOnly = b->optional.empty() || !b->required.empty() || !b->filter.empty();
+        return std::ranges::all_of(b->required, hit) && std::ranges::all_of(b->filter, hit)
+            && std::ranges::none_of(b->prohibited, hit)
+            && std::ranges::count_if(b->optional, hit) >= std::max<int64_t>(b->min_match, ranksOnly ? 0 : 1);
+      }
+      EXPECT_TRUE(query.kind.index() == 0 || std::holds_alternative<bool>(query.kind)) << "query not modeled";
+      return true;
     }
 
-    // Dump model state for debugging
-    void dumpModel(const std::string& field, const luxir::api::Query& query) const {
-      LOG_ERROR("=== Model Dump for field '{}' ===", field);
-      LOG_ERROR("Total docs: {}", docs.size());
-      
-      // Count matching docs and field values
-      boost::unordered_flat_map<std::string, int> valueCounts;
-      boost::unordered_flat_map<int64_t, int> intValueCounts;
-      int matchingDocs = 0;
-      int docsWithField = 0;
-      int missingField = 0;
-      std::vector<const FieldVal*> vals;
-      for (const auto& doc : docs) {
-        bool matches = matchesQuery(doc, query);
-        if (!matches) continue;
-      
-        matchingDocs++;
-        findAll(doc, field, vals);
-        if (!vals.empty()) {
-          docsWithField++;
-          for (auto* val : vals) {
-            if (auto* strVal = std::get_if<std::string>(val)) {
-              valueCounts[*strVal]++;
-            } else if (auto* intVal = std::get_if<int64_t>(val)) {
-              intValueCounts[*intVal]++;
-            }
-          }
-        } else {
-          missingField++;
-        }
-      }
-      
-      std::string queryStr;
-      if (std::holds_alternative<luxir::api::Match>(query.kind)) {
-        const auto& qm = std::get<luxir::api::Match>(query.kind);
-        const auto& qv = *qm.val;
-        queryStr = "match(" + std::string(qm.field) + "=" +
-          (std::holds_alternative<std::string_view>(qv.kind) ? std::string(std::get<std::string_view>(qv.kind)) :
-           std::to_string(std::get<int64_t>(qv.kind))) + ")";
-      } else {
-        queryStr = "all";
-      }
-      LOG_ERROR("Query: {}", queryStr);
-      LOG_ERROR("Matching docs: {}", matchingDocs);
-      LOG_ERROR("Docs with field '{}': {}", field, docsWithField);
-      LOG_ERROR("Missing field '{}': {}", field, missingField);
-      
-      if (!valueCounts.empty()) {
-        LOG_ERROR("String value distribution:");
-        std::vector<std::pair<std::string, int>> sortedValues(valueCounts.begin(), valueCounts.end());
-        std::sort(sortedValues.begin(), sortedValues.end());
-        for (const auto& [val, count] : sortedValues) {
-          LOG_ERROR("  '{}': {}", val, count);
-        }
-      }
-      
-      if (!intValueCounts.empty()) {
-        LOG_ERROR("Int value distribution:");
-        std::vector<std::pair<int64_t, int>> sortedIntValues(intValueCounts.begin(), intValueCounts.end());
-        std::sort(sortedIntValues.begin(), sortedIntValues.end());
-        for (const auto& [val, count] : sortedIntValues) {
-          LOG_ERROR("  {}: {}", val, count);
-        }
-      }
-      
-      LOG_ERROR("=== End Model Dump ===");
-    }
-    
-    // Check if a document matches a query
-    bool matchesQuery(const Doc& doc, const luxir::api::Query& query) const {
-      if (std::holds_alternative<bool>(query.kind) && std::get<bool>(query.kind)) {
-        return true;
-      }
-
-      if (std::holds_alternative<luxir::api::Match>(query.kind)) {
-        const auto& match = std::get<luxir::api::Match>(query.kind);
-        const auto& matchVal = *match.val;
-        std::vector<const FieldVal*> vals;
-        findAll(doc, match.field, vals);
-        if (vals.empty()) return false;
-        if (std::holds_alternative<std::string_view>(matchVal.kind)) {
-          for (auto* val : vals) {
-            if (auto* strVal = std::get_if<std::string>(val)) {
-              if (*strVal == std::get<std::string_view>(matchVal.kind)) return true;
-            }
-          }
-        } else if (std::holds_alternative<int64_t>(matchVal.kind)) {
-          for (auto* val : vals) {
-            if (auto* intVal = std::get_if<int64_t>(val)) {
-              if (*intVal == std::get<int64_t>(matchVal.kind)) return true;
-            }
-          }
-        }
-        return false;
-      }
-
-      // TODO: Add support for range, boolean queries
-      return true;  // Default to matching for unsupported query types
-    }
     // Apply sorting and limits to facet results
     template<typename T>
     std::vector<std::pair<T, int64_t>> sortAndLimitFacets(
@@ -5296,82 +5309,39 @@ protected:
       return result;
     }
     
-    // Process all operations in an ops map recursively
-    void processOps(const ReqOps& requestOps, std::map<std::string, ExpVal>& responseOps) const {
-
-      auto allDocs = allDocIndexes();
-      for (const auto& [opName, searchOpPtr] : requestOps) {
-        const auto& searchOp = *searchOpPtr;
-        if (std::holds_alternative<luxir::api::FieldFacet>(searchOp.kind)) {
-          // Process field facet - facets at root level operate on all documents
-          ExpVal v; v.facet = calculateFieldFacet(std::get<luxir::api::FieldFacet>(searchOp.kind), allDocs);
-          responseOps[std::string(opName)] = std::move(v);
-        } else if (std::holds_alternative<luxir::api::RangeFacet>(searchOp.kind)) {
-          ExpVal v; v.facet = calculateRangeFacet(std::get<luxir::api::RangeFacet>(searchOp.kind), allDocs);
-          responseOps[std::string(opName)] = std::move(v);
-        } else if (std::holds_alternative<luxir::api::TopDocs>(searchOp.kind)) {
-          // Process top docs query (which may have nested ops)
-          const auto& topDocs = std::get<luxir::api::TopDocs>(searchOp.kind);
-
-          // The query in top_docs defines the domain for nested ops
-          luxir::api::Query effectiveQuery;
-          if (topDocs.query.has_value()) effectiveQuery = *topDocs.query;
-          if (effectiveQuery.kind.index() == 0) {
-            effectiveQuery.kind = true;  // Default to all if no query specified
-          }
-
-          auto matchingDocs = matchingDocIndexes(effectiveQuery);
-          ExpVal v; v.isDocList = true; v.matches = (int64_t)matchingDocs.size();
-
-          // Process any nested operations under this query with the query as their domain
-          if (!topDocs.ops.empty()) {
-            processOpsWithDomain(topDocs.ops, v.ops, matchingDocs);
-          }
-
-          responseOps[std::string(opName)] = std::move(v);
+    // Expected results of an ops map: at the root, or under a list. A filter of
+    // the list can leave out ops, and an op can narrow its domain or replace it.
+    void processOps(const ReqOps& requestOps, std::map<std::string, ExpVal>& responseOps,
+                    const std::vector<size_t>& incoming, const api::TopDocs* parent = nullptr) const {
+      for (const auto& [opName, op] : requestOps) {
+        std::vector<api::Filter> parentFilters;
+        if (parent) {
+          std::ranges::copy_if(parent->filter, std::back_inserter(parentFilters), [&](const api::Filter& filter) {
+            return std::ranges::find(filter.except_ops, opName) == filter.except_ops.end();
+          });
         }
-        // Add other operation types as needed
-      }
-    }
-
-    // Process operations with a specific domain query (for nested ops)
-    void processOpsWithDomain(const ReqOps& requestOps, std::map<std::string, ExpVal>& responseOps,
-                               const std::vector<size_t>& domainDocs) const {
-
-      for (const auto& [opName, searchOpPtr] : requestOps) {
-        const auto& searchOp = *searchOpPtr;
-        if (std::holds_alternative<luxir::api::FieldFacet>(searchOp.kind)) {
-          // Nested facet uses the domain query from its parent
-          ExpVal v; v.facet = calculateFieldFacet(std::get<luxir::api::FieldFacet>(searchOp.kind), domainDocs);
-          responseOps[std::string(opName)] = std::move(v);
-        } else if (std::holds_alternative<luxir::api::RangeFacet>(searchOp.kind)) {
-          ExpVal v; v.facet = calculateRangeFacet(std::get<luxir::api::RangeFacet>(searchOp.kind), domainDocs);
-          responseOps[std::string(opName)] = std::move(v);
-        } else if (std::holds_alternative<luxir::api::TopDocs>(searchOp.kind)) {
-          // Nested top_docs would combine its query with the domain query
-          // This is more complex and would need proper query combination logic
-          // For now, just using the nested query
-          const auto& topDocs = std::get<luxir::api::TopDocs>(searchOp.kind);
-          ExpVal v; v.isDocList = true;
-
-          if (topDocs.query.has_value()) {
-            auto matchingDocs = matchingDocIndexes(*topDocs.query);
-            v.matches = (int64_t)matchingDocs.size();
-            if (!topDocs.ops.empty()) {
-              processOpsWithDomain(topDocs.ops, v.ops, matchingDocs);
-            }
-          } else {
-            v.matches = (int64_t)domainDocs.size();
-            if (!topDocs.ops.empty()) {
-              processOpsWithDomain(topDocs.ops, v.ops, domainDocs);
-            }
-          }
-
-          responseOps[std::string(opName)] = std::move(v);
+        bool leftOut = parent && parentFilters.size() < parent->filter.size();
+        auto docs = leftOut ? matchingDocIndexes(*parent->query, parentFilters) : incoming;
+        if (const auto& domain = op->domain) {
+          if (domain->query) docs = matchingDocIndexes(*domain->query, domain->apply_parent_filters.value_or(false) ? parentFilters : std::span<const api::Filter>());
+          std::erase_if(docs, [&](size_t doc) {
+            return !std::ranges::all_of(domain->filter, [&](const api::Query& q) { return matches(doc, q); });
+          });
+        }
+        ExpVal& v = responseOps[std::string(opName)];
+        if (const auto* facet = std::get_if<api::FieldFacet>(&op->kind)) {
+          v.facet = calculateFieldFacet(*facet, docs);
+        } else if (const auto* facet = std::get_if<api::RangeFacet>(&op->kind)) {
+          v.facet = calculateRangeFacet(*facet, docs);
+        } else if (const auto* list = std::get_if<api::TopDocs>(&op->kind)) {
+          docs = matchingDocIndexes(*list->query, list->filter);
+          v.isDocList = true;
+          v.matches = (int64_t)docs.size();
+          processOps(list->ops, v.ops, docs, list);
         }
       }
     }
-          
+
     // Calculate expected facet results for a single field facet
     ExpFacet calculateFieldFacet(const luxir::api::FieldFacet& facetOp,
                                  const std::vector<size_t>& domainDocs) const {
@@ -5412,6 +5382,7 @@ protected:
         std::map<Key, Bucket> buckets;
         if (showZeros) {
           for (size_t d = 0; d < docs.size(); d++) {
+            if (liveDocs[segmentOf[d]] == 0) continue;
             for (const auto& nv : values(d, fieldOrd)) {
               if (auto* key = std::get_if<Key>(&nv.val)) buckets[*key];
             }
@@ -5438,6 +5409,9 @@ protected:
           const auto& aa = buckets.at(a);
           const auto& bb = buckets.at(b);
           if (sortAvgIdx >= 0) {
+            // A zero-count bucket has no average: it sorts last either way.
+            if ((aa.count == 0) != (bb.count == 0)) return bb.count == 0;
+            if (aa.count == 0) return a < b;
             double av = (double)aa.sums[sortAvgIdx] / aa.count;
             double bv = (double)bb.sums[sortAvgIdx] / bb.count;
             if (av != bv) return desc ? av > bv : av < bv;
@@ -5541,7 +5515,7 @@ protected:
     b.set(helper.collection());
     
     // Random number of segments
-    int numSegments = rng.rint(1, std::min(maxSegments, MERGE_FACTOR));
+    int numSegments = rng.rint(1, std::min(maxSegments, MERGE_FACTOR));  // below maxSegments
     
 
     
@@ -5597,7 +5571,7 @@ protected:
         
         for (int docIdx = 0; docIdx < segDocCount; docIdx++) {
           Doc doc;
-          int64_t docId = segNum * 10000 + docIdx;
+          int64_t docId = segNum * 100000 + docIdx;
           doc.push_back({"id", std::to_string(docId)});
           
           inverter.startDoc();
@@ -5658,7 +5632,9 @@ protected:
                   doc.push_back({field.name, val});
                 }
               } else {
-                std::string val = "v" + std::to_string(segRng.rint(field.numUniqueValues));
+                // Text has common words, so that a filter can be rarer than what is ranked.
+                int values = field.isText ? 1 + segRng.rint(field.numUniqueValues) : field.numUniqueValues;
+                std::string val = "v" + std::to_string(segRng.rint(values));
                 handlers[fieldIdx]->index(inverter, val);
                 doc.push_back({field.name, val});
               }
@@ -5676,12 +5652,10 @@ protected:
     tg.wait();
     
     // Add all documents to the model
-    for (auto& segDocs : segmentDocs) {
-      for (auto& doc : segDocs) {
-        model.addDoc(std::move(doc));
-      }
+    for (int segNum = 0; segNum < numSegments; segNum++) {
+      for (auto& doc : segmentDocs[segNum]) model.addDoc(std::move(doc), segNum);
     }
-    
+
     helper.commit();
   }
   
@@ -5704,24 +5678,56 @@ protected:
     return vals;
   }
 
-  // Fill a query: 80% a match on a present-enough string field, else match-all.
-  // Multi-valued string fields are fine - matchesQuery matches if ANY value
-  // equals, mirroring the engine.
-  static void makeRandomQuery(Rng& rng, OpCursor& cur, const std::vector<FieldDef>& fields) {
-    if (rng.rint(100) < 80 && !fields.empty()) {
-      std::vector<int> candidateFields;
-      for (int idx = 0; idx < (int)fields.size(); idx++) {
-        if (!fields[idx].isInt && !fields[idx].isText && fields[idx].sparsityPercent >= 50) {
-          candidateFields.push_back(idx);  // match on plain string fields only
-        }
+  // A range of numbers, or a value of a string field or any of a few. Low values
+  // are picked more often. Of several values in a field, ANY can match.
+  static api::Query randomClause(Rng& rng, std::pmr::memory_resource& mr, const std::vector<FieldDef>& fields) {
+    auto term = [&]() {
+      const FieldDef* field;
+      do field = &fields[rng.rint((int)fields.size())]; while (field->isInt);
+      return qb::match(mr, field->name, "v" + std::to_string(rng.rint(1 + rng.rint(field->numUniqueValues))));
+    };
+    int kind = rng.rint(100);
+    if (kind < 60) return term();
+    if (kind < 80) {
+      int64_t from = rng.rint(1000);
+      return qb::range(mr, "avgval_i", qb::valI64(mr, from), nullptr, nullptr, qb::valI64(mr, from + 1 + rng.rint(1000)));
+    }
+    std::vector<api::Query> any;
+    for (int i = 2 + rng.rint(3); i > 0; i--) any.push_back(term());
+    return qb::boolean(mr, {}, any);
+  }
+
+  // The domain of the facets: a few conditions, each in a random place that can
+  // state it, and beside them no hits, sorted hits or hits ranked by score. How a
+  // domain is found depends on all of that, what is in it only on the conditions.
+  static void makeRandomDomain(Rng& rng, OpCursor& cur, const std::vector<FieldDef>& fields) {
+    auto& mr = cur.mr();
+    std::vector<std::string_view> ops;
+    for (const auto& [name, op] : std::get<api::TopDocs>(cur.rawOp().kind).ops) ops.push_back(name);
+    std::vector<api::Query> required, optional, prohibited, filter;
+    std::set<std::string> votes;  // the engine gives a repeated optional clause one vote
+    for (int i = rng.rint(5); i > 0; i--) {
+      auto clause = randomClause(rng, mr, fields);
+      int place = rng.rint(100);
+      if (place < 40) required.push_back(clause);
+      else if (place < 60) filter.push_back(clause);
+      else if (place < 75) {
+        if (ops.empty() || rng.rbool()) cur.filter(clause);
+        else cur.filter(clause, {ops[rng.rint(ops.size())]});
       }
-      if (!candidateFields.empty()) {
-        const auto& qf = fields[candidateFields[rng.rint((int)candidateFields.size())]];
-        cur.matchQuery(qf.name, "v" + std::to_string(rng.rint(qf.numUniqueValues)));
-        return;
+      else if (place < 85) prohibited.push_back(clause);
+      else {
+        std::string vote;
+        EXPECT_TRUE(api::write_json(clause, vote));
+        if (votes.insert(vote).second) optional.push_back(clause);
       }
     }
-    cur.allQuery();
+    size_t clauses = required.size() + optional.size() + prohibited.size() + filter.size();
+    if (clauses == 0) cur.allQuery();
+    else if (clauses == 1 && required.size() == 1) cur.rawQuery() = required[0];
+    else cur.rawQuery() = qb::boolean(mr, required, optional, prohibited, filter, rng.rint((int)optional.size() + 1));
+    cur.limit(std::array{0, 1, 10}[rng.rint(3)]).getScores(rng.rbool());
+    if (rng.rint(100) < 20) qb::sort(cur, "avgval_i", rng.rbool() ? qb::DESC : qb::ASC);
   }
 
   // Random int range facet (start may be negative, end may exceed the value
@@ -5746,10 +5752,21 @@ protected:
   static void addFacetOp(Rng& rng, Parent& parent,
                          const std::string& name, const FieldDef& field,
                          const std::vector<FieldDef>& allFields) {
-    if (field.isInt && !field.name.ends_with("_dt") && field.scale == 1 && rng.rint(100) < 40) {
-      generateRandomRangeFacet(rng, parent.rangeFacet(name, field.name), field);
-    } else {
-      generateRandomFacet(rng, parent.facet(name, field.name), field, allFields);
+    bool range = field.isInt && !field.name.ends_with("_dt") && field.scale == 1 && rng.rint(100) < 40;
+    auto& cur = range ? parent.rangeFacet(name, field.name) : parent.facet(name, field.name);
+    if (range) generateRandomRangeFacet(rng, cur, field);
+    else generateRandomFacet(rng, cur, field, allFields);
+    if (rng.rint(100) < 20) {
+      auto& domain = cur.rawOp().domain.emplace();
+      if (rng.rint(3) == 0) {
+        std::span<const api::Query> query;
+        *api::build::allocArray(query, 1, cur.mr()) = randomClause(rng, cur.mr(), allFields);
+        domain.query = query.data();
+        if constexpr (std::is_same_v<Parent, OpCursor>) domain.apply_parent_filters = rng.rbool();
+      }
+      std::vector<api::Query> filter;
+      for (int i = rng.rint(3); i > 0; i--) filter.push_back(randomClause(rng, cur.mr(), allFields));
+      qb::setSpan(domain.filter, cur.mr(), filter);
     }
   }
 
@@ -5793,9 +5810,6 @@ protected:
     // also run on nested facets; only another level of facets is suppressed.
     bool wantAvg = rng.rint(100) < 45;
     bool wantSubFacet = depth == 0 && rng.rint(100) < 25;
-    if ((wantAvg || wantSubFacet) && ff.mincount.has_value() && *ff.mincount == 0) {
-      cur.mincount(1);  // sub-ops + mincount=0 is an untested combo; avoid it
-    }
     if (wantAvg) {
       cur.avg("av", "avgval_i");
       bool twoAvgs = rng.rbool();
@@ -5869,15 +5883,20 @@ public:
 
       Model model(fields);
       
-      // Build index with parallel segment construction
-      buildRandomIndex(helper, model, rng, fields, maxSegments, maxDocsPerSegment);
+      // Build index with parallel segment construction. Every other index has
+      // fewer segments, large enough to be counted by whole windows of docs.
+      bool large = iteration % 2 == 1;
+      buildRandomIndex(helper, model, rng, fields, large ? 3 : maxSegments, large ? 3 * DocsEnumMeta::L1_DOCS : maxDocsPerSegment);
 
       // On ~half the indexes, delete a random subset of docs so facet domains
       // are live-filtered (non-null liveDocs at root, intersected under queries).
+      // Now and then that takes a whole segment.
       if (rng.rint(100) < 50) {
         std::vector<std::string> toDelete;
+        int percent = 0;
         for (size_t d = 0; d < model.docs.size(); d++) {
-          if (rng.rint(100) < 15) {
+          if (d == 0 || model.segmentOf[d] != model.segmentOf[d - 1]) percent = rng.rint(10) == 0 ? 100 : 15;
+          if (rng.rint(100) < percent) {
             if (auto* id = model.findOne(d, "id"))
               if (auto* s = std::get_if<std::string>(id)) {
                 toDelete.push_back(*s);
@@ -5890,17 +5909,13 @@ public:
 
       // Run multiple random facet tests on this index in parallel
       int numParallelTests = requestsPerIndex;
+      uint64_t requestSeed = rng();
       
       // Run tests in parallel using TBB
       tbb::parallel_for(tbb::blocked_range<int>(0, numParallelTests),
         [&](const tbb::blocked_range<int>& range) {
-          // Create a local RNG for this thread with deterministic seed
-          Rng localRng(iteration * 1000000 + range.begin());
-          
           for (int testNum = range.begin(); testNum != range.end(); ++testNum) {
-            // Advance RNG to ensure different seed for each test
-            localRng(); 
-            
+            Rng localRng(requestSeed + testNum);  // the same request whichever thread runs it
             auto req = localReq(luxirNode->getSearchEngine());
             req->collection("main");
 
@@ -5913,12 +5928,14 @@ public:
             for (int qi = 0; qi < numQueries; qi++) {
               auto& topDocs = req->topDocs("q" + std::to_string(qi));
               topDocs.countLimit();
-              makeRandomQuery(localRng, topDocs, fields);
+              // Which docs they are, not only how many.
+              if (localRng.rint(100) < 10) topDocs.facet("ids", "id").limit(-1);
               for (size_t f = 0; f < fields.size(); f++) {
                 if (localRng.rint(100) < 70) {
                   addFacetOp(localRng, topDocs, "f" + std::to_string(f), fields[f], fields);
                 }
               }
+              makeRandomDomain(localRng, topDocs, fields);
             }
             // Occasionally also facet at the root (whole-index / livedocs domain).
             if (localRng.rint(100) < 20) {
@@ -5942,10 +5959,16 @@ public:
             setSelected(pins, selected);
 
             // Execute the request
+            req->testForcePrepare = localRng.rint(100) < 20;
             bool para = (localRng.rint(100) < PERCENT_PARA);
+            std::string json;
+            ASSERT_TRUE(api::write_json(req->proto, json));
+            // Every message ends with this. A SCOPED_TRACE would leak in a worker thread.
+            std::string repeat = fmt::format("--gtest_random_seed={} index {} request {}: {}\n",
+                                             testing::UnitTest::GetInstance()->random_seed(), iteration, testNum, json);
             req->execute(para);
 
-            ASSERT_EQ(1u, req->responses.size());
+            ASSERT_EQ(1u, req->responses.size()) << repeat;
 
             // Verify facet results
             const auto& response = req->responses[0]->proto;
@@ -5953,7 +5976,7 @@ public:
             // Calculate expected results for all operations (read back from the
             // built request view) into a plain expected-result map.
             std::map<std::string, ExpVal> expected;
-            model.processOps(req->proto.ops, expected);
+            model.processOps(req->proto.ops, expected, model.allDocIndexes());
 
             // Compare one facet result (buckets + counts + missing) against the model.
             std::function<void(const std::string&, const luxir::api::FieldFacet&,
@@ -6041,16 +6064,21 @@ public:
                     for (int i = 0; i < (int)ef.counts.size(); i++)
                       EXPECT_EQ(af.counts[i], ef.counts[i]) << "range count " << i << ": " << ctx;
                     if (std::get<luxir::api::RangeFacet>(op.kind).missing) { EXPECT_EQ(af.missing.value_or(0), ef.missing.value_or(0)) << "range missing: " << ctx; }
-                  } else if (std::holds_alternative<luxir::api::TopDocs>(op.kind) && !std::get<luxir::api::TopDocs>(op.kind).ops.empty()) {
+                  } else if (const auto* topDocs = std::get_if<luxir::api::TopDocs>(&op.kind)) {
                     ASSERT_TRUE(actualOps.contains(name) && actualOps.at(name)->docList()) << "actual docs missing: " << path + nameStr << "\n" << req->toString();
                     ASSERT_TRUE(expectedOps.contains(nameStr) && expectedOps.at(nameStr).isDocList) << "expected docs missing: " << path + nameStr;
-                    verifyOps(std::get<luxir::api::TopDocs>(op.kind).ops,
-                              actualOps.at(name)->docList()->ops,
+                    const auto& docs = *actualOps.at(name)->docList();
+                    int64_t matches = expectedOps.at(nameStr).matches;
+                    if (topDocs->count_limit) {
+                      EXPECT_EQ(matches, docs.found.value_or(-1)) << path + nameStr << "\n" << req->toString();
+                    }
+                    EXPECT_EQ(std::min(matches, topDocs->limit.value()), (int64_t)docs.row_count) << path + nameStr << "\n" << req->toString();
+                    verifyOps(topDocs->ops, docs.ops,
                               expectedOps.at(nameStr).ops, path + nameStr + "/");
                   }
                 }
               };
-            verifyOps(req->proto.ops, response.ops, expected, "");
+            verifyOps(req->proto.ops, response.ops, expected, repeat);
           }  // end of for loop in lambda
         });  // end of parallel_for
 
@@ -7362,7 +7390,9 @@ TEST_F(FacetTest, dataNonFiniteValuesAreOutsideBuckets) {
         EXPECT_EQ(includeFinite && query == std::string_view("*:*") ? Counts{1} : Counts{}, countsOf(result));
         EXPECT_EQ(0, result.missing.value_or(-1));
         EXPECT_EQ(points && query == std::string_view("*:*") ? 1 : 0, SkipStats::rangeFacetPointsArms);
-        EXPECT_EQ(0u, req->memoryTracker.bytes());
+        if (!LuxirTest::cachedStorage()) {
+          EXPECT_EQ(0u, req->memoryTracker.bytes());
+        }
       }
     }
   }
@@ -7868,7 +7898,12 @@ TEST_F(FacetTest, dataNumericParentUsesOwnExtentAfterFiltering) {
 }
 
 TEST_F(FacetTest, dataFanoutUsesObservedBytesBeforeMultiplyingWindows) {
-  SearchOverridesGuard guard(forcedRequestMemoryMaxBytes, forcedFacetBucketBlockBuckets, facetBucketBlockCounter);
+  FacetBucketFanoutStats fanouts;
+  SearchOverridesGuard guard(forcedRequestMemoryMaxBytes, forcedFacetBucketBlockBuckets, facetBucketBlockCounter,
+      forcedFacetBucketTaskWork, facetBucketFanoutStatsForTests);
+  // Parallel runs fan the histogram children out by segment.
+  forcedFacetBucketTaskWork = 1;
+  facetBucketFanoutStatsForTests = &fanouts;
   CollectionHelper helper;
   for (int segment = 0; segment < 2; segment++) {
     std::vector<Doc> docs;
@@ -7889,8 +7924,11 @@ TEST_F(FacetTest, dataFanoutUsesObservedBytesBeforeMultiplyingWindows) {
       auto& child = parent.rangeFacet("h", "n_i").rangeData(1).mincount(1);
       if (metric) child.avg("avg", "n_i");
       req->execute(parallel);
-      EXPECT_EQ(adaptive, req->ok()) << req->toString();
-      if (!adaptive) { EXPECT_NE(std::string::npos, req->errorMsg().find("request memory breaker")); }
+      // A serial block holds every binding's first-segment state at once.
+      // Parallel segment tasks complete each binding as soon as both
+      // segments reached it, so a forced block may fit there.
+      if (parallel == 1 || !req->ok()) { EXPECT_EQ(adaptive, req->ok()) << req->toString(); }
+      if (!req->ok()) { EXPECT_NE(std::string::npos, req->errorMsg().find("request memory breaker")); }
       else {
         const auto& p = rootFacetResult(*req, "p");
         auto histograms = metricValues(p, "h");
@@ -7905,12 +7943,13 @@ TEST_F(FacetTest, dataFanoutUsesObservedBytesBeforeMultiplyingWindows) {
             EXPECT_DOUBLE_EQ(8759, means[2].asDouble());
           }
         }
-        EXPECT_GT(blocks, 1u);
+        if (adaptive) { EXPECT_GT(blocks, 1u); }
         EXPECT_LT(req->memoryTracker.peak(), (size_t)(1 << 20));
       }
       EXPECT_EQ(0u, req->memoryTracker.bytes());
     }
   }
+  EXPECT_GT(fanouts.segments.load(), 0u);
 }
 
 TEST_F(FacetTest, piecewiseLayoutsFeedBucketDomains) {

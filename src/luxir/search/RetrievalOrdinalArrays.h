@@ -92,14 +92,13 @@ struct RetrievalBatch::OrdinalArrayRun {
     std::optional<OrdColReader::Points::CheckedBlock> prediction;
 
     uint64_t firstBlock() const { return start.begin(run.input.intervals) / OrdColReader::BLOCK_SIZE; }
-    bool needsRecord() const { return run.points.predicted() && !prediction; }
+    bool needsRecord() const { return run.points.hasBlockRecords() && !prediction; }
     ReadRange range() const;
     void copyPrediction(ReadView record);
     std::array<Window, 2> split() const;
 
     bool decode(RetrievalBatch& batch, ReadView bytes, auto&& visit) const {
       assert(!needsRecord());
-      auto view = packed.window.bind(bytes);
       auto walk = [&](auto&& ordinalAt) {
         uint32_t used = 0;
         auto slices = std::span(run.input.intervals);
@@ -114,11 +113,10 @@ struct RetrievalBatch::OrdinalArrayRun {
       };
       if (prediction) {
         auto base = prediction->block() * OrdColReader::BLOCK_SIZE;
-        return walk([&](uint64_t rank) {
-          auto local = (uint32_t)(rank - base);
-          return run.points.predictedOrd(local, *prediction, view.select64(local));
-        });
+        OrdColReader::Points::BlockOrds ords(run.points, *prediction, packed.window, bytes);
+        return walk([&](uint64_t rank) { return ords.ordAt((uint32_t)(rank - base)); });
       }
+      auto view = packed.window.bind(bytes);
       return walk([&](uint64_t rank) { return run.points.directOrd((int64_t)rank, view); });
     }
   };
@@ -127,7 +125,7 @@ struct RetrievalBatch::OrdinalArrayRun {
     return cursor.begin(input.intervals) / OrdColReader::BLOCK_SIZE;
   }
   bool needsRecord(const Cursor& cursor) const {
-    return points.predicted() && (!previous || previous->block() != blockAt(cursor));
+    return points.hasBlockRecords() && (!previous || previous->block() != blockAt(cursor));
   }
   Window selectRecord(RetrievalBatch& batch, Cursor& cursor, uint32_t& remaining);
   Window nextWindow(RetrievalBatch& batch, Cursor& cursor, uint32_t& remaining,

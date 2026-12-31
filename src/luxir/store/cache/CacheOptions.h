@@ -63,9 +63,13 @@ struct CacheOptions {
   // Headroom the background coordinator keeps under capacityBytes. Zero disables background eviction;
   // the headroom coordinator still services pressure drains and closed-file grace periods.
   uint64_t reclaimReserveBytes = 64 * 1024 * 1024;
+  // How long a required ask that finds the cap reached keeps reclaiming and waiting for fills, pins
+  // and other asks to give room back before it fails, unless its request's deadline comes first.
+  uint64_t admissionWaitMs = 2000;
   uint32_t restoredSkips = 8;  // Sweeps of the clock hand that pass over a chunk a scan found pinned.
   uint64_t maxReadBytes = 4 * 1024 * 1024;  // Size cap of one source op, merged runs included.
   double mergeAmplification = 1.25;  // Bytes read over bytes asked that a merge across a gap may reach.
+  uint64_t mergeGapBytes = 0;  // A gap a merge reads through whatever it amplifies. Zero: the source's.
   uint32_t transientRetries = 3;  // Reissues of one shared fetch whose op reported EAGAIN.
   std::function<void(HookPoint)> testHook;  // Called at each HookPoint when set.
   std::function<bool()> testFailDiscard;    // When set and true, the next discard of chunk memory fails.
@@ -131,9 +135,11 @@ struct CacheStats {
   uint64_t fetchRetries = 0;
   uint64_t joins = 0;             // Required asks that waited on a fetch another ask started.
   uint64_t gapBytes = 0;          // Bytes read only because a merge crossed them.
-  uint64_t advisoryDropped = 0;
+  uint64_t advisoryDropped = 0;   // Advice not read: no room, or its context expired while queued.
   uint64_t admissionAttempts = 0; // Reclaim attempts run for a required ask.
+  uint64_t admissionWaits = 0;    // Of those, attempts made after waiting for room: the first did not fit.
   uint64_t admissionFailures = 0;
+  uint64_t finishedEvictions = 0; // Chunks retired first because their one-pass reader was done.
   uint64_t rescues = 0;           // Retired chunks an asker took back.
   uint64_t passes = 0;
   uint64_t passNs = 0;
@@ -145,6 +151,13 @@ struct CacheStats {
   uint64_t discardFailures = 0;
   uint64_t scannedNodes = 0;
   uint64_t scannedRecords = 0;
+  uint64_t itemCheckouts = 0;        // Item loans taken: one per recording file-bound item read.
+  uint64_t itemCheckoutDeclines = 0; // Checkouts refused because no record node could be had.
+  uint64_t itemLoans = 0;            // Item loans open now.
+  // Sum over pool shards of each shard's peak of open loans: a bound on how many were open at
+  // once. Threads keep to their own shard, so with fewer threads than shards it is the sum of
+  // each thread's peak.
+  uint64_t itemLoanPeak = 0;
 };
 
 } // namespace luxir::cache

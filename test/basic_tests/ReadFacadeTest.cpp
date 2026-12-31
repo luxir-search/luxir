@@ -1,11 +1,14 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
+#include <CLI/CLI.hpp>
 #include "luxir/store/ReadAdvice.h"
 #include "luxir/store/StorageReadError.h"
 #include <future>
 #include <barrier>
 #include <latch>
 #include <semaphore>
+#include <set>
+#include <thread>
 #include "luxir/index/PostingsWriter.h"
 #include "luxir/reader/RowReadAhead.h"
 #include "luxir/reader/SkipStats.h"
@@ -13,10 +16,12 @@
 #include "luxir/search/RetrievalFrontier.h"
 #include "luxir/store/FSDirectory.h"
 #include "luxir/store/FetchOutcome.h"
+#include "luxir/store/OperationReadScope.h"
 #include "luxir/store/ReadRound.h"
 #include "luxir/store/ReadScopeAccess.h"
 #include "luxir/store/ReadScopeBinding.h"
 #include "luxir/util/Signal.h"
+#include "luxir/util/random.h"
 #include "luxir/store/VerifiedDirectory.h"
 #include "luxir/store/cache/RangeCache.h"
 #include "test/LuxirTest.h"
@@ -127,11 +132,13 @@ public:
   std::optional<ReadView> tryPin(cache::Ledger& ledger, cache::FileState& file, ReadExtent extent,
       PartKind kind) override { ++calls; return inner->tryPin(unwrap(ledger), file, extent, kind); }
   cache::SubmitResult submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
-      std::span<const cache::CacheRead> advisory, std::span<cache::CacheResult> results, RequestControl* caller) noexcept override {
-    return inner->submit(unwrap(ledger), required, advisory, results, caller);
+      std::span<const cache::CacheRead> advisory, std::span<cache::CacheResult> results, RequestControl* caller,
+      const ReadContextPtr& context) noexcept override {
+    return inner->submit(unwrap(ledger), required, advisory, results, caller, context);
   }
   void adopt(cache::Ledger& parent, cache::Ledger& round) noexcept override { inner->adopt(unwrap(parent), unwrap(round)); }
   void release(cache::Ledger& ledger) noexcept override { inner->release(unwrap(ledger)); }
+  void finishedReading(cache::FileState& file, ReadExtent extent) noexcept override { inner->finishedReading(file, extent); }
 };
 
 std::shared_ptr<cache::RangeCache> productionCore(const std::shared_ptr<AllocationAccount>& allocations) {
@@ -358,6 +365,48 @@ TEST(ReadFacadeTest, ProductionFacadePropagatesLedgerAndPinAdmissionFailuresAndR
     EXPECT_EQ(ops, input->snapshot().ops);
   }
   EXPECT_EQ(0u, pins->bytes.load());
+}
+
+// Every decision matches a plain set of charged pages, whatever the order, and a refusal changes nothing.
+TEST(ReadFacadeTest, PinAdmissionChargesTheUnionOfItsRanges) {
+  cache::CacheOptions options;
+  options.chunkBytes = 4 * CHUNK;
+  options.capacityBytes = 16ULL << 20;
+  auto allocations = std::make_shared<Allocations>();
+  auto core = std::make_shared<cache::RangeCache>(options, allocations);
+  std::vector<std::unique_ptr<InputFile>> files;
+  for (uint64_t bytes : {40 * options.chunkBytes, 23 * options.chunkBytes + 17, 9 * CHUNK + 1}) {
+    files.push_back(std::make_unique<InputFile>(core, testSource(bytes), allocations));
+  }
+  SplitMix64 rng(1);
+  int refused = 0;
+  for (int batch = 0; batch < 600; ++batch) {
+    std::vector<std::array<uint64_t, 3>> reads;  // file, offset, length
+    for (int i = 0; i < 60; ++i) {
+      uint64_t file = rng() % files.size(), size = files[file]->size(), offset = rng() % size;
+      uint64_t longest = i % 5 ? 800 : 3 * options.chunkBytes;
+      reads.push_back({file, offset, std::min(rng() % longest, size - offset)});
+      if (i % 7 == 0) reads.push_back(reads[rng() % reads.size()]);
+    }
+    if (batch % 3 == 0) std::ranges::sort(reads);
+    uint64_t ceiling = batch % 4 ? rng() % (64 * options.chunkBytes) : UINT64_MAX;
+    ReadScopeAccess::PinAdmission admission(ceiling, std::pmr::get_default_resource());
+    std::set<std::pair<uint64_t, uint64_t>> held;
+    for (auto [file, offset, length] : reads) {
+      auto all = held;
+      if (length) {
+        uint64_t size = files[file]->size(), last = std::min(offset + length + kReadViewSlack, size) - 1;
+        uint64_t end = std::min((last / options.chunkBytes + 1) * options.chunkBytes, size);
+        for (uint64_t at = offset / options.chunkBytes * options.chunkBytes; at < end; at += CHUNK) all.emplace(file, at);
+      }
+      bool fits = all.size() * CHUNK <= ceiling;
+      auto part = ReadPart::wholeFile(*files[file], PartKind::DOCS);
+      ASSERT_EQ(fits, admission.add(part.subrange(offset, length))) << batch << " " << file << " " << offset;
+      if (fits) held = std::move(all);
+      else ++refused;
+    }
+  }
+  EXPECT_GT(refused, 1000);
 }
 
 TEST(ReadFacadeTest, CachedSegmentSlicesReachTheInlinePinPath) {
@@ -587,6 +636,40 @@ TEST(ReadFacadeTest, RequestPinCeilingNamesThePinLimit) {
   EXPECT_EQ(0, req->memoryTracker.bytes());
 }
 
+TEST(ReadFacadeTest, ScopesHandTheirContextToTheSourcesOfTheirFills) {
+  Cached h;
+  auto context = std::make_shared<ReadContext>();
+  auto ops = [&](size_t expected) {
+    for (int i = 0; i < 5000 && h.counted->snapshot().submissions.size() < expected; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return h.counted->snapshot().submissions;
+  };
+  {
+    ReadScope scope(ReadRole::REQUEST, h.pins, context);
+    EXPECT_EQ(context, scope.context());
+    scope.pin(h.range(0, 1));
+    {
+      ReadRound round(scope);
+      round.require(h.range(CHUNK, 1));
+      round.submit(); round.wait(); round.adopt();
+    }
+    {
+      ReadRound round(scope);  // Advice alone takes the scope owner's path, not a round's.
+      round.advise(h.range(2 * CHUNK, 1));
+      round.submit();
+    }
+    ASSERT_EQ(3u, ops(3).size());
+  }
+  OperationReadScope operation(context);
+  operation.scope.pin(h.range(3 * CHUNK, 1));
+  auto seen = ops(4);
+  ASSERT_EQ(4u, seen.size());
+  for (const auto& op : seen) EXPECT_EQ(context.get(), op.context) << "op at " << op.offset;
+  ReadScope plain(ReadRole::OPERATION, h.pins);
+  EXPECT_EQ(nullptr, plain.context());
+}
+
 TEST(ReadFacadeTest, EmptyCachedExtentsDoNotConstructALedger) {
   Cached h;
   auto empty = h.range(h.file->size(), 0);
@@ -643,6 +726,35 @@ TEST(ReadFacadeTest, RoundsIssueAcrossEnginesAndKeepIndependentResults) {
   EXPECT_EQ(metadata, a.allocations->bytes.load());
 }
 
+TEST(ReadFacadeTest, ScopesCountTheCachedReadsTheyWaitFor) {
+  Cached h;
+  RAMDir ram;
+  auto output = ram.createFile("d");
+  OutputStream out(output.get());
+  out.writeBytes("direct");
+  out.close(); ram.finishFile(*output);
+  auto direct = ram.openFile("d");
+  ReadCounts counts;
+  ReadScope scope(ReadRole::REQUEST, h.pins, {}, nullptr, nullptr, &counts);
+  auto expect = [&](uint64_t rounds, uint64_t ranges, uint64_t bytes) {
+    EXPECT_EQ(rounds, counts.rounds.load()); EXPECT_EQ(ranges, counts.ranges.load()); EXPECT_EQ(bytes, counts.bytes.load());
+  };
+  scope.pin(h.range(4, 3));
+  scope.pin(h.range(4, 3));  // Already protected: no round.
+  scope.pin(ReadPart::wholeFile(*direct, PartKind::DOCS).whole());
+  expect(1, 1, 3);
+  {
+    ReadRound round(scope);
+    round.require(h.range(CHUNK, 5)); round.require(h.range(2 * CHUNK, 2));
+    round.require(ReadPart::wholeFile(*direct, PartKind::DOCS).whole());
+    round.advise(h.range(3 * CHUNK, 1));
+    round.submit(); round.wait(); round.adopt();
+  }
+  expect(2, 3, 10);
+  { ReadRound advice(scope); advice.advise(h.range(0, 1)); advice.submit(); }
+  expect(2, 3, 10);
+}
+
 TEST(ReadFacadeTest, AdviceOutlivesRoundAndDemandJoinsItsFetch) {
   auto gate = std::make_shared<GatedReadSource>(testSource());
   Cached h(gate);
@@ -674,6 +786,45 @@ TEST(ReadFacadeTest, AdvisoryLedgerAdmissionDropsWhileRequiredAdmissionFails) {
   EXPECT_THROW(scope.pin(h.range(4, 3)), std::runtime_error);
   h.allocations->admit = true;
   EXPECT_EQ("efg", std::string_view(scope.pin(h.range(4, 3))));
+}
+
+TEST(ReadFacadeTest, AdviceBudgetDropsAdviceOverTheCapAndNeverRefusesDemand) {
+  Cached h;
+  AdviceBudget budget(4);
+  ReadScope scope(ReadRole::REQUEST, h.pins, {}, &budget);
+  {
+    ReadRound round(scope);
+    round.advise(h.range(4, 3));  // 3 of 4 bytes
+    round.advise(h.range(0, 2));  // would reach 5: dropped
+    round.submit(); round.wait();
+  }
+  EXPECT_EQ(3u, budget.bytes());
+  ReadRound demand(scope);
+  auto slot = demand.require(h.range(0, 2));  // required reads ignore the cap
+  demand.submit(); demand.wait();
+  EXPECT_TRUE(demand.ok(slot));
+  EXPECT_EQ(3u, budget.bytes());
+}
+
+TEST(ReadFacadeTest, AdviceBudgetZeroIsUnlimited) {
+  AdviceBudget budget(0);
+  EXPECT_TRUE(budget.take(uint64_t(1) << 40));
+  EXPECT_TRUE(budget.take(uint64_t(1) << 40));
+  AdviceBudget capped(10);
+  EXPECT_TRUE(capped.take(10));
+  EXPECT_FALSE(capped.take(1));
+}
+
+TEST(ReadFacadeTest, RequestReadAheadCapComesFromSearchConfig) {
+  CollectionHelper helper;
+  auto request = localReq(helper.getSearchEngine());
+  EXPECT_EQ(256u << 20, request->searchConfig.read_ahead_max_bytes);
+  EXPECT_EQ(0u, request->adviceDeclaredBytes());
+  LuxirConfig config;
+  CLI::App app;
+  config.addOptions(app);
+  app.parse("--search.read-ahead-max-bytes 1MiB");
+  EXPECT_EQ(1u << 20, config.search.read_ahead_max_bytes);
 }
 
 TEST(ReadFacadeTest, DestroyedRoundDiscardsDuringUnwind) {
@@ -1142,8 +1293,8 @@ TEST(ReadFacadeTest, CachedRowAdviceSurvivesItsBatchWithoutPinning) {
     ahead.sparseAt(0, 2, [&](int64_t k) { ahead.queueRows(k * 2 * CHUNK, k * 2 * CHUNK + 1); });
   }
   // The batch has returned and its scope is gone while every source completion is held.
-  // The page-rounded windows protect their 16-byte overread into the following chunks.
-  for (int i = 0; i < 4; ++i) {
+  // Each row is read with its own chunk and no other.
+  for (int i = 0; i < 2; ++i) {
     awaitPending(*gate, 1);
     gate->complete(gate->pending().front());
   }
@@ -1275,4 +1426,120 @@ TEST(ReadFacadeTest, ConcurrentFirstPinsWaitForOneInitializerAndRetryAfterFailur
     EXPECT_EQ(1u, pins->charges.load());
     EXPECT_EQ(CHUNK, pins->bytes.load());
   }
+}
+
+namespace {
+// A cold file on the production cache over `source`, its ops counted.
+struct ColdFile {
+  std::shared_ptr<Allocations> allocations = std::make_shared<Allocations>();
+  std::shared_ptr<cache::RangeCache> core = productionCore(allocations);
+  std::shared_ptr<Pins> pins = std::make_shared<Pins>();
+  std::shared_ptr<CountingReadSource> counted;
+  std::shared_ptr<InputFile> file;
+  explicit ColdFile(std::shared_ptr<ReadSource> source)
+      : counted(std::make_shared<CountingReadSource>(std::move(source))),
+        file(std::make_shared<InputFile>(core, counted, allocations)) {}
+  ReadRange at(uint64_t offset) { return ReadPart(*file, 0, file->size(), PartKind::DOCS).subrange(offset, 1); }
+};
+char byteAt(uint64_t offset) { return (char)('a' + offset % 26); }
+std::shared_ptr<ReadSource> slowSource(std::chrono::milliseconds latency) {
+  return std::make_shared<DelayingReadSource>(testSource(), ReadDelay{.latency = latency});
+}
+std::shared_ptr<ReadContext> readContext(std::chrono::steady_clock::time_point deadline, std::stop_token stop = {}) {
+  auto context = std::make_shared<ReadContext>();
+  context->deadline = deadline;
+  context->stop = std::move(stop);
+  return context;
+}
+std::string errorCode(std::exception_ptr error) {
+  try { std::rethrow_exception(error); }
+  catch (const ApiError& e) { return e.code; }
+  catch (...) {}
+  return "unclassified";
+}
+} // namespace
+
+TEST(ReadFacadeTest, ADeadlineEndsAColdRoundWaitingOnASlowSource) {
+  ColdFile h(slowSource(500ms));
+  auto started = std::chrono::steady_clock::now();
+  {
+    ReadScope scope(ReadRole::REQUEST, h.pins, readContext(started + 20ms));
+    ReadRound round(scope);
+    auto slot = round.require(h.at(CHUNK));
+    round.submit(); round.wait();
+    ASSERT_FALSE(round.ok(slot));
+    EXPECT_EQ("deadline_exceeded", errorCode(round.error(slot)));
+    EXPECT_LT(std::chrono::steady_clock::now() - started, 400ms);
+  }
+  EXPECT_EQ(0u, h.pins->bytes.load());
+  ReadScope later(ReadRole::REQUEST, h.pins);  // The abandoned fill gave its chunk back.
+  EXPECT_EQ(byteAt(CHUNK), later.pin(h.at(CHUNK)).data()[0]);
+}
+
+TEST(ReadFacadeTest, ACancelEndsAColdPinWaitingOnASlowSource) {
+  ColdFile h(slowSource(10s));
+  std::stop_source stop;
+  ReadScope scope(ReadRole::REQUEST, h.pins, readContext(std::chrono::steady_clock::time_point::max(), stop.get_token()));
+  std::jthread cancel([&] { std::this_thread::sleep_for(20ms); stop.request_stop(); });
+  try { scope.pin(h.at(0)); FAIL() << "pin outlived its cancel"; }
+  catch (const ApiError& e) { EXPECT_EQ("request_cancelled", e.code); }
+}
+
+TEST(ReadFacadeTest, AReadJoiningAnAbandonedFillReadsTheRangeAgain) {
+  ColdFile h(slowSource(200ms));
+  auto context = readContext(std::chrono::steady_clock::now() + 20ms);
+  ReadScope expiring(ReadRole::REQUEST, h.pins, context), patient(ReadRole::REQUEST, h.pins);
+  ReadRound first(expiring), second(patient);
+  auto a = first.require(h.at(CHUNK)), b = second.require(h.at(CHUNK));
+  first.submit(); second.submit();
+  first.wait(); second.wait();
+  EXPECT_FALSE(first.ok(a));
+  ASSERT_TRUE(second.ok(b));
+  EXPECT_EQ(byteAt(CHUNK), second.view(b).data()[0]);
+  auto ops = h.counted->snapshot().submissions;  // One shared fill, then the patient reader's own.
+  ASSERT_EQ(2u, ops.size());
+  EXPECT_EQ(context.get(), ops[0].context);
+  EXPECT_EQ(nullptr, ops[1].context);
+}
+
+TEST(ReadFacadeTest, PreadSourcesNeverStartOpsPastTheirDeadlineOrCancel) {
+  std::string path = (std::filesystem::temp_directory_path() / "luxir-deadline-XXXXXX").string();
+  ASSERT_NE(nullptr, ::mkdtemp(path.data()));
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  FSDirectory fs(path);
+  auto output = fs.createFile("f");
+  OutputStream out(output.get());
+  std::string data(2 * CHUNK, 0);
+  for (uint64_t i = 0; i < data.size(); ++i) data[i] = byteAt(i);
+  out.writeBytes(data);
+  out.close(); fs.finishFile(*output);
+  ColdFile h(fs.openSource("f"));
+  std::stop_source stop;
+  stop.request_stop();
+  for (auto context : {readContext(std::chrono::steady_clock::now()), readContext(std::chrono::steady_clock::time_point::max(), stop.get_token())}) {
+    ReadScope scope(ReadRole::REQUEST, h.pins, context);
+    ReadRound round(scope);
+    auto slot = round.require(h.at(CHUNK));
+    round.submit(); round.wait();
+    ASSERT_FALSE(round.ok(slot));
+    EXPECT_EQ(context->stop.stop_requested() ? "request_cancelled" : "deadline_exceeded", errorCode(round.error(slot)));
+  }
+  ReadScope later(ReadRole::REQUEST, h.pins);
+  EXPECT_EQ(byteAt(CHUNK), later.pin(h.at(CHUNK)).data()[0]);
+}
+
+TEST(ReadFacadeTest, ASearchHandsItsDeadlineAndCancellationToEveryReadScope) {
+  CollectionHelper helper;
+  auto req = localReq(helper.getSearchEngine());
+  std::stop_source stop;
+  auto deadline = std::chrono::steady_clock::now() + 1h;
+  req->control.bindCancellation(stop.get_token(), deadline);
+  req->execute();
+  auto& context = req->readScope.context();
+  ASSERT_NE(nullptr, context);
+  EXPECT_EQ(deadline, context->deadline);
+  EXPECT_EQ(context, req->makeReadScope().context());
+  EXPECT_FALSE(context->expired());
+  stop.request_stop();
+  EXPECT_TRUE(context->expired());
 }

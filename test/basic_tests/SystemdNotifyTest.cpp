@@ -44,7 +44,7 @@ public:
     path = (std::filesystem::temp_directory_path() /
             ("luxir_notify_" + std::to_string(::getpid()))).string();
     ::unlink(path.c_str());
-    fd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    fd = ::socket(AF_UNIX, SOCK_DGRAM, 0);
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
@@ -64,7 +64,15 @@ public:
   }
 };
 
-class SystemdNotifyTest : public LuxirTest {};
+class SystemdNotifyTest : public LuxirTest {
+protected:
+  void SetUp() override {
+    LuxirTest::SetUp();
+#ifndef __linux__
+    GTEST_SKIP() << "systemd notification is Linux only";
+#endif
+  }
+};
 
 TEST_F(SystemdNotifyTest, SendsStateToNotifySocket) {
   NotifySocket socket;

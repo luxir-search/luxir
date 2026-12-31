@@ -52,7 +52,7 @@ const std::string* HttpPluginRequest::queryParam(std::string_view name) const {
 }
 
 void HttpRouteRegistry::add(std::string method, std::string pattern, HttpHandler handler, bool mutating,
-                            bool admin) {
+                            bool admin, HttpRouteExecutor executor) {
   if (isFrozen) throw std::logic_error("http route registry is frozen; routes must be added during startup");
   constexpr std::array<std::string_view, 5> methods = {"GET", "POST", "PUT", "DELETE", "HEAD"};
   if (std::ranges::find(methods, std::string_view(method)) == methods.end())
@@ -101,7 +101,8 @@ void HttpRouteRegistry::add(std::string method, std::string pattern, HttpHandler
   auto& allow = allowByPattern[pattern];
   if (!allow.empty()) allow += ", ";
   allow += method;
-  list.push_back({std::move(method), std::move(pattern), std::move(segments), std::move(handler), mutating, admin});
+  list.push_back({std::move(method), std::move(pattern), std::move(segments), std::move(handler), mutating, admin,
+                  executor});
 }
 
 std::optional<HttpRouteRegistry::Match> HttpRouteRegistry::match(std::string_view path) const {

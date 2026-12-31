@@ -39,6 +39,7 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <future>
 #include <latch>
 #include <memory>
 #include <memory_resource>
@@ -278,7 +279,6 @@ TEST_F(VectorIndexBuilderTest, truncatedFieldBuildsOverlayOnPrefix) {
     EXPECT_EQ(meta.dims, 2);
     EXPECT_EQ(meta.engine, *c.ann.codec == api::VectorAnnDef::Codec::PQ
         ? VectorAuxMeta::ENGINE_IVFPQ : VectorAuxMeta::ENGINE_IVFRABITQ);
-    EXPECT_EQ(meta.cosineNormalizeColumnOnRescore, (int32_t)!c.normalizeOnWrite);
 
     auto ids = runKnnIds(h.getSearchEngine(), "embedding_v", {3.0f, 5.0f, 100.0f, -100.0f}, 1,
                          /*nprobe=*/2, /*refineCandidates=*/80);
@@ -404,7 +404,7 @@ TEST_F(VectorIndexBuilderTest, ivfListsServeIdenticallyFromFsDirectoryMmap) {
     ASSERT_NE(fsAux, nullptr);
     auto* fsIvf = dynamic_cast<faiss::IndexIVF*>(fsAux->getFaissIndex());
     ASSERT_NE(fsIvf, nullptr);
-    ASSERT_NE(dynamic_cast<MmapInvertedLists*>(fsIvf->invlists), nullptr);
+    ASSERT_NE(dynamic_cast<OverlayInvertedLists*>(fsIvf->invlists), nullptr);
 
     constexpr int K = 10;
     std::vector<float> query{3.0f, 4.0f, 1.0f, 0.5f};
@@ -470,7 +470,6 @@ TEST_F(VectorIndexBuilderTest, buildAcrossMultipleSegments) {
     EXPECT_EQ(meta.dims, 3);
     EXPECT_EQ(meta.pqM, 3);
     EXPECT_EQ(meta.metric, (int32_t)luxir::api::VectorMetric::L2);
-    EXPECT_EQ(meta.cosineNormalizeColumnOnRescore, 0);
   }
 }
 
@@ -585,6 +584,36 @@ TEST_F(VectorIndexBuilderTest, plainCommitDoesNotAutoBuild) {
   resetVectorBuildCounters();
   h.commit({"*"});
   EXPECT_EQ(vectorCommitBuildCount(), 1);
+}
+
+// A client waiting for background work to settle (Elasticsearch's
+// merges.current) must also wait for a running overlay build.
+TEST_F(VectorIndexBuilderTest, statsReportRunningOverlayBuildUntilPublished) {
+  ForceIvfGuard forceIvf;
+  IvfTestGuard guard;
+  CollectionHelper h("main");
+  enableL2OnVecSuffix(h.collection(), pqAnn(2, 1, 1), 4);
+  for (int i = 0; i < 80; i++) {
+    h.index(flatdoc("id", "a" + std::to_string(i),
+                    "embedding_v", std::vector<float>{(float)i, 0.0f, 1.0f, 0.0f}));
+  }
+  auto iw = h.getIndexWriter();
+  EXPECT_EQ(iw->stats(false).vectorOverlayBuilds, 0u);
+
+  std::latch entered(1), release(1);
+  luxir::Signal::listen("vectorBuildField", [&](void*, void*, void*) -> void* {
+    entered.count_down();
+    release.wait();
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { luxir::Signal::unlisten("vectorBuildField"); });
+  auto commit = std::async(std::launch::async, [&] { h.commit({"*"}); });
+  entered.wait();
+  EXPECT_EQ(iw->stats(false).vectorOverlayBuilds, 1u);
+  release.count_down();
+  commit.get();
+  EXPECT_EQ(iw->stats(false).vectorOverlayBuilds, 0u);
+  EXPECT_EQ(vectorOverlays(readIndexInfo(iw->dir)).size(), 1u);
 }
 
 TEST_F(VectorIndexBuilderTest, carryForwardBuildsOnlyNewAboveThresholdSegment) {
@@ -1107,7 +1136,7 @@ TEST_F(VectorIndexBuilderTest, mergeRetainsInputsUntilAllActiveOverlaysCanBeBuil
     VectorBuildFailureGuard fail("b_v");
     EXPECT_FALSE(force().success);
   }
-  EXPECT_FALSE(iw->testMergeRunning());
+  EXPECT_TRUE(eventually([&] { return !iw->testMergeRunning(); }));
   EXPECT_EQ(2u, h.durableSegmentCount());
   EXPECT_EQ(files, vectorOverlayFiles(iw->dir));
   EXPECT_EQ(1, vectorMergeBuildCount());
@@ -1160,7 +1189,7 @@ TEST_F(VectorIndexBuilderTest, mergedPostingsReaderFailureRestoresSourcesAndClea
   }
   luxir::Signal::unlisten("mergedPostingsReader");
 
-  EXPECT_FALSE(iw->testMergeRunning());
+  EXPECT_TRUE(eventually([&] { return !iw->testMergeRunning(); }));
   auto failure = iw->testLastMergeFailure();
   ASSERT_TRUE(failure.has_value());
   EXPECT_EQ(failure->phase, "merged_postings_reader");
@@ -1505,8 +1534,6 @@ TEST_F(VectorIndexBuilderTest, cosineNormalizeOnWriteBuildsInnerProductIndex) {
 
   auto info = readIndexInfo(h.getIndexWriter()->dir);
   auto& aux = onlyVectorOverlay(info);
-  auto meta = readVectorAuxMeta(aux);
-  EXPECT_EQ(meta.cosineNormalizeColumnOnRescore, 0);
   auto idx = readFaissIndex(h.getIndexWriter()->dir, aux.files[0].name);
   EXPECT_EQ(idx->metric_type, faiss::METRIC_INNER_PRODUCT);
   EXPECT_EQ(idx->ntotal, 80);
@@ -1537,8 +1564,6 @@ TEST_F(VectorIndexBuilderTest, normalizedFlagSkipsRenorm) {
 
   auto info = readIndexInfo(h.getIndexWriter()->dir);
   auto& aux = onlyVectorOverlay(info);
-  auto meta = readVectorAuxMeta(aux);
-  EXPECT_EQ(meta.cosineNormalizeColumnOnRescore, 0);
   auto idx = readFaissIndex(h.getIndexWriter()->dir, aux.files[0].name);
   EXPECT_EQ(idx->ntotal, 80);
 }
@@ -1603,7 +1628,6 @@ TEST_F(VectorIndexBuilderTest, cosineTransformChunkBoundaries) {
     auto& dir = h.getIndexWriter()->dir;
     auto info = readIndexInfo(dir);
     auto aux = VectorAuxReader::open(dir, onlyVectorOverlay(info), false);
-    ASSERT_TRUE(aux->shouldNormalizeColumnOnCosineRescore());
     auto* index = aux->getFaissIndex();
     ASSERT_EQ(index->ntotal, 80);
     ASSERT_NE(aux->getRotation(), nullptr);
@@ -1991,4 +2015,22 @@ TEST_F(VectorIndexBuilderTest, overlayGenerationSurvivesPublishedDropAndRestart)
   auto info = readIndexInfo(h.getIndexWriter()->dir);
   EXPECT_EQ(1u, onlyVectorOverlay(info).gen);
   EXPECT_NE(oldName, onlyVectorOverlay(info).files.front().name);
+}
+
+TEST_F(VectorIndexBuilderTest, defaultPolicyBuildsRaBitQOverlaysFromTrainingFloor) {
+  CollectionHelper h("main");
+  enableL2OnVecSuffix(h.collection(), rabitqAnn(), 4);
+  std::mt19937 rng(11);
+  std::normal_distribution<float> gauss;
+  // Committed one segment at a time: below the RaBitQ floor, then above it.
+  for (int n : {(int)VectorIndexBuilder::ivfRaBitQMinTrainingVectors - 1,
+                (int)VectorIndexBuilder::ivfRaBitQMinTrainingVectors}) {
+    for (int i = 0; i < n; i++) h.index(flatdoc("id", std::to_string(n) + "_" + std::to_string(i),
+        "embedding_v", std::vector<float>{gauss(rng), gauss(rng), gauss(rng), gauss(rng)}));
+    h.commit({"*"});
+  }
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(reader->segments().size(), 2u);
+  EXPECT_EQ(reader->segments()[0].getAuxReader("vec.embedding_v"), nullptr);
+  EXPECT_NE(reader->segments()[1].getAuxReader("vec.embedding_v"), nullptr);
 }

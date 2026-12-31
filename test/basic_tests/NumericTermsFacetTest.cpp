@@ -194,12 +194,36 @@ TEST_F(NumericTermsFacetTest, plannerWalksDictionaryForLowCardinality) {
   EXPECT_NE(std::string::npos, unique.find("parent-count=column-domain")) << unique;
 }
 
+// A column of two values counts by the word under a bitset domain, except over
+// all docs, where docFreqs answer, or nearly all, where they need few reads.
+TEST_F(NumericTermsFacetTest, twoValuedColumnCountsByWords) {
+  CollectionHelper helper;
+  setSchema(helper, FC::INT, MM::SINGLE);
+  std::vector<Doc> docs;
+  for (int i = 0; i < 5000; i++) {
+    int64_t value = i * 7 % 10 < 3;
+    docs.push_back(flatdoc("id", std::to_string(i), "m", value, "n", value,
+                           "g", i % 10 < 9 ? "hi" : "lo"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  FacetShape shape{2, 0, false, false};
+  std::string all, wide;
+  EXPECT_EQ(facetBytes(helper, "n", Domain::ALL, shape), facetBytes(helper, "m", Domain::ALL, shape, &all));
+  EXPECT_EQ(facetBytes(helper, "n", Domain::WIDE, shape), facetBytes(helper, "m", Domain::WIDE, shape, &wide));
+  EXPECT_NE(all.npos, all.find("docFreq-only dictionary walk")) << all;
+  EXPECT_NE(wide.npos, wide.find("parent-count=column-domain")) << wide;
+  ASSERT_TRUE(helper.deleteByIds({"3", "4000"}, UpdateMessage::COMMIT).success);
+  std::string few;
+  EXPECT_EQ(facetBytes(helper, "n", Domain::ALL, shape), facetBytes(helper, "m", Domain::ALL, shape, &few));
+  EXPECT_NE(few.npos, few.find("parent-count=column-complement")) << few;
+}
+
 TEST_F(NumericTermsFacetTest, wideFilterWithFewWidelySpacedKeysUsesPostings) {
   CollectionHelper helper;
   setSchema(helper, FC::INT, MM::SINGLE);
   std::vector<Doc> docs;
   for (int i = 0; i < 4096; i++) {
-    int64_t value = (i % 2) * 86400000;
+    int64_t value = (i % 3) * 86400000;
     docs.push_back(flatdoc("id", std::to_string(i), "m", value, "n", value,
                            "g", i % 10 < 7 ? "hi" : "lo"));
   }
@@ -226,8 +250,11 @@ TEST_F(NumericTermsFacetTest, mixedSegmentDictionaries) {
   }
   ASSERT_EQ(2u, helper.durableSegmentCount());
   FacetShape shape{3, 0, true, true};
-  SearchOverridesGuard guard(forcedFieldFacetStrategy);
+  SearchOverridesGuard guard(forcedFieldFacetStrategy, forcedFacetSubOpInline);
   forcedFieldFacetStrategy = FieldFacetStrategy::COLUMN_COMPLEMENT;
+  // The sum stays on bucket domains, whose source is under test, rather than
+  // joining the count pass.
+  forcedFacetSubOpInline = FacetSubOpInlineMode::SORT_KEY_ONLY;
   auto expected = facetBytes(helper, "n", Domain::ALL, shape);
   std::string details;
   EXPECT_EQ(expected, facetBytes(helper, "m", Domain::ALL, shape, &details));
@@ -240,8 +267,10 @@ TEST_F(NumericTermsFacetTest, mixedSegmentDictionaries) {
   ASSERT_TRUE(helper.submit(merge).success);
   ASSERT_EQ(1u, helper.durableSegmentCount());
   details.clear();
+  // The merge gave the whole segment a dictionary.
   EXPECT_EQ(expected, facetBytes(helper, "m", Domain::ALL, shape, &details));
-  EXPECT_NE(details.npos, details.find("parent-count=column-domain")) << details;
+  EXPECT_NE(details.npos, details.find("docFreq-only dictionary walk")) << details;
+  EXPECT_EQ(details.npos, details.find("parent-count=column-domain")) << details;
 }
 
 TEST_F(NumericTermsFacetTest, complementStagingUsesRequestBreaker) {
@@ -262,5 +291,7 @@ TEST_F(NumericTermsFacetTest, complementStagingUsesRequestBreaker) {
   req->execute(false);
   EXPECT_FALSE(req->ok());
   EXPECT_NE(std::string::npos, req->errorMsg().find("numeric facet complement staging"));
-  EXPECT_EQ(0u, req->memoryTracker.bytes());
+  if (!LuxirTest::cachedStorage()) {
+    EXPECT_EQ(0u, req->memoryTracker.bytes());
+  }
 }

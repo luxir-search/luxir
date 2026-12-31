@@ -38,6 +38,9 @@ public:
   }
 
   void listFiles(std::vector<FileInfo>& target) override { delegate.listFiles(target); }
+  void listPrefix(std::string_view namePrefix, std::vector<FileInfo>& target) override {
+    delegate.listPrefix(namePrefix, target);
+  }
   std::shared_ptr<ChecksumReader> openChecksum(std::string_view name, bool direct = false) override {
     return delegate.openChecksum(name, direct);
   }
@@ -63,6 +66,13 @@ public:
   Directory& underlying() override { return delegate.underlying(); }
   void linkFile(Directory& source, std::string_view name) override { delegate.linkFile(source, name); }
   Capabilities capabilities() const override { return delegate.capabilities(); }
+  uint64_t preferredMergeOutputFiles() const override { return delegate.preferredMergeOutputFiles(); }
+  std::chrono::milliseconds uploadMaxAge() const override { return delegate.uploadMaxAge(); }
+  void watchUploadFailures(std::function<void()> wake) override { delegate.watchUploadFailures(std::move(wake)); }
+  ManifestRecovery manifestRecovery() const override { return delegate.manifestRecovery(); }
+  void abandonFile(const std::string& name) override { delegate.abandonFile(name); }
+  void abandonPrefix(std::string_view prefix) override { delegate.abandonPrefix(prefix); }
+  void stopWrites() noexcept override { delegate.stopWrites(); }
 };
 
 }

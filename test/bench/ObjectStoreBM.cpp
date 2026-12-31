@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <future>
+#include <latch>
 #include <iostream>
 #include <glaze/glaze.hpp>
 
@@ -260,6 +261,7 @@ struct CaseOptions {
   std::string_view cache = "256MiB";
   std::string_view tenant;
   std::string_view collection;
+  uint64_t bytesPerSecond = 0; // Range bandwidth of the fixture store; zero is unlimited.
 };
 
 CaseOptions externalCases() {
@@ -269,6 +271,14 @@ CaseOptions externalCases() {
   if (auto cache = env("LUXIR_OBJECT_CACHE_BYTES"); !cache.empty()) options.cache = cache;
   options.tenant = env("LUXIR_OBJECT_TENANT");
   options.collection = env("LUXIR_OBJECT_COLLECTION");
+  if (auto rate = env("LUXIR_OBJECT_MB_PER_S"); !rate.empty()) {
+    uint64_t value = 0;
+    auto [end, error] = std::from_chars(rate.data(), rate.data() + rate.size(), value);
+    if (error != std::errc() || end != rate.data() + rate.size()) {
+      throw std::invalid_argument("LUXIR_OBJECT_MB_PER_S must be a whole number of MB/s");
+    }
+    options.bytesPerSecond = value * 1'000'000;
+  }
   return options;
 }
 
@@ -291,10 +301,12 @@ std::string query(LuxirNode& node, const glz::raw_json& request, const CaseOptio
 }
 
 void runCases(const std::filesystem::path& path, Millis delay, const CaseOptions& options, Measurements& measurements) {
-  std::cout << "\nObject request counts over " << path << " with delay " << delay.count() << " ms\n"
-               "Phase columns: whole/probe/list/range fetched asked unique chain elapsed/delay delta\n";
+  std::cout << "\nObject request counts over " << path << " with delay " << delay.count() << " ms";
+  if (options.bytesPerSecond) std::cout << " and " << options.bytesPerSecond / 1'000'000 << " MB/s";
+  std::cout << "\nPhase columns: whole/probe/list/range fetched asked unique chain elapsed/delay delta\n";
   for (const auto& test : loadCases(options.file)) {
-    Context state = {std::make_shared<FsObjectFixture>(path, delay), std::make_shared<LogicalTrace>()};
+    Context state = {std::make_shared<FsObjectFixture>(path, delay, options.bytesPerSecond),
+                     std::make_shared<LogicalTrace>()};
     auto* saved = std::exchange(context, &state);
     auto restore = scope_guard([&] { context = saved; });
     LuxirConfig config;
@@ -391,6 +403,46 @@ TEST(ObjectStoreCounts, GeneratedIndex) {
   EXPECT_GT(measurements.opens, 0u);
   EXPECT_GT(measurements.coldRanges, 0u);
   EXPECT_EQ(measurements.warmRequests, 0u);
+}
+
+TEST(ObjectStoreCounts, BandwidthSpacesRangesButNotProbes) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-object-bandwidth-" + newUuid());
+  std::filesystem::create_directories(path);
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  constexpr uint64_t piece = 100'000;
+  std::ofstream(path / "data", std::ios::binary) << std::string(4 * piece, 'x');
+  FsObjectFixture store(path, Millis(1), 4'000'000); // 25 ms per piece.
+  class Done final : public ObjectStore::Completion {
+    std::latch& finished;
+    void complete(std::exception_ptr error) noexcept override {
+      EXPECT_FALSE(error);
+      auto& latch = finished;
+      delete this;
+      latch.count_down();
+    }
+  public:
+    explicit Done(std::latch& finished) : finished(finished) {}
+  };
+  std::latch finished(4);
+  std::vector<std::string> buffers(4, std::string(piece, '\0'));
+  for (uint64_t i = 0; i < 4; ++i) {
+    store.getRange({"data", "", 4 * piece, {i * piece, piece, buffers[i].data()}}, std::make_unique<Done>(finished));
+  }
+  EXPECT_TRUE(store.probe("data"));
+  finished.wait();
+  auto events = store.takeEvents();
+  ASSERT_EQ(5u, events.size());
+  auto first = Clock::time_point::max(), last = Clock::time_point::min(), probed = last;
+  for (const auto& event : events) {
+    if (event.operation == Operation::PROBE) probed = event.end;
+    else {
+      first = std::min(first, event.start);
+      last = std::max(last, event.end);
+    }
+  }
+  EXPECT_GE(last - first, Millis(100));
+  EXPECT_LT(probed, last);
+  EXPECT_EQ(std::string(piece, 'x'), buffers[3]);
 }
 
 void generateDictionaries(const std::filesystem::path& path, int segments, int terms, bool secondField = false) {

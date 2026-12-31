@@ -38,7 +38,8 @@ Content-Type: application/json
   "update_version": 1,
   "status": "ok",
   "ids": ["b1", "b2"],
-  "took_us": 2140
+  "took_us": 2140,
+  "writer_epoch": 1
 }
 ```
 
@@ -62,6 +63,7 @@ are:
 | `field_map` | Rename input document keys onto schema fields for this request. |
 | `drop_unmapped` | Drop doc keys not present in `field_map` instead of indexing them. |
 | `source_includes` / `source_excludes` | Keep only (or all but) these paths in the stored source of this request's docs, replacing the collection's lists; see [Documents](documents.md#keeping-only-part-of-the-source). |
+| `writer_precondition` | A value a storage plugin checks before the request is admitted (for example the writer generation the caller expects); a request whose precondition does not hold, or that no plugin checks, is refused and applies nothing. See [Plugins](../dev/plugins.md#writer-preconditions). |
 
 Built-in field templates give `title_t` its text type and `year_i` its integer
 type. You can also define fields explicitly or add templates for new groups
@@ -112,8 +114,10 @@ Three record forms make up a stream:
 - `{"_update_": {...}}` opens a group. The inner object is the HTTP JSON form
   of the protobuf [`UpdateRequest`](../reference/protobuf.md#message-luxir.updaterequest) message,
   with options such as `request_id`, `all_or_none`, `return_ids`,
-  `field_map`, `drop_unmapped`, `source_includes` / `source_excludes`, or a
-  collection override.
+  `field_map`, `drop_unmapped`, `source_includes` / `source_excludes`,
+  `writer_precondition` (checked before each batch of the group, or when a
+  group that submits nothing closes; with `?commit=true` also before the final
+  commit), or a collection override.
 - `{"_end_": {...}}` closes the group and may commit. An empty object is a
   checkpoint that closes and reports the current group without ending the
   HTTP stream.
@@ -203,6 +207,7 @@ The request's `commit` object may contain:
 | `wait_for_bucket` | Forces an immediate commit and waits for the bucket to serve it. Requires [bucket sync](operations.md#bucket-sync-experimental). |
 | `wait_for_bucket_timeout_ms` | Absent defaults to 30000. Zero checks existing proof without requesting publication. |
 | `max_segments` | Force the committed data down to at most this many segments before returning. `0` means no forced merge. |
+| `respect_merge_caps` | With `max_segments`: merge only within the collection's [merge caps](schema.md#merge-policy) and working-set limit, packing adjacent segments into cap-sized ones. Stops at `max_segments` or when nothing more fits, so more segments may remain; `max_segments: 1` asks for as few as the caps allow. |
 
 On the HTTP path, `?commit=true` guarantees the request is published before
 it completes: a JSON body commits immediately (`commit_within_ms` is forced
@@ -216,6 +221,32 @@ half-published view. Frequent forced merges are expensive; `max_segments` is
 an explicit maintenance action, not a normal ingest setting. See
 [Operating Luxir](operations.md#visibility-policy) for choosing a commit
 interval.
+
+### Reconciling an uncertain write
+
+An update is applied before its commit runs. When the commit fails or times
+out, the update is not undone: the next successful commit publishes it, or it
+is lost if the writer fails or the node stops first. To tell which, keep the
+response's `writer_epoch` and `update_version` as a token `(e, v)` and read the
+collection's writer stats (`collections[].shards[].index`):
+
+| Field | Meaning |
+|---|---|
+| `writer_epoch` | Epoch of the current writer. A writer that opens claims a new one. |
+| `accepted_update_version` | Highest update version the writer assigned. |
+| `durable_update_version` | Every update at or below this version that succeeded is in a published commit. Commits run in update order, so a commit covers all earlier updates. |
+| `pending_update_version` | How many versions this writer assigned above `durable_update_version`; above zero while accepted updates wait for a commit. |
+
+While `writer_epoch == e`, the update is durable once
+`durable_update_version >= v` and pending before; commit again to publish it.
+Once the epoch changed, compare nothing: a new writer starts its versions
+well past the durable one, so once it commits, `durable_update_version` also
+passes the versions of updates that were dropped. The update is then durable if and only if its documents read back
+(by id, or by a search after the reopen). Updates dropped by a writer failure
+or reopen are not reported.
+
+With a directory that publishes in the background, "durable" means committed
+through the directory, which may still be uploading it.
 
 ## IDs, overwrites, and deletes
 
@@ -346,7 +377,7 @@ key with `merge` (`{"op":"merge","value":{"meta.size":3}}`) or `replace`.
 
 | Op | Effect |
 | --- | --- |
-| `set` | Sets the value, creating missing objects on the way. |
+| `set` | Sets the value, creating missing objects on the way. `null` is refused: use `unset`. |
 | `unset` | Removes the field (every duplicate key). |
 | `merge` | RFC 7396 merge patch of the object at `path` (the document when `path` is empty); `null` removes a key. |
 | `replace` | Replaces the whole document with `value` (no `path`); the id stays. |
@@ -358,7 +389,7 @@ key with `merge` (`{"op":"merge","value":{"meta.size":3}}`) or `replace`.
 | `remove_values` | Removes every element equal to `value` (or to an element of a list `value`). |
 
 Arithmetic works on single-valued integers and doubles; integers stay
-integers and an overflow fails the patch.
+integers, and an overflow or an integer outside 64 bits fails the patch.
 
 Preconditions decide whether a patch applies:
 
@@ -370,7 +401,10 @@ Preconditions decide whether a patch applies:
 - `exists`: `must` (a missing document is `not_found`) or `must_not` (an
   existing document is a `conflict`; a missing one is created).
 - `if_version`: optimistic concurrency. The document's `_version_` must equal
-  it, or the patch is a `conflict`.
+  it, or the patch is a `conflict`. Reopening a collection never reuses a
+  version, but promoting a follower or recovering from an older snapshot can:
+  the new primary may assign versions that the lost one had already assigned.
+  Read a document again before patching it with `if_version` after either.
 - `upsert: true` starts a missing document from `{"id": ...}`;
   `upsert_doc` creates it as that body instead, without applying the ops.
 - `delete_doc: true` deletes the document when the preconditions hold.
@@ -412,8 +446,9 @@ A request with patches cannot also index or delete the same id, and cannot
 use `all_or_none`, `field_map`, `drop_unmapped`, or request
 source includes/excludes. A document
 whose source was narrowed by includes/excludes or renamed by a `field_map`,
-or that was indexed before the store was enabled, cannot be patched (its
-patch is an `error`). A patched document is indexed under the schema current
+that holds `bytes` values (possible over gRPC; JSON cannot carry them), or
+that was indexed before the store was enabled, cannot be patched (its
+patch is an `error`). An [append-only](schema.md) collection takes no patches. A patched document is indexed under the schema current
 when it is patched, and date math such as `now` in its source is evaluated
 again. So a document whose stored values no longer fit the schema (a field's
 type changed since it was indexed, say) cannot be patched until it is
@@ -421,7 +456,10 @@ overwritten: each patch of it is an `error` naming the value, and the
 document stays as it was. Patches are not accepted in an NDJSON stream; send them in a JSON
 update. Like any update, if the commit that publishes the patched documents
 fails, the request reports an error but those documents may still be
-published by a later commit.
+published by a later commit. Sending an overwrite again is harmless then, but
+an `increment`, `multiply` or `append` sent again can apply twice. To retry
+safely, give the patch an `if_version`, or a `when` condition that no longer
+holds once it applied.
 
 ### Source-only fields
 

@@ -79,6 +79,11 @@ TEST(SourcePatchTest, arithmetic) {
                                  R"({"id":"a","n":[1,2]})").status);
 }
 
+TEST(SourcePatchTest, integersPast64BitsFailArithmetic) {
+  EXPECT_EQ(Status::ERROR, apply(patch(R"("ops":[{"op":"increment","path":"n","value":1}])"),
+                                 R"({"id":"a","n":18446744073709551615})").status);
+}
+
 TEST(SourcePatchTest, lists) {
   auto out = apply(patch(R"("ops":[{"op":"append","path":"t","value":["x","y"]},{"op":"append_unique","path":"t","value":["y","z"]},)"
                          R"({"op":"append","path":"s","value":"b"},{"op":"remove_values","path":"r","value":[1,3]},)"
@@ -130,6 +135,14 @@ TEST(SourcePatchTest, idCannotChange) {
   EXPECT_EQ(R"({"x":1,"id":"a"})", out.body);
   EXPECT_EQ(Status::NOOP, apply(R"({"patches":[{"id":"7","ops":[{"op":"merge","value":{"id":7}}]}]})", R"({"id":7})").status);
   EXPECT_EQ(Status::UPDATED, apply(R"({"patches":[{"id":"100","ops":[{"op":"set","path":"x","value":1}]}]})", R"({"id":1e2})").status);
+  // Numbers match by the text ingest indexes, not by value.
+  for (std::string id : {"007", "1.0", "9007199254740993"}) {
+    std::string number = id == "007" ? "7" : id == "1.0" ? "1" : "9007199254740992";
+    std::string head = R"({"patches":[{"id":")" + id + "\",";
+    EXPECT_EQ(Status::ERROR, apply(head + R"("ops":[{"op":"merge","value":{"id":)" + number + "}}]}]}",
+                                   R"({"id":")" + id + "\"}").status) << id;
+    EXPECT_EQ(Status::ERROR, apply(head + R"("upsert_doc":{"id":)" + number + "}}]}", {}).status) << id;
+  }
 }
 
 TEST(SourcePatchTest, paths) {
@@ -159,6 +172,9 @@ TEST(SourcePatchTest, compareJson) {
   EXPECT_EQ(-1, source::compareJson("\"a\"", "\"b\""));
   EXPECT_EQ(0, source::compareJson("\"\\u00e9\"", "\"\xc3\xa9\""));
   EXPECT_FALSE(source::compareJson("1", "\"1\""));
+  // Integers past 64 bits compare exactly, where doubles would be equal.
+  EXPECT_EQ(-1, source::compareJson("18446744073709551615", "18446744073709551616"));
+  EXPECT_EQ(1, source::compareJson("-18446744073709551615", "-18446744073709551616"));
   EXPECT_EQ(0, source::compareJson("[1, 2]", "[1,2]"));
 }
 

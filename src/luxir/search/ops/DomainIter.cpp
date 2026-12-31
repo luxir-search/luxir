@@ -80,6 +80,18 @@ bool OrdValueBatches::next(Batch& batch) {
   return batch.size > 0;
 }
 
+void OrdValueBatches::skipTo(int32_t doc) {
+  if (pendingDoc < doc) pendingRank = pendingEnd;
+  if (arrayNext != nullptr) {
+    arrayNext = std::lower_bound(arrayNext, arrayEnd, doc);
+  } else if (walk == Walk::RANK) {
+    cursor = std::max(cursor, doc);
+  } else {
+    // The doc-indexed walks decode whole blocks.
+    cursor = std::max(cursor, doc & ~(ORD_BLOCK - 1));
+  }
+}
+
 // Point decodes, a batch's worth of domain docs at a time.
 void OrdValueBatches::fillDocIdArray(Batch& batch) {
   while (arrayNext != arrayEnd && batch.size < BATCH_SIZE) {

@@ -144,6 +144,30 @@ void CommitWaits::admit(std::shared_ptr<Wait> wait, std::stop_token stop) {
   wait->cancellation.emplace(stop, [this, name = wait->name, id = wait->id] { cancel(name, id); });
   if (floorParked && std::holds_alternative<Local>(wait->kind)) floorParked();
   Signal::emit(std::holds_alternative<Bucket>(wait->kind) ? "bucketWaitParked" : "replicationWaitParked");
+  if (!std::holds_alternative<Local>(wait->kind)) return;
+  FloorParkedHook hook;
+  {
+    std::lock_guard lock(hookMutex);
+    hook = floorParkedHook;
+    if (hook) hookCalls++;
+  }
+  if (!hook) return;
+  // The wait is parked and live: a failing hook must not turn into an error
+  // for the caller, who would then abandon a wait the scheduler still owns.
+  try { hook(wait->name); }
+  catch (const std::exception& e) { LOG_WARN("Floor parked hook failed for '{}': {}", wait->name.label(), e.what()); }
+  catch (...) { LOG_WARN("Floor parked hook failed for '{}'", wait->name.label()); }
+  hook = nullptr;
+  { std::lock_guard lock(hookMutex); hookCalls--; }
+  hookIdle.notify_all();
+}
+
+void CommitWaits::setFloorParkedHook(FloorParkedHook hook) {
+  std::unique_lock lock(hookMutex);
+  floorParkedHook = std::move(hook);
+  // Returns once no call of the previous hook is running, so the caller may
+  // then destroy what it captured. Must not be called from inside a hook.
+  hookIdle.wait(lock, [&] { return hookCalls == 0; });
 }
 
 void CommitWaits::awaitCommit(CollectionId name, CommitId floor, Clock::time_point deadline,
@@ -371,6 +395,7 @@ void CommitWaits::close() {
   }
   DeadlineScheduler::global().detach(timer);
   finish(ready);
+  setFloorParkedHook(nullptr);
 }
 CommitWaits::~CommitWaits() { close(); }
 }

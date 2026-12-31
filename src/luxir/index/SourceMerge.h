@@ -8,6 +8,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "luxir/reader/StoredChunkCodec.h"
@@ -68,23 +69,38 @@ int64_t sourceMapWorkspace(size_t maxPieces, std::span<const SourceMap* const> i
 SourceMergeResult mergeSources(const SourceSettings& settings, std::span<const SourceMap* const> inputs,
                                SourceDocMap docMap, SourceRelocation& relocation, size_t maxPieces = 0);
 
+// The origin a file written by a merge records in its header.
+inline constexpr std::string_view SOURCE_MERGE_ORIGIN = "merge";
+
 // The relocation for the source file format: verifies block checksums, copies
 // a full block as it is and repacks the records of a partial one (a flush's
 // last block) so small blocks fold together.  newName() names the output file
 // when it is first needed.
-// With `dictionary` (prepared for settings.dictionaryFormat()) the output file
-// carries it and compresses with it: a full block is copied as it is only when
-// it was compressed with the same codec and dictionary, and is recompressed
-// otherwise.
+// With `dictionary` (prepared for settings.mergeDictionaryFormat()) the output
+// file carries it and compresses with it: a full block is copied as it is only
+// when it was compressed with the same codec and dictionary, by a merge or at
+// the level merges use, and is recompressed otherwise.
 std::unique_ptr<SourceRelocation> sourceFormatRelocation(
     Directory& dir, const SourceSettings& settings, std::function<std::string()> newName,
     std::shared_ptr<const StoredCompressionDictionary> dictionary = {});
 
+// The least source a dictionary is trained from. Files carry their dictionary,
+// so it has to stay small next to them: a hundredth of its sample, about 5 KiB
+// here and settings.dictionaryBytes once the store fills the sample budget
+// (StoredChunkCompressor::dictionarySampleBudget).
+inline constexpr size_t MIN_SOURCE_DICTIONARY_SAMPLE = 512 * 1024;
+
+struct SourceDictionary {
+  std::string bytes;    // empty if training failed
+  uint64_t sample = 0;  // bytes it was trained from; 0 if there was no training
+};
+
 // Trains a source dictionary of at most settings.dictionaryBytes from bodies
 // sampled across the files the inputs reference, spread over their blocks.
-// Empty when the files cannot fill the sample budget
-// (StoredChunkCompressor::dictionarySampleBudget) or training fails.
-std::string trainSourceDictionary(Directory& dir, const SourceSettings& settings,
-                                  std::span<const SourceMap* const> inputs);
+// `previousSample` is what the store's dictionary was trained from (0: none).
+// There is no training unless the files hold twice that, so a store trains
+// again only a few times, until a sample fills the budget.
+SourceDictionary trainSourceDictionary(Directory& dir, const SourceSettings& settings,
+                                       std::span<const SourceMap* const> inputs, uint64_t previousSample = 0);
 
 }  // namespace luxir

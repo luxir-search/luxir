@@ -25,17 +25,29 @@ class SignalGate {
     std::mutex mutex;
     std::condition_variable cv;
     std::vector<std::array<uintptr_t, 3>> calls;
+    std::vector<std::chrono::steady_clock::time_point> arrivals; // When each call reached the listener.
     size_t released = 0;
   };
   std::shared_ptr<State> state = std::make_shared<State>();
   std::string_view name;
 public:
-  SignalGate(std::string_view name, size_t first = 0, size_t last = 0, void* subject = nullptr,
+  struct Subject {
+    size_t argument; // Zero-based signal argument.
+    const void* expected; // Null observes every subject.
+  };
+
+  SignalGate(std::string_view name, size_t first = 0, size_t last = 0, const void* subject = nullptr,
+             bool throwOnRelease = false)
+      : SignalGate(name, Subject{0, subject}, first, last, throwOnRelease) {}
+
+  SignalGate(std::string_view name, Subject subject, size_t first = 0, size_t last = 0,
              bool throwOnRelease = false) : name(name) {
+    if (subject.argument >= 3) throw std::invalid_argument("invalid signal subject argument");
     Signal::listen(name, [s = state, name, first, last, subject, throwOnRelease](void* a, void* b, void* c) -> void* {
-      if (subject && a != subject) return nullptr;
+      if (subject.expected && std::array{a, b, c}[subject.argument] != subject.expected) return nullptr;
       std::unique_lock lock(s->mutex);
       s->calls.push_back({(uintptr_t)a, (uintptr_t)b, (uintptr_t)c});
+      s->arrivals.push_back(std::chrono::steady_clock::now());
       size_t n = s->calls.size();
       s->cv.notify_all();
       if (first && first <= n && n <= std::max(first, last)) {
@@ -59,6 +71,10 @@ public:
   auto calls() const {
     std::lock_guard lock(state->mutex);
     return state->calls;
+  }
+  auto arrival(size_t n) const { // One-based, as for wait().
+    std::lock_guard lock(state->mutex);
+    return state->arrivals.at(n - 1);
   }
 };
 
