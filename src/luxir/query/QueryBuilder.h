@@ -774,6 +774,15 @@ public:
                                  normalizeLiteral(target, prefix, false));
   }
 
+  // The same normalized literal and automaton as a caseless prefix query.
+  // A menu cannot open on a prefix outside the lengths of admissible values.
+  std::optional<TermPattern> compileCaselessPrefix(const ResolvedFieldHandle& target, std::string_view prefix) {
+    prefix = normalizeLiteral(target, prefix, false);
+    if (prefix.empty() || prefix.size() > PackedTerm::MAX_LEN
+        || (minLiteralPrefix > 0 && prefix.size() < (size_t)minLiteralPrefix)) return {};
+    return caseTermPattern(target, escapeCaseTerm(prefix, true), true);
+  }
+
 private:
   void checkLiteralPrefix(std::string_view kind, std::string_view field,
                          std::string_view pattern, size_t length) const {
@@ -878,22 +887,29 @@ private:
                                      compiled.fittedPolicy, maxExpansions);
   }
 
-  // Expand simple Unicode case from the supplied literal without field
-  // normalization. Prefix adds the wildcard after escaping the literal.
-  Query* makeCaseInsensitiveTerm(AutomatonQuery::Kind kind, const ResolvedFieldHandle& target,
-                                 std::string_view field, std::string_view term, float boost = 1.0f,
-                                 int32_t maxExpansions = 0) {
+  static std::string escapeCaseTerm(std::string_view term, bool prefix) {
     std::string escaped;
     escaped.reserve(term.size());
     for (char c : term) {
       if (c == '*' || c == '?' || c == '\\') escaped.push_back('\\');
       escaped.push_back(c);
     }
-    bool prefix = kind == AutomatonQuery::Kind::PREFIX;
     if (prefix) escaped.push_back('*');
+    return escaped;
+  }
+
+  TermPattern caseTermPattern(const ResolvedFieldHandle& target, std::string_view escaped, bool prefix) {
+    return compilePattern(prefix ? "Prefix" : "Match", target, escaped, nullptr, true, automaton::compileWildcard);
+  }
+
+  // The literal is already normalized. Only its Unicode case varies here.
+  Query* makeCaseInsensitiveTerm(AutomatonQuery::Kind kind, const ResolvedFieldHandle& target,
+                                 std::string_view field, std::string_view term, float boost = 1.0f,
+                                 int32_t maxExpansions = 0) {
+    bool prefix = kind == AutomatonQuery::Kind::PREFIX;
+    auto escaped = escapeCaseTerm(term, prefix);
     Query* query = makeAutomatonQuery(kind, field, escaped, true,
-        compilePattern(prefix ? "Prefix" : "Match", target, escaped, nullptr, true,
-                       automaton::compileWildcard), maxExpansions);
+        caseTermPattern(target, escaped, prefix), maxExpansions);
     return boost == 1.0f ? query : pool.make<BoostQuery>(query, boost);
   }
 

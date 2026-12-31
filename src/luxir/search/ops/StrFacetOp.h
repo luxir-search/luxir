@@ -18,6 +18,10 @@
 #include "FacetKeyWalk.h"
 #include "FacetOp.h"
 #include "SkinnyCounter.h"
+#include "luxir/query/FirstFoundQuery.h"
+#include "luxir/query/MultiTermQuery.h"
+#include "luxir/query/ReadDeclarer.h"
+#include "luxir/query/SimpleQueryInput.h"
 #include "luxir/search/SearchOverrides.h"
 #include "SpanCounter.h"
 #include "FieldFacetPlanning.h"
@@ -360,6 +364,17 @@ public:
 
 
 public:
+  struct PrefixAdmission {
+    MultiTermQuery* prefix;
+    Query::PlanningContext* planning;
+    std::span<FirstFoundQuery* const> choices;
+  };
+  std::optional<PrefixAdmission> prefixAdmission;
+  std::optional<api::TypedFacetSpan> typed;
+
+  void declareOrdinalReads(ReadDeclarer& reads) const {
+    if (prefixAdmission) reads.undeclared(*prefixAdmission->prefix);
+  }
 
   StrFacetOp(SearchRequest& req, const std::shared_ptr<IndexReader>& view, const ReqFieldFacet& fieldFacet, std::string_view fieldName,
     std::string_view facetName, int64_t limit, int64_t minCount, bool missing,
@@ -374,6 +389,28 @@ public:
   // Bind the global map, selected term ordinals and ordinary bucket filter.
   void bindOrdinals() {
     assert(!ordinalsBound);
+    if (prefixAdmission) {
+      auto& admission = *prefixAdmission;
+      std::optional<bool> admitted;
+      for (const auto* choice : admission.choices) {
+        if (choice) admitted = choice->prefixAdmission(*admission.prefix);
+        if (admitted) break;
+      }
+      if (!admitted) {
+        try {
+          auto& context = *Query::Context::create(&req.arena, *admission.planning);
+          admission.prefix->findsAnyTerm(context);
+          admitted = true;
+        } catch (const ResourceExhaustedError& error) {
+          if (!MultiTermBudget::isLimit(error)) throw;
+          admitted = false;
+        }
+      }
+      if (!*admitted) {
+        typed.reset();
+        termFilterSpec->regex.emplace();  // No buckets are eligible after the refused prefix.
+      }
+    }
     ordMap = reader.getOrdMap(fieldName);
     if (!selectedStrings.empty() || termFilterSpec) {
       auto poolGuard = MemPool::threadLocalPoolGuard();
@@ -1995,6 +2032,18 @@ public:
           [&](const auto& bucket) { return thisOp().label(bucket.pinned()
               ? thisOp().pinnedBuckets[bucket.pinIndex].key : labels.ordToStr(*bucket.key)); },
           [this](auto& buckets) { executeResultChildren(buckets); });
+      if (thisOp().typed) {
+        auto& out = *slotArm<api::FacetResult>(nullptr);
+        auto& mr = op.req.lastResponse->mr;
+        out.typed = thisOp().typed;
+        if (out.bucket_ids) {
+          auto labels = std::get<api::ColStr>(out.bucket_ids->kind).v;
+          auto* text = build::allocArray(out.text, labels.size(), mr);
+          std::ranges::transform(labels, text, [&](std::string_view value) {
+            return build::arenaStr(mr, quoteTypedValue(value));
+          });
+        }
+      }
     }
 
 

@@ -285,6 +285,24 @@ struct SearchParserImpl {
   // view) pairs over the request bytes (luxir::api::map_view<sv, indirect_view<SearchOp>>).
   using OpsMap = decltype(ReqProto::ops);
 
+  struct PendingMenu {
+    std::string_view list;
+    std::string_view name;
+    const api::SearchOp* op;
+    const api::InstantQuery* box;
+    OpParseContext options;
+    std::vector<Query*> filters = {};
+    std::span<FirstFoundQuery* const> choices = {};
+  };
+
+  struct ListChildren {
+    OpsMap visible;
+    std::string_view menuName;
+    PendingMenu* menu = nullptr;
+  };
+
+  std::vector<PendingMenu> menus;
+
   void warnOnce(std::string_view code, const std::string& message) {
     req.record->warnOnce(code, message);
   }
@@ -510,6 +528,7 @@ public:
       req.addMaterializationStep(rootOp);
     }
     addSubs(rootOp, ops, 0, OpsPlacement::REQUEST_ROOT);
+    for (const auto& menu : menus) addTypedFacet(rootOp, menu);
     return &rootOp;
   }
 
@@ -794,7 +813,7 @@ public:
         validateDomainQueries(domains, *input->planning);
         input->variants.begin(0);
         addDomainRoute(name, &domains.at(name), [](size_t) { return false; },
-            input->planning, input->variants);
+                       input->planning, input->variants);
         req.addMaterializationStep<&InputDomainPlan::materialize, &InputDomainPlan::declareReads>(*input);
       }
     }
@@ -816,11 +835,34 @@ public:
         // An explicit domain supplies external eligibility, as for nested lists.
         auto topDocsPlacement = depth == 1 && !searchOp.domain
             ? TopDocsPlacement::ROOT_OP : TopDocsPlacement::NESTED_OP;
+        ListChildren children{topDocs.ops, {}};
+        for (const auto& [key, childView] : lastWins(topDocs.ops)) {
+          const auto& child = **childView;
+          if (!std::holds_alternative<api::TypedFacet>(child.kind)) continue;
+          validateName(key, "op");
+          if (!children.menuName.empty()) throw RequestError("top_docs takes at most one typed_facet");
+          const auto* box = topDocs.query ? std::get_if<api::InstantQuery>(&topDocs.query->kind) : nullptr;
+          if (topDocsPlacement != TopDocsPlacement::ROOT_OP || maxOpDepth < 2 || !box || topDocs.min_score) {
+            throw RequestError("typed_facet needs a root top_docs with a direct instant_query and without domain or min_score");
+          }
+          if (child.domain && (child.domain->replay || movesView(*child.domain))) {
+            throw RequestError("typed_facet requires a local domain");
+          }
+          children.menuName = key;
+          if (repeats.empty()) children.menu = &menus.emplace_back(name, key, &child, box, options);
+        }
+        if (!children.menuName.empty()) {
+          auto visible = req.requestPool.make_span<OpsMap::value_type>(topDocs.ops.size());
+          auto end = std::ranges::copy_if(topDocs.ops, visible.begin(), [&](const auto& entry) {
+            return entry.first != children.menuName;
+          }).out;
+          children.visible = OpsMap(visible.first(end - visible.begin()));
+        }
         auto* qr = parseTopDocs(name, topDocs, topDocsPlacement, nullptr,
-            depth == 1 ? stepsOf(name) : nullptr);
+            depth == 1 ? stepsOf(name) : nullptr, &children);
         parseRowOps(*qr, topDocs.row_ops, topDocs.fields, *listNames.at(&topDocs), depth);
         if (topDocs.collapse) {
-          addSubs(*qr, topDocs.ops, depth, OpsPlacement::TOP_DOCS);
+          addSubs(*qr, children.visible, depth, OpsPlacement::TOP_DOCS);
           // Keep the nearest collapse for explicit group units, while a
           // group's facets default to document counts. Child queries still
           // establish their own scores; omitted queries select unscored members.
@@ -828,7 +870,7 @@ public:
           addSubs(*qr, topDocs.collapse->ops, depth, OpsPlacement::GROUP_BUCKET,
                   &qr->groupOps);
         } else if (qr->requirements.needExactDomain) {
-          addSubs(*qr, topDocs.ops, depth, OpsPlacement::TOP_DOCS);
+          addSubs(*qr, children.visible, depth, OpsPlacement::TOP_DOCS);
         }
         return qr;
       },
@@ -898,6 +940,10 @@ public:
         auto restore = scope_guard([&]() noexcept { inheritedFacetMeasure = oldMeasure; });
         addSubs(*facet, facetReq.ops, depth, OpsPlacement::FACET_BUCKET);
         return facet;
+      },
+      // The menus of root lists were taken out of their ops before.
+      [&](const api::TypedFacet&) -> SearchOp* {
+        throw RequestError("typed_facet belongs directly in the ops of a root top_docs");
       },
       [&](const luxir::api::ExprOp& exprOp) -> SearchOp* {
         AggregateExprOptions options{req.schema.get(), exprOp.vars, name};
@@ -1349,7 +1395,8 @@ public:
   FacetReq* createFieldFacetReq(
       std::string_view facetName, const luxir::api::FieldFacet& facetReq,
       OpsPlacement placement,
-      const CanonicalValueSet* preparedSelected = nullptr) {
+      const CanonicalValueSet* preparedSelected = nullptr,
+      std::optional<FacetTermFilterSpec> termFilter = {}) {
     validateSelectionEnvelope(facetName, facetReq, placement);
     const CollapsePlan* measure = resolveMeasure(facetReq);
     const auto& target = parseView.fields.resolveLocal(facetReq.field, OpClass::VALUE, std::format("facet '{}'", facetName));
@@ -1489,7 +1536,6 @@ public:
                 + "': missing is not supported on a flattened key path");
           }
         }
-        std::optional<FacetTermFilterSpec> termFilter;
         if (facetReq.term_filter.has_value()) {
           if (flattened && (!facetReq.term_filter->regex.empty()
                             || !facetReq.term_filter->exclude_regex.empty())) {
@@ -1512,7 +1558,7 @@ public:
         auto* stringFacet = luxir::arenaCreate<StrFacetOp>(req.arena, req, view(), facetReq,
             facetField, facetName, limit, minCount, missing,
             selectedStrings, std::move(termFilter), target.flatPrefix.size());
-        req.addMaterializationStep<&StrFacetOp::bindOrdinals>(*stringFacet);
+        req.addMaterializationStep<&StrFacetOp::bindOrdinals, &StrFacetOp::declareOrdinalReads>(*stringFacet);
         facet = stringFacet;
         break;
       }
@@ -2072,6 +2118,7 @@ public:
     ParsedDomains out;
     for (const auto& [key, childView] : lastWins(ops)) {
       const api::SearchOp& child = **childView;
+      if (std::holds_alternative<api::TypedFacet>(child.kind)) continue;
       auto childOptions = options.child(child, key);
       if (!child.domain.has_value()) continue;
       auto inheritedCoercion = parseContext.coerceContext;
@@ -2099,16 +2146,15 @@ public:
     return out;
   }
 
-  void validateDomainQueries(
-      const ParsedDomains& domains, Query::PlanningContext& planning) {
+  void validateDomainQuery(const ParsedDomain& domain, Query::PlanningContext& planning) {
+    if (domain.query) domain.query->validateLogical(planning);
+    for (auto* filter : domain.filters) filter->validateLogical(planning);
+  }
+
+  void validateDomainQueries(const ParsedDomains& domains, Query::PlanningContext& planning) {
     for (const auto& [key, domain] : domains) {
       unused(key);
-      if (domain.query != nullptr) {
-        domain.query->validateLogical(planning);
-      }
-      for (auto* filter : domain.filters) {
-        filter->validateLogical(planning);
-      }
+      validateDomainQuery(domain, planning);
     }
   }
 
@@ -2127,33 +2173,23 @@ public:
         extras.push_back({filter, planning->filterKey(*filter)});
       }
     }
-    bool created = plan.addChild(
-        key,
-        excluded,
-        reset ? &*reset : nullptr,
-        domain != nullptr && domain->applyParentFilters,
-        extras);
-    if (!created) return;
-    if (nonDefaultDomainVariants
-        >= DomainVariantPlan::MAX_NON_DEFAULT_VARIANTS) {
+    if (!plan.addChild(key, excluded, reset ? &*reset : nullptr,
+                       domain != nullptr && domain->applyParentFilters, extras)) return;
+    if (nonDefaultDomainVariants >= DomainVariantPlan::MAX_NON_DEFAULT_VARIANTS) {
       throw std::runtime_error(
           "op '" + std::string(key)
-          + (domain != nullptr
-                  ? "': domain variant cap 64 exceeded"
-                  : "': routed filter variant cap 64 exceeded"));
+          + (domain ? "': domain variant cap 64 exceeded" : "': routed filter variant cap 64 exceeded"));
     }
     nonDefaultDomainVariants++;
   }
 
   void addDomainVariants(
       OpsMap ops, std::span<ParsedFilter> filters,
-      const ParsedDomains& domains, Query::PlanningContext* planning,
-      DomainVariantPlan& plan) {
+      const ParsedDomains& domains, Query::PlanningContext* planning, DomainVariantPlan& plan) {
     for (const auto& [key, childView] : lastWins(ops)) {
       unused(childView);
       auto found = domains.find(key);
-      const ParsedDomain* domain =
-          found == domains.end() ? nullptr : &found->second;
+      const ParsedDomain* domain = found == domains.end() ? nullptr : &found->second;
       addDomainRoute(key, domain, [&](size_t filter) {
         return std::ranges::find(filters[filter].exceptOps, key) != filters[filter].exceptOps.end();
       }, planning, plan);
@@ -2297,11 +2333,11 @@ public:
   }
 
   std::vector<ParsedFilter> prepareFacetSelections(
-      const luxir::api::TopDocs& topDocsReq,
+      OpsMap ops,
       ParseContext& parseContext,
       ProtobufQueryParser& parser,
-      bool refinedResultRequested) {
-    auto children = lastWins(topDocsReq.ops);
+      bool refinedResultRequested, std::vector<Query*>* menuFilters) {
+    auto children = lastWins(ops);
     std::sort(children.begin(), children.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
     auto selectionHasConsumer = [&](
@@ -2313,6 +2349,22 @@ public:
     };
 
     std::vector<ParsedFilter> derived;
+    auto add = [&](std::span<Query*> clauses, std::span<const std::string_view> exceptOps,
+                   bool visible, bool combine) {
+      auto append = [&](ParsedFilter filter) {
+        if (menuFilters) menuFilters->push_back(filter.query);
+        if (visible) {
+          derived.push_back(filter);
+          skipCount(SkipStats::selectionLogicalFiltersPlanned);
+        }
+      };
+      if (combine) {
+        append({combineAnySelectionPredicates(clauses), exceptOps,
+                clauses.size() == 1 ? std::span<Query* const>{} : clauses});
+      } else {
+        for (auto* clause : clauses) append({clause, exceptOps});
+      }
+    };
     for (const auto& [key, childView] : children) {
       const api::SearchOp& child = **childView;
       const auto* fieldProto = std::get_if<api::FieldFacet>(&child.kind);
@@ -2368,28 +2420,18 @@ public:
           except[0] = key;
           exceptOps = except;
         }
-        if (!selectionHasConsumer(exceptOps)) {
+        bool visible = selectionHasConsumer(exceptOps);
+        if (!visible) {
           skipCount(SkipStats::selectionRefinersElided);
-          continue;
+          if (!menuFilters) continue;
         }
 
         auto clauses = req.requestPool.make_span<Query*>(canonical.size());
         for (size_t i = 0; i < clauses.size(); i++) {
           clauses[i] = builder.createAnyOfQuery(canonical.element(i));
-          skipCount(SkipStats::selectionValueFiltersPlanned);
+          if (visible) skipCount(SkipStats::selectionValueFiltersPlanned);
         }
-        if (fieldProto->selection_mode == api::SelectionMode::ANY) {
-          Query* predicate = combineAnySelectionPredicates(clauses);
-          derived.push_back({
-              predicate, exceptOps,
-              clauses.size() == 1 ? std::span<Query* const>{} : clauses});
-          skipCount(SkipStats::selectionLogicalFiltersPlanned);
-        } else {
-          for (Query* clause : clauses) {
-            derived.push_back({clause, exceptOps});
-            skipCount(SkipStats::selectionLogicalFiltersPlanned);
-          }
-        }
+        add(clauses, exceptOps, visible, fieldProto->selection_mode == api::SelectionMode::ANY);
         continue;
       }
 
@@ -2418,9 +2460,10 @@ public:
           except[0] = key;
           exceptOps = except;
         }
-        if (!selectionHasConsumer(exceptOps)) {
+        bool visible = selectionHasConsumer(exceptOps);
+        if (!visible) {
           skipCount(SkipStats::selectionRefinersElided);
-          continue;
+          if (!menuFilters) continue;
         }
 
         auto clauses = req.requestPool.make_span<Query*>(indexes.size());
@@ -2428,20 +2471,9 @@ public:
           size_t bucket = indexes[i];
           clauses[i] = req.requestPool.make<NumericPredicateQuery>(
               range.fieldName, fences[bucket], fences[bucket + 1] - 1);
-          skipCount(SkipStats::selectionValueFiltersPlanned);
+          if (visible) skipCount(SkipStats::selectionValueFiltersPlanned);
         }
-        if (rangeProto->selection_mode == api::SelectionMode::ANY) {
-          Query* predicate = combineAnySelectionPredicates(clauses);
-          derived.push_back({
-              predicate, exceptOps,
-              clauses.size() == 1 ? std::span<Query* const>{} : clauses});
-          skipCount(SkipStats::selectionLogicalFiltersPlanned);
-        } else {
-          for (Query* clause : clauses) {
-            derived.push_back({clause, exceptOps});
-            skipCount(SkipStats::selectionLogicalFiltersPlanned);
-          }
-        }
+        add(clauses, exceptOps, visible, rangeProto->selection_mode == api::SelectionMode::ANY);
         continue;
       }
 
@@ -2456,29 +2488,19 @@ public:
         except[0] = key;
         exceptOps = except;
       }
-      if (!selectionHasConsumer(exceptOps)) {
-        prepared->second.refinerPlanned = false;
+      bool visible = selectionHasConsumer(exceptOps);
+      prepared->second.refinerPlanned = visible;
+      if (!visible) {
         skipCount(SkipStats::selectionRefinersElided);
-        continue;
+        if (!menuFilters) continue;
       }
       auto clauses = req.requestPool.make_span<Query*>(
           plan.selectedBuckets.size());
       for (size_t i = 0; i < clauses.size(); i++) {
         clauses[i] = plan.bucketQueries[plan.selectedBuckets[i]];
-        skipCount(SkipStats::selectionValueFiltersPlanned);
+        if (visible) skipCount(SkipStats::selectionValueFiltersPlanned);
       }
-      if (queryProto->selection_mode == api::SelectionMode::ANY) {
-        Query* predicate = combineAnySelectionPredicates(clauses);
-        derived.push_back({
-            predicate, exceptOps,
-            clauses.size() == 1 ? std::span<Query* const>{} : clauses});
-        skipCount(SkipStats::selectionLogicalFiltersPlanned);
-      } else {
-        for (Query* clause : clauses) {
-          derived.push_back({clause, exceptOps});
-          skipCount(SkipStats::selectionLogicalFiltersPlanned);
-        }
-      }
+      add(clauses, exceptOps, visible, queryProto->selection_mode == api::SelectionMode::ANY);
     }
     return derived;
   }
@@ -2488,6 +2510,7 @@ public:
     for (const auto& [name, child] : ops) {
       if (!std::visit([&](const auto& op) {
         using Op = std::decay_t<decltype(op)>;
+        if constexpr (std::is_same_v<Op, api::TypedFacet>) return true;
         if constexpr (std::is_same_v<Op, api::FieldFacet> || std::is_same_v<Op, api::RangeFacet>
             || std::is_same_v<Op, api::QueryFacet> || std::is_same_v<Op, api::CompositeFacet>) {
           return facetChildrenOnly(op.ops, depth + 1);
@@ -2536,7 +2559,8 @@ public:
       filters[i].selection = i >= explicitCount || std::ranges::any_of(filters[i].exceptOps, [&](std::string_view key) {
         const auto& kind = (**ops.find(key)).kind;
         return std::holds_alternative<api::FieldFacet>(kind) || std::holds_alternative<api::RangeFacet>(kind)
-            || std::holds_alternative<api::QueryFacet>(kind) || std::holds_alternative<api::CompositeFacet>(kind);
+            || std::holds_alternative<api::QueryFacet>(kind) || std::holds_alternative<api::CompositeFacet>(kind)
+            || std::holds_alternative<api::TypedFacet>(kind);
       });
     }
   }
@@ -2711,14 +2735,112 @@ public:
     }
   }
 
-  // Build a TopDocsReq from a TopDocs proto. Placement is semantic: ordinary
-  // TopDocs can serve a canonical-root whole-reader fact, while a Fusion
-  // source delivers candidates into a parent-owned domain.
-  // `list` has the step of the query to build; only a list at the root of the request has one.
+  bool prepareTypedFacet(std::string_view name, const TypedFacetQuery& menu,
+                         FacetTermFilterSpec& filter, MultiTermQuery*& admission) {
+    if (!menu.typed) return false;
+    try {
+      const auto& target = parseView.fields.resolveLocal(menu.field, OpClass::VALUE, name);
+      filter.typeable = true;
+      filter.rejectFitted = target.fieldType->longTerms != TermPolicy::REJECT;
+      if (menu.prefix.empty()) return true;
+      if (!canQuoteTypedValue(menu.prefix)) return false;
+      QueryBuilder builder(req.requestPool, *req.schema, coerceContext(*req.timeZone), name, nullptr,
+                           &parseView.fields, view().get(), req.searchConfig.multiterm_min_prefix_length);
+      filter.regex = builder.compileCaselessPrefix(target, menu.prefix);
+      if (!filter.regex || filter.regex->fittedPrefix || filter.regex->kind == automaton::ByteDfaKind::NONE) return false;
+      const auto& limits = req.record->budget.getLimits();
+      if (limits.maxExpansions > 0 || limits.maxTermsExamined > 0 || limits.maxPostings > 0) {
+        auto* prefix = builder.createPrefixQuery(target, menu.prefix, 0, true);
+        if (prefix->getKind() != QueryKind::NONE) admission = static_cast<MultiTermQuery*>(prefix);
+      }
+      return true;
+    } catch (const RequestError&) {
+      return false;
+    } catch (const ResourceExhaustedError& error) {
+      if (!MultiTermBudget::isLimit(error)) throw;
+      return false;
+    }
+  }
+
+  void addTypedFacet(RootOp& root, const PendingMenu& pending) {
+    auto key = build::arenaStr(req.requestPool, std::format("{}/{}", pending.list, pending.name));
+    auto& entry = req.placed.try_emplace(key, pending.list, pending.name, api::Val{}).first->second;
+    auto& results = entry.result.kind.emplace<api::DocList>().ops;
+    ArenaResource output(&req.arena);
+    build::opsSlot(results, 1, pending.name, output)->kind.emplace<api::FacetResult>();
+
+    auto* previousRecord = req.record;
+    auto previousOptions = options;
+    auto* previousNames = names;
+    auto restore = scope_guard([&]() noexcept {
+      req.record = previousRecord;
+      options = previousOptions;
+      names = previousNames;
+    });
+    auto* record = arenaCreate<OpRecord>(req.arena, req, key, nullptr);
+    req.records.push_back(record);
+    req.record = record;
+    names = nullptr;
+    options = pending.options;
+    auto boxContext = createParseContext(pending.name);
+    boxContext.warnings = nullptr;  // As in the list, what somebody types adds no warning.
+
+    options = pending.options.child(*pending.op, pending.name);
+    auto context = createParseContext(pending.name);
+    ParsedDomain domain;
+    if (pending.op->domain) domain = parseDomain(*pending.op->domain, pending.name, context);
+    auto menu = ProtobufQueryParser(boxContext).parseTypedFacet(*pending.box);
+    FacetTermFilterSpec filter;
+    MultiTermQuery* admission = nullptr;
+    if (!prepareTypedFacet(pending.name, menu, filter, admission)) {
+      if (domain.query || !domain.filters.empty()) validateDomainQuery(domain, *createPlanningContext(pending.name));
+      return;
+    }
+
+    if (req.resolvedFields) {
+      req.resolvedFields->push_back(std::format("op {}: typed_facet suggests values of '{}'", pending.name, menu.field));
+    }
+    auto* child = req.requestPool.make<api::SearchOp>();
+    auto& proto = child->kind.emplace<api::FieldFacet>();
+    proto.field = menu.field;
+    proto.limit = std::get<api::TypedFacet>(pending.op->kind).limit;
+    proto.mincount = 1;
+    proto.count_unit = api::FieldFacet_::CountUnit::DOCS;
+    auto* hidden = req.requestPool.make<api::TopDocs>();
+    hidden->limit = 0;
+    hidden->count_limit = 0;
+    auto ops = req.requestPool.make_span<OpsMap::value_type>(1);
+    ops[0] = {pending.name, {child}};
+    hidden->ops = OpsMap(ops);
+
+    auto predicates = req.requestPool.make_span<Query*>(1 + domain.filters.size() + pending.filters.size());
+    predicates[0] = domain.query ? domain.query : menu.query;
+    auto end = std::ranges::copy(domain.filters, predicates.begin() + 1).out;
+    end = std::ranges::copy(pending.filters, end).out;
+    auto* query = req.requestPool.make<BooleanQuery>(std::span<Query*>{}, std::span<Query*>{}, std::span<Query*>{},
+                                                    predicates.first(end - predicates.begin()));
+    auto* list = parseTopDocs(pending.name, *hidden, TopDocsPlacement::ROOT_OP, query);
+    list->name = key;
+    list->flags = options.flags;
+    // Spellings take one allowance in planning. Collection and prefix admission
+    // start another after the hidden list's weights are made.
+    req.addMaterializationStep<&MultiTermBudget::refund>(record->budget);
+    auto* facet = static_cast<StrFacetOp*>(
+        createFieldFacetReq(pending.name, proto, OpsPlacement::TOP_DOCS, nullptr, std::move(filter)));
+    facet->typed = menu.typed;
+    if (admission) facet->prefixAdmission.emplace(admission, createPlanningContext(pending.name), pending.choices);
+    preparedFacets.emplace(child, FacetParsePlan{.execution = facet, .bucketQueries = {}, .selectedBuckets = {}});
+    addSubs(*list, hidden->ops, 1, OpsPlacement::TOP_DOCS);
+    root.subOps.emplace(key, list);
+    list->parent = &root;
+  }
+
+  // Only a visible list at the root of the request has steps.
   TopDocsReq* parseTopDocs(std::string_view name,
                            const luxir::api::TopDocs& topDocsReq,
                            TopDocsPlacement placement, Query* selectedRows = nullptr,
-                           ListStep* list = nullptr) {
+                           ListStep* list = nullptr, const ListChildren* children = nullptr) {
+    OpsMap ops = children ? children->visible : topDocsReq.ops;
     TopDocsPins* pins = nullptr;
     if (!topDocsReq.pins.empty()) {
       std::string_view unsupported;
@@ -2892,13 +3014,31 @@ public:
       all.back() = {selectedRows, {}};
       explicitFilters = all;
     }
+    auto* pending = children ? children->menu : nullptr;
+    std::vector<Query*>* menuFilters = nullptr;
+    if (pending) {
+      if (!pending->op->domain || !pending->op->domain->query
+          || pending->op->domain->apply_parent_filters.value_or(false)) menuFilters = &pending->filters;
+      if (!boxes.empty()) pending->choices = boxes.front().choices;
+    }
+    if (children && !children->menuName.empty()) {
+      for (auto& filter : explicitFilters) {
+        auto excluded = std::ranges::find(filter.exceptOps, children->menuName);
+        if (excluded == filter.exceptOps.end()) {
+          if (menuFilters) menuFilters->push_back(filter.query);
+          continue;
+        }
+        auto kept = req.requestPool.make_span<std::string_view>(filter.exceptOps.size() - 1);
+        std::ranges::copy(std::ranges::subrange(excluded + 1, filter.exceptOps.end()),
+                          std::ranges::copy(filter.exceptOps.begin(), excluded, kept.begin()).out);
+        filter.exceptOps = kept;
+      }
+    }
     parseContext.list = nullptr;
     auto filters = appendDerivedFilters(
-        explicitFilters,
-        prepareFacetSelections(
-            topDocsReq, parseContext, parser,
-            pins || specifiedLimit != 0 || countLimit != 0));
-    ParsedDomains parsedDomains = parseChildDomains(topDocsReq.ops, parseContext);
+        explicitFilters, prepareFacetSelections(ops, parseContext, parser,
+            pins || specifiedLimit != 0 || countLimit != 0, menuFilters));
+    ParsedDomains parsedDomains = parseChildDomains(ops, parseContext);
 
     DomainVariantPlan domainVariants;
     bool routedFilterSyntax = std::any_of(
@@ -2909,7 +3049,7 @@ public:
     if (routedFilterSyntax && parsedDomains.empty()) {
       domainVariants.begin(filters.size());
       addDomainVariants(
-          topDocsReq.ops, filters, parsedDomains, nullptr,
+          ops, filters, parsedDomains, nullptr,
           domainVariants);
     }
 
@@ -2924,7 +3064,7 @@ public:
         && (specifiedLimit < 0 || specifiedLimit <= quoteDepth - offset)
         && !TopDocsReq::disableOpenQuoteTryForTests && !TopDocsReq::forgetFirstDocsForTests
         && std::ranges::all_of(quote->analyzed->phrase, &TypedText::Phrase::unfinished)
-        && facetChildrenOnly(topDocsReq.ops) && topDocsReq.row_ops.empty()
+        && facetChildrenOnly(ops) && topDocsReq.row_ops.empty()
         && std::ranges::none_of(list->gates, [](const auto& gate) { return !gate.below; })
         && (countLimit >= 0 || !topDocsReq.min_score);
     bool exactQuoteTry = tryQuote && countLimit == -1;
@@ -2947,14 +3087,14 @@ public:
     CollectionRequirements requirements{
       .needRankedDocs = topCount > 0,
       .countLimit = tryQuote ? 0 : countLimit,
-      .needExactDomain = !exactQuoteTry && !topDocsReq.ops.empty()
+      .needExactDomain = !exactQuoteTry && !ops.empty()
     };
     bool countClauseDisabled =
         BooleanQuery::disableFilterClauseCountForTests
         && !requirements.needRankedDocs && requirements.needsCount();
     bool stepSelections = list && list->enough > 0
         && (routedFilterSyntax || filters.size() != explicitFilters.size());
-    if (pins || stepSelections) classifySelections(topDocsReq.ops, filters, explicitFilters.size());
+    if (pins || stepSelections) classifySelections(ops, filters, explicitFilters.size());
     bool hasSelections = pins && std::ranges::any_of(filters, &ParsedFilter::selection);
     bool pinBypassesListFilters = pins && !filters.empty()
         && std::ranges::any_of(topDocsReq.pins, [hasSelections](const auto& pin) {
@@ -3024,14 +3164,11 @@ public:
     }
     if (!foldFilters && !validatedFilters)
       visitFilterSources([&](const Query& filter) { filter.validateLogical(*planningContext); });
-    validateUnselectedQueryFacetQueries(
-        topDocsReq.ops, *planningContext);
+    validateUnselectedQueryFacetQueries(ops, *planningContext);
     validateDomainQueries(parsedDomains, *planningContext);
     if (!parsedDomains.empty()) {
       domainVariants.begin(filters.size());
-      addDomainVariants(
-          topDocsReq.ops, filters, parsedDomains, planningContext,
-          domainVariants);
+      addDomainVariants(ops, filters, parsedDomains, planningContext, domainVariants);
       routedFilters = !domainVariants.empty();
     }
 
@@ -3092,8 +3229,14 @@ public:
         && !requirements.needRankedDocs && requirements.needsCount()
         && !requirements.needExactDomain && !parsedSorts.useFieldSort
         && (foldFilters || filters.empty());
+    const auto* executionProto = &topDocsReq;
+    if (children && !children->menuName.empty()) {
+      auto* visible = req.requestPool.make<api::TopDocs>(topDocsReq);
+      visible->ops = ops;
+      executionProto = visible;
+    }
     auto* qr = luxir::arenaCreate<TopDocsReq>(
-        req.arena, req, view(), name, topDocsReq, *planningContext,
+        req.arena, req, view(), name, *executionProto, *planningContext,
         query, resultQuery, filters, std::move(domainVariants), requirements,
         pageEnd, rowsToKeep, topCount, reportCount, list,
         std::move(parsedSorts), collapse, diversify, std::move(headSort),

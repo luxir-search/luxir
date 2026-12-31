@@ -1270,6 +1270,30 @@ unless asked for, where a page shows warnings about the syntax, where any of the
 enough and `min_match` sets how many, or where the fields are stemmed and other
 spellings would not help.
 
+### Suggestions for a filter value
+
+Put `{"typed_facet":{"limit":5}}` in the `ops` of a root `top_docs` whose
+query is a direct `instant_query`. Use one menu per list, without a list
+`domain` or `min_score`. The limit defaults to 5. Use 0 for no buckets or a
+negative limit for all matching values.
+
+The caret, in code points, must be in or at the end of a value for a name
+that searches one local indexed STRING field with a column. An empty value
+after the colon or an opening group counts. The menu also works with
+`"prefix": false`. Patterns and ranges close it.
+
+The suggestion domain uses the other parts of the box with corrections
+allowed and all required words present. The value at the caret is treated
+as true. If it is in an exclusion, the enclosing exclusion is left out.
+List filters and routed selections still apply. A menu `domain.filter`
+narrows this context, and a `domain.query` replaces it.
+Counts describe documents with each value in that context. They can differ
+from the total hit count after selecting a value, for example beside `|`.
+
+The result has a `typed` span when the menu is open, even if no value starts
+with the prefix. Each bucket has `text` for the exact replacement. See the
+[drop-down example](instant-search.md#show-matching-values-in-a-drop-down).
+
 ### Score factors
 
 `factors` accepts any of the following members. Omitted members use the defaults.

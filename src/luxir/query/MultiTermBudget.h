@@ -43,12 +43,16 @@ class MultiTermBudget : public ScanAllowance {
   MultiTermLimits limits;
   // The budget that has the limits when this one is a share of it.
   MultiTermBudget* whole;
+  std::string_view op;
   std::atomic<int64_t> examined{0};
   std::atomic<int64_t> postings{0};
 
 public:
-  explicit MultiTermBudget(MultiTermLimits limits = {}, MultiTermBudget* whole = nullptr)
-      : limits(limits), whole(whole) {}
+  explicit MultiTermBudget(MultiTermLimits limits = {}, MultiTermBudget* whole = nullptr,
+                           std::string_view op = {})
+      : limits(limits), whole(whole), op(op) {}
+
+  bool isShare() const noexcept { return whole != nullptr; }
 
   const MultiTermLimits& getLimits() const noexcept { return limits; }
 
@@ -102,10 +106,23 @@ public:
     return limits.maxPostings <= 0 || total <= limits.maxPostings;
   }
 
-  // Gives the whole back what this share has charged.
+  // Start the next use at zero and give any shared charges back.
   void refund() noexcept {
-    whole->examined.fetch_sub(termsExamined(), std::memory_order_relaxed);
-    whole->postings.fetch_sub(postingsCharged(), std::memory_order_relaxed);
+    int64_t terms = examined.exchange(0, std::memory_order_relaxed);
+    int64_t docs = postings.exchange(0, std::memory_order_relaxed);
+    if (whole) {
+      whole->examined.fetch_sub(terms, std::memory_order_relaxed);
+      whole->postings.fetch_sub(docs, std::memory_order_relaxed);
+    }
+  }
+
+  static bool isLimit(const ResourceExhaustedError& error) {
+    return error.code == "too_many_terms_examined" || error.code == "too_many_expansions"
+        || error.code == "too_many_expansion_postings";
+  }
+
+  std::string describe(std::string_view what) const {
+    return op.empty() ? std::string(what) : std::format("op '{}': {}", op, what);
   }
 
   [[noreturn]] void throwTermsExamined(std::string_view what) const {
@@ -114,7 +131,7 @@ public:
                     "examine at most {} terms across all prefix, wildcard, "
                     "regex, range, and fuzzy expansions; use a longer literal "
                     "prefix or a narrower pattern",
-                    what, limits.maxTermsExamined),
+                    describe(what), limits.maxTermsExamined),
         "too_many_terms_examined");
   }
 
@@ -122,7 +139,7 @@ public:
     throw ResourceExhaustedError(
         std::format("{} exceeds the postings estimate limit of {}: summed docFreq "
                     "of selected terms across all multi-term expansions",
-                    what, limits.maxPostings),
+                    describe(what), limits.maxPostings),
         "too_many_expansion_postings");
   }
 
@@ -131,7 +148,7 @@ public:
         std::format("{} matches more than {} terms in one segment; narrow the "
                     "pattern, or give a prefix query max_expansions of at most {} "
                     "to keep only its most frequent terms",
-                    what, maxExpansions(), maxExpansions()),
+                    describe(what), maxExpansions(), maxExpansions()),
         "too_many_expansions");
   }
 };

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <functional>
 #include <map>
+#include <regex>
 #include <set>
 #include <string>
 #include <utility>
@@ -14,7 +15,9 @@
 
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/search/ops/DistinctFacetCounts.h"
+#include "luxir/search/ops/FacetOp.h"
 #include "luxir/search/ops/FacetTermFilter.h"
+#include "luxir/search/ops/RootOp.h"
 #include "luxir/server/JsonRequest.h"
 #include "luxir/util/random.h"
 #include "test/CollectionHelper.h"
@@ -148,6 +151,44 @@ TEST_F(FacetTermFilterTest, prefixAcrossCounterReps) {
     // A full page with the term tier tested behind its floor.
     EXPECT_EQ((Buckets{{"apricot", 4}, {"blueberry", 2}}),
               ok(R"json({"field":"cat_s","limit":2,"term_filter":{"regex":".*r.*"}})json"));
+  }
+}
+
+TEST_F(FacetTermFilterTest, branchingRegexMatchesTheDocumentCounts) {
+  helper.clear();
+  helper.getIndexWriter()->setAutomaticMerges(false);
+  std::map<std::string, int64_t> counts;
+  int id = 0;
+  for (auto labels : {std::vector{"red1", "reddish", "blue7", "Sci-Fi", "science", "mint"},
+                      std::vector{"blue", "red1", "blue7", "sCI-mark", "SCI", "SCI-Fi", "banana"}}) {
+    std::vector<Doc> docs;
+    for (auto label : labels) {
+      docs.push_back(flatdoc("id", std::to_string(id++), "cat_s", std::string(label)));
+      counts[label]++;
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  for (auto pattern : {"(red|blue)[0-9]+|SCI", "[sS][cC][iI].*"}) {
+    SCOPED_TRACE(pattern);
+    std::regex regex(pattern);
+    std::map<std::string, int64_t> wanted;
+    for (const auto& [key, count] : counts) {
+      if (std::regex_match(key, regex)) wanted.emplace(key, count);
+    }
+    auto req = localReq(helper.getSearchEngine());
+    auto json = std::format(R"json({{"ops":{{"f":{{"field_facet":{{"field":"cat_s","limit":-1,
+        "term_filter":{{"regex":"{}"}}}}}}}}}})json", pattern);
+    parseQueryRequest(json, req->rawRequest(), req->mr);
+    req->collection("main").execute(1);
+    ASSERT_OK(req);
+    auto buckets = bucketsOf(*req->responses.back()->proto.ops.at("f")->facetResult());
+    EXPECT_EQ(wanted, (std::map<std::string, int64_t>(buckets.begin(), buckets.end())));
+    auto* root = static_cast<RootOp::Calc*>(req->rootCalc.get());
+    const auto& facet = static_cast<const FieldFacetReq&>(*root->getOp().subOps.at("f"));
+    ASSERT_NE(nullptr, facet.termFilter);
+    int64_t covered = 0;
+    for (auto range : facet.termFilter->ranges()) covered += range.hi - range.lo;
+    EXPECT_LT(covered, (int64_t)counts.size());
   }
 }
 

@@ -193,7 +193,7 @@ void SearchRequest::resolveRemainingTermReads(const TermReadBatch::Demand& initi
 }
 
 OpRecord::OpRecord(SearchRequest& req, std::string_view name, MultiTermBudget* whole)
-    : req(req), name(name), budget(req.multiTermBudget.getLimits(), whole) {}
+    : req(req), name(name), budget(req.multiTermBudget.getLimits(), whole, whole ? std::string_view{} : opName()) {}
 
 ExecutionProfileOpState* OpRecord::addExecutionProfileOp(std::string_view name) {
   if (!req.proto.profile) return nullptr;
@@ -357,7 +357,11 @@ std::vector<api::Warning> SearchRequest::warnings(std::optional<std::string_view
   std::vector<api::Warning> out;
   for (const auto* record : records) {
     if (op && record != records.front() && record->name != *op) continue;
-    for (const auto& warning : record->warnings) {
+    for (auto warning : record->warnings) {
+      if (record->name != record->opName()) {
+        warning.message = build::arenaStr(lastResponse->mr,
+            std::format("op '{}': {}", record->opName(), warning.message));
+      }
       auto same = [&](const auto& other) { return other.code == warning.code && other.message == warning.message; };
       if (std::ranges::none_of(out, same)) out.push_back(warning);
     }
@@ -429,6 +433,23 @@ void SearchRequest::beginRound() {
 void SearchRequest::completeFinalResponse() noexcept {
   auto& response = lastResponse->proto;
   try {
+    for (auto& item : placed) {
+      auto& entry = item.second;
+      auto top = response.ops.find(entry.list);
+      if (!top) continue;
+      auto* docs = std::get_if<api::DocList>(&const_cast<api::Val*>(top->pointer())->kind);
+      if (!docs) continue;
+      auto* source = entry.result.docList();
+      if (!source) continue;
+      if (auto child = source->ops.find(entry.name)) {
+        // The list's backing array only has slots for children the list runs.
+        using Ops = decltype(docs->ops);
+        std::span<const Ops::value_type> joined;
+        auto* entries = build::allocArray(joined, docs->ops.size() + 1, lastResponse->mr);
+        *std::ranges::copy(docs->ops, entries).out = {entry.name, *child};
+        docs->ops = Ops(joined);
+      }
+    }
     Signal::emit("searchFinalize");
     fillExecutionProfile(*lastResponse);
     // Declared degradations ride on the final response (streaming responses

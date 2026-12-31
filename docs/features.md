@@ -312,6 +312,9 @@ Anywhere a query goes, it can be a structured object or an expression string.
   string values, numbers, dates and booleans in filters. It tolerates typos, needs all words, each
   in its best field, boosts by popularity and recency, and
   goes on with documents that lack a word if a list has few results.
+- [Value suggestions](guide/instant-search.md#show-matching-values-in-a-drop-down) with
+  `typed_facet`: a drop-down of indexed string values for the name at the caret,
+  with contextual document counts and exact quoted replacements.
 - [Precise searches that forgive typos](guide/instant-search.md#precise-searches-that-forgive-typos):
   both of these correct words inside groups, alternatives and named fields, and
   `instant_query` completes them there too, as in

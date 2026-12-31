@@ -45,11 +45,6 @@ bool hasLimits(const MultiTermBudget& budget) {
   return limits.maxTermsExamined > 0 || limits.maxExpansions > 0 || limits.maxPostings > 0;
 }
 
-bool expansionLimit(const ResourceExhaustedError& error) {
-  return error.code == "too_many_terms_examined" || error.code == "too_many_expansions"
-      || error.code == "too_many_expansion_postings";
-}
-
 bool equalArm(const Query* a, const Query* b) {
   return a == b || (a && b && a->equals(*b));
 }
@@ -95,11 +90,12 @@ Query* rewriteNearest(MemPool& pool, Query& query, const ClosestTerms& closest,
 } // namespace
 
 bool FirstFoundMemo::Key::operator==(const Key& rhs) const {
-  return view == rhs.view && equalArm(query, rhs.query);
+  return view == rhs.view && privateBudget == rhs.privateBudget && equalArm(query, rhs.query);
 }
 
 size_t FirstFoundMemo::Hash::operator()(const Key& key) const {
-  return key.query->hash() ^ std::hash<const IndexReader*>()(key.view);
+  return key.query->hash() ^ std::hash<const IndexReader*>()(key.view)
+      ^ std::hash<const MultiTermBudget*>()(key.privateBudget);
 }
 
 bool FirstFoundQuery::equalsSameKind(const Query& rhs) const {
@@ -264,7 +260,7 @@ FirstFoundQuery::Reading FirstFoundQuery::choose(Context& context) const {
       }
     }
   } catch (const ResourceExhaustedError& error) {
-    if (!expansionLimit(error)) throw;
+    if (!MultiTermBudget::isLimit(error)) throw;
     return {Kind::LIMITED};
   }
   return {Kind::NOTHING};
@@ -275,9 +271,26 @@ FirstFoundQuery::Reading FirstFoundQuery::resolve(PlanningContext& view, google:
   // Planning is serial, and the report asks after it, so nobody else is here.
   auto found = memo.readings.find(key);
   if (found != memo.readings.end()) return found->second;
+  // An independent allowance can reuse a list's reading. Its own choices
+  // must not reach other operations or a list that will retry later.
+  auto* budget = view.limits.multiTermBudget;
+  if (budget && !budget->isShare()) {
+    key.privateBudget = budget;
+    found = memo.readings.find(key);
+    if (found != memo.readings.end()) return found->second;
+  }
   auto reading = choose(*Context::create(&arena, view));
   memo.readings.emplace(key, reading);
   return reading;
+}
+
+std::optional<bool> FirstFoundQuery::prefixAdmission(const MultiTermQuery& prefix) const {
+  if (!beginning || !beginning->equals(prefix)) return std::nullopt;
+  auto found = memo.readings.find({this, &reportContext.topReader});
+  if (found == memo.readings.end()) return std::nullopt;
+  if (found->second.kind == Kind::BEGINNING) return true;
+  if (found->second.kind == Kind::LIMITED) return false;
+  return std::nullopt;
 }
 
 Query* FirstFoundQuery::selected(const Reading& reading) const {

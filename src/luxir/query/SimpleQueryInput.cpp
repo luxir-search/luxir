@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "luxir/api/build.h"
+#include "luxir/reader/LevenshteinAutomaton.h"
 #include "luxir/util/Cursor.h"
 
 namespace luxir {
@@ -160,7 +161,7 @@ private:
         cur.advance(n);
         atBoundary = true;
       } else {
-        any |= readToken(depth);
+        any |= readToken(depth, quoteOpens);
         if (!groupHead.empty()) continue;
         atBoundary = false;
       }
@@ -293,7 +294,7 @@ private:
 
   // Returns whether the token says something.  The name: of a group does not
   // yet: it waits for the group.
-  bool readToken(int depth) {
+  bool readToken(int depth, bool quoteOpens) {
     size_t start = cur.position();
     size_t valueStart = start;
     size_t headSize = 0;  // in buf, up to and including the first unescaped ':'
@@ -380,7 +381,7 @@ private:
       dropWaiting();
     }
 
-    Unit unit{.kind = Kind::WORD, .minusUnlessNamed = minus && headSize > 0,
+    Unit unit{.kind = Kind::WORD, .minusUnlessNamed = minus && headSize > 0, .quoteCanOpen = quoteOpens,
               .value = {valueStart, cur.position()}, .token = readSince(start)};
     if (fuzzy) {
       unit.kind = Kind::FUZZY;
@@ -451,6 +452,42 @@ bool typeableName(std::string_view name) {
     if (std::string_view("*:()\\").contains(c) || quoteLen(scan, c) || scan.wsLen() > 0) return false;
   }
   return true;
+}
+
+size_t typedValuePrefixBytes(std::string_view raw) {
+  size_t size = 0;
+  bool escaped = false;
+  for (char c : raw) {
+    escaped = !escaped && c == '\\';
+    if (!escaped) size++;
+  }
+  return size;
+}
+
+bool canQuoteTypedValue(std::string_view value) {
+  if (value.empty()) return false;
+  for (size_t i = 0; i < value.size();) {
+    const int width = fuzzy_units::sequenceAt(value, i);
+    if (width == 0) return false;
+    const auto lead = (uint8_t)value[i];
+    if (lead < 0x20 || lead == 0x7f || (lead == 0xc2 && (uint8_t)value[i + 1] < 0xa0)) return false;
+    i += (size_t)width;
+  }
+  return true;
+}
+
+std::string quoteTypedValue(std::string_view value) {
+  std::string quoted;
+  quoted.reserve(value.size() + 2);
+  quoted.push_back('"');
+  Cursor scan(value);
+  for (; !scan.atEnd(); scan.advance()) {
+    char c = scan.peek();
+    if (c == '\\' || quoteLen(scan, c)) quoted.push_back('\\');
+    quoted.push_back(c);
+  }
+  quoted.push_back('"');
+  return quoted;
 }
 
 SimpleQueryInput parseSimpleQueryInput(std::string_view q, std::pmr::memory_resource& arena,

@@ -555,14 +555,19 @@ void appendPinResults(std::string& out, std::span<const luxir::api::PinResult> p
   });
 }
 
+void appendTypedSpan(std::string& out, const auto& value) {
+  out += R"("start":)";
+  appendInt<false>(out, value.start);
+  out += R"(,"end":)";
+  appendInt<false>(out, value.end);
+  out += R"(,"name":)";
+  appendJsonString(out, value.name);
+}
+
 void appendTypedValues(std::string& out, std::span<const luxir::api::TypedValue> values) {
   appendArray(out, values, [&](const auto& value) {
-    out += R"({"start":)";
-    appendInt<false>(out, value.start);
-    out += R"(,"end":)";
-    appendInt<false>(out, value.end);
-    out += R"(,"name":)";
-    appendJsonString(out, value.name);
+    out += '{';
+    appendTypedSpan(out, value);
     out += R"(,"reading":)";
     constexpr std::string_view names[] = {"none", "beginning", "other_case", "nearest",
                                            "open_end", "left_out", "limited", "nothing"};
@@ -664,6 +669,10 @@ void appendFacetResult(std::string& out, const luxir::api::FacetResult& facet) {
     else out += "null";
     out += R"(,"count":)";
     appendInt<Int64Str>(out, facet.counts[i]);
+    if (i < facet.text.size()) {
+      out += R"(,"text":)";
+      appendJsonString(out, facet.text[i]);
+    }
     for (const auto& [name, val] : facet.ops) {
       out += ',';
       appendJsonString(out, name);
@@ -673,6 +682,11 @@ void appendFacetResult(std::string& out, const luxir::api::FacetResult& facet) {
     out += '}';
   }
   out += ']';
+  if (facet.typed) {
+    out += R"(,"typed":{)";
+    appendTypedSpan(out, *facet.typed);
+    out += '}';
+  }
   if (facet.missing.has_value()) {
     out += R"(,"missing":)";
     appendInt<Int64Str>(out, *facet.missing);

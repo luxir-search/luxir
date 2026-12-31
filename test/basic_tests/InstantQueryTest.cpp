@@ -3140,6 +3140,542 @@ int32_t selectionStep(const LocalReq& req) {
   return step ? step->step : 0;
 }
 
+LocalReqHandle suggest(CollectionHelper& helper, std::string_view q,
+                       std::optional<int32_t> caret = {}, std::string_view querySettings = {},
+                       std::string_view listSettings = {}, std::string_view menuSettings = {}) {
+  auto req = localReq(helper.getSearchEngine());
+  auto& top = req->collection(helper.collection().getId().name).topDocs("q");
+  EXPECT_TRUE(api::read_json(top.rawOp(), std::format(R"({{"top_docs":{{
+      "query":{{"instant_query":{{"fields":["title_un"],"prefix":false,
+      "qualifiers":{{"brand":{{"fields":["brand_s"],"filter":true}},"year":{{"fields":["year_i"]}}}}
+      {}}}}},"ops":{{"values":{{"typed_facet":{{}}{}}}}},"fields":["id"]{}
+      }}}})", querySettings, menuSettings, listSettings), top.mr()));
+  auto& list = std::get<api::TopDocs>(top.rawOp().kind);
+  if (!list.limit) list.limit = -1;
+  if (!list.count_limit) list.count_limit = -1;
+  auto& box = std::get<api::InstantQuery>(top.rawQuery().kind);
+  box.q = q;
+  box.caret = caret;
+  req->execute();
+  return req;
+}
+
+const api::FacetResult* typedMenu(const LocalReq& req) {
+  auto* list = req.docList();
+  auto* op = list ? list->ops.find("values") : nullptr;
+  return op ? (**op).facetResult() : nullptr;
+}
+
+std::map<std::string, int64_t> choices(const api::FacetResult& menu) {
+  std::map<std::string, int64_t> result;
+  if (!menu.bucket_ids) return result;
+  auto labels = std::get<api::ColStr>(menu.bucket_ids->kind).v;
+  for (size_t i = 0; i < labels.size(); i++) result.emplace(labels[i], menu.counts[i]);
+  return result;
+}
+
+// A list can take its matches from the cache and leave out its query. The menu beside it
+// is there or not, whatever the list does.
+TEST_F(InstantQueryTest, typedFacetBesideACachedList) {
+  helper.clear();
+  std::vector<Doc> docs;
+  for (int i = 0; i < 60; i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "title_un", i % 2 ? "blade" : "runner",
+                           "brand_s", i % 3 ? "Nike" : "Nikon", "year_i", 2000 + i % 4));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto idsOf = [](const LocalReq& req) {
+    std::vector<std::string> out;
+    for (const auto& doc : req.getDocs()) out.push_back(std::get<std::string>(*find(doc, "id")));
+    return out;
+  };
+  for (std::string_view list : {R"(,"limit":3,"count_limit":0,"sort":["year_i asc","id asc"])",
+                                R"(,"limit":3,"count_limit":0,"sort":["year_i asc","id asc"],"filter":["year_i:[2001 TO 2002]"])",
+                                R"(,"limit":3,"count_limit":0)", R"(,"limit":3,"count_limit":1000)"}) {
+    // Nothing is suggested for a range.
+    for (auto [q, open] : {std::pair("brand:Nike", true), {"blade brand:Nike", true}, {"-brand:Nikon brand:Nike", true},
+                           {"brand:Nike year:2001..2002", false}, {"-brand:Nikon year:2001..2002", false}}) {
+      SCOPED_TRACE(std::format("{} {}", q, list));
+      std::map<std::string, int64_t> menu;
+      std::vector<std::string> ids;
+      for (int repeat = 0; repeat < 8; repeat++) {
+        auto req = suggest(helper, q, {}, "", list);
+        ASSERT_OK(req);
+        ASSERT_NE(nullptr, typedMenu(*req));
+        EXPECT_EQ(open, typedMenu(*req)->typed.has_value());
+        if (repeat == 0) {
+          menu = choices(*typedMenu(*req));
+          ids = idsOf(*req);
+          EXPECT_EQ(3, ids.size());
+        }
+        EXPECT_EQ(menu, choices(*typedMenu(*req)));
+        EXPECT_EQ(ids, idsOf(*req));
+      }
+    }
+  }
+}
+
+TEST_F(InstantQueryTest, typedFacetUsesTheFixedBoxAndRoutedFilters) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "title_un", "blade", "brand_s", "Nike", "tenant_i", 1, "group_i", 1),
+                               flatdoc("id", "b", "title_un", "runner", "brand_s", "Nikon", "tenant_i", 1, "group_i", 1),
+                               flatdoc("id", "c", "title_un", "blade", "brand_s", "Nike", "tenant_i", 1, "group_i", 1)},
+                              UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "d", "title_un", "blade", "brand_s", "ni", "tenant_i", 1, "group_i", 1),
+                               flatdoc("id", "e", "title_un", "blade", "brand_s", "Nikon", "tenant_i", 2, "group_i", 1),
+                               flatdoc("id", "dead", "title_un", "blade", "brand_s", "Nintendo", "tenant_i", 1)},
+                              UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.deleteById("dead", UpdateMessage::COMMIT).success);
+  using Counts = std::map<std::string, int64_t>;
+  auto check = [&](std::string_view q, const Counts& wanted, std::string_view list,
+                   std::string_view domain = "", std::string_view settings = R"(,"relax":false)") {
+    SCOPED_TRACE(q);
+    auto at = q.find("brand:ni");
+    std::optional<int32_t> caret = at == std::string_view::npos ? std::nullopt : std::optional((int32_t)at + 8);
+    auto req = suggest(helper, q, caret, settings, list, domain);
+    ASSERT_OK(req);
+    auto* menu = typedMenu(*req);
+    ASSERT_TRUE(menu && menu->typed);
+    EXPECT_EQ(wanted, choices(*menu));
+  };
+  constexpr auto tenant = R"(,"filter":["tenant_i:1"])";
+  check("blade brand:ni", {{"Nike", 2}, {"ni", 1}}, tenant);
+  check("blade | brand:", {{"Nike", 2}, {"Nikon", 1}, {"ni", 1}}, tenant);
+  check("blade | (runner brand:ni", {{"Nike", 2}, {"Nikon", 1}, {"ni", 1}}, tenant);
+  check("blade | -brand:ni | runner", {{"Nike", 2}, {"Nikon", 1}, {"ni", 1}}, tenant);
+  check("-(blade brand:ni)", {{"Nike", 2}, {"Nikon", 1}, {"ni", 1}}, tenant);
+  check("blade brand:ni", {{"Nike", 2}, {"Nikon", 1}, {"ni", 1}}, tenant,
+        R"(,"domain":{"query":{"all":true},"apply_parent_filters":true})");
+  check("blade brand:ni", {{"ni", 1}}, tenant, R"(,"domain":{"filter":["brand_s:ni"]})");
+  check("brand:ni", {{"Nike", 2}, {"Nikon", 1}, {"ni", 1}},
+        R"(,"filter":["tenant_i:1",{"query":"brand_s:ni","except_ops":["values"]}])");
+  constexpr auto orBox = R"(,"relax":false,"operator":"or")";
+  check("+blade | brand:ni", {{"Nike", 2}, {"ni", 1}}, tenant, "", orBox);
+  check("blade brand:ni", {{"Nike", 2}, {"ni", 1}}, tenant, "", orBox);
+  check("blade | brand:ni runner", {{"Nike", 2}, {"Nikon", 1}, {"ni", 1}}, tenant, "", orBox);
+
+  auto selected = runSelectionList(helper, R"({"query":{"instant_query":{
+      "q":"brand:ni","fields":["title_un"],"prefix":false,"relax":false,
+      "qualifiers":{"brand":{"fields":["brand_s"],"filter":true}}}},
+      "ops":{"values":{"typed_facet":{}},"tenants":{"field_facet":{"field":"tenant_i","selected":[2]}}}})");
+  ASSERT_OK(selected);
+  ASSERT_NE(nullptr, typedMenu(*selected));
+  EXPECT_EQ((Counts{{"Nikon", 1}}), choices(*typedMenu(*selected)));
+
+  auto grouped = suggest(helper, "blade brand:ni", {}, R"(,"relax":false)",
+                          R"(,"collapse":"group_i","filter":["tenant_i:1"])");
+  ASSERT_OK(grouped);
+  ASSERT_NE(nullptr, typedMenu(*grouped));
+  EXPECT_EQ((Counts{{"Nike", 2}, {"ni", 1}}), choices(*typedMenu(*grouped)));
+  EXPECT_EQ(1, grouped->docList()->found);
+}
+
+TEST_F(InstantQueryTest, typedFacetKeepsTheReadingsOfOtherValues) {
+  LuxirConfig config;
+  config.search.multiterm_max_expansions = 1;
+  LuxirNode node(config);
+  CollectionHelper limited(node);
+  ASSERT_TRUE(limited.indexAll({
+      flatdoc("id", "a", "brand_s", "Nike", "genre_s", "thriller", "year_i", 1998, "released_dt", "2012-04-01"),
+      flatdoc("id", "b", "brand_s", "New Balance", "genre_s", "thriller", "year_i", 2018, "released_dt", "2018-04-01")
+  }, UpdateMessage::COMMIT).success);
+  for (auto [value, reading, count] : {
+      std::tuple("brand:ni", api::TypedValue::Reading::BEGINNING, 1),
+      std::tuple("year:19", api::TypedValue::Reading::BEGINNING, 1),
+      std::tuple("released:2012-0", api::TypedValue::Reading::BEGINNING, 1),
+      std::tuple("year:2000..5", api::TypedValue::Reading::OPEN_END, 1),
+      std::tuple("brand:n", api::TypedValue::Reading::LIMITED, 0)}) {
+    SCOPED_TRACE(value);
+    auto req = runSelectionList(limited, std::format(R"({{"count_limit":-1,"query":{{"instant_query":{{
+        "q":"{} genre:t","fields":["title_un"],"relax":false,
+        "qualifiers":{{"brand":{{"fields":["brand_s"],"filter":true}},
+          "year":{{"fields":["year_i"]}},"released":{{"fields":["released_dt"]}},
+          "genre":{{"fields":["genre_s"],"filter":true}}}}}}}},
+        "ops":{{"values":{{"typed_facet":{{}}}}}}}})", value));
+    ASSERT_OK(req);
+    EXPECT_EQ(count, req->docList()->found);
+    ASSERT_FALSE(req->docList()->typed_values.empty());
+    EXPECT_EQ(reading, req->docList()->typed_values.front().reading);
+    auto* menu = typedMenu(*req);
+    ASSERT_TRUE(menu && menu->typed);
+    auto buckets = choices(*menu);
+    if (count) EXPECT_EQ((std::map<std::string, int64_t>{{"thriller", count}}), buckets);
+    else EXPECT_TRUE(buckets.empty());
+  }
+}
+
+// With a menu as without it, typed text is no reason to warn.
+TEST_F(InstantQueryTest, typedFacetAddsNoWarning) {
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "title_un", "blade", "brand_s", "Nike", "price_i", 5)}, UpdateMessage::COMMIT).success);
+  auto req = runSelectionList(helper, R"({"query":{"instant_query":{"q":"price:abc blade~9 brand:ni","fields":["title_un"],
+      "qualifiers":{"price":{"fields":["price_i"]},"brand":{"fields":["brand_s"],"filter":true}}}},
+      "ops":{"values":{"typed_facet":{}}}})");
+  ASSERT_OK(req);
+  auto* menu = typedMenu(*req);
+  ASSERT_TRUE(menu && menu->typed);
+  EXPECT_TRUE(req->respWarnings().empty());
+}
+
+TEST_F(InstantQueryTest, typedFacetReturnsAnExactQuotedEdit) {
+  helper.clear();
+  constexpr std::string_view odd = "a\"b\\c\xc2\xab\xe2\x80\x9e\xef\xbc\x82\xf0\x9f\x8e\xb5";
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "odd", "brand_s", std::string(odd)),
+                               flatdoc("id", "digit", "brand_s", "7up"),
+                               flatdoc("id", "nike", "brand_s", "Nike"),
+                               flatdoc("id", "ni", "brand_s", "ni"),
+                               flatdoc("id", "bad", "brand_s", "a\x01")}, UpdateMessage::COMMIT).success);
+  constexpr auto settings = R"(,"relax":false)";
+  for (auto [q, caret, key, start, end] : {
+      std::tuple{"brand:a", 7, odd, 6, 7},
+      std::tuple{"brand:\"a\" | *:*", 8, odd, 6, 9},
+      std::tuple{"brand:(-\"7", 10, std::string_view("7up"), 8, 10},
+      std::tuple{"brand:NIq", 8, std::string_view("Nike"), 6, 9},
+      std::tuple{"brand:( ", 7, std::string_view("Nike"), 7, 7}}) {
+    SCOPED_TRACE(q);
+    auto req = suggest(helper, q, caret, settings);
+    ASSERT_OK(req);
+    auto* menu = typedMenu(*req);
+    ASSERT_TRUE(menu && menu->typed && menu->bucket_ids);
+    EXPECT_EQ(start, menu->typed->start);
+    EXPECT_EQ(end, menu->typed->end);
+    auto labels = std::get<api::ColStr>(menu->bucket_ids->kind).v;
+    auto chosen = std::ranges::find(labels, key);
+    ASSERT_NE(labels.end(), chosen);
+    ASSERT_EQ(labels.size(), menu->text.size());
+    auto edit = menu->text[(size_t)(chosen - labels.begin())];
+    EXPECT_TRUE(edit.starts_with('"') && edit.ends_with('"'));
+    if (end == start || std::string_view(q).ends_with(" *:*")) continue;
+    auto changed = std::string(q).replace((size_t)start, (size_t)(end - start), edit);
+    auto hits = scores(type(changed, R"(,"relax":false,"qualifiers":{
+        "brand":{"fields":["brand_s"],"filter":true}})", true));
+    if (key == "7up") {
+      EXPECT_FALSE(hits.contains("digit"));
+      EXPECT_EQ(4u, hits.size());
+    } else {
+      EXPECT_EQ(1u, hits.size());
+      EXPECT_TRUE(hits.contains(key == odd ? "odd" : "nike"));
+    }
+  }
+  for (auto q : {"year:2", "brand:n*", "brand:n~0", "brand:a..b", "brand:ni "}) {
+    auto req = suggest(helper, q);
+    ASSERT_OK(req);
+    ASSERT_NE(nullptr, typedMenu(*req));
+    EXPECT_FALSE(typedMenu(*req)->typed);
+  }
+  auto empty = suggest(helper, "brand:zzz");
+  ASSERT_OK(empty);
+  ASSERT_TRUE(typedMenu(*empty) && typedMenu(*empty)->typed);
+  EXPECT_TRUE(typedMenu(*empty)->counts.empty());
+}
+
+TEST_F(InstantQueryTest, typedFacetRoundTripsRandomQuotedValues) {
+  helper.clear();
+  constexpr std::string_view marks[] = {"a", " ", "\"", "\\", "\xc2\xab", "\xc2\xbb",
+                                        "\xe2\x80\x9c", "\xe2\x80\x9d", "\xe2\x80\x9e", "\xe2\x80\x9f",
+                                        "\xef\xbc\x82", "\xf0\x9f\x8e\xb5"};
+  std::vector<Doc> docs;
+  for (int i = 100; i < 120; i++) {
+    std::string label = std::format("v{} ", i);
+    for (int j = 0; j < 8; j++) label += marks[rng.rint((uint64_t)std::size(marks))];
+    docs.push_back(flatdoc("id", std::to_string(i), "title_un", "blade", "brand_s", label));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  for (int i = 100; i < 120; i++) {
+    auto q = std::format("blade brand:v{} ", i);
+    auto req = suggest(helper, q, (int32_t)q.size() - 1);
+    ASSERT_OK(req);
+    auto* menu = typedMenu(*req);
+    ASSERT_TRUE(menu && menu->typed);
+    ASSERT_EQ(1u, menu->text.size());
+    size_t start = (size_t)menu->typed->start;
+    q.replace(start, (size_t)menu->typed->end - start, menu->text[0]);
+    auto hits = scores(type(q, R"(,"relax":false,"qualifiers":{"brand":{"fields":["brand_s"],"filter":true}})", true));
+    EXPECT_EQ(1u, hits.size());
+    EXPECT_TRUE(hits.contains(std::to_string(i)));
+  }
+}
+
+TEST_F(InstantQueryTest, typedFacetSurvivesRetries) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "title_un", "blade", "brand_s", "Nike"),
+                               flatdoc("id", "b", "title_un", "blame", "brand_s", "Nikon"),
+                               flatdoc("id", "c", "title_un", "other", "brand_s", "Nico")}, UpdateMessage::COMMIT).success);
+  auto retried = suggest(helper, "blade brand:ni", {}, R"(,"relax":{"typos_below":100,"max_missing":0})",
+                          R"(,"batch_size":1)");
+  ASSERT_OK(retried);
+  EXPECT_GT(selectionStep(*retried), 0);
+  ASSERT_NE(nullptr, typedMenu(*retried));
+  EXPECT_EQ((std::map<std::string, int64_t>{{"Nike", 1}, {"Nikon", 1}}), choices(*typedMenu(*retried)));
+  int menus = 0;
+  for (const auto* response : retried->responses) {
+    const auto* op = response->proto.ops.find("q");
+    if (op && (**op).docList() && (**op).docList()->ops.contains("values")) menus++;
+  }
+  EXPECT_EQ(1, menus);
+  EXPECT_EQ(1, std::ranges::count(retried->records, std::string_view("q/values"), &OpRecord::name));
+}
+
+TEST_F(InstantQueryTest, typedFacetRejectsUnsupportedRequestShapes) {
+  constexpr auto box = R"({"instant_query":{"fields":["title_un"],"q":"brand:n","qualifiers":{
+      "brand":{"fields":["brand_s"],"filter":true}}}})";
+  for (const auto& json : {std::string(R"({"ops":{"q":{"typed_facet":{}}}})"),
+                           std::format(R"({{"query":{{"boolean":{{"required":[{}]}}}},"ops":{{"values":{{"typed_facet":{{}}}}}}}})", box),
+                           std::format(R"({{"query":{},"min_score":1,"ops":{{"values":{{"typed_facet":{{}}}}}}}})", box),
+                           std::format(R"({{"query":{},"ops":{{"one":{{"typed_facet":{{}}}},"two":{{"typed_facet":{{}}}}}}}})", box)}) {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(json, req->rawRequest(), req->mr);
+    req->collection("main").execute();
+    EXPECT_FALSE(req->ok()) << json;
+    EXPECT_TRUE(req->errorMsg().contains("typed_facet")) << req->errorMsg();
+  }
+  for (auto q : {"brand:n", "brand:n*"}) {
+    auto req = suggest(helper, q, {}, "", "", R"(,"domain":{"apply_parent_filters":true})");
+    EXPECT_FALSE(req->ok());
+    EXPECT_TRUE(req->errorMsg().contains("apply_parent_filters requires domain.query")) << req->errorMsg();
+  }
+}
+
+TEST_F(InstantQueryTest, typedFacetRunsWhenAuthoredDomainsFillTheListPlan) {
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "n", "brand_s", "Nike")}, UpdateMessage::COMMIT).success);
+  std::string ops = R"("values":{"typed_facet":{}})";
+  for (size_t i = 0; i < DomainVariantPlan::MAX_NON_DEFAULT_VARIANTS; i++) {
+    std::format_to(std::back_inserter(ops), R"(,"f{}":{{"field_facet":{{"field":"brand_s"}},"domain":{{"query":"views_i:{}"}}}})", i, i);
+  }
+  auto req = runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{
+      "q":"brand:n","fields":["title_un"],"prefix":false,"relax":false,
+      "qualifiers":{{"brand":{{"fields":["brand_s"],"filter":true}}}}}}}},"limit":0,"count_limit":0,"ops":{{{}}}}})", ops));
+  ASSERT_OK(req);
+  ASSERT_NE(nullptr, typedMenu(*req));
+  EXPECT_TRUE(typedMenu(*req)->typed);
+  EXPECT_EQ(DomainVariantPlan::MAX_NON_DEFAULT_VARIANTS + 1, req->docList()->ops.size());
+}
+
+TEST_F(InstantQueryTest, typedFacetKeepsTheListPlanAndScores) {
+  helper.clear();
+  auto cache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0, .admissionThreshold = 1});
+  helper.getIndexWriter()->snapshots.readers.filterCache = cache;
+  std::vector<Doc> docs;
+  for (int i = 0; i < 256; i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "title_un", i % 3 ? "blade runner" : "blade other runner",
+                           "brand_s", i % 2 ? "Nike" : "Nikon", "year_i", 2000 + i));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto run = [&](std::string_view q, std::string_view filter, std::string_view sort, int64_t count, bool menu) {
+    std::string_view ops = menu ? R"(,"ops":{"values":{"typed_facet":{}}})" : "";
+    SkipStatsScope stats;
+    auto req = runSelectionList(helper, std::format(R"({{"profile":true,"limit":3,"count_limit":{},
+        "get_scores":{},"fields":["id"],"query":{{"instant_query":{{
+          "q":"{}","fields":["title_un"],"relax":false,"prefix":false,
+          "qualifiers":{{"brand":{{"fields":["brand_s"],"filter":true}}}}}}}}
+        {}{}{}}})", count, sort.empty(), q, filter, sort, ops), 1);
+    auto* root = static_cast<RootOp::Calc*>(req->rootCalc.get());
+    const auto& plan = static_cast<const TopDocsReq&>(*root->getOp().subOps.at("q"));
+    EXPECT_TRUE(plan.subOps.empty());
+    EXPECT_TRUE(plan.domainVariants.empty());
+    EXPECT_FALSE(plan.requirements.needExactDomain);
+    EXPECT_EQ(menu, root->getOp().subOps.contains("q/values"));
+    EXPECT_FALSE(req->responses.back()->proto.ops.contains("q/values"));
+    if (menu) {
+      EXPECT_NE(nullptr, typedMenu(*req));
+    }
+    return std::tuple{std::move(req), SkipStats::constantLimitOnlyCollections,
+                      SkipStats::cacheFirstFieldSortWeightSkips, SkipStats::wholeFieldSortHits};
+  };
+  auto compare = [&](std::string_view q, std::string_view filter, std::string_view sort, int64_t count) {
+    auto [plain, early, cacheSkip, cacheHit] = run(q, filter, sort, count, false);
+    auto [menu, menuEarly, menuCacheSkip, menuCacheHit] = run(q, filter, sort, count, true);
+    if (sort.empty()) {
+      expectSameList(*plain->docList(), *menu->docList(), "");
+    } else {
+      auto ids = [](const api::DocList& list) {
+        auto values = std::get<api::ColStr>(list.columns.at("id").kind).v;
+        return std::vector<std::string_view>(values.begin(), values.end());
+      };
+      EXPECT_EQ(ids(*plain->docList()), ids(*menu->docList()));
+      EXPECT_EQ(plain->docList()->found, menu->docList()->found);
+      EXPECT_EQ(plain->docList()->found_gte, menu->docList()->found_gte);
+    }
+    EXPECT_EQ(early, menuEarly);
+    EXPECT_EQ(cacheSkip, menuCacheSkip);
+    EXPECT_EQ(cacheHit, menuCacheHit);
+    const auto& profile = menu->responses.back()->proto.profile;
+    EXPECT_TRUE(profile);
+    if (profile) {
+      EXPECT_TRUE(std::ranges::any_of(profile->ops, [](const auto& op) { return op.name == "values"; }));
+      EXPECT_FALSE(std::ranges::any_of(profile->ops, [](const auto& op) { return op.name.contains('/'); }));
+    }
+    return std::tuple{early, cacheSkip, cacheHit};
+  };
+  EXPECT_GT(std::get<0>(compare("brand:Nike", "", "", 0)), 0);
+  compare("brand:", R"(,"filter":["year_i:[2010 TO 2020]"])", "", -1);
+  // A filter exception for the menu cannot change the list's score.
+  auto except = run("brand:", R"(,"filter":[{"query":"year_i:[2010 TO 2020]","except_ops":["values"]}])", "", -1, true);
+  auto plain = run("brand:", R"(,"filter":["year_i:[2010 TO 2020]"])", "", -1, false);
+  expectSameList(*std::get<0>(plain)->docList(), *std::get<0>(except)->docList(), "");
+  auto scores = std::get<api::ColFloat>(std::get<0>(except)->docList()->columns.at("_score_").kind).v;
+  EXPECT_TRUE(std::ranges::all_of(scores, [](float score) { return score == 0; }));
+  constexpr auto sort = R"(,"sort":["year_i asc","id asc"])";
+  constexpr auto phrase = R"(,"filter":[{"phrase":{"field":"title_un","text":"blade runner"}}])";
+  for (int i = 0; i < 4; i++) run("brand:", phrase, sort, -1, false);
+  auto [early, cacheSkip, cacheHit] = compare("brand:", phrase, sort, -1);
+  EXPECT_GT(cacheSkip, 0);
+  EXPECT_GT(cacheHit, 0);
+  auto notes = helper.getSearchEngine().explain(std::get<0>(except)->rawRequest(), {});
+  EXPECT_TRUE(std::ranges::any_of(notes, [](const auto& note) {
+    return note.starts_with("op values:") && note.contains("brand_s");
+  }));
+  EXPECT_FALSE(std::ranges::any_of(notes, [](const auto& note) { return note.contains("q/values"); }));
+
+  auto warned = suggest(helper, "brand:", {}, "", "",
+      R"(,"domain":{"query":{"simple_query":{"q":"blade~3","fields":["title_un"]}}})");
+  ASSERT_OK(warned);
+  EXPECT_TRUE(std::ranges::any_of(warned->respWarnings(), [](const auto& warning) {
+    return warning.code == "fuzzy_clamped" && warning.message.starts_with("op 'values': ");
+  }));
+}
+
+TEST_F(InstantQueryTest, typedFacetUsesItsOwnExpansionLimits) {
+  constexpr std::string_view codes[] = {"", "too_many_terms_examined", "too_many_expansion_postings", "too_many_expansions"};
+  for (size_t kind = 0; kind < std::size(codes); kind++) {
+    bool refused = false;
+    bool succeeded = false;
+    for (int cap = kind == 0 ? 0 : 1; cap <= (kind == 0 ? 0 : 12); cap++) {
+      SCOPED_TRACE(::testing::Message() << codes[kind] << " " << cap);
+      LuxirConfig config;
+      if (kind == 1) config.search.multiterm_max_terms_examined = cap;
+      if (kind == 2) config.search.multiterm_max_postings = cap;
+      if (kind == 3) config.search.multiterm_max_expansions = cap;
+      LuxirNode node(config);
+      CollectionHelper limited(node);
+      limited.getIndexWriter()->setAutomaticMerges(false);
+      ASSERT_TRUE(limited.indexAll({
+          flatdoc("id", "a", "title_un", "blade", "brand_s", "Ni", "tag_s", "prod1"),
+          flatdoc("id", "b", "title_un", "blade", "brand_s", "Nike", "tag_s", "prod2")
+      }, UpdateMessage::COMMIT).success);
+      ASSERT_TRUE(limited.indexAll({
+          flatdoc("id", "c", "title_un", "blade", "tag_s", "prod3"),
+          flatdoc("id", "d", "title_un", "blade", "tag_s", "prod4")
+      }, UpdateMessage::COMMIT).success);
+      ASSERT_TRUE(limited.indexAll({flatdoc("id", "e", "title_un", "blade", "tag_s", "prod5")},
+                                  UpdateMessage::COMMIT).success);
+      auto run = [&](bool menu) {
+        std::string_view op = menu ? R"(,"ops":{"values":{"typed_facet":{},
+            "domain":{"filter":[{"prefix":{"field":"tag_s","prefix":"prod"}}]}}})" : "";
+        auto req = localReq(limited.getSearchEngine());
+        parseQueryRequest(std::format(R"({{"get_scores":true,"fields":["id"],"count_limit":-1,
+            "query":{{"instant_query":{{"q":"blade brand:Ni","fields":["title_un"],"prefix":false,"relax":false,
+              "qualifiers":{{"brand":{{"fields":["brand_s"],"filter":true}}}}}}}}{}}})", op), req->rawRequest(), req->mr);
+        req->collection("main").execute(1);
+        return req;
+      };
+      auto plain = run(false);
+      auto menu = run(true);
+      ASSERT_OK(plain);
+      if (menu->ok()) {
+        succeeded = true;
+        expectSameList(*plain->docList(), *menu->docList(), "");
+      } else {
+        refused = true;
+        EXPECT_NE(0u, kind);
+        EXPECT_EQ(codes[kind], menu->errorCode());
+        EXPECT_TRUE(menu->errorMsg().contains("op 'values'")) << menu->errorMsg();
+      }
+    }
+    EXPECT_TRUE(succeeded);
+    EXPECT_EQ(kind != 0, refused);
+  }
+}
+
+TEST_F(InstantQueryTest, typedFacetStartsASeparateAllowanceAfterCorrections) {
+  LuxirConfig config;
+  config.search.multiterm_max_terms_examined = 3;
+  LuxirNode node(config);
+  CollectionHelper limited(node);
+  limited.getIndexWriter()->setAutomaticMerges(false);
+  ASSERT_TRUE(limited.indexAll({flatdoc("id", "a", "title_un", "blade", "brand_s", "Nike", "tag_s", "prod1")},
+                              UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(limited.indexAll({flatdoc("id", "b", "title_un", "blade", "tag_s", "prod2")},
+                              UpdateMessage::COMMIT).success);
+  // The first list step can keep the typed spelling, but the menu corrects
+  // it into the part of the index the filter admits.
+  ASSERT_TRUE(limited.indexAll({flatdoc("id", "c", "title_un", "bladde")}, UpdateMessage::COMMIT).success);
+  auto req = runSelectionList(limited, R"({"limit":0,"count_limit":-1,
+      "query":{"instant_query":{"q":"bladde brand:","fields":["title_un"],"spacing":false,"relax":false,
+        "qualifiers":{"brand":{"fields":["brand_s"],"filter":true}}}},
+      "filter":[{"prefix":{"field":"tag_s","prefix":"prod"}}],
+      "ops":{"values":{"typed_facet":{}}}})", 1);
+  ASSERT_OK(req);
+  EXPECT_EQ(0, req->docList()->found);
+  auto* menu = typedMenu(*req);
+  ASSERT_TRUE(menu && menu->typed);
+  EXPECT_EQ((std::map<std::string, int64_t>{{"Nike", 1}}), choices(*menu));
+  auto record = std::ranges::find(req->records, std::string_view("q/values"), &OpRecord::name);
+  ASSERT_NE(req->records.end(), record);
+  EXPECT_EQ(2, (*record)->budget.termsExamined());
+}
+
+TEST_F(InstantQueryTest, typedFacetReusesAnAdmittedBeginning) {
+  LuxirConfig config;
+  config.search.multiterm_max_postings = 2;
+  LuxirNode node(config);
+  CollectionHelper limited(node);
+  ASSERT_TRUE(limited.indexAll({flatdoc("id", "a", "brand_s", "Nike"),
+                               flatdoc("id", "b", "brand_s", "Nikon")}, UpdateMessage::COMMIT).success);
+  auto req = runSelectionList(limited, R"({"count_limit":-1,"query":{"instant_query":{
+      "q":"brand:ni","fields":["title_un"],"relax":false,
+      "qualifiers":{"brand":{"fields":["brand_s"],"filter":true}}}},"ops":{"values":{"typed_facet":{}}}})", 1);
+  ASSERT_OK(req);
+  ASSERT_TRUE(typedMenu(*req) && typedMenu(*req)->typed);
+  EXPECT_EQ(2, req->docList()->found);
+  auto record = std::ranges::find(req->records, std::string_view("q/values"), &OpRecord::name);
+  ASSERT_NE(req->records.end(), record);
+  EXPECT_EQ(0, (*record)->budget.postingsCharged());
+}
+
+TEST_F(InstantQueryTest, typedFacetFollowsFieldFacetLimits) {
+  helper.clear();
+  std::vector<Doc> docs;
+  for (int i = 0; i < 25; i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "brand_s", std::format("brand{}", i)));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  for (auto [limit, expected] : {std::pair("", 5), {R"("limit":0)", 0},
+                                 {R"("limit":30)", 25}, {R"("limit":-2)", 25}}) {
+    SCOPED_TRACE(limit);
+    auto req = runSelectionList(helper, std::format(R"({{"limit":0,"count_limit":0,
+        "query":{{"instant_query":{{"q":"brand:","fields":["title_un"],
+          "qualifiers":{{"brand":{{"fields":["brand_s"],"filter":true}}}}}}}},
+        "ops":{{"values":{{"typed_facet":{{{}}}}}}}}})", limit));
+    ASSERT_OK(req);
+    ASSERT_EQ(1u, req->responses.size());
+    auto* menu = typedMenu(*req);
+    ASSERT_TRUE(menu && menu->typed);
+    EXPECT_EQ(expected, menu->counts.size());
+    EXPECT_EQ(expected, menu->text.size());
+  }
+}
+
+TEST_F(InstantQueryTest, typedFacetClosesAtPrefixLimits) {
+  LuxirConfig config;
+  config.search.multiterm_min_prefix_length = 2;
+  config.search.multiterm_max_expansions = 1;
+  LuxirNode node(config);
+  CollectionHelper limited(node);
+  ASSERT_TRUE(limited.indexAll({flatdoc("id", "a", "brand_s", "Nike"),
+                               flatdoc("id", "b", "brand_s", "Nikon")}, UpdateMessage::COMMIT).success);
+  for (auto q : {"brand:N", "brand:NI"}) {
+    auto req = suggest(limited, q);
+    ASSERT_OK(req);
+    ASSERT_NE(nullptr, typedMenu(*req));
+    EXPECT_FALSE(typedMenu(*req)->typed);
+    EXPECT_TRUE(typedMenu(*req)->counts.empty());
+  }
+  auto empty = suggest(limited, "brand:");
+  ASSERT_OK(empty);
+  ASSERT_TRUE(typedMenu(*empty) && typedMenu(*empty)->typed);
+  EXPECT_EQ(2u, typedMenu(*empty)->counts.size());
+}
+
 TEST_F(InstantQueryTest, stringReadingSurvivesRelaxationWithinOneExpansionBudget) {
   LuxirConfig config;
   config.search.multiterm_max_postings = 3;
@@ -3553,6 +4089,13 @@ TEST_F(InstantQueryTest, openQuoteTryUnderfilledHeapAndCountModes) {
   ASSERT_OK(noFacet);
   EXPECT_EQ(1, noFacet->docList()->found);
   EXPECT_TRUE(openQuoteDetail(*noFacet).contains("2 candidates, confirmed 1, taken"));
+
+  auto withMenu = search("blade run", R"(,"count_limit":-1,"ops":{"values":{"typed_facet":{}}})");
+  ASSERT_OK(withMenu);
+  expectSameList(*noFacet->docList(), *withMenu->docList(), "");
+  EXPECT_EQ(openQuoteDetail(*noFacet), openQuoteDetail(*withMenu));
+  ASSERT_NE(nullptr, typedMenu(*withMenu));
+  EXPECT_FALSE(typedMenu(*withMenu)->typed);
 
   for (int limit : {0, 10}) {
     for (int bound : {0, 1, 2, -1, -2}) {

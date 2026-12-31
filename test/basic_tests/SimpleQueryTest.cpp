@@ -1327,6 +1327,68 @@ protected:
   }
 };
 
+TEST_F(TypedInputTest, typedFacetDomainAgreesWithEachExactEdit) {
+  std::vector<Doc> docs;
+  for (int bits = 0; bits < 16; bits++) {
+    std::string title;
+    for (size_t w = 0; w < std::size(WORDS); w++) title += fmt::format("{}{}", w ? " " : "", bits >> w & 1 ? WORDS[w] : "x");
+    books.push_back({title, fmt::format("book{}", bits), bits & 2 ? 1965 : 2000});
+    const auto& book = books.back();
+    docs.push_back(flatdoc("id", std::to_string(bits), "title_un", book.title, "kind_s", book.kind, "year_i", book.year));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  for (int round = 0; round < 200; round++) {
+    names = Names::OWN;
+    all = round % 2 == 0;
+    auto units = level(2);
+    Unit suggestion{.name = "k", .value = "b", .members = {}, .sign = round % 7 == 0 ? '+' : ' ', .pipe = upTo(3) == 0};
+    Unit* slot;
+    if (round % 3 == 0) {
+      units.push_back({.name = "", .value = "", .members = level(1), .pipe = upTo(3) == 0});
+      units.back().members.push_back(suggestion);
+      slot = &units.back().members.back();
+    } else {
+      units.push_back(suggestion);
+      slot = &units.back();
+    }
+    std::string q;
+    std::vector<std::pair<Unit*, size_t>> carets;
+    write(units, q, carets);
+    auto at = std::ranges::find(carets, slot, &decltype(carets)::value_type::first);
+    ASSERT_NE(carets.end(), at);
+    readMinus(units);
+    SCOPED_TRACE(q);
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("typed").topDocs("q");
+    ASSERT_TRUE(api::read_json(top.rawOp(), fmt::format(R"({{"top_docs":{{"limit":0,"count_limit":0,
+        "ops":{{"values":{{"typed_facet":{{"limit":20}}}}}},
+        "query":{{"instant_query":{{"fields":["title_un"],"operator":"{}","prefix":false,"relax":false,
+            "typos":false,"spacing":false,"qualifiers":{{
+            "t":{{"fields":["title_un"]}},"k":{{"fields":["kind_s"],"filter":true}},
+            "y":{{"fields":["year_i"]}},"p":{{"fields":["year_i","kind_s"],"filter":true}}}}}}}}
+        }}}})", all ? "and" : "or"), top.mr()));
+    auto& box = std::get<api::InstantQuery>(top.rawQuery().kind);
+    box.q = q;
+    box.caret = (int32_t)at->second;
+    req->execute();
+    ASSERT_OK(req);
+    auto* result = req->docList()->ops.at("values")->facetResult();
+    ASSERT_TRUE(result && result->typed);
+    std::set<std::string> found, want;
+    if (result->bucket_ids) {
+      for (auto id : std::get<api::ColStr>(result->bucket_ids->kind).v) found.emplace(id);
+    }
+    for (const auto& book : books) {
+      // Only this document has this label, so its bucket says exactly whether
+      // the fixed box with that quoted value admits it.
+      slot->value = fmt::format("\"{}\"", book.kind);
+      std::vector<std::string> scope;
+      if (eval(book, scope, units, 0).holds) want.insert(book.kind);
+    }
+    EXPECT_EQ(want, found);
+  }
+}
+
 TEST_F(TypedInputTest, randomInputFollowsTheGuide) {
   for (int bits = 0; bits < 64; bits++) {
     std::string title;

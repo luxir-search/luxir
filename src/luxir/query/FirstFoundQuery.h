@@ -8,6 +8,7 @@
 namespace luxir {
 
 class FirstFoundQuery;
+class MultiTermQuery;
 
 class FirstFoundMemo {
   friend class FirstFoundQuery;
@@ -15,6 +16,7 @@ class FirstFoundMemo {
   struct Key {
     const FirstFoundQuery* query;
     const IndexReader* view;
+    const MultiTermBudget* privateBudget = nullptr;
     bool operator==(const Key&) const;
   };
   struct Hash {
@@ -63,6 +65,7 @@ public:
 
   void declareReportReads(ReadDeclarer&) const;
   void readReport(api::TypedValue&, google::protobuf::Arena&) const;
+  std::optional<bool> prefixAdmission(const MultiTermQuery&) const;
   static bool hasAlternateCase(const Query&);
 };
 

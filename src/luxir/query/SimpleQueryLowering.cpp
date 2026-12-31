@@ -166,6 +166,10 @@ class SimpleQueryLowering {
   bool singleWordAtCaret = false;  // the whole input is one word after joining bare groups and omitting empty names
   const Unit* caretUnit = nullptr;
   size_t caretOffset = 0;
+  const Unit* facetUnit = nullptr;
+  const Unit* facetExclusion = nullptr;
+  bool facetIsFilter = false;
+  std::optional<SimpleQueryResult::FacetSlot> facet;
   // The qualifiers without fields, in the order in which they are asked: names
   // before patterns, the longest first, and then in byte order.
   std::vector<const Entry*> schemaNames;
@@ -216,8 +220,14 @@ public:
 
   SimpleQueryResult run(std::string_view q, std::optional<size_t> caret) {
     inputText = q;
-    if (opts.searchBox && !opts.excluded && caret) valueCaret = std::min(*caret, q.size());
+    // A menu keeps the box's value caret without giving the lexer a word to complete.
+    auto valuesAt = opts.facetCaret ? opts.caret : caret;
+    if (opts.searchBox && !opts.excluded && valuesAt) valueCaret = std::min(*valuesAt, q.size());
     auto input = parseSimpleQueryInput(q, arena, {opts.searchBox}, caret);
+    if (opts.facetCaret) {
+      findFacetSlot(input.units, *opts.facetCaret, nullptr, {}, nullptr);
+      if (!facet) return {};
+    }
     const Unit* single = onlyUnit(input.units);
     // Beside the only unit there is nothing that could stand without it.  With a
     // name, which may be text, it is two.
@@ -232,7 +242,9 @@ public:
     // indistinguishable downstream, so the decision lives here).
     Lowered root = lower(input.units, request, defaultAnd ? 0 : opts.min_match);
     if (captureLayout && resolver().explains()) noteLayout(root.q);
-    return {root.filter ? withoutScore(root.q) : root.q, root.silent, warnings.finish(), values.finish()};
+    // A menu only asks which documents match, and everything is easier to see bare.
+    bool bare = !root.filter || facet;
+    return {bare ? root.q : withoutScore(root.q), root.silent, warnings.finish(), values.finish(), facet};
   }
 
 private:
@@ -460,6 +472,61 @@ private:
 
   // ---- clause structure ----
 
+  void findFacetSlot(std::span<const Unit> units, size_t caret, const Binding* scope,
+                     std::string_view scopeName, const Unit* exclusion) {
+    for (size_t i = 0; i < units.size() && !facet;) {
+      const Unit& unit = units[i++];
+      const Unit* excluded = exclusion ? exclusion : unit.sign == Sign::PROHIBITED ? &unit : nullptr;
+      if (unit.kind == Kind::GROUP) {
+        auto members = units.subspan(i, unit.members);
+        i += unit.members;
+        if (caret < unit.value.start || caret > unit.value.end) continue;
+        auto named = unit.head.empty() ? std::nullopt : bindingOf(unit.name());
+        findFacetSlot(members, caret, named ? &*named : scope, named ? unit.name() : scopeName, excluded);
+        if (!facet && named && caret == unit.value.start &&
+            (members.empty() || members.front().raw.start > caret)) {
+          setFacetSlot(unit, *named, unit.name(), {caret, caret}, {}, excluded);
+        }
+        continue;
+      }
+      bool phrase = unit.kind == Kind::PHRASE;
+      if ((!phrase && unit.kind != Kind::WORD) || unit.slopSuffix != Unit::Slop::NONE) continue;
+      SourceSpan span = phrase ? unit.quote : unit.value;
+      if (caret < unit.value.start || (caret > unit.value.end && (!phrase || caret != span.end))) continue;
+      if (!phrase) {
+        const auto& range = unit.head.empty() ? unit.tokenRange : unit.valueRange;
+        if (range.separator != Unit::RangeSyntax::NO_SEPARATOR || range.comparison != Unit::RangeSyntax::Comparison::NONE) continue;
+        if (unit.head.empty() && !unit.quoteCanOpen) continue;
+      }
+      size_t end = std::min(caret, unit.value.end);
+      auto raw = inputText.substr(unit.value.start, end - unit.value.start);
+      auto prefix = unit.text.substr(0, typedValuePrefixBytes(raw));
+      if (!unit.head.empty()) {
+        if (auto named = bindingOf(unit.name())) setFacetSlot(unit, *named, unit.name(), span, prefix, excluded);
+      } else if (scope) {
+        setFacetSlot(unit, *scope, scopeName, span, prefix, excluded);
+      }
+    }
+  }
+
+  void setFacetSlot(const Unit& unit, const Binding& binding, std::string_view name, SourceSpan span,
+                    std::string_view prefix, const Unit* exclusion) {
+    if (binding.fields.size() != 1) return;
+    const Field& field = binding.fields.front();
+    const auto& target = *field.target;
+    if (field.type().type() != FieldType::STRING || !field.type().indexed() || !target.flatPrefix.empty()
+        || target.path != resolver().path()) return;
+    const auto* value = fieldFor(field.name, OpClass::VALUE);
+    if (!value || value->physicalName != target.physicalName || !value->flatPrefix.empty()
+        || value->path != target.path || !value->fieldType->hasColumn()) return;
+    facetUnit = &unit;
+    facetExclusion = exclusion;
+    facetIsFilter = binding.filter;
+    int32_t start = fuzzy_units::count(inputText.substr(0, span.start));
+    int32_t end = start + fuzzy_units::count(inputText.substr(span.start, span.end - span.start));
+    facet.emplace(SimpleQueryResult::FacetSlot{field.name, prefix, {start, end, name}});
+  }
+
   static bool bareGroup(const Unit& unit) {
     return unit.kind == Kind::GROUP && unit.sign == Sign::NONE && unit.head.empty();
   }
@@ -475,7 +542,7 @@ private:
     for (const Unit& unit : units) {
       // A pipe already counts as a unit, even where it keeps a bare group intact.
       if (defaultAnd && bareGroup(unit)) continue;
-      if (nameWithoutValue(unit)) continue;
+      if (&unit != facetUnit && nameWithoutValue(unit)) continue;
       if (single) return nullptr;
       single = &unit;
     }
@@ -483,8 +550,9 @@ private:
   }
 
   // A range of units as one query.
-  Lowered lower(std::span<const Unit> units, const Scope& scope, int32_t minMatch) {
+  Lowered lower(std::span<const Unit> units, const Scope& scope, int32_t minMatch, bool firstIsFacet = false) {
     Level level;
+    if (firstIsFacet) add(level, Sign::NONE, {matchAll(), facetIsFilter});
     addUnits(level, units, scope);
     return finish(level, minMatch, &scope == &request);
   }
@@ -493,7 +561,18 @@ private:
     for (size_t i = 0; i < units.size();) {
       const Unit& unit = units[i];
       i++;
-      if (auto named = nameWithoutValue(unit)) {
+      if (&unit == facetExclusion) {
+        // A pipe reaches through an excluded operand even when it disappears.
+        level.reaches = std::exchange(level.pipe, false);
+        level.at++;
+        i += unit.members;
+        continue;
+      }
+      if (&unit == facetUnit && unit.kind != Kind::GROUP) {
+        add(level, unit.sign, {matchAll(), facetIsFilter});
+        continue;
+      }
+      if (auto named = &unit == facetUnit ? std::nullopt : nameWithoutValue(unit)) {
         if (!opts.searchBox) warn("qualifier_without_value", fmt::format("qualifier '{}' has no value", unit.name()));
         // A pipe at an empty value cannot use the next word in its place.
         level.pipe = false;
@@ -530,7 +609,7 @@ private:
           if (!unit.head.empty()) named = bindingOf(unit.name());
           Scope inside = named ? Scope{*named, &scope} : scope;
           inside.excluded = scope.excluded || unit.sign == Sign::PROHIBITED;
-          auto group = [&] { return lower(members, inside, 0); };
+          auto group = [&] { return lower(members, inside, 0, &unit == facetUnit); };
           if (named || unit.head.empty()) add(level, unit.sign, group());
           else addWithTextName(level, unit, scope, group);
           break;
@@ -1848,6 +1927,7 @@ private:
   }
 
   size_t report(const Binding& binding, const ParsedValue& typed, ValueChange change) {
+    if (opts.facetCaret) return 0;
     assert(typed.source && typed.source->start >= reportedByte);
     reportedPoint += fuzzy_units::count(inputText.substr(reportedByte, typed.source->start - reportedByte));
     int32_t start = reportedPoint;

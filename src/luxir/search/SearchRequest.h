@@ -13,6 +13,7 @@
 #include <mutex>
 
 #include <boost/container/small_vector.hpp>
+#include <boost/unordered/unordered_flat_map.hpp>
 
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/api/build.h"
@@ -220,6 +221,13 @@ public:
   // The one that whatever is parsed now belongs to: outside parse(), which alone
   // changes this, that of the request.
   OpRecord* record = &ownRecord;
+  // Root operations whose child result belongs under a visible list.
+  struct PlacedResult {
+    std::string_view list;
+    std::string_view name;
+    api::Val result;
+  };
+  boost::unordered_flat_map<std::string_view, PlacedResult> placed;
   // Starts the record of an operation at the root, in place of the one from an
   // earlier round.
   OpRecord& openRecord(std::string_view name);

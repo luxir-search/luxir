@@ -40,10 +40,17 @@ struct ValueResult;
 struct ResolvedFieldHandle;
 struct SimpleQueryNode;
 struct SimpleQueryReadings;
+struct SimpleQueryResult;
 struct SimpleQueryOptions;
 struct TypedBox;
 class TypoSteps;
 
+struct TypedFacetQuery {
+  Query* query = nullptr;
+  std::optional<api::TypedFacetSpan> typed;
+  std::string_view field;
+  std::string_view prefix;
+};
 
 // The search REQUEST proto tree is a NON-OWNING concrete view (luxir::api::*) over the
 // kept-alive request bytes (see SearchRequest.h: ReqProto = luxir::api::SearchRequest).
@@ -88,8 +95,11 @@ class ProtobufQueryParser {
   // Request is a SimpleQuery or an InstantQuery.
   template <class Request> SimpleQueryOptions typedOptions(const Request& request, std::string_view query);
   Query* parseSimpleQuery(const luxir::api::SimpleQuery& sq, StepSlot steps);
+  struct InstantSettings;
+  InstantSettings instantSettings(const luxir::api::InstantQuery& iq);
   Query* parseInstantQuery(const luxir::api::InstantQuery& iq, StepSlot steps);
   Query* parseTyped(std::string_view q, const SimpleQueryOptions& options, TypedBox& box, StepSlot steps = {});
+  Query* parseTyped(const SimpleQueryResult& result, TypedBox* box, bool searchBox, StepSlot steps = {});
   Query* parse(const SimpleQueryNode& node, StepSlot steps = {});
   Query* parseReadings(const SimpleQueryReadings& reads);
   Query* parseExpr(const luxir::api::ExprQuery& exprQuery, const luxir::api::Query& node, StepSlot steps);
@@ -126,6 +136,7 @@ public:
   static std::string_view getString(const luxir::api::Val& val);
 
   Query* parse(const luxir::api::Query& pquery, StepSlot steps = {});
+  TypedFacetQuery parseTypedFacet(const luxir::api::InstantQuery& iq);
 };
 
 } // luxir

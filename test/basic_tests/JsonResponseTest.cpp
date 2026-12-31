@@ -8,6 +8,7 @@
 #include <limits>
 #include <string>
 
+#include "luxir/api/padded_input.h"
 #include "luxir/server/JsonResponse.h"
 #include "luxir/server/JsonRequest.h"
 #include "test/CollectionHelper.h"
@@ -143,6 +144,27 @@ TEST_F(JsonResponseTest, stringFacetRowsAndOptionalMetadata) {
   EXPECT_EQ(
       R"({"ops":{"cats":{"buckets":[{"val":"x","count":2},{"val":"y","count":1}],"missing":1}}})",
       renderOperations(req->responses[0]->proto));
+}
+
+TEST_F(JsonResponseTest, typedFacetTextAndSpan) {
+  CollectionHelper helper;
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "cat_s", "Sci-Fi")}, UpdateMessage::COMMIT).success);
+  auto req = localReq(helper.getSearchEngine());
+  auto& list = req->collection("main").topDocs("q");
+  ASSERT_TRUE(api::read_json(list.rawOp(), R"({"top_docs":{"limit":0,"count_limit":0,
+      "query":{"instant_query":{"q":"cat:SC","fields":["title_un"],"prefix":false,
+      "qualifiers":{"cat":{"fields":["cat_s"],"filter":true}}}},
+      "ops":{"menu":{"typed_facet":{}}}}})", list.mr()));
+  req->execute(false);
+  ASSERT_OK(req);
+  auto json = renderOperations(req->responses.back()->proto);
+  EXPECT_TRUE(json.contains(R"("menu":{"buckets":[{"val":"Sci-Fi","count":1,"text":"\"Sci-Fi\""}],"typed":{"start":4,"end":6,"name":"cat"}})"))
+      << json;
+  std::vector<std::byte> wire;
+  ASSERT_TRUE(api::encode(req->responses.back()->proto, wire));
+  api::SearchResponse decoded;
+  ASSERT_TRUE(api::decode(decoded, api::copyToPaddedInput(wire, req->mr), req->mr));
+  EXPECT_EQ(json, renderOperations(decoded));
 }
 
 TEST_F(JsonResponseTest, executionProfileShape) {

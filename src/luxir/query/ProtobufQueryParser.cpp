@@ -784,7 +784,13 @@ static const Synonyms* parseSynonyms(google::protobuf::Arena& arena, const Schem
   throw RequestError(std::format("instant_query: {}", error.what()), error.code);
 }
 
-luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQuery& iq, StepSlot steps) {
+struct ProtobufQueryParser::InstantSettings {
+  SimpleQueryOptions options;
+  TypoQuery::Relax relax;
+};
+
+ProtobufQueryParser::InstantSettings ProtobufQueryParser::instantSettings(
+    const luxir::api::InstantQuery& iq) {
   using Operator = luxir::api::Match_::Operator;
   SimpleQueryOptions options = typedOptions(iq, "instant_query");
   if (options.operator_ == Operator::OPERATOR_UNSPECIFIED) options.operator_ = Operator::AND;
@@ -840,11 +846,16 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
       case Wire::FIRST: relax.drop = Drop::FIRST; break;
       default: throw RequestError("Write 'relax.drop' as 'any', 'last', or 'first'.");
     }
-    if ((relax.typosBelow != 0 || (relax.missingBelow != 0 && relax.maxMissing != 0)) && !steps.list) {
-      throw RequestError(std::format("instant_query 'relax' cannot be on here: {}. Leave 'relax' out to allow every "
-                                     "correction, or write 'relax': false to correct only words that are nowhere.",
-                                     steps.fixed));
-    }
+  }
+  return {std::move(options), relax};
+}
+
+luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQuery& iq, StepSlot steps) {
+  auto [options, relax] = instantSettings(iq);
+  if (iq.relax && (relax.typosBelow != 0 || (relax.missingBelow != 0 && relax.maxMissing != 0)) && !steps.list) {
+    throw RequestError(std::format("instant_query 'relax' cannot be on here: {}. Leave 'relax' out to allow every "
+                                   "correction, or write 'relax': false to correct only words that are nowhere.",
+                                   steps.fixed));
   }
   if (iq.popularity.size() > 1) throw RequestError("instant_query takes only one 'popularity' for now");
   std::string factors = iq.popularity.empty() ? std::string{} : parsePopularity(iq.popularity.front());
@@ -890,6 +901,24 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
   return rescore ? rescored(query, rescore) : query;
 }
 
+TypedFacetQuery ProtobufQueryParser::parseTypedFacet(const luxir::api::InstantQuery& iq) {
+  auto [options, relax] = instantSettings(iq);
+  options.hasPopularity = false;
+  options.facetCaret = iq.caret ? fuzzy_units::prefixBytes(iq.q, *iq.caret) : iq.q.size();
+  auto input = luxir::parseSimpleQuery(iq.q, options, pool);
+  if (!input.facet) return {};
+  relax.typosBelow.reset();
+  relax.missingBelow = 0;
+  auto* query = TypoSteps::build(context, {}, options.query, relax, [&](TypoSteps& typed) {
+    relaxing = &typed;
+    auto restore = scope_guard([&]() noexcept { relaxing = nullptr; });
+    auto* query = parseTyped(input, nullptr, true);
+    return query ? query : pool.make<AllQuery>();
+  });
+  query->planQuietly();
+  return {query, input.facet->typed, api::build::arenaStr(pool, input.facet->field), input.facet->prefix};
+}
+
 // The query for typed text, or null if nothing in it says what to search for.
 //
 // What was typed does not draw on what the request has left, or parentheses
@@ -899,23 +928,29 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
 luxir::Query* ProtobufQueryParser::parseTyped(std::string_view q, const SimpleQueryOptions& options,
                                              TypedBox& box, StepSlot steps) {
   SimpleQueryResult result = luxir::parseSimpleQuery(q, options, pool, options.caret);
-  box.values = result.values;
+  return parseTyped(result, &box, options.searchBox, steps);
+}
+
+Query* ProtobufQueryParser::parseTyped(const SimpleQueryResult& result, TypedBox* box, bool searchBox,
+                                       StepSlot steps) {
+  if (box) box->values = result.values;
   for (const auto& w : result.warnings) context.warn(w.code, w.message);
-  if (!result.root || (result.silent && options.searchBox)) return nullptr;
+  if (!result.root || (result.silent && searchBox)) return nullptr;
   int left = std::exchange(context.nestingBudget, SIMPLE_QUERY_UNIT_NESTING);
   auto restore = scope_guard([&]() noexcept { context.nestingBudget = left; });
   std::span<FirstFoundQuery*> choices;
-  if (std::ranges::any_of(result.values, [](const api::TypedValue& v) {
+  if (box && std::ranges::any_of(result.values, [](const api::TypedValue& v) {
         return v.reading == api::TypedValue::Reading::NONE;
       })) {
     choices = pool.make_span<FirstFoundQuery*>(result.values.size());
     std::ranges::fill(choices, nullptr);
   }
-  box.choices = choices;
+  if (box) box->choices = choices;
   auto previous = std::exchange(typedChoices, choices);
   auto restoreChoices = scope_guard([&]() noexcept { typedChoices = previous; });
-  box.query = parse(result.root, steps);
-  return box.query;
+  auto* query = parse(result.root, steps);
+  if (box) box->query = query;
+  return query;
 }
 
 Query* ProtobufQueryParser::parseReadings(const SimpleQueryReadings& readings) {
@@ -944,7 +979,7 @@ Query* ProtobufQueryParser::parseReadings(const SimpleQueryReadings& readings) {
   auto& view = *req->createPlanningContext(*context.view.get());
   auto* choice = pool.make<FirstFoundQuery>(exact, otherCase, beginning, nearest, readings.limitedBeginning,
                                             view, req->firstFoundMemo());
-  typedChoices[readings.value] = choice;
+  if (!typedChoices.empty()) typedChoices[readings.value] = choice;
   return choice;
 }
 

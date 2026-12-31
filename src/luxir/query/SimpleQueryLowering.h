@@ -30,6 +30,7 @@ struct SimpleQueryOptions {
   std::span<const api::SimpleField> fields;
   std::span<const api::InstantField> instantFields;
   std::optional<size_t> caret;  // byte offset, for a search box with completion on
+  std::optional<size_t> facetCaret;  // replace the named value here with truth
   // Arm selection by FieldType.  The schema snapshot is immutable for the
   // request lifetime.
   Schema* schema = nullptr;
@@ -166,6 +167,12 @@ struct SimpleQueryResult {
   bool silent = false;   // nothing in it says what to search for: "&" in a text field
   std::span<const api::Warning> warnings;  // arena-backed
   std::span<const api::TypedValue> values;
+  struct FacetSlot {
+    std::string_view field;
+    std::string_view prefix;
+    api::TypedFacetSpan typed;
+  };
+  std::optional<FacetSlot> facet;
 };
 
 // Turns search box input into a query tree in `arena`.

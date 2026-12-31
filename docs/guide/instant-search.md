@@ -204,6 +204,56 @@ is sent when it is complete, and corrects words too with `"typos": true`. Its re
 lists everything that can be typed, and [Qualifiers](query-reference.md#qualifiers) says
 how names work in detail.
 
+## Show matching values in a drop-down
+
+Add a `typed_facet` to the list's `ops` when the user is typing a brand,
+category, or another value held in one string field.
+
+```json
+{
+  "ops": {
+    "films": {
+      "top_docs": {
+        "query": {
+          "instant_query": {
+            "q": "blade genre:sc",
+            "fields": ["title_name"],
+            "qualifiers": {"genre": {"fields": ["genre_s"], "filter": true}}
+          }
+        },
+        "ops": {"genres": {"typed_facet": {"limit": 5}}}
+      }
+    }
+  }
+}
+```
+
+The menu matches the start of a value, ignoring letter case. At `genre:`
+it can show any genre in the suggestion domain. At `genre:sc` it can show
+`sci-fi`. A value in the menu comes with a count of the documents that
+have it in that domain. In this example the domain comes from `blade` and
+the list filters. The menu allows every correction of the other words, so
+its count can exceed the list's `found` after you choose a value.
+On a collapsed list, the hit count is in groups and the menu counts documents.
+
+There is no menu for ranges or `*` values, or when the name searches several
+fields, a field without a column, or a nested or flattened field.
+
+Use the `typed.start` and `typed.end` code-point offsets to replace the value
+with the bucket's `text`, including its quotes. The quoted value is exact.
+If there is a `typed` span and no buckets, show an empty menu. If there is
+no span, close the menu.
+
+To offer genres across the collection, add this `domain` beside the op's
+`typed_facet`:
+
+```json
+{"query": {"all": true}, "apply_parent_filters": true}
+```
+
+The `all` query replaces the search box's context. Keep
+`apply_parent_filters` so the menu still uses list filters such as a tenant filter.
+
 ## Choose the fields
 
 **Use `_name` fields** for titles, names and brands, or `_names` if a document has

@@ -104,6 +104,7 @@ message SearchOp {
     RangeFacet range_facet = 9;
     QueryFacet query_facet = 10;
     CompositeFacet composite_facet = 11;
+    TypedFacet typed_facet = 12;
     ExprOp expr_op = 15;
     PluginOp plugin = 16;           // an operation registered by a compiled-in plugin
   }
@@ -117,6 +118,13 @@ message SearchOp {
   // the same as SearchRequest.flags_set.
   // Naming date_native in JSON explicitly replaces an inherited date mode.
   uint64 flags_set = 22;
+}
+
+// Suggestions for the named string value at the caret of a root list's
+// instant_query. Counts are documents in the suggestion domain.
+message TypedFacet {
+  // Number of suggestions. Zero returns no buckets, a negative limit returns all. Unset uses 5.
+  optional sint64 limit = 1;
 }
 
 // An operation registered by a compiled-in plugin (see docs/dev/plugins.md).
@@ -2071,6 +2079,13 @@ message TypedValue {
   repeated string values = 5; // Matched values for OTHER_CASE or NEAREST.
 }
 
+// The value to replace, including any quotes. Offsets are half-open code-point offsets in q.
+message TypedFacetSpan {
+  int32 start = 1;
+  int32 end = 2;
+  string name = 3;
+}
+
 // A batch of returned documents.  Document i is the merge of columns row i
 // and docs[i]; all-columns (docs absent) and all-docs (columns empty) are
 // just the degenerate cases.  Which fields land where follows the request's
@@ -2144,6 +2159,11 @@ message FacetResult {
   // its last tuple, for CompositeFacet.after. Unset when the ordinary page is
   // empty, which ends the walk.
   Val next_after = 8;
+  // For typed_facet, the span to replace, in code points, including any quotes.
+  // Unset means the caret does not have a suggestion menu.
+  TypedFacetSpan typed = 9;
+  // For typed_facet, exact quoted replacements in bucket order.
+  repeated string text = 10;
 }
 
 //

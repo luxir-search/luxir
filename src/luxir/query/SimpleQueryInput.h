@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory_resource>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -59,6 +60,7 @@ struct SimpleQueryUnit {
   Slop slopSuffix = Slop::NONE;
   bool minusUnlessNamed = false;   // the '-' of -name:foo is a sign only if the name leads to a field
   bool openQuote = false;
+  bool quoteCanOpen = false;      // a headless word can be replaced with a phrase here
   int32_t slop = 0;
   std::optional<int32_t> edits{};  // FUZZY: as typed, -1 for overflow, unset for a bare '~'
   size_t members = 0;              // GROUP: how many of the next units are inside
@@ -101,6 +103,11 @@ struct SimpleQuerySyntax {
 // Whether a request can define this name: name:value can be typed as it stands,
 // without escapes, and it is no pattern.
 bool typeableName(std::string_view name);
+bool canQuoteTypedValue(std::string_view value);
+std::string quoteTypedValue(std::string_view value);
+
+// Size in decoded bytes of what was typed before the caret in the value.
+size_t typedValuePrefixBytes(std::string_view raw);
 
 // Strings in the result refer to q where they can and to `arena` where escapes
 // had to be removed. The caret is a byte offset into q.

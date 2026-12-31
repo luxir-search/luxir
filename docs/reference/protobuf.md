@@ -271,6 +271,8 @@ defaults and constraints are described in the comments and guides.
 - [`ToParentQuery`](#message-luxir.toparentquery)
 - [`TopDocs`](#message-luxir.topdocs)
 - [`TransportStats`](#message-luxir.transportstats)
+- [`TypedFacet`](#message-luxir.typedfacet)
+- [`TypedFacetSpan`](#message-luxir.typedfacetspan)
 - [`TypedValue`](#message-luxir.typedvalue)
 - [`TypoLengths`](#message-luxir.typolengths)
 - [`Typos`](#message-luxir.typos)
@@ -1323,6 +1325,8 @@ An expression in the Luxir query language, with strict syntax and precise parse 
 | <a id="field-luxir.facetresult.offset"></a>[`offset`](#field-luxir.facetresult.offset) | 6 | `int64` | singular |  |
 | <a id="field-luxir.facetresult.sum_other_counts"></a>[`sum_other_counts`](#field-luxir.facetresult.sum_other_counts) | 7 | `int64` | optional | With FieldFacet.sum\_other\_counts: the summed counts of the values that could be ordinary buckets (passing term\_filter and after, at any count) but are not on the ordinary page. Selected buckets appended after the page count here. |
 | <a id="field-luxir.facetresult.next_after"></a>[`next_after`](#field-luxir.facetresult.next_after) | 8 | [`Val`](#message-luxir.val) | singular | When FieldFacet.sort begins with \`val\`: the last ordinary bucket's value as in bucket\_ids, to pass as the next page's FieldFacet.after. Selected buckets appended after the page do not count. A CompositeFacet always sets its last tuple, for CompositeFacet.after. Unset when the ordinary page is empty, which ends the walk. |
+| <a id="field-luxir.facetresult.typed"></a>[`typed`](#field-luxir.facetresult.typed) | 9 | [`TypedFacetSpan`](#message-luxir.typedfacetspan) | singular | For typed\_facet, the span to replace, in code points, including any quotes. Unset means the caret does not have a suggestion menu. |
+| <a id="field-luxir.facetresult.text"></a>[`text`](#field-luxir.facetresult.text) | 10 | `string` | repeated | For typed\_facet, exact quoted replacements in bucket order. |
 
 <a id="message-luxir.fieldbytesstats"></a>
 
@@ -3246,6 +3250,7 @@ A named search operation. The name is its key in the enclosing ops map.
 | <a id="field-luxir.searchop.range_facet"></a>[`range_facet`](#field-luxir.searchop.range_facet) | 9 | [`RangeFacet`](#message-luxir.rangefacet) | oneof [`kind`](#oneof-luxir.searchop.kind) |  |
 | <a id="field-luxir.searchop.query_facet"></a>[`query_facet`](#field-luxir.searchop.query_facet) | 10 | [`QueryFacet`](#message-luxir.queryfacet) | oneof [`kind`](#oneof-luxir.searchop.kind) |  |
 | <a id="field-luxir.searchop.composite_facet"></a>[`composite_facet`](#field-luxir.searchop.composite_facet) | 11 | [`CompositeFacet`](#message-luxir.compositefacet) | oneof [`kind`](#oneof-luxir.searchop.kind) |  |
+| <a id="field-luxir.searchop.typed_facet"></a>[`typed_facet`](#field-luxir.searchop.typed_facet) | 12 | [`TypedFacet`](#message-luxir.typedfacet) | oneof [`kind`](#oneof-luxir.searchop.kind) |  |
 | <a id="field-luxir.searchop.expr_op"></a>[`expr_op`](#field-luxir.searchop.expr_op) | 15 | [`ExprOp`](#message-luxir.exprop) | oneof [`kind`](#oneof-luxir.searchop.kind) |  |
 | <a id="field-luxir.searchop.plugin"></a>[`plugin`](#field-luxir.searchop.plugin) | 16 | [`PluginOp`](#message-luxir.pluginop) | oneof [`kind`](#oneof-luxir.searchop.kind) | an operation registered by a compiled-in plugin |
 | <a id="field-luxir.searchop.domain"></a>[`domain`](#field-luxir.searchop.domain) | 20 | [`Domain`](#message-luxir.domain) | singular | optional override of the incoming document domain |
@@ -3893,6 +3898,32 @@ Request traffic on one transport. Replication routes are not counted.
 | <a id="field-luxir.transportstats.idle_timeouts"></a>[`idle_timeouts`](#field-luxir.transportstats.idle_timeouts) | 12 | `uint64` | singular |  |
 | <a id="field-luxir.transportstats.buffered_body_bytes"></a>[`buffered_body_bytes`](#field-luxir.transportstats.buffered_body_bytes) | 13 | `uint64` | singular | HTTP only: bytes reserved by buffered request bodies being read or served. |
 | <a id="field-luxir.transportstats.buffered_body_rejections"></a>[`buffered_body_rejections`](#field-luxir.transportstats.buffered_body_rejections) | 14 | `uint64` | singular | HTTP only: requests refused with 503 at server.http.max-buffered-body-bytes. |
+
+<a id="message-luxir.typedfacet"></a>
+
+### luxir.TypedFacet
+
+Suggestions for the named string value at the caret of a root list's instant\_query. Counts are documents in the suggestion domain.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.typedfacet.limit"></a>[`limit`](#field-luxir.typedfacet.limit) | 1 | `sint64` | optional | Number of suggestions. Zero returns no buckets, a negative limit returns all. Unset uses 5. |
+
+<a id="message-luxir.typedfacetspan"></a>
+
+### luxir.TypedFacetSpan
+
+The value to replace, including any quotes. Offsets are half-open code-point offsets in q.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.typedfacetspan.start"></a>[`start`](#field-luxir.typedfacetspan.start) | 1 | `int32` | singular |  |
+| <a id="field-luxir.typedfacetspan.end"></a>[`end`](#field-luxir.typedfacetspan.end) | 2 | `int32` | singular |  |
+| <a id="field-luxir.typedfacetspan.name"></a>[`name`](#field-luxir.typedfacetspan.name) | 3 | `string` | singular |  |
 
 <a id="message-luxir.typedvalue"></a>
 

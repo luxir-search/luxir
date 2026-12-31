@@ -780,6 +780,7 @@ public:
         assert(resp == op.req.lastResponse); // bucket children never stream
         return build::opsSlot(pageGroups->ops, groups.size(), sub.name, resp->mr);
       }
+      auto& list = thisOp();
       auto* ourVal = parent->getTargetForSub(resp, op);
       assert(ourVal != nullptr);
       // Our DocList lives in our bucket slot when this TopDocs is a facet
@@ -788,7 +789,7 @@ public:
       assert(std::holds_alternative<luxir::api::DocList>(target.kind)
              || std::holds_alternative<std::monostate>(target.kind));
       auto& dl = oneofMut<luxir::api::DocList>(target);
-      return build::opsSlot(dl.ops, op.subOps.size(), sub.name, resp->mr);
+      return build::opsSlot(dl.ops, list.topDocsProto.ops.size(), sub.name, resp->mr);
     }
 
     CalcBase(TopDocsReq& op, Calculator* parent, int64_t slot, int64_t numSlots,
