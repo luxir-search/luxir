@@ -6,13 +6,18 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <string>
 #include <vector>
 
+#include <oneapi/tbb/global_control.h>
+
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/search/ops/FacetExecution.h"
+#include "luxir/search/ops/RootOp.h"
 #include "luxir/server/JsonRequest.h"
 #include "luxir/server/JsonResponse.h"
+#include "luxir/util/Signal.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
@@ -378,6 +383,39 @@ TEST_F(FacetBucketFanoutTest, failingChildFailsJointBlock) {
     EXPECT_GT(stats.buckets.load(), 0u) << serial;
   }
   EXPECT_EQ(serial, run(json, 0, false));
+}
+
+// Another op fails while a wave builds its bucket domains. The builds that had
+// not started never run, and nothing may read the domains they left out.
+TEST_F(FacetBucketFanoutTest, failingSiblingStopsJointBlock) {
+  // Two threads, and only large segments have the fields: builds are still
+  // queued when "bad" fails.
+  oneapi::tbb::global_control width(oneapi::tbb::global_control::max_allowed_parallelism, 2);
+  for (int segment = 0; segment < 6; segment++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 20000; i++) {
+      docs.push_back(flatdoc("id", std::to_string(segment) + "_" + std::to_string(i), "big_i", i % 13,
+          "big_d", (double)i / 3));
+    }
+    helper.indexAll(docs, UpdateMessage::COMMIT);
+  }
+  forcedFacetBucketFanout = FacetBucketFanout::BUCKETS;
+  Signal::listen("searchRootChildStart", [&](void* calc, void*, void*) -> void* {
+    if (static_cast<SearchOp::Calculator*>(calc)->getOp().name != "bad") return nullptr;
+    // Made ahead: taking its stack trace is slow, and the builds are short.
+    RequestError error("sibling failed");
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (stats.columnPasses == 0 && std::chrono::steady_clock::now() < until) {}
+    throw error;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("searchRootChildStart"); });
+  for (int round = 0; round < 3; round++) {
+    stats.columnPasses = stats.buckets = 0;
+    auto error = run(R"j({"ops":{"f":{"range_facet":{"field":"big_i","start":0,"end":13,"gap":1,)j"
+        R"j("ops":{"a":"avg(big_d * 1.7)"}}},"bad":{"top_docs":{"query":{"all":true}}}}})j", -1, false);
+    EXPECT_NE(std::string::npos, error.find("sibling failed")) << error;
+    EXPECT_GT(stats.buckets.load(), 0u);
+  }
 }
 
 }  // namespace

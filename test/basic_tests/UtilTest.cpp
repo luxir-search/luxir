@@ -100,9 +100,10 @@ TEST_F(UtilTest, scopeChildInheritsCancellationUnlessIsolated) {
       child.spawn([&] { ran = true; });
       parent.cancel();
       EXPECT_EQ(!isolated, child.canceled());
-      child.join();
+      if (isolated) child.join();
+      else EXPECT_THROW(child.join(), RequestInterrupted);
     });
-    parent.join();
+    EXPECT_THROW(parent.join(), RequestInterrupted);
     EXPECT_EQ(isolated, ran);
   });
 }

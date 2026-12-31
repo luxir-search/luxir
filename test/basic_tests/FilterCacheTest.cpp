@@ -49,6 +49,8 @@
 #include "luxir/search/DomainVariantPlan.h"
 #include "luxir/search/FilterCache.h"
 #include "luxir/search/SearchOverrides.h"
+#include "luxir/search/ops/RootOp.h"
+#include "luxir/server/JsonRequest.h"
 #include "luxir/server/LuxirNode.h"
 #include "luxir/server/Stats.h"
 #include "luxir/store/Directory.h"
@@ -8885,6 +8887,76 @@ TEST(FilterCacheIntegrationTest, membershipProjectionCachesScoreOnlyAndMembershi
   EXPECT_EQ(uncachedDisjunction, run(false));
   EXPECT_GT(cache->counters().readerStableHits,
             afterReaderBuild.readerStableHits);
+}
+
+// A filter prepared in a group that a failed sibling has cancelled loses the
+// segments whose tasks never start. The partial value must not be cached.
+TEST(FilterCacheIntegrationTest, filterCutShortByFailedSiblingIsNotCached) {
+  using namespace luxir::test;
+  LuxirNode node;
+  constexpr std::string_view collection = "filter_cache_cut_short";
+  CollectionHelper helper(node, collection);
+  installVectorSchema(helper.collection());
+  auto cacheConfig = testConfig();
+  cacheConfig.admissionThreshold = 1;
+  helper.getIndexWriter()->snapshots.readers.filterCache = std::make_shared<FilterCache>(cacheConfig);
+  helper.getIndexWriter()->setMergeFactor(100);
+  // Each of the six segments holds one of the six nearest documents.
+  for (int segment = 0; segment < 6; segment++) {
+    std::vector<Doc> docs;
+    for (int n = segment; n < 60; n += 6) {
+      docs.push_back(flatdoc("id", "d" + std::to_string(n), "cat_s", n % 2 ? "odd" : "even",
+                             "embedding_v", std::vector<float>{(float)n, 0}));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+
+  std::atomic<bool> armed{false}, preparing{false}, cancelled{false};
+  auto waitFor = [](auto&& done) {
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!done() && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+    return done();
+  };
+  Signal::listen("searchRootChildStart", [&](void* calc, void*, void*) -> void* {
+    if (!armed) return nullptr;
+    if (static_cast<SearchOp::Calculator*>(calc)->getOp().name == "bad") {
+      waitFor([&] { return preparing.load(); });
+      throw RequestError("sibling failed");
+    }
+    preparing = true;
+    cancelled = waitFor([] { return oneapi::tbb::is_current_task_group_canceling(); });
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("searchRootChildStart"); });
+  auto run = [&](const std::string& ops, int32_t maxParallel) {
+    auto request = localReq(node.getSearchEngine());
+    parseQueryRequest("{\"ops\":{" + ops + "}}", request->rawRequest(), request->mr);
+    request->collection(collection);
+    request->execute(maxParallel);
+    std::vector<std::string> ids;
+    if (!request->ok()) return std::vector<std::string>{request->errorMsg()};
+    for (const auto& doc : request->getDocs("q")) ids.push_back(std::get<std::string>(*find(doc, "id")));
+    std::sort(ids.begin(), ids.end());
+    return ids;
+  };
+
+  const std::string knn = R"({"knn":{"field":"embedding_v","query":[0,0],"k":6,"exact":true}})";
+  const std::string both = R"({"boolean":{"required":[)" + knn
+      + R"(],"filter":[{"match":{"field":"cat_s","val":"even"}}]}})";
+  for (const auto& [filter, expected] : {
+           std::pair{knn, std::vector<std::string>{"d0", "d1", "d2", "d3", "d4", "d5"}},
+           std::pair{both, std::vector<std::string>{"d0", "d10", "d2", "d4", "d6", "d8"}}}) {
+    SCOPED_TRACE(filter);
+    armed = true;
+    preparing = cancelled = false;
+    std::string q = R"("q":{"top_docs":{"query":{"all":true},"limit":-1,"fields":["id"],"filter":[)" + filter + "]}}";
+    auto failed = run(q + R"(,"bad":{"top_docs":{"query":{"all":true}}})", -1);
+    ASSERT_EQ(1u, failed.size());
+    EXPECT_NE(std::string::npos, failed[0].find("sibling failed")) << failed[0];
+    EXPECT_TRUE(cancelled);
+    armed = false;
+    EXPECT_EQ(expected, run(q, 1));
+  }
 }
 
 TEST(FilterCacheIntegrationTest, minMatchFilterCachesDistinctDuplicatePatterns) {
