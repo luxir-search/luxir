@@ -106,8 +106,8 @@ TEST_F(RequestLimitsTest, windowWarningFollowsThePage) {
   struct Case { const char* list; size_t rows; };
   for (const auto& [list, rows] : {
            Case{R"("collapse":{"field":"tag_s"})", 3},
-           Case{R"("collapse":{"field":"tag_s","sort":["max(n_i) desc"]})", 3},
-           Case{R"("query":"n_i:[0 TO 1]","collapse":{"field":"tag_s","sort":["max(n_i) desc"]})", 2},
+           Case{R"j("collapse":{"field":"tag_s","ops":{"m":"max(n_i)"},"sort":["m desc"]})j", 3},
+           Case{R"j("query":"n_i:[0 TO 1]","collapse":{"field":"tag_s","ops":{"m":"max(n_i)"},"sort":["m desc"]})j", 2},
            Case{R"("diversify":{"field":"tag_s","max_per_key":1})", 3},
            // Two matches and a pinned document fill the window, two matches do not.
            Case{R"("query":"n_i:[0 TO 1]","pins":[{"id":"d7"}])", 3},

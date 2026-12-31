@@ -478,7 +478,8 @@ TEST_F(PluginValueFunctionTest, seedRoundsFillTheHeapUnderASparseFilter) {
     std::string range = R"j({"range":{"field":")j" + field + R"j(","gte":2}})j";
     bool pull = field == "c_i";
     auto run = [&](int64_t limit, int64_t offset) {
-      auto result = search(R"j({"sort":"abs_diff(x_i, 17)","limit":)j" + std::to_string(limit) + R"j(,"offset":)j"
+      // An export: the whole domain is more than the result window.
+      auto result = search(R"j({"response_format":"docs","sort":"abs_diff(x_i, 17)","limit":)j" + std::to_string(limit) + R"j(,"offset":)j"
                            + std::to_string(offset) + R"j(,"fields":["id"],)j"
                            + (pull ? R"j("query":)j" + range : R"j("query":{"all":true},"filter":[)j" + range + "]")
                            + "}");

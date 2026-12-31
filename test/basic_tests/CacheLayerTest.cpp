@@ -614,6 +614,7 @@ TEST_P(MergeFaultTest, FailedMergeKeepsEveryDocument) {
   auto config = cachedConfig("fs", path.string());
   config.store.options["cache"]["bytes"] = "64MiB";
   config.index.merge_factor = 1000;
+  config.search.max_result_window = 0;  // every document is read back
   constexpr int SEGMENTS = 4, DOCS = 3000, WORDS = 120;
   auto contents = [&](LuxirNode& node) {
     std::vector<uint64_t> out;
