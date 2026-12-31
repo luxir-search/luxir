@@ -110,6 +110,7 @@ public:
     // The request permits estimating the count.
     bool estimateCount;
     Query* quoteCountQuery = nullptr;  // for the sampler after a successful word-only try
+    std::span<Query*> quoteLeads = {};  // finished phrases, one per field
   };
 
 private:
@@ -159,6 +160,8 @@ private:
         && topCount < std::min<int64_t>(step->enough, view->maxDoc());
   }
   bool mayLackWords() const;
+  void buildQuoteLeads(Query::Context& context, int32_t flags);
+  DomainHandle withQuoteLeads(IndexReader::Segment& segment, DomainHandle domain);
   bool ownSegmentState = true;  // conservative until materialization completes
   // Those of the weights below that hold state of a segment, once that is known.
   std::optional<std::span<Query::Weight*>> weightsWithState;
@@ -194,6 +197,12 @@ public:
   const SimpleQueryWords* openQuote = nullptr;  // This collection is the word-only try.
   ExecutionProfileRun* quoteRun = nullptr;
   Query::Weight* quoteCountWeight = nullptr;
+  struct QuoteLead {
+    Query::Weight* weight;
+    FilterCache::Use* use;
+  };
+  std::span<QuoteLead> quoteLeadWeights;
+  std::span<bool> quoteLeadUsed;  // by segment, for the profile
   ExecutionProfileRun* stepRun = nullptr;
   std::span<segdoc> stepDocs = {};  // Room for ListStep::first, if the list can tell.
   std::unique_ptr<Query::Weight::PreparedWeight> preparedFirst;  // Behind ListStep::firstSource, if there is one.
@@ -2217,6 +2226,12 @@ public:
     template <bool Structural, bool MetricGroups = false, typename Admission = CollapseAdmission>
     void doCollect(FanoutScope* tg, int32_t segnum,
                    DomainHandle domainHandle) {
+      if constexpr (!Structural && !MetricGroups) {
+        auto& op = thisOp();
+        if (!op.quoteLeadWeights.empty()) [[unlikely]] {
+          domainHandle = op.withQuoteLeads(op.view->segments()[(size_t)segnum], std::move(domainHandle));
+        }
+      }
       if constexpr (Admission::isDiversified) {
         doCollectPolicy<Structural, true, false, Admission>(tg, segnum, std::move(domainHandle));
       } else if constexpr (MetricGroups) {

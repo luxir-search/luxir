@@ -53,6 +53,19 @@ std::string_view openQuoteDetail(const LocalReq& req) {
   return {};
 }
 
+std::vector<std::string_view> quoteAttempts(const LocalReq& req) {
+  std::vector<std::string_view> result;
+  const auto& profile = req.responses.back()->proto.profile;
+  if (!profile) return result;
+  for (const auto& op : profile->ops) {
+    if (op.name != "q") continue;
+    for (const auto& piece : op.pieces) {
+      if (piece.kind == "open_quote" && !piece.details.empty()) result.push_back(piece.details.front());
+    }
+  }
+  return result;
+}
+
 } // namespace
 
 class InstantQueryTest : public LuxirTest {
@@ -2675,7 +2688,7 @@ TEST_F(InstantQueryTest, openQuoteTryAtTheGateAndChildLists) {
     const bool retry = confirmed < 20;
     auto detail = openQuoteDetail(*fast);
     EXPECT_TRUE(detail.contains(std::format("64 candidates, confirmed {}", confirmed))) << detail;
-    EXPECT_TRUE(detail.contains(retry ? "retry with phrase" : "taken")) << detail;
+    EXPECT_TRUE(detail.contains(retry ? "retry at depth" : "taken")) << detail;
     EXPECT_EQ(retry ? 1 : 0, selectionStep(*fast));
     EXPECT_TRUE(openQuoteDetail(*walk).empty());
 
@@ -2700,7 +2713,9 @@ TEST_F(InstantQueryTest, openQuoteTryAtTheGateAndChildLists) {
     ASSERT_OK(countedSlowly);
     expectSameList(*countedSlowly->docList(), *counted->docList(), "tags");
     EXPECT_EQ(phrases, counted->docList()->found);
-    EXPECT_TRUE(openQuoteDetail(*counted).contains(retry ? "retry with phrase" : "page taken, counting phrase"));
+    auto attempts = quoteAttempts(*counted);
+    ASSERT_EQ(retry ? 2u : 1u, attempts.size());
+    EXPECT_TRUE(attempts.back().contains(retry ? "retry with phrase" : "page taken, counting phrase"));
     for (const auto* req : {&*fast, &*counted}) {
       for (const auto& op : req->responses.back()->proto.profile->ops) {
         if (op.name == "q") { EXPECT_FALSE(op.pieces.empty()); }
@@ -2733,7 +2748,7 @@ TEST_F(InstantQueryTest, openQuoteTryAtTheGateAndChildLists) {
       EXPECT_EQ(ranked(*exact), ranked(*checked));
       EXPECT_EQ(exact->docList()->found, checked->docList()->found);
       EXPECT_FALSE(checked->docList()->found_estimated);
-      if (count == 21) { EXPECT_TRUE(openQuoteDetail(*checked).contains("retry with phrase")); }
+      if (count == 21) { EXPECT_TRUE(openQuoteDetail(*checked).contains("retry at depth")); }
       if (count == 100) { EXPECT_TRUE(openQuoteDetail(*checked).empty()); }
     }
 
@@ -2777,6 +2792,141 @@ TEST_F(InstantQueryTest, openQuoteTryAtTheGateAndChildLists) {
     ASSERT_OK(nested);
     EXPECT_TRUE(openQuoteDetail(*nested).empty());
     EXPECT_EQ(1u, nested->docList()->ops.at("tags")->facetResult()->counts.size());
+  }
+}
+
+TEST_F(InstantQueryTest, openQuoteChoosesOneDeeperTry) {
+  SearchOverridesGuard restore(TopDocsReq::disableOpenQuoteTryForTests);
+  struct Case {
+    int words, finished, firstHit, moreHits, limit, secondDepth;
+    bool early;
+    std::string_view finalAction;
+  };
+  for (const auto& c : {
+           Case{240, 12, 0, 12, 10, 0, false, "taken"},
+           Case{3000, 3000, 90, 12, 10, 2560, true, "page taken, counting phrase"},
+           Case{2400, 200, 96, 12, 10, 4096, false, "taken"},
+           Case{4500, 4500, 4200, 12, 32, 4096, false, "retry with phrase"},
+           Case{4500, 4500, 4200, 12, 32, 4096, true, "retry with phrase"},
+           Case{2400, 200, 200, 0, 10, 4096, false, "taken"},
+       }) {
+    SCOPED_TRACE(std::format("{} words, {} finished, hits at {}, early {}", c.words, c.finished, c.firstHit, c.early));
+    helper.clear();
+    SchemaBuilder schema;
+    auto& title = schema.field("title_un");
+    title.parent = "_un";
+    title.common_grams = 1500;
+    schema.set(helper.collection());
+    CollectionHelper::UpdateBuilder docs;
+    for (int i = 0; i < c.words; ++i) {
+      bool hit = (c.early && i == 0) || (i >= c.firstHit && i < c.firstHit + c.moreHits);
+      docs.add(flatdoc("id", std::to_string(i), "title_un", hit ? "alpha beta water gap"
+              : i < c.finished ? "alpha beta gap water" : "alpha gap beta water"));
+    }
+    ASSERT_TRUE(helper.submit(docs.commit()).success);
+    auto search = [&](bool oracle, bool disablePairs = false) {
+      TopDocsReq::disableOpenQuoteTryForTests = oracle;
+      return runSelectionList(helper, std::format(R"({{"profile":true,"flags":{},"query":{{"instant_query":{{
+          "q":"\"alpha beta wa","fields":["title_un"],"relax":false,"proximity":false}}}},
+          "limit":{},"count_limit":-1,"get_scores":true,"fields":["id"]}})",
+          disablePairs ? R"(["disable_common_grams"])" : "[]", c.limit), 1);
+    };
+    auto tried = search(false);
+    auto oracle = search(true);
+    ASSERT_OK(tried);
+    ASSERT_OK(oracle);
+    EXPECT_EQ(ranked(*oracle), ranked(*tried));
+    expectSameCounts(*oracle->docList(), *tried->docList());
+    EXPECT_EQ(c.moreHits + c.early, tried->docList()->found);
+    auto attempts = quoteAttempts(*tried);
+    ASSERT_EQ(c.secondDepth ? 2u : 1u, attempts.size());
+    EXPECT_TRUE(attempts.front().contains("depth 64"));
+    EXPECT_TRUE(attempts.front().contains("filtered 1 segments"));
+    EXPECT_TRUE(attempts.back().contains(c.finalAction)) << attempts.back();
+    if (c.secondDepth) {
+      EXPECT_TRUE(attempts.front().contains(std::format("retry at depth {}", c.secondDepth))) << attempts.front();
+      EXPECT_TRUE(attempts.back().contains(std::format("depth {}, checked {}, reused 64",
+          c.secondDepth, std::min(c.finished, c.secondDepth) - 64))) << attempts.back();
+    }
+    if (c.words == 240) {
+      auto bypassed = search(false, true);
+      ASSERT_OK(bypassed);
+      EXPECT_EQ(ranked(*oracle), ranked(*bypassed));
+      EXPECT_TRUE(openQuoteDetail(*bypassed).contains("64 candidates, confirmed 12"));
+      EXPECT_TRUE(openQuoteDetail(*bypassed).contains("filtered 0 segments"));
+    }
+  }
+}
+
+TEST_F(InstantQueryTest, openQuoteLeadParityAcrossFieldsAndSegments) {
+  helper.clear();
+  helper.getIndexWriter()->setAutomaticMerges(false);
+  SearchOverridesGuard restore(TopDocsReq::disableOpenQuoteTryForTests);
+  std::minstd_rand rng(32041);
+  constexpr std::array words{"red", "green", "blue", "water", "watch"};
+  auto text = [&] {
+    std::string result;
+    for (int i = 0; i < 14; ++i) {
+      if (i) result += ' ';
+      result += words[rng() % words.size()];
+    }
+    return result;
+  };
+  for (int segment = 0; segment < 3; ++segment) {
+    SchemaBuilder schema;
+    auto& title = schema.field("title_un");
+    title.parent = "_un";
+    auto& body = schema.field("body_un");
+    body.parent = "_un";
+    schema.analyzer(body, "whitespace", {"lowercase"});
+    if (segment > 0) title.common_grams = 1500;
+    if (segment == 2) body.common_grams = 1500;
+    schema.set(helper.collection());
+    CollectionHelper::UpdateBuilder docs;
+    for (int i = 0; i < 125; ++i) {
+      docs.add(flatdoc("id", std::format("{}-{}", segment, i), "title_un", text(),
+                       "body_un", "RED " + text(), "tag_s", i % 2 ? "odd" : "even"));
+    }
+    docs.add(flatdoc("id", std::format("body-{}", segment), "title_un", "water red blue",
+                     "body_un", "RED BLUE WATER", "tag_s", "even"));
+    ASSERT_TRUE(helper.submit(docs.commit()).success);
+  }
+  ASSERT_TRUE(helper.deleteById("2-4", UpdateMessage::COMMIT).success);
+  for (int i = 0; i < 18; ++i) {
+    std::string finished = i == 0 ? "red blue " : "";
+    if (i > 0) {
+      for (int j = 0; j <= i % 3; ++j) finished += std::string(words[rng() % 3]) + " ";
+    }
+    auto typed = finished + std::string(std::string_view("wat").substr(0, 1 + i % 3));
+    auto fields = i % 2 ? R"(["title_un"])" : R"(["title_un^2","body_un"])";
+    SCOPED_TRACE(typed);
+    for (bool disablePairs : {false, true}) {
+      for (int count : {-1, -2, 0, 5}) {
+        auto facets = count == -1 ? R"(,"ops":{"tags":{"field_facet":{"field":"tag_s"}}})" : "";
+        auto body = std::format(R"({{"profile":true,"flags":{},"query":{{"instant_query":{{
+          "q":"\"{}","fields":{},"relax":false,"proximity":false}}}},"offset":{},"limit":{},"count_limit":{},
+          "get_scores":true,"fields":["id"]{}}})",
+          disablePairs ? R"(["disable_common_grams"])" : "[]", typed, fields, i % 4, 6 + i % 5, count, facets);
+        TopDocsReq::disableOpenQuoteTryForTests = false;
+        auto tried = runSelectionList(helper, body, 1);
+        TopDocsReq::disableOpenQuoteTryForTests = true;
+        auto oracle = runSelectionList(helper, body, 1);
+        ASSERT_OK(tried);
+        ASSERT_OK(oracle);
+        EXPECT_EQ(ranked(*oracle), ranked(*tried));
+        if (i == 0 && count == -1) {
+          auto legs = disablePairs ? "filtered 0 segments" : "filtered 1 segments";
+          EXPECT_TRUE(openQuoteDetail(*tried).contains(legs)) << openQuoteDetail(*tried);
+        }
+        if (count <= 0) expectSameList(*oracle->docList(), *tried->docList(), "tags");
+        else {
+          // A bounded pass can stop while the other already has the exact total.
+          auto want = oracle->docList()->found.value_or(0);
+          auto got = tried->docList()->found.value_or(0);
+          EXPECT_EQ(std::min<int64_t>(want, count), std::min<int64_t>(got, count));
+        }
+      }
+    }
   }
 }
 

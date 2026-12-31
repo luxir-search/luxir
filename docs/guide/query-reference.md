@@ -1152,6 +1152,11 @@ holds the phrase. If a field lacks positions, its analysis cannot provide
 the typed places, or the server limits multi-term expansions, the quote uses
 phrase scores.
 
+For a small score-ranked page, the search can check the phrase in its
+top word-ranked candidates first. It can make one wider pass before
+searching the full phrase. Stored common word pairs can narrow the candidates
+using the finished portion of the quote.
+
 Facets beside the hits of an open quote can also count documents that have the
 quoted words but not the phrase. With `count_limit: -1` the list and its facets
 count the phrase alone.

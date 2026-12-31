@@ -30,8 +30,14 @@ struct ListStep {
 
   struct OpenQuote {
     static constexpr int64_t DEPTH = 64;
+    static constexpr int64_t MAX_DEPTH = 64 * DEPTH;
     Query* words = nullptr;  // including the instant query's score factors
     const SimpleQueryWords* analyzed = nullptr;
+  };
+
+  struct QuoteCheck {
+    segdoc doc;
+    bool confirmed;
   };
 
   struct QuoteRow {
@@ -57,7 +63,8 @@ struct ListStep {
   int32_t step = 0;
   std::array<int32_t, 2> advances{};  // how often each gate has opened
   bool foundNone = false;  // step 0 had no results
-  bool triedOpenQuote = false;
+  int64_t quoteDepth = OpenQuote::DEPTH;  // Zero once the tries are done.
+  std::span<const QuoteCheck> quoteChecks = {};  // First try's checks, by document.
   // finishOpenQuote saves the page here. parseTopDocs plans its count round,
   // and fillQueryTopNResponse emits the saved rows.
   std::optional<std::span<QuoteRow>> confirmedQuoteRows = {};

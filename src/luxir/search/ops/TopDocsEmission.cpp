@@ -4,10 +4,6 @@
 #include "TopDocsReq.h"
 #include "CollapsedPage.h"
 #include "luxir/query/AllQuery.h"
-#include "luxir/query/PrefixPair.h"
-#include "luxir/query/SimpleQueryLowering.h"
-
-#include <array>
 
 namespace luxir {
 namespace {
@@ -597,102 +593,6 @@ void TopDocsReq::handOnFirst(CalcBase& calc) {
   }
   std::ranges::sort(docs);
   step->first = docs;
-}
-
-bool TopDocsReq::finishOpenQuote(CalcBase& calc) {
-  constexpr auto depth = ListStep::OpenQuote::DEPTH;
-  assert(step && step->step == 0 && !step->triedOpenQuote && topCount == depth);
-  auto* merged = calc.collectorMerger.getData();
-  assert(!merged || merged->scoreCollector);
-  auto* collector = merged ? merged->scoreCollector.get() : nullptr;
-  auto rows = collector ? collector->pq.release() : std::vector<TopDocsCollector::ScoreDoc>{};
-  auto asked = (int64_t)rows.size();
-  std::ranges::sort(rows, [](const auto& a, const auto& b) { return a.doc < b.doc; });
-
-  int64_t confirmed = 0;
-  std::array<bool, depth> matches{};
-  std::array<int32_t, depth> docs{};
-  for (size_t first = 0; first < rows.size();) {
-    int32_t ord = rows[first].doc.segment();
-    size_t end = first + 1;
-    while (end < rows.size() && rows[end].doc.segment() == ord) ++end;
-    auto& segment = view->segments()[(size_t)ord];
-    for (const auto& target : openQuote->typed.fields) {
-      size_t size = 0;
-      for (size_t i = first; i < end; ++i) {
-        if (!matches[i]) docs[size++] = rows[i].doc.docId();
-      }
-      if (size == 0) break;
-      const auto* field = view->field(target.name).at(segment);
-      if (!field) continue;
-      const auto& phrase = openQuote->phrase[(size_t)target.group];
-      size_t at = first;
-      PrefixPair::checkQuote(*view, segment, *field, phrase.terms.first(phrase.terms.size() - 1),
-          phrase.positions, phrase.terms.back(), std::span(docs).first(size), *req.wordRows, req.memoryTracker,
-          [&](int32_t doc) {
-            while (rows[at].doc.docId() < doc) ++at;
-            matches[at] = true;
-            ++confirmed;
-          });
-    }
-    first = end;
-  }
-
-  int64_t countLimit = topDocsProto.count_limit.value_or(0);
-  bool exactCount = countLimit == -1;
-  int64_t bound = std::max<int64_t>(countLimit, 0);
-  bool exhausted = asked < depth;
-  bool hasChildren = !topDocsProto.ops.empty();
-  // An exhausted heap has every phrase hit. With exact-count children it
-  // can hand on the page once the hits also close every step gate.
-  bool taken = exhausted ? (!hasChildren || confirmed >= (exactCount ? step->enough : asked))
-                         : confirmed >= std::max({rowsToKeep, step->enough, bound});
-  if (taken && !exhausted && quoteCountWeight
-      && (quoteCountWeight->needsPrepare() || quoteCountWeight->consumesDomain())) taken = false;
-  bool countPhrase = taken && exactCount && (!exhausted || hasChildren);
-  if (quoteRun && !quoteRun->pieces.empty()) {
-    auto& piece = quoteRun->pieces.front();
-    piece.wire.kind = "open_quote";
-    piece.details.push_back(std::format("tried with {} candidates, confirmed {}, {}",
-        asked, confirmed, countPhrase ? "page taken, counting phrase" : taken ? "taken" : "retry with phrase"));
-    piece.complete = true;
-  }
-  if (countPhrase) {
-    auto* saved = arenaCreate<std::array<ListStep::QuoteRow, depth>>(req.arena);
-    auto kept = std::span(*saved).first((size_t)confirmed);
-    size_t next = 0;
-    for (size_t i = 0; i < rows.size(); ++i) {
-      if (matches[i]) kept[next++] = {rows[i].doc, rows[i].score};
-    }
-    step->confirmedQuoteRows = kept;
-  }
-  if (!taken || countPhrase) {
-    step->triedOpenQuote = true;
-    req.runAgain(*step);
-    return true;
-  }
-  if (collector) {
-    collector->reset();
-    for (size_t i = 0; i < rows.size(); ++i) {
-      if (matches[i]) collector->collect(rows[i].doc.segment(), rows[i].doc.docId(), rows[i].score);
-    }
-    collector->countIncomplete = !exhausted && (bound > 0 || quoteCountWeight);
-    if (!exhausted && quoteCountWeight) {
-      size_t next = 0;
-      for (auto& segment : view->segments()) {
-        int64_t seen = 0;
-        while (next < rows.size() && rows[next].doc.segment() == segment.ord) {
-          if (matches[next++]) ++seen;
-        }
-        req.control.check();
-        auto release = scope_guard([&]() noexcept { quoteCountWeight->releaseSegmentState(segment); });
-        FilterCache::UseRegistry::SegmentScope cacheTiming(*planning.filterUses, (size_t)segment.ord);
-        auto pool = MemPool::threadLocalPoolGuard();
-        calc.estimateSegmentCount(pool.pool(), segment, *quoteCountWeight, segment.liveDocSet(), *collector, seen);
-      }
-    }
-  }
-  return false;
 }
 
 bool TopDocsReq::endStep(CalcBase& calc) {

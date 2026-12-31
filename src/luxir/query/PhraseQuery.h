@@ -700,6 +700,29 @@ public:
 #endif
 
   public:
+    // A stored cover makes this a candidate for an extra ranking filter.
+    // A cold word-only filter is cheap only when its entire positional input
+    // fits the caller's small work budget.
+    bool cheapMembership(IndexReader::Segment& segment, int64_t positionsBudget) const {
+      size_t ord = (size_t)segment.ord;
+      bool residentOnly = inputFlags & TERM_STATS_ONLY;
+      if (commonGramSegments.test(ord)) return !residentOnly || !commonGramWeight || commonGramWeight->docsReady(ord);
+      auto& slots = slotsFor(ord);
+      bool paired = &slots != &words;
+      if (paired && !residentOnly) return true;
+      for (auto* word : slots.facts) {
+        const auto* facts = word->statsState(ord);
+        if (!facts) return true;
+        if (residentOnly
+            && (word->available(ord) & (TERM_DOCS | TERM_POSITIONS)) != (TERM_DOCS | TERM_POSITIONS)) return false;
+        if (!paired) {
+          if (facts->totalTermFreq > positionsBudget) return false;
+          positionsBudget -= facts->totalTermFreq;
+        }
+      }
+      return true;
+    }
+
     Weight(Query::Context& context, PhraseQuery& query, int32_t flags, float multiplier, bool statsOnly = false)
         : Query::Weight(context, query, flags), query(query), words{{}, query.terms, query.positions} {
       bool needScores = (flags & NEED_SCORES) != 0;
