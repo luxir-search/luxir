@@ -208,10 +208,25 @@ TEST(ReadScopeBindingTest, NestedCancelledAndThrowingTasksRestoreTheWaiter) {
     FanoutScope cancelled(&arena, FanoutPolicy::EVERY);
     cancelled.spawn([] { ADD_FAILURE() << "cancelled share ran"; });
     cancelled.cancel();
-    cancelled.join();
+    EXPECT_THROW(cancelled.join(), RequestInterrupted);
     expectFrame(&waiter.scope, &waitingControl);
   });
   expectFrame(&owner.scope, &control);
+}
+
+// Unwinding joins the published tasks, but leaves it to the error to say why
+// the request stopped.
+TEST(ReadScopeBindingTest, UnwoundScopeRecordsNoStop) {
+  OperationReadScope owner;
+  RequestControl control;
+  ReadFrameBinding binding({&owner.scope, &control});
+  oneapi::tbb::task_arena arena(1);
+  EXPECT_THROW({
+    FanoutScope scope(&arena, FanoutPolicy::EVERY);
+    scope.spawn([] {});
+    throw std::runtime_error("failed before join");
+  }, std::runtime_error);
+  EXPECT_EQ(RequestControl::StopReason::NONE, control.latchedReason());
 }
 
 TEST(ReadScopeBindingTest, AsyncNodeCapturesEachWaitIncludingMissingBinding) {
