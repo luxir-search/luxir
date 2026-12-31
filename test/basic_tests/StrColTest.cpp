@@ -1864,6 +1864,78 @@ TEST_F(StrColTest, sortReadsBothLayoutsAfterAnIndexChange) {
   }
 }
 
+// After a string field changes from column-only to indexed, the segments
+// written before hold it column-only. Readers of its terms or term ordinals
+// do not see those segments, so they fail until no live document is left in
+// them, instead of leaving their documents out. Changed the other way, the
+// schema rejects these readers as it does for any column-only field. Sorting
+// and value counts read both layouts.
+TEST_F(StrColTest, termReadersRejectLiveColumnOnlySegments) {
+  for (bool indexedFirst : {false, true}) {
+    SCOPED_TRACE(indexedFirst);
+    CollectionHelper helper;
+    helper.clear();
+    helper.getIndexWriter()->setMergeFactor(100);
+    SchemaBuilder schema;
+    auto& field = schema.field("v");
+    field.type = api::FieldDef::FieldClass::STRING;
+    field.column = true;
+    const char* values[2][6] = {{"a", "b", "a", "c", "b", "a"}, {"a", "d", "a", "c", "d", "e"}};
+    for (int segment = 0; segment < 2; segment++) {
+      field.index = (segment == 0) == indexedFirst ? api::FieldDef::IndexMode::MATCH : api::FieldDef::IndexMode::NONE;
+      schema.set(helper.collection());
+      std::vector<Doc> docs{flatdoc("id", std::format("none{}", segment))};
+      for (int i = 0; i < 6; i++) docs.push_back(flatdoc("id", std::format("{}{}", segment, i), "v", values[segment][i]));
+      ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    }
+    auto run = [&](std::string_view json) {
+      auto req = localReq(helper.getSearchEngine());
+      parseQueryRequest(json, req->rawRequest(), req->mr);
+      req->collection("main").execute(false);
+      return req;
+    };
+    const char* readers[] = {
+        R"({"limit":0,"ops":{"f":{"field_facet":{"field":"v"}}}})",
+        R"({"limit":10,"collapse":{"field":"v"}})",
+        R"({"limit":0,"ops":{"f":{"field_facet":{"field":"id","count_distinct":"v"}}}})",
+        R"j({"limit":0,"ops":{"c":"cardinality(v)"}})j",
+        R"({"query":"v:a","limit":0,"count_limit":-1})",
+        R"({"query":"v:a*","limit":0,"count_limit":-1})",
+        R"({"query":"v:[a TO b]","limit":0,"count_limit":-1})",
+    };
+    auto expectRejected = [&] {
+      for (auto json : readers) {
+        auto req = run(json);
+        EXPECT_FALSE(req->ok()) << json;
+        if (!indexedFirst) {
+          EXPECT_EQ("mixed_string_storage", req->errorCode()) << json << " " << req->errorMsg();
+        }
+      }
+    };
+    expectRejected();
+    auto counted = run(R"j({"limit":0,"ops":{"n":"value_count(v)"}})j");
+    ASSERT_TRUE(counted->ok()) << counted->errorMsg();
+    EXPECT_EQ(12, std::get<int64_t>(counted->docList()->ops.at("n")->kind));
+    auto sorted = run(R"({"limit":3,"fields":["id"],"sort":[{"field":"v","dir":"desc"}]})");
+    ASSERT_TRUE(sorted->ok()) << sorted->errorMsg();
+    auto ids = std::get<api::ColStr>(sorted->docList()->columns.at("id").kind).v;
+    EXPECT_EQ(vecs("15", "11", "14"), std::vector<std::string>(ids.begin(), ids.end()));
+    if (indexedFirst) continue;
+    // A column-only segment whose documents with the field are all deleted
+    // no longer counts, even with other live documents.
+    ASSERT_TRUE(helper.deleteByIds(vecs("00", "01", "02", "03", "04"), UpdateMessage::COMMIT).success);
+    expectRejected();
+    ASSERT_TRUE(helper.deleteByIds(vecs("05"), UpdateMessage::COMMIT).success);
+    auto facet = run(readers[0]);
+    ASSERT_TRUE(facet->ok()) << facet->errorMsg();
+    auto counts = facet->docList()->ops.at("f")->facetResult()->counts;
+    EXPECT_EQ(vec_i(2, 2, 1, 1), std::vector<int64_t>(counts.begin(), counts.end()));
+    auto term = run(readers[4]);
+    ASSERT_TRUE(term->ok()) << term->errorMsg();
+    EXPECT_EQ(2, term->getMatchCount());
+  }
+}
+
 TEST_F(StrColTest, deletedLayoutDoesNotBlockMerge) {
   for (bool indexedFirst : {false, true}) {
     SCOPED_TRACE(indexedFirst);

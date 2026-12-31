@@ -839,6 +839,13 @@ public:
   // Null if the field or its coverage is absent. Read errors still propagate.
   std::shared_ptr<const FrequentWords> findFrequentWords(std::string_view physicalName) const;
 
+  // Throws mixed_string_storage when live documents hold the string field
+  // `fields` in segments that store it column-only while it is indexed, in
+  // other segments or in this reader's schema. After an `index` change the
+  // older segments keep their layout, and readers of the field's terms or
+  // term ordinals would leave their documents out.
+  void requireStringTerms(const FieldSegments& fields) const;
+
   // BM25 parameters of a physical field in this reader's schema; the defaults
   // when the schema does not list it.
   Bm25Params bm25(std::string_view name) const;
