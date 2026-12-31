@@ -321,10 +321,11 @@ public:
     uint64_t completedUpdateVersion = 0;
     // updateVersion is the highest version accepted; every update at or below
     // durableUpdateVersion that succeeded is in a commit published through the
-    // directory. Both restart when a writer opens, which claims a new
-    // writerEpoch.
+    // directory. A writer that opens claims a new writerEpoch and skips
+    // updateVersion ahead (openingVersion).
     uint64_t writerEpoch = 0;
     uint64_t durableUpdateVersion = 0;
+    uint64_t openingVersion = 0;  // the writer assigned only versions above it
     uint64_t minInverterDocVersion = UINT64_MAX;
     uint64_t frontierHeldDeleteBytes = 0;
     uint64_t pendingRetirableDeleteBytes = 0, pendingHeldDeleteBytes = 0, mergeCarryDeleteBytes = 0;
@@ -458,9 +459,10 @@ public:
   // increment needs no lock.  Relaxed atomic solely so stats() can read it while
   // an update is in flight without a formal data race.
   std::atomic<uint64_t> updateNumber = 0;
-  // How far a writer reopening an index advances its update versions past the
-  // manifest's (see the constructor).
+  // How far each open since the manifest advances the update versions past it
+  // (see the constructor and IncarnationState::Value::opens).
   static constexpr uint64_t VERSION_CLAIM_GAP = (uint64_t)1 << 32;
+  uint64_t openingVersion = 0;  // updateNumber when the writer opened
 
   // Ids for documents indexed without one in an id_mode GENERATE collection.
   // Seeded from the writer epoch and the last commit's id_clock_ms.
@@ -525,6 +527,7 @@ public:
     std::vector<PublishedOverlay> overlays;
     boost::unordered_flat_set<std::string> retainedFiles;
     std::string tip;
+    bool versionsCovered = false;  // for IncarnationState::advance
     std::string reason;  // why its STATE swap is unresolved
   };
   // A candidate whose STATE swap gave up with the outcome unknown

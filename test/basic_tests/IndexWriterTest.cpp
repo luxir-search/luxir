@@ -6094,9 +6094,10 @@ TEST_F(IndexWriterTest, durableUpdateVersionTracksPublishedCommits) {
   EXPECT_EQ(2, IndexReader(dir).liveDocs());
 }
 
-// A reopened writer restarts its versions from the durable one under a new
-// epoch: the version of an update it never published is assigned again, so a
-// token is compared only within its own epoch.
+// A reopened writer claims a new epoch and starts its versions past every one
+// handed out before, also that of an update that was never published. Its
+// durable version then passes the dropped one, so a token is compared only
+// within its own epoch.
 TEST_F(IndexWriterTest, reopenedWriterVersionsCarryANewEpoch) {
   RAMDir dir;
   uint64_t epoch = 0, dropped = 0;
@@ -6117,11 +6118,14 @@ TEST_F(IndexWriterTest, reopenedWriterVersionsCarryANewEpoch) {
   IndexWriter writer(snapshots);
   auto opened = writer.stats(false, false);
   EXPECT_NE(epoch, opened.writerEpoch);
-  EXPECT_EQ(opened.updateVersion, opened.durableUpdateVersion);
+  EXPECT_EQ(opened.updateVersion, opened.openingVersion);
+  EXPECT_LT(opened.durableUpdateVersion, dropped);
   ProbeUpdate update;
   ASSERT_TRUE(completes(update, writer));
   EXPECT_EQ(opened.writerEpoch, update.writerEpoch);
-  EXPECT_EQ(dropped, update.updateVersion);
+  EXPECT_LT(dropped, update.updateVersion);
+  ASSERT_TRUE(writer.commit());
+  EXPECT_LT(dropped, writer.stats(false, false).durableUpdateVersion);
 }
 
 TEST_F(IndexWriterTest, lostStateReplyAndObservationResolveAfterRefusal) {

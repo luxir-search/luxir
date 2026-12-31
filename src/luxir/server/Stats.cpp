@@ -482,8 +482,9 @@ void fillIndexStats(api::IndexStats& dst, const Stats& src, const IndexReader* c
     dst.writer_epoch = src.writerEpoch;
     dst.accepted_update_version = src.updateVersion;
     dst.durable_update_version = src.durableUpdateVersion;
-    dst.pending_update_version =
-        src.updateVersion > src.durableUpdateVersion ? src.updateVersion - src.durableUpdateVersion : 0;
+    // Versions skipped when the writer opened are not updates.
+    uint64_t settled = std::max(src.durableUpdateVersion, src.openingVersion);
+    dst.pending_update_version = src.updateVersion > settled ? src.updateVersion - settled : 0;
 
     dst.held_update_batches = src.heldUpdateBatches;
     dst.held_update_batches_total = src.heldUpdateBatchesTotal;

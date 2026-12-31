@@ -189,8 +189,9 @@ Documents that supply it, directly or through field mapping, are rejected
 with a document error. A [patch](indexing.md#partial-updates) with
 `if_version` applies only while the document's `_version_` is unchanged
 (optimistic concurrency). A writer that reopens an index continues its
-versions well past the last committed one, so a version is never handed out
-twice.
+versions well past the last committed one, so it does not hand out a version
+again. A promoted follower or a collection recovered from an older snapshot
+can; see [partial updates](indexing.md#partial-updates).
 
 ## Multi-valued fields
 

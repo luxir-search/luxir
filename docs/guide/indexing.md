@@ -235,13 +235,13 @@ collection's writer stats (`collections[].shards[].index`):
 | `writer_epoch` | Epoch of the current writer. A writer that opens claims a new one. |
 | `accepted_update_version` | Highest update version the writer assigned. |
 | `durable_update_version` | Every update at or below this version that succeeded is in a published commit. Commits run in update order, so a commit covers all earlier updates. |
-| `pending_update_version` | `accepted_update_version - durable_update_version`; above zero while accepted updates wait for a commit. |
+| `pending_update_version` | How many versions this writer assigned above `durable_update_version`; above zero while accepted updates wait for a commit. |
 
 While `writer_epoch == e`, the update is durable once
 `durable_update_version >= v` and pending before; commit again to publish it.
-Once the epoch changed, compare nothing: a new writer restarts its versions
-from the durable state, so a later update can reuse the version of one that
-was dropped. The update is then durable if and only if its documents read back
+Once the epoch changed, compare nothing: a new writer starts its versions
+well past the durable one, so once it commits, `durable_update_version` also
+passes the versions of updates that were dropped. The update is then durable if and only if its documents read back
 (by id, or by a search after the reopen). Updates dropped by a writer failure
 or reopen are not reported.
 
@@ -401,7 +401,10 @@ Preconditions decide whether a patch applies:
 - `exists`: `must` (a missing document is `not_found`) or `must_not` (an
   existing document is a `conflict`; a missing one is created).
 - `if_version`: optimistic concurrency. The document's `_version_` must equal
-  it, or the patch is a `conflict`.
+  it, or the patch is a `conflict`. Reopening a collection never reuses a
+  version, but promoting a follower or recovering from an older snapshot can:
+  the new primary may assign versions that the lost one had already assigned.
+  Read a document again before patching it with `if_version` after either.
 - `upsert: true` starts a missing document from `{"id": ...}`;
   `upsert_doc` creates it as that body instead, without applying the ops.
 - `delete_doc: true` deletes the document when the preconditions hold.

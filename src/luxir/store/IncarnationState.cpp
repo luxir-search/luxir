@@ -73,16 +73,19 @@ std::optional<IncarnationState> IncarnationState::claim(Directory& dir, const In
   auto next = before.value;
   increment(next.rev);
   increment(next.epoch);
+  increment(next.opens);
   next.owner = newUuid();
   return writeOnce(dir, std::move(next), Directory::PublishCondition::match(before.version));
 }
 
 IncarnationState::Advance IncarnationState::advance(Directory& dir, std::string_view tip,
-                                                      const std::function<void()>& lostOwner, bool resumed) {
+                                                      const std::function<void()>& lostOwner, bool resumed,
+                                                      bool versionsCovered) {
   outcomeUnknown = false;
   auto next = value;
   increment(next.rev);
   next.tip = tip;
+  if (versionsCovered) next.opens = 0;
   const auto bytes = encode(next);
   const auto payload = std::as_bytes(std::span(bytes));
   const auto condition = Directory::PublishCondition::match(version);

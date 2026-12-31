@@ -2402,9 +2402,9 @@ message UpdateResponse {
   // This is the request_id from the UpdateRequest, if it was set.
   string request_id = 1;
 
-  // The update version assigned to the update request. Versions restart from the
-  // durable version when a writer opens, so a version names an update only
-  // together with writer_epoch.
+  // The update version assigned to the update request. A writer that opens skips
+  // ahead, so its durable version also passes the versions of updates that were
+  // dropped: compare versions only together with writer_epoch.
   uint64 update_version = 2;
   // The epoch of the writer that assigned update_version; with it, the token a
   // client compares against IndexStats.writer_epoch and durable_update_version.
@@ -3680,7 +3680,7 @@ message IndexStats {
   // segment data files of the snapshot.
   uint64 unattributed_bytes = 25;
   // Writer only: the epoch of the writer, which a writer claims when it opens.
-  // Its versions restart from the durable version, so the versions below
+  // Its versions start past those of earlier writers, so the versions below
   // compare with an UpdateResponse's update_version only while its
   // writer_epoch matches.
   uint64 writer_epoch = 26;
@@ -3690,7 +3690,7 @@ message IndexStats {
   // commit published through the collection's directory; a later one is
   // pending until a commit publishes it.
   uint64 durable_update_version = 28;
-  // Writer only: accepted_update_version - durable_update_version.
+  // Writer only: the versions this writer assigned above durable_update_version.
   uint64 pending_update_version = 29;
   // Writer only: how long the writer's index lock was held and waited for.
   IndexLockStats index_lock = 47;

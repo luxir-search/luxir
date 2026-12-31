@@ -261,11 +261,12 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
     coreGen = indexInfo.core_gen;
     schemaGen_ = indexInfo.schema->version.generation();
     nextSchemaVersion = indexInfo.schema->version.local;
-    // A version acknowledged before a crash, or by a primary whose last
-    // commit a promoted follower never saw, is not in this manifest. Starting
-    // past a gap means no version is ever handed out twice, so a version a
-    // client holds (Patch.if_version) names one document state.
-    updateNumber.store(indexInfo.update_version + VERSION_CLAIM_GAP, std::memory_order_relaxed);
+    // Versions acknowledged by earlier opens and lost with them are not in
+    // this manifest. Each open since it starts one gap further, so within an
+    // incarnation no version is handed out twice and a version a client holds
+    // (Patch.if_version) names one document state.
+    openingVersion = indexInfo.update_version + writerState.value.opens * VERSION_CLAIM_GAP;
+    updateNumber.store(openingVersion, std::memory_order_relaxed);
     idGenerator.reset(writerEpoch, indexInfo.id_clock_ms);
     completedUpdateVersion = indexInfo.update_version;
     durableUpdateVersion = indexInfo.update_version;
@@ -5012,7 +5013,8 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
       std::move(openCores), CommitSnapshot::segmentKeysOf(info));
   CandidatePublication candidate{snapshot, previous, std::move(dictionarySlots), std::move(segmentIds),
                                  std::move(auxIndexes), std::move(overlays), {},
-                                 Manifest::tip(info.index_gen, info.writer_epoch), {}};
+                                 Manifest::tip(info.index_gen, info.writer_epoch),
+                                 info.update_version >= openingVersion, {}};
   if (previous) {
     // A merge may have captured an older liveGen without opening it yet.
     // Segment retirement handles data and liveDocs separately, preserving only
@@ -5038,7 +5040,8 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
   try {
     Manifest::commit(dir, info.index_gen, *snapshot->bytes, info.writer_epoch);
     retainCandidate = true;
-    auto advance = writerState.advance(dir, tip, [&] { latchSupersededLocked(superseded); });
+    auto advance = writerState.advance(dir, tip, [&] { latchSupersededLocked(superseded); }, false,
+                                       candidate.versionsCovered);
     if (advance.notApplied) {
       retainCandidate = false;
       std::rethrow_exception(advance.notApplied);
@@ -5228,7 +5231,8 @@ void IndexWriter::resolvePublicationLocked() {
   try {
     // Resumed: the swap either installs (now or by the earlier request) or
     // stays unknown; it never certifies non-application.
-    advance = writerState.advance(dir, pending.tip, [&] { latchSupersededLocked(superseded); }, true);
+    advance = writerState.advance(dir, pending.tip, [&] { latchSupersededLocked(superseded); }, true,
+                                  pending.versionsCovered);
     if (advance.notApplied) std::rethrow_exception(advance.notApplied);
   } catch (...) {
     auto cause = std::current_exception();
@@ -6442,6 +6446,7 @@ IndexWriter::Stats IndexWriter::stats(bool includeSegments, bool includeFiles) {
     out.completedUpdateVersion = completedUpdateVersion;
     out.writerEpoch = writerEpoch;
     out.durableUpdateVersion = durableThroughVersion;
+    out.openingVersion = openingVersion;
     out.minInverterDocVersion = minInverterDocVersion;
     uint64_t frontier = deleteFrontierLocked();
     out.liveDocsBytesWritten = liveDocsBytesWritten.load(std::memory_order_relaxed);

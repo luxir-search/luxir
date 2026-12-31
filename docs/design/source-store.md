@@ -296,10 +296,16 @@ document's segment. A commit that fails before it publishes fails the
 request; a patched segment it already flushed is published by a later commit,
 like the documents of any request whose commit failed after its flush.
 
-Writers start their update versions `2^32` past the manifest's when they reopen
-an index, so a version acknowledged before a crash, or by a primary a
-promoted follower never saw, is never handed out again: `if_version` compares
-against document births, and a reused version could match a different state.
+`if_version` compares against document births, so a version must not be handed
+out twice. A version acknowledged but not committed before a crash is in no
+manifest. A writer that opens an index therefore starts its update versions
+`2^32` past the manifest's for every open since that manifest, itself
+included. `STATE` counts them (`opens`): a claim adds one, and publishing a
+manifest that reaches the version the writer started from resets the count. A
+schema change published before the writer's first commit still carries the old
+version and keeps it. The count belongs to one incarnation. A promoted
+follower or a recovered snapshot starts a new one and cannot know what the
+lost primary handed out, so its versions can repeat.
 
 ## Not yet implemented
 
