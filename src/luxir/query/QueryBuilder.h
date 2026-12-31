@@ -532,6 +532,44 @@ public:
     return pool.make<ExistsQuery>(field);
   }
 
+  // std::sort in byte order. Large membership lists (permission filters run
+  // to thousands of values) compare an inline 8-byte key first, so most
+  // comparisons neither call memcmp nor chase the term bytes. The key starts
+  // past the prefix all terms share: namespaced values ("tenant/role:...")
+  // would otherwise tie on every key.
+  static void sortTerms(std::vector<std::string_view>& terms) {
+    if (terms.size() < 64) {
+      std::sort(terms.begin(), terms.end());
+      return;
+    }
+    std::string_view first = terms[0];
+    size_t shared = first.size();
+    for (size_t i = 1; shared > 0 && i < terms.size(); i++) {
+      std::string_view term = terms[i];
+      size_t limit = std::min(shared, term.size());
+      shared = (size_t) (std::mismatch(first.begin(), first.begin() + limit,
+                                       term.begin()).first - first.begin());
+    }
+    struct Keyed {
+      uint64_t key;
+      std::string_view term;
+    };
+    std::vector<Keyed> keyed;
+    keyed.reserve(terms.size());
+    for (std::string_view term : terms) {
+      // Big-endian and zero padded: unequal keys order as the terms do.
+      uint64_t key = 0;
+      for (size_t i = shared; i < shared + 8; i++) {
+        key = (key << 8) | (i < term.size() ? (uint8_t) term[i] : 0);
+      }
+      keyed.push_back({key, term});
+    }
+    std::sort(keyed.begin(), keyed.end(), [](const Keyed& a, const Keyed& b) {
+      return a.key != b.key ? a.key < b.key : a.term < b.term;
+    });
+    for (size_t i = 0; i < terms.size(); i++) terms[i] = keyed[i].term;
+  }
+
   CanonicalValueSet canonicalizeFieldValues(
       std::string_view field, ValueSequence values,
       bool preserveInputOrder = false) {
@@ -611,7 +649,7 @@ public:
         }
       }
     }
-    std::sort(terms.begin(), terms.end());
+    sortTerms(terms);
     terms.erase(std::unique(terms.begin(), terms.end()), terms.end());
     auto stored = pool.copy_span(std::span<std::string_view>(terms));
     if (preserveInputOrder) {
