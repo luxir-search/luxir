@@ -143,6 +143,7 @@ TEST_F(PatchHttpTest, rejectsWhatCannotResolve) {
   create("p_reject");
   for (const std::string& body : std::vector<std::string>{R"({"patches":[{"id":"a","ops":[{"op":"set","path":"id","value":"b"}]}]})",
                            R"({"patches":[{"id":"a","ops":[{"op":"set","path":"_version_","value":1}]}]})",
+                           R"({"patches":[{"id":"a","ops":[{"op":"set","path":"a_i","value":null}]}]})",
                            R"({"patches":[{"id":"a"}],"docs":[{"id":"a"}]})",
                            R"({"patches":[{"id":"a"}],"delete_ids":["a"]})",
                            R"({"patches":[{"id":"a"}],"all_or_none":true})",
@@ -150,6 +151,9 @@ TEST_F(PatchHttpTest, rejectsWhatCannotResolve) {
     res = request("/collections/p_reject/_update", body);
     EXPECT_TRUE(has(res.body(), R"("status":"error")")) << body << ": " << res.body();
   }
+  post("/collections/_create", R"({"name":"p_append","schema":{"stored_resources":{"_source_":{}},"append_only":{"enabled":true}}})");
+  res = request("/collections/p_append/_update", R"({"patches":[{"id":"a","upsert":true}]})");
+  EXPECT_TRUE(has(res.body(), "append-only")) << res.body();
   // A document whose source was narrowed cannot be patched.
   update("p_reject", R"({"docs":[{"id":"n","a_i":1,"b_i":2}],"source_includes":["a_i"],"commit":{}})");
   res = request("/collections/p_reject/_update", R"({"patches":[{"id":"n","ops":[{"op":"set","path":"a_i","value":3}]}]})");

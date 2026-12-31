@@ -966,6 +966,9 @@ private:
   // deletes): fills msg.patchOutcomes and msg.patchedDocs.
   void resolvePatches(UpdateMessage& msg, DeleteApplication& app);
   void speculatePatchesOf(UpdateMessage& msg);  // speculatePatches without its catch
+  std::shared_ptr<IndexReader> patchReader();   // the reader it resolves against
+  std::mutex sharedPatchReaderMutex;
+  std::weak_ptr<IndexReader> sharedPatchReader;  // sharedPatchReaderMutex
   // Indexes msg.patchedDocs under msg's update version into an inverter of
   // their own and flushes it on the calling (commit) thread, registering its
   // segment and overwrite deletes. Throws when indexing or the flush fails.

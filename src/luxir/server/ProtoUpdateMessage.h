@@ -55,7 +55,11 @@ public:
   void clearIds() { ids_.clear(); }
 
   const RequestProto* req;  // The request object may become unavailable after the callback is called
-  bool addsDocuments() const override { return req != nullptr && !req->docs.empty(); }
+  bool addsDocuments() const override {
+    return req != nullptr && (!req->docs.empty() || std::ranges::any_of(req->patches, [](const auto& patch) {
+      return !patch.delete_doc;
+    }));
+  }
   // The bytes each of req->docs arrived as (JSON), when the transport kept them
   // for a collection that stores its source; empty otherwise, or when the count
   // does not match. They must outlive handle().

@@ -276,8 +276,10 @@ request's own commit, which has applied every earlier update:
 
 Commits are serial, so steps 1 and 2 run first where the request is handled,
 beside other requests, against the published reader
-(`IndexWriter::speculatePatches`): it finds each id's base there, fetches and
-patches it, and keeps the outcomes with the base's birth. The commit still
+(`IndexWriter::speculatePatches`): it finds each id's base there, fetches the
+records in windows of one read round each, patches them, and keeps the
+outcomes with each base's birth. A collection that is not searched keeps no
+reader; the requests handled at once then share one that is not installed. The commit still
 finds every base itself (an id filter and a term seek per segment, no record
 fetch), and takes the speculation only when it finds the same base; when a
 write the published reader did not hold changed the id (an earlier patch
@@ -292,7 +294,8 @@ patched document reaches a segment, would otherwise retire its packet (a
 delete pass can run while the commit waits for its flushes) and leave the
 patched document live beside it; pinned, the packet stays pending and the
 commit's second application, or a later one, applies it to the patched
-document's segment. A commit that fails before it publishes fails the
+document's segment. A failed flush of the patched documents fails only the
+request: nothing in it was acknowledged. A commit that fails before it publishes fails the
 request; a patched segment it already flushed is published by a later commit,
 like the documents of any request whose commit failed after its flush.
 

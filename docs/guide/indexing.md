@@ -377,7 +377,7 @@ key with `merge` (`{"op":"merge","value":{"meta.size":3}}`) or `replace`.
 
 | Op | Effect |
 | --- | --- |
-| `set` | Sets the value, creating missing objects on the way. |
+| `set` | Sets the value, creating missing objects on the way. `null` is refused: use `unset`. |
 | `unset` | Removes the field (every duplicate key). |
 | `merge` | RFC 7396 merge patch of the object at `path` (the document when `path` is empty); `null` removes a key. |
 | `replace` | Replaces the whole document with `value` (no `path`); the id stays. |
@@ -446,8 +446,9 @@ A request with patches cannot also index or delete the same id, and cannot
 use `all_or_none`, `field_map`, `drop_unmapped`, or request
 source includes/excludes. A document
 whose source was narrowed by includes/excludes or renamed by a `field_map`,
-or that was indexed before the store was enabled, cannot be patched (its
-patch is an `error`). A patched document is indexed under the schema current
+that holds `bytes` values (possible over gRPC; JSON cannot carry them), or
+that was indexed before the store was enabled, cannot be patched (its
+patch is an `error`). An [append-only](schema.md) collection takes no patches. A patched document is indexed under the schema current
 when it is patched, and date math such as `now` in its source is evaluated
 again. So a document whose stored values no longer fit the schema (a field's
 type changed since it was indexed, say) cannot be patched until it is
@@ -455,7 +456,10 @@ overwritten: each patch of it is an `error` naming the value, and the
 document stays as it was. Patches are not accepted in an NDJSON stream; send them in a JSON
 update. Like any update, if the commit that publishes the patched documents
 fails, the request reports an error but those documents may still be
-published by a later commit.
+published by a later commit. Sending an overwrite again is harmless then, but
+an `increment`, `multiply` or `append` sent again can apply twice. To retry
+safely, give the patch an `if_version`, or a `when` condition that no longer
+holds once it applied.
 
 ## Field mapping
 

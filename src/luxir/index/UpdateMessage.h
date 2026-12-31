@@ -137,7 +137,7 @@ public:
     std::string id;
     std::string body;    // JSON; empty when deleted
     bool deleted = false;
-    std::vector<uint32_t> patchIndexes;  // the patches that produced it
+    std::vector<uint32_t> patchIndexes;  // the id's patches from the first that changed it on
   };
   std::vector<PatchedDoc> patchedDocs;
   // An id's patches resolved before the commit, against the published
