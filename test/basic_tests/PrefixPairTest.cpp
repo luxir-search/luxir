@@ -565,6 +565,7 @@ TEST_F(PrefixPairTest, quotesOverManyWindows) {
     parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"{}left r","fields":["body_w"],
         "typos":false,"spacing":false,"relax":false}}}},"fields":["id"],{}}})", quoted ? R"(\")" : "", more),
                       req->rawRequest(), req->mr);
+    req->responseFormat(api::ResponseFormat::DOCS);  // past the result window
     req->collection("main").execute(false);
     return req;
   };

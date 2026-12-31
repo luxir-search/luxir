@@ -93,8 +93,8 @@ one.
 |---|---|
 | `query` | One structured query object or an expression string. Omitted: match all. |
 | `filter` | Non-scoring queries ANDed with the main query: expression strings, query objects, or `{"query": ..., "except_ops": [...]}` wrappers that hide a filter from named sub-operations. |
-| `limit` | Maximum documents returned. Default `10`; `0` for count/analytics only; `-1` for all matches. |
-| `offset` | Zero-based rank of the first returned document. Default `0`. |
+| `limit` | Maximum documents returned. Default `10`; `0` for count/analytics only; `-1` for all matches up to the [result window](#limits). |
+| `offset` | Zero-based rank of the first returned document. Default `0`. `offset + limit` may not pass the [result window](#limits). |
 | `count_limit` | Match count: unset or `0` omits `found`; `-1` counts exactly; `-2` permits an estimate; positive `N` permits a lower bound at `N`. |
 | `get_scores` | Add `_score_` to every returned document. |
 | `min_score` | Minimum relevance score. Documents scoring below it do not match; see [Minimum score](#minimum-score). |
@@ -325,7 +325,7 @@ Use `diversify` to keep at most a fixed number of documents per key:
 This returns documents in the ordinary list order (sort values, then document
 order), keeping each key's best `max_per_key` documents. The cap applies before
 `offset`, so concatenating pages gives the same result as one large page.
-`limit: -1` returns the entire capped list; `limit: 0` returns only requested
+`limit: -1` returns the entire capped list, up to the [result window](#limits); `limit: 0` returns only requested
 counts and operations. With `count_limit: -1`, `found` counts capped documents and
 `found_groups` counts distinct eligible keys. Exact totals read every matching
 key and retain per-key counts in request memory. Without totals, competitive
@@ -390,7 +390,7 @@ If five matching documents describe three products, a response might be:
 `limit` and `offset` count groups. With `count_limit: -1`, `found` is the
 exact number of groups and `found_docs` is the number of eligible matching
 documents, both before paging. `limit: 0` returns totals without documents;
-`limit: -1` returns every group. Exact totals require examining all matching
+`limit: -1` returns every group up to the [result window](#limits). Exact totals require examining all matching
 keys. Returning all groups or paging deeply also requires keeping more group
 heads in memory. Without totals, Luxir can skip documents whose ranking
 cannot reach the requested page.
@@ -1584,7 +1584,8 @@ reader applies backpressure instead of accumulating the result in RAM.
 
 Add `?format=docs` and set `limit: -1` when the consumer wants documents
 rather than response envelopes. Every match streams over one connection;
-there is no cursor, scroll state, or page size to manage:
+there is no cursor, scroll state, or page size to manage. The export is exempt
+from the [result window](#limits):
 
 ```http
 POST /collections/books/_search?format=docs
@@ -1668,6 +1669,20 @@ preparation without collecting results. See
   retains up to `offset + limit` documents or group heads, so deep pages cost more. An offset past the
   matches returns one empty final batch. Use document-per-line export when the
   goal is to consume every match.
+- `offset + limit` of a list, a fusion, or a fusion source may not pass the
+  node's result window, `search.max-result-window` (default `10000`). A larger
+  explicit page fails with `INVALID_REQUEST` code `result_window_exceeded`.
+  `limit: -1` returns every match up to the window; when the list fills it, the
+  response carries a `result_window_capped` warning, since more matches may
+  exist. `format=docs` exports and gets by ID are exempt.
+- A field facet returns at most `search.max-facet-buckets` buckets (default
+  `65536`). A larger explicit `limit` fails with `INVALID_REQUEST` code
+  `facet_limit_exceeded`, and so does `limit: -1` when the facet has more
+  buckets than that.
+- One request may hold at most `search.max-ops` search operations (default
+  `1000`), counting every nesting level, fusion sources, and row operations,
+  and nest them at most `search.max-op-depth` deep (default `10`). Past either
+  the request fails with `INVALID_REQUEST`, code `too_many_ops` for the count.
 - The `(segment, docid)` tiebreak is reader-local and can change after segment
   merges, so it is not a durable pagination token.
 - `max_parallel` supports `-2`, `-1`, `0`, and `1`; other values are rejected.

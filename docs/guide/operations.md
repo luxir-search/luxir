@@ -2267,6 +2267,9 @@ Search has its own limits:
 ```bash
 ./luxir \
   --search.request-memory-max-bytes=0 \
+  --search.max-result-window=10000 \
+  --search.max-facet-buckets=65536 \
+  --search.max-ops=1000 \
   --search.max-op-depth=8 \
   --search.read-ahead-max-bytes=256MiB \
   --query-cache-bytes=64MB
@@ -2311,6 +2314,24 @@ Search has its own limits:
   the whole limit, and `luxir_column_codes_refusals_total` counts every refusal.
   The codes of a column that searches no longer ask for stay until others need
   their room or a merge replaces the segment.
+- `search.max-result-window` caps `offset + limit` of one ranked list: a
+  `top_docs`, a fusion, and a fusion source's candidate pool. The default is
+  `10000`; `0` is unlimited. An explicit page past it fails with
+  `INVALID_REQUEST` code `result_window_exceeded` (HTTP `400`). `limit: -1`
+  returns every match up to the window; when it stops there the response
+  carries a `result_window_capped` warning. The `format=docs` export streams
+  every match, and a get by ID returns every document it names, so both are
+  exempt. See [Limits](searching.md#limits).
+- `search.max-facet-buckets` caps the buckets one `field_facet` returns. The
+  default is `65536`; `0` is unlimited. A larger explicit `limit` fails with
+  `INVALID_REQUEST` code `facet_limit_exceeded` (HTTP `400`). `limit: -1` still
+  means every bucket, and fails with the same code when there are more than the
+  cap. Facets count every value whatever the limit, so the cap bounds the
+  response and the per-bucket sub-operations, not the counting.
+- `search.max-ops` caps the search operations in one request at any nesting
+  depth: named operations, fusion sources, and row operations. The default is
+  `1000`; `0` is unlimited. Past it the request fails with `INVALID_REQUEST`
+  code `too_many_ops` (HTTP `400`).
 - `search.max-op-depth` bounds how deeply operations may nest in one request.
 - Multi-term expansion limits are operator opt-ins, all off by default (`0`).
   With limits off, broad patterns on high-cardinality fields simply run. Operators

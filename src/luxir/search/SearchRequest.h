@@ -149,6 +149,9 @@ public:
   // Every returned document must have a stored _source (an export): one without
   // fails the request instead of coming back null.
   bool requireSource = false;
+  // The request is a get: its ids bound the result, so search.max_result_window
+  // does not apply.
+  bool getById = false;
   // The transport that received the request, as the in-flight table shows it.
   InflightTransport transport = InflightTransport::INTERNAL;
   // The request's slot in the node's in-flight table, claimed by dispatch()

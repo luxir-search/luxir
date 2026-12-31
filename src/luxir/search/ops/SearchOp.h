@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <format>
 #include <memory>
 #include <cstdlib>
 #include <limits>
@@ -380,6 +381,17 @@ public:
   BucketDomainPlan* bucketDomain = nullptr;
   InputDomainPlan* inputDomain = nullptr;
   bool needsStructuralScope = false;
+  // A ranked list whose limit -1 stopped at search.max_result_window short of
+  // the index: a page that is full may have left matches out.
+  bool windowCapped = false;
+
+  // Reports a page of `rows` that ends at the result window. Not under req.mutex.
+  void noteWindow(int64_t rows, int64_t pageEnd) {
+    if (!windowCapped || rows < pageEnd) return;
+    record.warnOnce("result_window_capped", std::format(
+        "'{}': limit -1 stopped at the result window of {} (search.max_result_window); "
+        "more matches may exist", name, req.searchConfig.max_result_window));
+  }
 
   // We can't pass both the parent and children to constructors (and have them fully formed)
   // one has to come before the other.  The parser currently sets subOps and parent

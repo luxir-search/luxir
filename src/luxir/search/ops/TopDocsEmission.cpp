@@ -68,6 +68,7 @@ void emitPage(const CollapsedPageSettings& settings,
       return PinRows{*splice, organic};
     } else return pageRows(ranked, settings.pageEnd);
   }();
+  qr.noteWindow((int64_t)scoreDocs.size(), settings.pageEnd);
   int64_t groupCount;
   if constexpr (metricOrder) groupCount = collector.totalGroups();
   else groupCount = collector.groups->totalGroups();
@@ -398,6 +399,7 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
       extra.push_back({"_pinned_", [](int64_t, api::Val&, std::pmr::memory_resource&) {}});
     }
     auto emitDocs = [&](auto rows, int64_t found, bool foundGte, bool foundEstimated) {
+      qr.noteWindow((int64_t)rows.size(), pageEnd);
       emitDocsResponse(qr.req, *qr.view, qr.flags, getDocList,
         (int64_t)rows.size(),
         [rows](int64_t i) { return rows[i].doc; },

@@ -398,6 +398,18 @@ struct SearchConfig {
   // A request-shape limit like the query parsers' nesting budget, but much
   // lower: every level is a full search operation, not just a query node.
   int max_op_depth = 10;
+  // Max search operations in one request, counted across every nesting level
+  // (named ops, fusion sources, and row ops). Zero is unlimited.
+  int64_t max_ops = 1000;
+  // Max offset + limit of one ranked list (top_docs, a fusion, a fusion
+  // source's candidate pool). An explicit page past it is rejected; limit -1
+  // means all matches up to it. Two requests are exempt: the
+  // response_format=docs export, which streams every match, and a get by id,
+  // which its ids bound. Zero is unlimited.
+  int64_t max_result_window = 10000;
+  // Max buckets one field facet may return. An explicit larger limit is
+  // rejected; limit -1 (all) fails if all is more. Zero is unlimited.
+  int64_t max_facet_buckets = 65536;
   // Per-request query-memory breaker ceiling; zero (the default) tracks but
   // never rejects. Facet aggregate state is the first charge site; sorts and
   // domains will join it over time. Sizing guidance when enabling: a

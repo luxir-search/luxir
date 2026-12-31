@@ -85,6 +85,11 @@ public:
     return withArm([&](auto arm) { return (int64_t)(this->*arm)->topCount; });
   }
 
+  /// Docs or groups the active arm retains now.
+  int64_t size() const {
+    return withArm([&](auto arm) { return (int64_t)(this->*arm)->size(); });
+  }
+
   /// Add matches the active arm did not see individually, for callers that
   /// derive part of the count instead of collecting it doc by doc.
   void addHits(int64_t hits) {

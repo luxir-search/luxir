@@ -291,7 +291,7 @@ the facet's `limit: 10` returns up to ten categories.
 | Field | Meaning |
 |---|---|
 | `field` | Field to group. Required. |
-| `limit` | Maximum returned buckets. Default `5`; `-1` returns all. |
+| `limit` | Maximum returned buckets. Default `5`; `-1` returns all. Both are bounded by `search.max-facet-buckets` (default `65536`): a larger explicit limit, or `-1` on a facet with more buckets, fails with `facet_limit_exceeded`. |
 | `mincount` | Drop buckets below this count. |
 | `missing` | Also return the count of documents with no value in the field. |
 | `sort` | Bucket order: a list of keys, each `count`, `val` (the bucket value), or a metric sub-operation name, with `asc` (default) or `desc`. See [Bucket order and paging](#bucket-order-and-paging). Default: count descending. |

@@ -555,6 +555,10 @@ TEST_F(GrpcIndexTest, getAndDeleteById) {
     ASSERT_TRUE(hppUnaryCall(channel.get(), rpc::Update, &context, b.finish(), &response).ok());
   }
   EXPECT_EQ(2, rows({"ga", "gb", "missing"}));
+  // A get may name more ids than a search's result window.
+  std::vector<std::string_view> many((size_t)SearchConfig{}.max_result_window + 1, "missing");
+  many.push_back("ga");
+  EXPECT_EQ(1, rows(many));
 
   Reply<luxir::api::UpdateResponse> deleted;
   grpc::ClientContext context;

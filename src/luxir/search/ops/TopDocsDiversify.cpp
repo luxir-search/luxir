@@ -40,6 +40,7 @@ void TopDocsReq::fillDiversifyResponse(CalcBase& calc, MergeableCollector& data)
   auto extra = extraColumns();
   auto emit = [&](auto& collector) {
     auto docs = pageRows(collector.sort(), pageEnd);
+    noteWindow((int64_t)docs.size(), pageEnd);
     auto target = [&](SearchResponse* response) -> api::DocList& {
       auto& list = *calc.slotArm<api::DocList>(response);
       if (reportCount) list.found_groups = collector.groups->totalGroups();

@@ -7485,6 +7485,7 @@ TEST_F(TypoToleranceTest, topHitsBesideOtherClauses) {
       auto req = localReq(helper.getSearchEngine());
       parseQueryRequest(std::format(R"({{"query":{},"limit":{},"count_limit":{},"get_scores":true,"fields":["id"]}})", json,
                                     limit, counted ? -1 : 0), req->rawRequest(), req->mr);
+      req->responseFormat(api::ResponseFormat::DOCS);  // all matches can be more than the result window
       req->collection("main").execute(parallel);
       std::vector<std::pair<std::string, float>> out;
       EXPECT_OK(req);

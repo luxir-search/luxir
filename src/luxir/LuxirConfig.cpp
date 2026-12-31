@@ -582,6 +582,19 @@ void LuxirConfig::addOptions(CLI::App& app) {
       ->default_val(search.fanout_sibling_grain_us)
       ->check(CLI::Range((int64_t)-1, (int64_t)60'000'000))
       ->check(!CLI::Range((int64_t)0, (int64_t)0));
+  app.add_option("--search.max-ops", search.max_ops,
+                 "Max search operations in one request, across all nesting (0 = unlimited)")
+      ->default_val(search.max_ops)
+      ->check(CLI::NonNegativeNumber);
+  app.add_option("--search.max-result-window", search.max_result_window,
+                 "Max offset + limit of one ranked list; format=docs exports and gets by id are exempt "
+                 "(0 = unlimited)")
+      ->default_val(search.max_result_window)
+      ->check(CLI::NonNegativeNumber);
+  app.add_option("--search.max-facet-buckets", search.max_facet_buckets,
+                 "Max buckets one field facet may return (0 = unlimited)")
+      ->default_val(search.max_facet_buckets)
+      ->check(CLI::NonNegativeNumber);
   app.add_option("--search.request-memory-max-bytes",
                  search.request_memory_max_bytes,
                  "Per-request query-memory breaker ceiling (0 = unlimited)")

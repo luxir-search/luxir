@@ -210,7 +210,8 @@ message TopDocs {
   // row, or the requested offset for an empty page. Ignored as a Fusion source.
   int64 offset = 3;
 
-  // Maximum documents to return. Unset = 10; 0 = none; -1 = all remaining.
+  // Maximum documents to return. Unset = 10; 0 = none; -1 = all remaining,
+  // up to search.max-result-window, which offset + limit may not pass.
   optional sint64 limit = 4;
   // Match count: unset or 0 omits found; -1 counts exactly; positive N permits
   // stopping at N with found_gte; -2 asks for an estimate, like the
@@ -324,7 +325,8 @@ message Fusion {
   // in source filters.
   repeated Filter filter = 2;
 
-  // Maximum fused rows (groups with collapse) to return. Unset = 10; 0 = none; -1 = all remaining.
+  // Maximum fused rows (groups with collapse) to return. Unset = 10; 0 = none; -1 = all remaining,
+  // up to search.max-result-window, which offset + limit may not pass.
   optional sint64 limit = 3;
 
   // Required fusion method: exactly one.
@@ -1663,7 +1665,8 @@ message FieldFacet {
   }
   string field = 1;
 
-  // Maximum ordinary buckets. Unset = 5; 0 = none; -1 = all.
+  // Maximum ordinary buckets. Unset = 5; 0 = none; -1 = all. At most
+  // search.max-facet-buckets; -1 fails if there are more.
   // Selected buckets outside the ordinary page are appended after it.
   optional sint64 limit = 2;
 

@@ -116,7 +116,11 @@ shares such a read still gets its bytes.
 
 Unlike HTTP, gRPC does not have the root `top_docs` shorthand. Populate the
 `ops` map explicitly. It also does not use HTTP's document-line
-`response_format=docs`; gRPC messages are already framed.
+`response_format=docs`; gRPC messages are already framed. That format is the
+export that ignores the [result window](searching.md#limits), so over gRPC
+`limit: -1` returns at most `search.max-result-window` rows (default `10000`),
+with a `result_window_capped` warning when it stops there. To read more in one
+list, the operator raises the window. `Get` is not bound by it.
 
 Returned documents default to `DocFormat.COLUMNS`. `DocList.row_count` is the
 authoritative number of rows. Each dense column has that many slots and its

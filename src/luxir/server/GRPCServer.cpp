@@ -1092,6 +1092,7 @@ static void dispatchSearch(GenericCallData& call, OwnedArena ownedArena,
   auto* arena = ownedArena.get();
   auto& req = *luxir::arenaCreate<GRPCSearchRequest>(*arena, engine, requestState->proto, *arena, startTime);
   req.requestState = std::move(requestState);
+  req.getById = keepAlive != nullptr;  // only a get borrows from another message
   req.keepAlive = std::move(keepAlive);
   req.parent = &call;
   req.transport = InflightTransport::GRPC;

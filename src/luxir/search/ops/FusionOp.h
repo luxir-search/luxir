@@ -633,6 +633,10 @@ public:
     // the parser when wiring the rankingSink.
     void acceptSourceRanking(size_t idx, MergeableCollector* mc) {
       deliveredCollectors[idx] = mc;
+      if (mc != nullptr) {
+        auto* source = thisOp().sources[idx];
+        source->noteWindow(mc->size(), source->pageEnd);
+      }
 
       // Release side of this fetch_add publishes the deliveredCollectors[idx]
       // write above; the last thread's acquire side observes all prior
@@ -787,6 +791,7 @@ public:
       });
 
       int64_t numCollected = std::min((int64_t)fusedList.size(), op.topCount);
+      op.noteWindow(numCollected, op.topCount);
       int64_t totalHits = (int64_t)rowDocs.size();
       auto getDocList = [this](SearchResponse* resp) -> luxir::api::DocList& {
         return *slotArm<luxir::api::DocList>(resp);

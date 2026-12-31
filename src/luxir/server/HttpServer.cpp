@@ -2504,7 +2504,7 @@ private:
   bool docsSource_ = false;  // ?source=true of the request being routed
 
   void handleSearch(const std::string& body, const std::string& coll, HttpSearchFormat format,
-                    const SearchUrlOverlay& overlay) {
+                    const SearchUrlOverlay& overlay, bool getById = false) {
     std::unique_ptr<google::protobuf::Arena, decltype(&releaseArena)> ownedArena(createArena(), releaseArena);
     auto* arena = ownedArena.get();
     auto requestState = std::make_unique<HttpSearchRequestState>();
@@ -2520,6 +2520,11 @@ private:
     // envelope, so either source selecting DOCS wins - no conflict exists.
     if (requestState->proto.response_format == luxir::api::ResponseFormat::DOCS) {
       format = HttpSearchFormat::DOCS;
+    }
+    // The engine sees the export through the proto field (it lifts
+    // search.max_result_window), so the URL alias sets it too.
+    if (format == HttpSearchFormat::DOCS) {
+      requestState->proto.response_format = luxir::api::ResponseFormat::DOCS;
     }
     bool docsMultiOp = false;
     if (format == HttpSearchFormat::DOCS) {
@@ -2539,6 +2544,7 @@ private:
     sreq->control.setStopToken(waitCancellation.get_token());
     sreq->format = format;
     sreq->requireSource = docsSource_;
+    sreq->getById = getById;
     sreq->docsState.multiOp = docsMultiOp;
     sreq->docsState.sourceOnly = docsSource_;
     sreq->docsState.requestId = sreq->proto.request_id;
@@ -2611,7 +2617,7 @@ private:
       respondException(e, ErrorKind::INVALID_REQUEST);
       return;
     }
-    handleSearch(search, coll, format, SearchUrlOverlay{});
+    handleSearch(search, coll, format, SearchUrlOverlay{}, true);
   }
 
   // DELETE _doc/{id} (pathId set) or POST _delete (a DeleteRequest body): an
