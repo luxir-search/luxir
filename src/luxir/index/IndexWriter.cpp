@@ -314,7 +314,12 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
     std::pmr::monotonic_buffer_resource arena;
     publish(initial, arena, schema ? schema : Schema::createDefaultSchema());
   }
-  snapshots.sweepOrphans(manifest, writerEpoch);
+  // Listing an object store takes a request per thousand objects, one after
+  // another, and retired files can outnumber live ones by far. A healthy open
+  // needs none of it, so the writer accepts updates first and sweeps then.
+  bool sweepLater = manifest.bytes && manifest.avoidListing(dir);
+  auto openedSnapshot = sweepLater ? snapshots.snapshot() : nullptr;
+  if (!sweepLater) snapshots.sweepOrphans(manifest, writerEpoch);
   storedDictionaries.setSchema(StoredDictionaryRegistry::prepareSchema(*getSchema()));
   // Only manifest-live segments can seed a resource. Own the winning bytes;
   // later retirement of its segment must not affect inverter/merge writers.
@@ -586,6 +591,21 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
     dir.watchUploadFailures([this] {
       DeadlineScheduler::global().arm(completionReclaimSlot, DeadlineScheduler::Clock::now());
     });
+  }
+  if (sweepLater) {
+    // Last: it runs beside the caller from here on. close() joins it with the graph.
+    orphanSweepNode = std::make_unique<OrphanSweepNode>(*updateGraph, 1,
+        [this, opened = std::move(openedSnapshot)](tbb::flow::continue_msg) {
+      Signal::emit("orphanSweep", this);
+      if (isClosed()) return;
+      try {
+        this->snapshots.sweepOrphans(*opened, writerEpoch);
+      } catch (const std::exception& e) {
+        LOG_WARN("files of older writers under incarnation {} stay until the next open: {}", incarnation, e.what());
+      }
+      Signal::emit("orphanSweepDone", this);
+    });
+    orphanSweepNode->try_put(tbb::flow::continue_msg());
   }
 }
 
@@ -2289,6 +2309,9 @@ Inverter& IndexWriter::obtainInverter(uint64_t updateVersion, std::shared_ptr<Sc
         [this](std::string_view resource, const StoredChunkFormat& format) {
           return storedDictionaries.lookup(resource, format);
         });
+    newInverter->storedFieldIds = [this](std::string_view spacePath, std::string_view resource) {
+      return storedDictionaries.fieldIds(spacePath, resource);
+    };
     newInverter->sourceSeq = &nextSourceSeq;
     newInverter->existingField = [this](std::string_view name) {
       auto reader = snapshots.readers.getReader();
@@ -5876,6 +5899,7 @@ void IndexWriter::testDeleteAllData() {
     lastCommitTime = 0;
   }
   storedDictionaries.setSchema({});
+  storedDictionaries.clearFieldIds();
   storedDictionaries.setSchema(StoredDictionaryRegistry::prepareSchema(*getSchema()));
   std::pmr::monotonic_buffer_resource arena;
   api::IndexInfo initial;

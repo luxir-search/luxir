@@ -34,6 +34,8 @@
 #include "luxir/schema/Schema.h"
 #include "luxir/search/DomainVariantPlan.h"
 #include "luxir/search/SearchOverrides.h"
+#include "luxir/search/ops/RootOp.h"
+#include "luxir/search/ops/TopDocsReq.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/server/LuxirNode.h"
 #include "luxir/server/JsonRequest.h"
@@ -1751,6 +1753,25 @@ TEST_F(KnnBooleanDomainTest, structuralTopDocsInheritAndResetExtraDomains) {
   auto& ops = std::get<api::ArrVal>(bucket.ops.at("list")->kind).v[0].docList()->ops;
   expectDomainIds(*ops.at("inherit")->docList(), {"3"});
   expectDomainIds(*ops.at("reset")->docList(), {"3"});
+}
+
+TEST_F(KnnBooleanDomainTest, pinnedListSharesPreparedFilterWithRanking) {
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":"all_s:t","sort":"rank_i asc","fields":["id"],"count_limit":-1,
+      "filter":[{"knn":{"field":"body_v","query":[0,0],"k":2,"exact":true}}],
+      "pins":["1","3"],"explain_pins":true})", req->rawRequest(), req->mr);
+  req->execute(1);
+  ASSERT_OK(req);
+  EXPECT_EQ((std::vector<std::string>{"1", "0"}), resultIds(*req));
+  EXPECT_EQ(0, req->docList()->found_pinned);
+  auto pins = req->docList()->pins;
+  ASSERT_EQ(2u, pins.size());
+  EXPECT_EQ(1, pins[0].at);
+  EXPECT_EQ(api::PinResult::DropReason::FILTER, pins[1].dropped);
+  auto& root = static_cast<RootOp::Calc*>(req->rootCalc.get())->getOp();
+  auto& list = static_cast<TopDocsReq&>(*root.subOps.at("q"));
+  EXPECT_EQ(1u, list.filterWeights.size());
+  EXPECT_TRUE(list.foldedPinFilterWeights.empty());
 }
 
 TEST_F(KnnBooleanDomainTest, fullFiltersReuseReaderStableMembership) {

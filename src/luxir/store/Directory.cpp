@@ -219,14 +219,18 @@ std::shared_ptr<ReadSource> RAMDir::openSource(std::string_view name, OpenOption
   return it->second.file->source(std::move(version));
 }
 
-void Directory::deletePrefix(const std::string_view prefix) {
+void Directory::listPrefix(std::string_view namePrefix, std::vector<FileInfo>& target) {
   std::vector<FileInfo> files;
   listFiles(files);
-  for (const auto &file : files) {
-    if (file.name.starts_with(prefix)) {
-      deleteFile(file.name);
-    }
+  for (auto& file : files) {
+    if (file.name.starts_with(namePrefix)) target.push_back(std::move(file));
   }
+}
+
+void Directory::deletePrefix(const std::string_view prefix) {
+  std::vector<FileInfo> files;
+  listPrefix(prefix, files);
+  for (const auto &file : files) deleteFile(file.name);
 }
 
 uint64_t Directory::totalBytes() {

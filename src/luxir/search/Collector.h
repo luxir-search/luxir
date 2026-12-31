@@ -2587,6 +2587,7 @@ void collectTopKWindowed(int32_t segnum, BulkScorer* bulk, DocSet* filter,
   // wrapper may forward an inner bulk's window and then change its scores.
   bool trustCanonical = bulk->supportsExactCandidateScoring();
   bulk->setTopKDepth(collector.topCount, allowPruning);
+  if (rescoring || !allowPruning) bulk->allowAnySumOrder();
   HeldHitCounter held(accumulator, allowPruning, segnum);
   int32_t cursor = 0;
   ScoreWindow window;

@@ -1313,6 +1313,34 @@ TEST_F(GrpcIndexTest, createAndSchemaWaitForReplicas) {
   EXPECT_EQ(api::ReplicaResult::Outcome::SATISFIED, changed.msg.replicas->outcome);
 }
 
+TEST_F(GrpcIndexTest, schemaWritesCompareAndReturnGeneration) {
+  api::SchemaRequest schema;
+  schema.collection = "main";
+  Reply<api::SchemaResponse> before;
+  grpc::ClientContext getBefore;
+  ASSERT_TRUE(hppUnaryCall(channel.get(), rpc::GetSchema, &getBefore, schema, &before).ok());
+  ASSERT_TRUE(before.msg.generation);
+  schema.expected_generation = before.msg.generation;
+  SchemaBuilder builder;
+  builder.field("schema_test_generation_s").type = api::FieldDef::FieldClass::STRING;
+  schema.schema = builder.def();
+  Reply<api::SchemaResponse> changed, current, stale;
+  grpc::ClientContext update;
+  ASSERT_TRUE(hppUnaryCall(channel.get(), rpc::SetSchema, &update, schema, &changed).ok());
+  ASSERT_TRUE(changed.msg.generation);
+  EXPECT_GT(*changed.msg.generation, *before.msg.generation);
+  grpc::ClientContext conflict;
+  auto status = hppUnaryCall(channel.get(), rpc::SetSchema, &conflict, schema, &stale);
+  EXPECT_EQ(grpc::StatusCode::FAILED_PRECONDITION, status.error_code());
+  std::pmr::monotonic_buffer_resource arena;
+  api::Error detail;
+  ASSERT_TRUE(decodeRpcStatusDetails(status.error_details(), detail, arena));
+  EXPECT_EQ("schema_generation_conflict", detail.code);
+  grpc::ClientContext getAfter;
+  ASSERT_TRUE(hppUnaryCall(channel.get(), rpc::GetSchema, &getAfter, schema, &current).ok());
+  EXPECT_EQ(changed.msg.generation, current.msg.generation);
+}
+
 TEST_F(GrpcIndexTest, updateBodyReleasedBeforeWaitAndClientCancellationDrains) {
   std::atomic<int> destroyed{0};
   Signal::listen("grpcUpdateBodyDestroyed", [&](void*, void*, void*) -> void* { destroyed++; return nullptr; });

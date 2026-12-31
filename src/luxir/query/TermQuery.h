@@ -15,6 +15,7 @@
 #include "ImpactsIndex.h"
 #include "Query.h"
 #include "luxir/reader/NormsReader.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/util/luxir_util.h"
 #include "CatalogPredicates.h"
 
@@ -76,6 +77,16 @@ struct FieldBm25 {
     return made;
   }
 
+  static FieldBm25 withIdf(MemPool& pool, const CachedFieldInfo& field, float idf, Similarity similarity) {
+    // Segments decide norms, as in at(). STRING and ID never have norms.
+    FieldBm25 made{.scorer = pool.make<Similarity::BM25Scorer>(1.0f, similarity.k1, similarity.b, idf,
+        similarity.avgFieldLength(field.fieldStats), field.segInfos.type() == FieldType::TEXT)};
+    if (field.segInfos.hasNormFreeText()) {
+      made.normFree = pool.make<Similarity::BM25Scorer>(similarity.getNormFreeScorer(1.0f, idf));
+    }
+    return made;
+  }
+
   // For a segment that has the field: its norms, or null, and the scorer.
   std::pair<NormsReader*, const Similarity::BM25Scorer*> at(
       MemPool& pool, IndexReader::Segment& segment, const CachedFieldInfo& field) const {
@@ -111,6 +122,11 @@ public:
   class Scorer;
   class TermBulkScorer;
   static inline bool disableScoredBulkForTests = false;
+  // An array of up to about one percent of the segment still leads a term
+  // with several times as many postings: a window with so few candidates costs
+  // more to prepare and decode than they cost to look up.
+  static constexpr int32_t kArrayLeadDensityInverse = 96;
+  static constexpr int32_t kArrayLeadPostingsRatio = 6;
 
   TermQuery(std::string_view field, std::string_view term, float boost = 1.0f,
             bool useFrontierBound = true, const Similarity::FeatureFunction& feature = {})
@@ -918,6 +934,12 @@ public:
 
     int32_t fillAcceptedScoreBlock(int32_t* docs, float* scores, int32_t count,
                                    int32_t upTo, DocSetProbe& accepted) override {
+      return fillAcceptedScoreBlock(docs, scores, count, upTo, accepted,
+                                   [](int32_t) LUXIR_INLINE { return true; });
+    }
+
+    int32_t fillAcceptedScoreBlock(int32_t* docs, float* scores, int32_t count,
+                                   int32_t upTo, DocSetProbe& accepted, auto&& acceptsOther) {
       assert(count >= 0);
       if (count == 0) return 0;
       const bool competitive = hasImpacts() && minCompetitiveScore > 0.0f;
@@ -952,6 +974,7 @@ public:
         int32_t* matches = slots >= (int32_t) span.size() ? docs + filled : scratchDocs;
         int32_t n = 0;
         accepted.intersect(span, [&](int32_t doc, int32_t index) LUXIR_INLINE {
+          if (!acceptsOther(doc)) return;
           matches[n] = doc;
           freqs[n++] = blockFreqs[(size_t) index];
         });
@@ -1329,12 +1352,6 @@ public:
       return total;
     }
 
-    bool acceptsDoc(int32_t doc) {
-      return windowFilter == nullptr
-          || (windowFilter->probes() ? windowFilter->acceptsProbe(doc)
-                                     : windowFilter->accepts(doc));
-    }
-
     void prepareOutputWindow(ScoreWindow& out) {
       out.min = windowStart;
       out.max = windowEnd;
@@ -1348,14 +1365,20 @@ public:
     }
 
     LUXIR_INLINE bool prepareWindowFilter() {
-      return !hasFillFilter() || windowFilter->prepare(windowStart, windowEnd) != 0;
+      return !hasFillFilter() || windowFilter->prepare(windowStart, windowEnd);
     }
 
-    void compactScores(ScoreWindow& out, int32_t size) {
+    bool arrayLeads(int64_t card) const {
+      return filterDensityBelow(card, maxDoc, kMaskFilterDensityInverse)
+          || (filterDensityBelow(card, maxDoc, kArrayLeadDensityInverse)
+              && card * kArrayLeadPostingsRatio <= scorer->docsEnum.numDocs());
+    }
+
+    void compactScores(ScoreWindow& out, int32_t size, WindowFilter* probe) {
       for (int32_t i = 0; i < size; i++) {
         int32_t doc = outDocs[(size_t) i];
         float score = outScores[(size_t) i];
-        if (acceptsDoc(doc) && score >= minCompetitiveScore) {
+        if (score >= minCompetitiveScore && (probe == nullptr || probe->acceptsProbe(doc))) {
           outDocs[(size_t) out.size] = doc;
           outScores[(size_t) out.size] = score;
           out.size++;
@@ -1364,6 +1387,7 @@ public:
     }
 
     int32_t scoreArrayWindow(ScoreWindow& out, const ArrDocSet& filter,
+                             const DocSet* other, WindowFilter* mask, WindowFilter* probe,
                              int32_t min, int32_t max) {
       // A previous batch may have sought past its end. Keep that landing
       // eligible when it is in range, and skip array IDs before it.
@@ -1373,7 +1397,7 @@ public:
         return PostingsReader::END;
       }
       int32_t n = candidates.take(filter, min, max, outDocs, windowEnd,
-                                  hasFillFilter() ? kWindowSize : max - min);
+                                  mask != nullptr && mask->requiresBoundedWindow() ? kWindowSize : max - min);
       windowStart = n == 0 ? min : outDocs.front();
       prepareOutputWindow(out);
       skipCount(SkipStats::termArrayLeadWindows);
@@ -1383,33 +1407,72 @@ public:
         scorer->advanceShallow(windowStart);
         if (scorer->getMaxScore(windowEnd - 1) < minCompetitiveScore) return next;
       }
-      if (!prepareWindowFilter()) return next;
+      if (mask != nullptr || other != nullptr) {
+        DocSetProbe accepted(other);
+        if (mask != nullptr) {
+          if (!mask->prepare(windowStart, windowEnd)) return next;
+          auto words = mask->mask();
+          accepted = DocSetProbe(words.words, words.origin);
+        }
+        int32_t kept = 0;
+        accepted.intersect(outDocs.first((size_t) n), [&](int32_t doc, int32_t) LUXIR_INLINE {
+          outDocs[(size_t) kept++] = doc;
+        });
+        if (kept == 0) return next;
+        n = kept;
+      }
       // Candidate scoring adds to its seed. Preserve negative zero when
       // producing scores and use positive zero for unscored candidates.
       std::fill_n(outScores.begin(), n, scorer->simScorer != nullptr ? -0.0f : 0.0f);
       n = scorer->applyToCandidates(outDocs.data(), outScores.data(), n, true);
-      compactScores(out, n);
+      compactScores(out, n, probe);
       return next;
     }
 
-    int32_t fillFilteredScores(const DocSet& filter, int32_t end) {
+    int32_t fillAcceptedScores(DocSetProbe& accepted, int32_t end) {
       skipCount(SkipStats::termPostingsLeadWindows);
-      DocSetProbe accepted(&filter);
       return scorer->fillAcceptedScoreBlock(outDocs.data(), outScores.data(),
                                             kWindowSize, end, accepted);
     }
 
+    int32_t fillFilteredScores(const DocSet& filter, const DocSet* other, int32_t end) {
+      DocSetProbe accepted(&filter);
+      if (other == nullptr) return fillAcceptedScores(accepted, end);
+      DocSetProbe additional(other);
+      skipCount(SkipStats::termPostingsLeadWindows);
+      return scorer->fillAcceptedScoreBlock(outDocs.data(), outScores.data(), kWindowSize, end,
+                                            accepted, [&](int32_t doc) LUXIR_INLINE {
+        return additional.get(doc);
+      });
+    }
+
+    int32_t fillMaskedScores(DomainWindow::Mask mask, DocSet* filter) {
+      if (filter != nullptr) {
+        // The incoming domain can carry live docs or a parent restriction.
+        if (filter->type == DocSet::BITSET) {
+          std::ranges::fill(windowBits, ~0ULL);
+          domain.intersect(filter, windowBits, windowStart, windowEnd);
+        } else if (!domain.prepareMask(filter, windowBits, windowStart, windowEnd)) {
+          return 0;
+        }
+        mask.intersect(windowBits, windowStart, windowEnd);
+        mask = {windowBits, windowStart};
+      }
+      DocSetProbe accepted(mask.words, mask.origin);
+      return fillAcceptedScores(accepted, windowEnd);
+    }
+
     int32_t scoreMatchBoundedWindow(ScoreWindow& out, const DocSet& filter,
-                                    int32_t doc, int32_t max) {
+                                    const DocSet* other, WindowFilter* probe, int32_t doc, int32_t max) {
       windowStart = doc;
       windowEnd = max;
-      int32_t n = fillFilteredScores(filter, max);
+      int32_t n = fillFilteredScores(filter, other, max);
       if (n == kWindowSize) {
         // Resume after the last accepted posting without decoding ahead.
         windowEnd = outDocs[(size_t) n - 1] + 1;
       }
       prepareOutputWindow(out);
-      compactScores(out, n);
+      compactScores(out, n, probe);
       return windowEnd >= max ? PostingsReader::END : windowEnd;
     }
 
@@ -1487,11 +1550,13 @@ public:
 
     bool appendDocs(DocSetBuilder& builder) override {
       if (windowFilter != nullptr) return false;
+      ReadRequestPoll poll;
       for (;;) {
         std::span<const int32_t> docs = scorer->docsEnum.peekDocOnlyBlock();
         if (docs.empty()) {
           return true;
         }
+        poll();
         builder.addSorted(docs);
         scorer->docsEnum.consumeDocOnlyBlock((int32_t) docs.size());
       }
@@ -1562,7 +1627,22 @@ public:
       if (min >= max) {
         return PostingsReader::END;
       }
-      if (filter != nullptr && filter->card() == 0) {
+      const DocSet* parent = filter;
+      auto* attached = windowFilter;
+      auto* exact = attached == nullptr ? nullptr : attached->exactDocSet();
+      DocSet* other = nullptr;
+      if (exact != nullptr) {
+        if (filter != exact) {
+          other = filter;
+          filter = exact;
+          if (other != nullptr && (other->type == filter->type ? other->card() < filter->card()
+                                                              : other->type == DocSet::ARRAY)) {
+            std::swap(filter, other);
+          }
+        }
+        attached = nullptr;
+      }
+      if ((filter != nullptr && filter->card() == 0) || (other != nullptr && other->card() == 0)) {
         return PostingsReader::END;
       }
       if (minCompetitiveScore > this->minCompetitiveScore) {
@@ -1570,17 +1650,33 @@ public:
         scorer->setMinCompetitiveScore(minCompetitiveScore);
       }
 
-      if (filter != nullptr && filter->type == DocSet::ARRAY) {
-        return scoreArrayWindow(out, *(const ArrDocSet*) filter, min, max);
+      auto* probe = attached != nullptr && attached->probes() ? attached : nullptr;
+      auto* mask = probe == nullptr ? attached : nullptr;
+      const auto* array = asArray(filter);
+      if (array != nullptr && arrayLeads(filter->card())) {
+        return scoreArrayWindow(out, *array, other, mask, probe, min, max);
       }
+      if (array != nullptr && exact != nullptr) {
+        // Keep the attached set's words separate from the caller's scratch
+        // so the restrictions can be intersected before scoring.
+        mask = windowFilter;
+        if (filter == exact) filter = other;
+      }
+      bool windowMasked = mask != nullptr || array != nullptr;
+      auto nextMember = [&](int32_t from) {
+        if (windowFilter != nullptr) from = windowFilter->nextMember(from, max);
+        return parent != nullptr && parent != exact ? domain.nextMember(*parent, from, max) : from;
+      };
 
       int32_t doc = scorer->docId();
       if (doc < min) {
         doc = scorer->advanceCompetitiveFrom(min);
       }
-      if (filter != nullptr && doc < max && !hasFillFilter()
+      if (!windowMasked && filter != nullptr && doc < max
           && this->minCompetitiveScore == std::numeric_limits<float>::lowest()) {
-        return scoreMatchBoundedWindow(out, *filter, doc, max);
+        int32_t member = nextMember(doc);
+        if (doc < member) doc = scorer->advanceCompetitiveFrom(member);
+        if (doc < max) return scoreMatchBoundedWindow(out, *filter, other, probe, doc, max);
       }
       while (doc < max) {
         setWindowBounds(doc, max);
@@ -1606,14 +1702,19 @@ public:
         }
 
         prepareOutputWindow(out);
-        if (!prepareWindowFilter()) {
-          return windowEnd >= max ? PostingsReader::END : windowEnd;
-        }
-        if (filter != nullptr) {
-          compactScores(out, fillFilteredScores(*filter, windowEnd));
+        if (windowMasked || filter != nullptr) {
+          int32_t n = 0;
+          if (mask == nullptr || mask->prepare(windowStart, windowEnd)) {
+            n = windowMasked
+                ? fillMaskedScores(mask != nullptr ? mask->mask() : DomainWindow::Mask{}, filter)
+                : fillFilteredScores(*filter, other, windowEnd);
+            compactScores(out, n, probe);
+          }
           // The block cursor may still point at its last consumed posting.
           // Resume at the range boundary, independent of the enum position.
-          return windowEnd >= max ? PostingsReader::END : windowEnd;
+          // An empty window can be the first of many in a gap between members.
+          int32_t next = n == 0 ? nextMember(windowEnd) : windowEnd;
+          return next >= max ? PostingsReader::END : next;
         }
         int32_t blockDocs[Postings::DOCS_BLOCK_SIZE];
         float blockScores[Postings::DOCS_BLOCK_SIZE];
@@ -1623,7 +1724,7 @@ public:
           for (int32_t i = 0; i < n; i++) {
             int32_t matchedDoc = blockDocs[i];
             float score = blockScores[i];
-            if (acceptsDoc(matchedDoc)
+            if ((probe == nullptr || probe->acceptsProbe(matchedDoc))
                 && score >= this->minCompetitiveScore) {
               assert(out.size < kWindowSize);
               out.docs[(size_t) out.size] = matchedDoc;

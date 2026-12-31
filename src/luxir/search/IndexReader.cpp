@@ -1504,6 +1504,7 @@ void IndexReader::SpaceState::buildFieldNameLists() {
     std::map<std::string_view, ProjectableField> sources;
     auto addStored = [&](std::string_view physicalName, const StoredFieldsMetadata& metadata) {
       for (auto term : metadata.fieldNames()) {
+        if (term.empty()) continue;
         auto& resources = sources[std::string_view(term)].storedResources;
         if (std::ranges::find(resources, physicalName) == resources.end()) resources.push_back(physicalName);
       }

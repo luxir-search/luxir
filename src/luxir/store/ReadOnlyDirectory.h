@@ -35,6 +35,9 @@ public:
       : delegate(std::move(inner)), name_(std::move(name)) {}
 
   void listFiles(std::vector<FileInfo>& target) override { delegate->listFiles(target); }
+  void listPrefix(std::string_view namePrefix, std::vector<FileInfo>& target) override {
+    delegate->listPrefix(namePrefix, target);
+  }
   std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override {
     return delegate->openFile(name, options);
   }

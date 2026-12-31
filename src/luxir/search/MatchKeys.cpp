@@ -182,7 +182,7 @@ void MatchKeys::addColumns(std::span<const std::string_view> fields, std::vector
       std::ranges::transform(rows, asked.begin(), [&](uint32_t row) { return docs[row].docId(); });
       read(key, planning->topReader.segments()[(size_t)docs[rows[0]].segment()], asked, numbers);
       for (size_t i = 0; i < rows.size(); i++) values[rows[i]].kind = numbers[i];
-    }});
+    }, true});
   }
 }
 

@@ -6465,6 +6465,7 @@ TEST(FilterCacheIntegrationTest,
     int64_t multiTermEngagements = 0;
     int64_t postingsFeedEngagements = 0;
     int64_t termFeedEngagements = 0;
+    int64_t termPostingsWindows = 0;
   };
   enum class QueryShape {
     ONE_TERM,
@@ -6573,6 +6574,7 @@ TEST(FilterCacheIntegrationTest,
         SkipStats::filteredConjBatchPostingsFeedEngagements;
     result.termFeedEngagements =
         SkipStats::candidateTermFeedEngagements;
+    result.termPostingsWindows = SkipStats::termPostingsLeadWindows;
     return result;
   };
 
@@ -6628,9 +6630,8 @@ TEST(FilterCacheIntegrationTest,
   EXPECT_EQ(maskPruned.ids, postingsPruned.ids);
   EXPECT_EQ(maskPruned.scores, postingsPruned.scores);
 
-  // A rare scoring term reverses ownership: its docs-only postings feed is
-  // cheaper than the filter, while an independent cursor scores the lead
-  // survivors and the original scoring cursors retain whole-window bounds.
+  // A rare term can own the docs-only feed of a multi-clause body. A lone
+  // scoring term uses its own competitive windows with either filter source.
   auto verifyTermLead = [&](QueryShape shape, bool multiTerm) {
     run(cachedNode, "semidense", true, false, false, shape);
     run(cachedNode, "semidense", true, false, false, shape);
@@ -6642,13 +6643,15 @@ TEST(FilterCacheIntegrationTest,
         uncachedNode, "semidense", true, false, true, shape);
 
     EXPECT_EQ(100u, cachedTermLead.ids.size());
-    EXPECT_GT(cachedTermLead.batchEngagements, 0);
+    EXPECT_EQ(multiTerm, cachedTermLead.batchEngagements > 0);
     EXPECT_EQ(multiTerm, cachedTermLead.multiTermEngagements > 0);
-    EXPECT_GT(cachedTermLead.termFeedEngagements, 0);
+    EXPECT_EQ(multiTerm, cachedTermLead.termFeedEngagements > 0);
+    EXPECT_EQ(!multiTerm, cachedTermLead.termPostingsWindows > 0);
     EXPECT_EQ(0, cachedTermLead.postingsFeedEngagements);
-    EXPECT_GT(postingsTermLead.batchEngagements, 0);
+    EXPECT_EQ(multiTerm, postingsTermLead.batchEngagements > 0);
     EXPECT_EQ(multiTerm, postingsTermLead.multiTermEngagements > 0);
-    EXPECT_GT(postingsTermLead.termFeedEngagements, 0);
+    EXPECT_EQ(multiTerm, postingsTermLead.termFeedEngagements > 0);
+    EXPECT_EQ(!multiTerm, postingsTermLead.termPostingsWindows > 0);
     EXPECT_EQ(0, postingsTermLead.postingsFeedEngagements);
     EXPECT_EQ(0, maskTermLead.batchEngagements);
     EXPECT_EQ(0, maskTermLead.multiTermEngagements);
@@ -8237,9 +8240,10 @@ TEST(DocSetScorerTest, windowFilterSupportsBitsetAndArray) {
     QueryPrep::DocSetScorer scorer(&docs, 192);
     std::array<Query::Scorer*, 1> scorers{&scorer};
     WindowFilter filter(pool, scorers);
-    EXPECT_EQ(1, filter.prepare(1, 64));
+    EXPECT_TRUE(filter.prepare(1, 64));
     EXPECT_TRUE(filter.accepts(3));
-    EXPECT_EQ(2, filter.prepare(64, 130));
+    EXPECT_TRUE(filter.prepare(64, 130));
+    EXPECT_FALSE(filter.accepts(64));
     EXPECT_TRUE(filter.accepts(65));
     EXPECT_TRUE(filter.accepts(129));
   };

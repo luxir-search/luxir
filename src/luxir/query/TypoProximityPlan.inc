@@ -110,6 +110,22 @@ struct ProximityPlan {
       if (at.run >= 0) result = at;
     }
     if (result.run >= 0) return result;
+    if (query.getTyped().synonyms && std::ranges::any_of(edge.spellings, [&](const Spelling& s) {
+          return s.kind == Spelling::Kind::SYNONYM && s.group == group;
+        })) {
+      for (size_t w = 0; w < words.size(); ++w) {
+        const auto& typed = words[w];
+        const auto at = layout.words[w];
+        if (typed.group != group || typed.first < edge.first || typed.end() > edge.end()
+            || at.origin != TypedLayout::Origin::ORIGINAL || at.run < 0) continue;
+        if (result.run < 0) result = {at.run, at.first, at.last, TypedLayout::Origin::SYNONYM};
+        else if (result.run == at.run) {
+          result.first = std::min(result.first, at.first);
+          result.last = std::max(result.last, at.last);
+        }
+      }
+      if (result.run >= 0) return result;
+    }
     for (size_t r = 0; r < layout.runs.size(); ++r) {
       const auto& run = layout.runs[r];
       if (run.group == group && run.firstPlace <= edge.first && edge.end() <= run.endPlace) {
@@ -123,7 +139,8 @@ struct ProximityPlan {
 
   static Exact exact(const TypoQuery& query, const Spellings::Edge& edge, const Spelling& spelling) {
     using Kind = Spelling::Kind;
-    if (spelling.edits != 0 || spelling.kind == Kind::CORRECTION || spelling.kind == Kind::MARK) return Exact::NONE;
+    if (spelling.edits != 0 || spelling.kind == Kind::CORRECTION || spelling.kind == Kind::MARK
+        || spelling.kind == Kind::SYNONYM) return Exact::NONE;
     const auto& typed = query.getTyped();
     const auto& layout = *query.getLayout();
     bool split = spelling.kind == Kind::SPLIT;
@@ -141,10 +158,11 @@ struct ProximityPlan {
         continue;
       }
       if (split) {
+        std::string_view middle = spelling.inner.empty() ? std::string_view{} : spelling.inner.front();
         size_t rest = word.form.size() - std::min(word.form.size(), spelling.term.size() + spelling.second.size());
-        if (origin == TypedLayout::Origin::ORIGINAL && rest == spelling.middle.size()
+        if (origin == TypedLayout::Origin::ORIGINAL && rest == middle.size()
             && word.form.starts_with(spelling.term) && word.form.ends_with(spelling.second)
-            && word.form.substr(spelling.term.size(), rest) == spelling.middle) return Exact::SPACING;
+            && word.form.substr(spelling.term.size(), rest) == middle) return Exact::SPACING;
       } else if (word.form == spelling.term) {
         if (origin == TypedLayout::Origin::ORIGINAL) return Exact::ORIGINAL;
         join |= origin == TypedLayout::Origin::JOIN;

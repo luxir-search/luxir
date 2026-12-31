@@ -49,6 +49,7 @@ public:
   void abandonFile(const std::string&) override;
   void abandonPrefix(std::string_view) override;
   void listFiles(std::vector<FileInfo>& target) override;
+  void listPrefix(std::string_view namePrefix, std::vector<FileInfo>& target) override;
   std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override;
   std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options = {}) override;
   std::optional<Publication> readPublished(std::string_view name) override;

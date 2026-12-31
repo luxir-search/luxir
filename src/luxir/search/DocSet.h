@@ -10,6 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 #include <span>
@@ -439,38 +440,38 @@ inline const ArrDocSet* asArray(const DocSet* set) {
   return set != nullptr && set->type == DocSet::ARRAY ? (const ArrDocSet*) set : nullptr;
 }
 
-/// AND a window-local bitset (bit 0 == windowStart) with a segment-wide
-/// FixedBitSet (bit 0 == doc 0). Words outside [windowStart, windowEnd) are
-/// cleared, including the unused tail of a fixed-size scratch window.
+// AND a window-local bitset with a view whose bit 0 may have an earlier
+// origin. Clear any unused tail of the destination.
+inline void intersectWordWindow(std::span<uint64_t> windowWords,
+                                int32_t windowStart, int32_t windowEnd,
+                                std::span<const uint64_t> filter) {
+  assert(windowStart >= 0);
+  assert(windowEnd >= windowStart);
+  assert(FixedBitSet::sizeInWords(windowEnd) <= filter.size());
+  int32_t size = windowEnd - windowStart;
+  size_t used = FixedBitSet::sizeInWords(size);
+  assert(used <= windowWords.size());
+  auto source = filter.subspan((size_t) (windowStart >> 6));
+  int32_t shift = windowStart & 63;
+  if (shift == 0) {
+    for (size_t w = 0; w < used; w++) windowWords[w] &= source[w];
+  } else {
+    for (size_t w = 0; w < used; w++) {
+      uint64_t word = source[w] >> shift;
+      if (w + 1 < source.size()) word |= source[w + 1] << (64 - shift);
+      windowWords[w] &= word;
+    }
+  }
+  if ((size & 63) != 0) windowWords[used - 1] &= (1ULL << (size & 63)) - 1;
+  std::ranges::fill(windowWords.subspan(used), 0);
+}
+
 inline void intersectBitSetWindow(std::span<uint64_t> windowWords,
                                   int32_t windowStart, int32_t windowEnd,
                                   const FixedBitSet& filter) {
-  assert(windowStart >= 0);
-  assert(windowEnd >= windowStart);
   assert(windowEnd <= filter.size());
-  assert((int64_t) windowWords.size() * 64 >= windowEnd - windowStart);
-
-  const int32_t filterWords =
-      (int32_t) FixedBitSet::sizeInWords(filter.size());
-  for (int32_t w = 0; w < (int32_t) windowWords.size(); w++) {
-    int32_t firstDoc = windowStart + (w << 6);
-    int32_t remaining = windowEnd - firstDoc;
-    if (remaining <= 0) {
-      windowWords[(size_t) w] = 0;
-      continue;
-    }
-
-    int32_t sourceWord = firstDoc >> 6;
-    int32_t shift = firstDoc & 63;
-    uint64_t filterWord = filter.words[sourceWord] >> shift;
-    if (shift != 0 && sourceWord + 1 < filterWords) {
-      filterWord |= filter.words[sourceWord + 1] << (64 - shift);
-    }
-    if (remaining < 64) {
-      filterWord &= (1ULL << remaining) - 1ULL;
-    }
-    windowWords[(size_t) w] &= filterWord;
-  }
+  intersectWordWindow(windowWords, windowStart, windowEnd,
+                      {filter.words, FixedBitSet::sizeInWords(filter.size())});
 }
 
 /// Galloping membership cursor over a sorted doc array. Probes gallop from
@@ -621,6 +622,7 @@ public:
 /// ArrDocSetProbe cursor. A null set accepts every doc.
 class DocSetProbe {
   const uint64_t* words = nullptr;
+  int32_t wordOrigin = 0;
   ArrDocSetProbe arr;
 
 public:
@@ -630,8 +632,13 @@ public:
     reset(set);
   }
 
+  // The producer bounds the candidates to this prepared window.
+  DocSetProbe(std::span<const uint64_t> windowWords, int32_t origin)
+      : words(windowWords.data()), wordOrigin(origin) {}
+
   void reset(const DocSet* set) {
     words = nullptr;
+    wordOrigin = 0;
     arr = ArrDocSetProbe();
     if (set == nullptr) {
       return;
@@ -648,7 +655,8 @@ public:
 
   LUXIR_INLINE bool get(int32_t doc) {
     if (words != nullptr) {
-      return (words[(uint32_t) doc >> 6] >> (doc & 63)) & 1;
+      uint32_t index = (uint32_t) (doc - wordOrigin);
+      return (words[index >> 6] >> (index & 63)) & 1;
     }
     if (!arr.bound()) {
       return true;  // no set
@@ -667,7 +675,8 @@ public:
       #pragma GCC unroll 2
       for (int32_t i = 0; i < (int32_t) docs.size(); i++) {
         int32_t doc = docs[(size_t) i];
-        if ((words[(uint32_t) doc >> 6] >> (doc & 63)) & 1) {
+        uint32_t index = (uint32_t) (doc - wordOrigin);
+        if ((words[index >> 6] >> (index & 63)) & 1) {
           callback(doc, i);
         }
       }
@@ -683,6 +692,31 @@ public:
     arr.intersect(docs, std::forward<F>(callback));
   }
 };
+
+// The cursor is already at or beyond windowStart. Fill until the first doc
+// outside the window and return that position for the next fill.
+inline const int32_t* orArrayWindow(std::span<uint64_t> windowWords,
+                                    int32_t windowStart, int32_t windowEnd,
+                                    const int32_t* doc, const int32_t* limit) {
+  auto set = [&](int32_t member) LUXIR_INLINE {
+    int32_t relative = member - windowStart;
+    windowWords[(size_t) (relative >> 6)] |= 1ULL << (relative & 63);
+  };
+  // Runs are common: a time range, or docs that were loaded together.
+  while (limit - doc >= 64 && doc[63] < windowEnd) {
+    if (doc[63] - doc[0] == 63) {
+      size_t word = (size_t) ((doc[0] - windowStart) >> 6);
+      int32_t shift = (doc[0] - windowStart) & 63;
+      windowWords[word] |= ~0ULL << shift;
+      if (shift != 0) windowWords[word + 1] |= ~0ULL >> (64 - shift);
+    } else {
+      for (int32_t i = 0; i < 64; i++) set(doc[i]);
+    }
+    doc += 64;
+  }
+  while (doc != limit && *doc < windowEnd) set(*doc++);
+  return doc;
+}
 
 // Keep the bits of a window (bit 0 == windowStart) whose docs are in the
 // ascending list, which has no doc outside of the window.
@@ -743,6 +777,18 @@ public:
     return {first, last};
   }
 
+  // Fill fresh words only when the array has a member in [min, max).
+  bool fillWindow(const ArrDocSet& filter, std::span<uint64_t> words, int32_t min, int32_t max) {
+    auto docs = filter.docs();
+    const int32_t* limit = docs.data() + docs.size();
+    const int32_t* first = seek(docs, min);
+    if (first == limit || *first >= max) return false;
+    std::ranges::fill(words, 0);
+    const int32_t* after = orArrayWindow(words, min, max, first, limit);
+    past = (size_t) (after - docs.data());
+    return true;
+  }
+
   // Copy a bounded batch of ordered candidates.
   int32_t take(const ArrDocSet& filter, int32_t min, int32_t max,
                std::span<int32_t> outDocs, int32_t& end,
@@ -768,15 +814,57 @@ public:
   }
 };
 
-// How the windows of a producer follow the caller's filter.  An array filter is
-// a domain of few docs, so it leads: a window starts at one of its docs and ends
-// behind the last one in reach, and nothing is produced between two windows.
-// The filter may change from one window to the next.
+// A producer can follow an array's docids or use membership words for a
+// window it has chosen. The filter may change between windows.
 class DomainWindow {
   ArrayDocSetCursor cursor;
   std::span<const int32_t> docs;
 
 public:
+  struct Mask {
+    std::span<const uint64_t> words;
+    int32_t origin = 0;
+
+    bool acceptsAll() const { return words.empty(); }
+
+    LUXIR_INLINE bool get(int32_t doc) const {
+      if (acceptsAll()) return true;
+      uint32_t index = (uint32_t) (doc - origin);
+      assert((index >> 6) < words.size());
+      return (words[index >> 6] >> (index & 63)) & 1;
+    }
+
+    void intersect(std::span<uint64_t> target, int32_t start, int32_t end) const {
+      if (!acceptsAll()) intersectWordWindow(target, start - origin, end - origin, words);
+    }
+  };
+
+  // An empty optional proves the window has no accepted doc. The mask borrows
+  // either the bitmap's words or the producer's scratch until the next fill.
+  std::optional<Mask> prepareMask(const DocSet* filter, std::span<uint64_t> scratch,
+                                  int32_t start, int32_t end) {
+    if (start >= end) return std::nullopt;
+    if (filter == nullptr) return Mask{};
+    if (const ArrDocSet* array = asArray(filter)) {
+      auto words = scratch.first(FixedBitSet::sizeInWords(end - start));
+      if (!cursor.fillWindow(*array, words, start, end)) return std::nullopt;
+      return Mask{words, start};
+    }
+    const auto& bits = ((const BitDocSet*) filter)->bits();
+    if (bits.nextSetBit(start, end) >= end) return std::nullopt;
+    int32_t origin = start & ~63;
+    return Mask{{bits.words + (origin >> 6), FixedBitSet::sizeInWords(end - origin)}, origin};
+  }
+
+  // The first member in [min, max), or max when there is none.
+  int32_t nextMember(const DocSet& filter, int32_t min, int32_t max) {
+    if (min >= max) return max;
+    if (const ArrDocSet* array = asArray(&filter)) {
+      return std::min(cursor.advance(*array, min), max);
+    }
+    return std::min(((const BitDocSet&) filter).bits().nextSetBit(min, max), max);
+  }
+
   // The first doc from min on that the filter can accept, or INT_MAX (END).
   int32_t next(const DocSet* filter, int32_t min) {
     const ArrDocSet* array = asArray(filter);

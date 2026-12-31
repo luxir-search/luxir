@@ -38,6 +38,9 @@ public:
   }
 
   void listFiles(std::vector<FileInfo>& target) override { delegate.listFiles(target); }
+  void listPrefix(std::string_view namePrefix, std::vector<FileInfo>& target) override {
+    delegate.listPrefix(namePrefix, target);
+  }
   std::shared_ptr<ChecksumReader> openChecksum(std::string_view name, bool direct = false) override {
     return delegate.openChecksum(name, direct);
   }

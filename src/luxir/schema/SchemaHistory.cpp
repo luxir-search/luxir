@@ -6,6 +6,7 @@
 #include "luxir/api/build.h"
 #include "luxir/api/luxir_index.hpp"
 #include "luxir/api/padded_input.h"
+#include "luxir/query/Synonyms.h"
 #include "luxir/util/log.h"
 #include <algorithm>
 
@@ -233,6 +234,10 @@ size_t Schema::estimatedBytes() const {
       + binding.scope.capacity() + binding.name.capacity();
   bytes += fieldTypeMap.bucket_count() * sizeof(map_type::value_type);
   bytes += logicalFields.bucket_count() * sizeof(logical_map::value_type);
+  // The objects shared by these maps charge their own storage once.
+  for (const auto& [name, set] : synonymSets) {
+    bytes += sizeof(decltype(synonymSets)::value_type) + 3 * sizeof(void*) + name.capacity();
+  }
   for (const auto& [name, version] : introducedGen)
     bytes += sizeof(decltype(introducedGen)::value_type) + 3 * sizeof(void*) + name.capacity();
   std::set<const FieldType*> types;

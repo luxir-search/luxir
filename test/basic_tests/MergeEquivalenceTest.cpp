@@ -6,11 +6,16 @@
 // Vectors, nested documents and _source_ have merge tests of their own.
 // Raise --effort for a longer run; --gtest_random_seed replays one.
 
+#include <future>
+#include <ranges>
+
 #include "luxir/util/Signal.h"
 #include "test/CanonicalJson.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/SchemaBuilder.h"
+#include "test/SignalGate.h"
+#include "test/TestUtils.h"
 #include "test/TestReadScope.h"
 #include "test/TextValueEndsTest.h"
 
@@ -23,13 +28,18 @@ class MergeEquivalenceTest : public LuxirTest {
 protected:
   static constexpr std::array COPIES{"storedExtentChunksCopied", "mergePositionBlocksCopied", "mergeNumericBlocksCopied"};
   std::map<std::string, int64_t> copied;
+  int copiedAroundDeletes = 0;  // stored sources that were copied in part
 
   void SetUp() override {
     for (auto name : COPIES) {
-      Signal::listen(name, [this, name](void* count, void*, void*) -> void* {
+      Signal::listen(name, [this, name](void* count, void* total, void*) -> void* {
         static std::mutex mutex;
         std::lock_guard lock(mutex);
-        copied[name] += name == std::string_view("storedExtentChunksCopied") ? *(int32_t*)count : *(int64_t*)count;
+        if (name == std::string_view("storedExtentChunksCopied")) {
+          int32_t chunks = *(int32_t*)count;
+          copied[name] += chunks;
+          copiedAroundDeletes += chunks && chunks < *(int32_t*)total;
+        } else copied[name] += *(int64_t*)count;
         return nullptr;
       });
     }
@@ -116,16 +126,24 @@ protected:
     return ids;
   }
 
+  // Queries without scores do not see the deletes a merged segment still has.
+  static void expectSameValues(CollectionHelper& merged, CollectionHelper& fresh) {
+    for (auto request : {R"({"ops":{"q":{"top_docs":{"query":{"all":true},"limit":-1}}}})", FACETS}) {
+      EXPECT_EQ(ask(fresh, request), ask(merged, request)) << request;
+    }
+  }
+
+  static constexpr const char* FACETS =
+      R"j({"ops":{"cat":{"field_facet":{"field":"cat_s","limit":-1,"missing":true}},
+          "tags":{"field_facet":{"field":"tags_ss","limit":-1}},"n":{"field_facet":{"field":"n_i","limit":-1}},
+          "min":"min(d_d)","max":"max(when_dt)","sum":"sum(n_i)"}})j";
+
   static void expectSameReads(CollectionHelper& merged, CollectionHelper& fresh) {
+    expectSameValues(merged, fresh);
     auto top = [](std::string_view query) {
       return std::format(R"({{"ops":{{"q":{{"top_docs":{{"query":{},"limit":-1,"count_limit":-1,"get_scores":true,"fields":["id"]}}}}}}}})", query);
     };
-    std::vector<std::string> requests{
-        // Every retrievable value of every document, in document order.
-        R"({"ops":{"q":{"top_docs":{"query":{"all":true},"limit":-1}}}})",
-        R"j({"ops":{"cat":{"field_facet":{"field":"cat_s","limit":-1,"missing":true}},
-            "tags":{"field_facet":{"field":"tags_ss","limit":-1}},"n":{"field_facet":{"field":"n_i","limit":-1}},
-            "min":"min(d_d)","max":"max(when_dt)","sum":"sum(n_i)"}})j"};
+    std::vector<std::string> requests;
     for (auto query : {R"("body_t:w3")", R"("body_t:(w1 OR w2) AND NOT body_t:w5")", R"("body_t:\"common w4\"")",
                        R"("note_t:w1 OR cat_s:w2")", R"("n_i:[100 TO 4000]")", R"("ns_is:[10 TO 40]")", R"("d_d:[100 TO 400]")",
                        R"("when_dt:[2023-11-14T22:14:00Z TO 2023-11-14T23:50:00Z]")",
@@ -159,8 +177,9 @@ protected:
     ASSERT_TRUE(h.submit(request).success);
   }
 
-  // The first segments have the given sizes, every field and no deletes.
-  void round(bool sorted, std::vector<int> whole) {
+  // The first segments have the given sizes and every field. They have no
+  // deletes, or with `holes` a run of them.
+  void round(bool sorted, std::vector<int> whole, bool holes) {
     CollectionHelper merged("merge_equivalence"), fresh("merge_equivalence_fresh");
     auto reset = [&](CollectionHelper& h) {
       h.clear();
@@ -171,7 +190,33 @@ protected:
       schema.set(h.collection());
     };
     reset(merged);
-    std::map<std::string, Doc> docs;
+    std::map<std::string, Doc> docs;  // the live ones
+    int nextId = 0;
+    bool intact = !whole.empty() && !holes;
+    auto remove = [&](const std::vector<std::string>& ids) {
+      if (ids.empty()) return;
+      ASSERT_TRUE(merged.deleteByIds(ids, UpdateMessage::COMMIT).success);
+      for (const auto& id : ids) docs.erase(id);
+    };
+    auto someIds = [&](int max) {
+      std::vector<std::string> ids;
+      for (int n = (int)rng.rint(max + 1); n > 0 && !docs.empty(); --n) {
+        auto it = docs.lower_bound(std::to_string(rng.rint(nextId + 1)));
+        if (it != docs.end() && isdigit(it->first[0]) && !std::ranges::contains(ids, it->first)) ids.push_back(it->first);
+      }
+      return ids;
+    };
+    auto overwrite = [&](const std::vector<std::string>& ids) {
+      if (ids.empty()) return;
+      std::vector<Doc> batch;
+      for (const auto& id : ids) batch.push_back(docs[id] = randomDoc(std::stoi(id), {}));
+      ASSERT_TRUE(merged.indexAll(batch, UpdateMessage::COMMIT).success);
+    };
+    auto expectLiveDocs = [&] {
+      auto ids = idsInOrder(merged);
+      std::ranges::sort(ids);
+      EXPECT_TRUE(std::ranges::equal(ids, docs | std::views::keys));
+    };
     auto addSegments = [&](int count) {
       for (; count > 0; --count) {
         int around = rng.rint(12) == 0 ? 4096 : rng.rint(2) ? 128 : 2;
@@ -186,17 +231,22 @@ protected:
         }
         std::vector<Doc> batch;
         std::vector<std::string> ids, deletes;
+        int hole = (int)rng.rint(size), holeEnd = holes && complete ? hole + 1 + (int)rng.rint(size / 2) : 0;
         for (int i = 0; i < size; ++i) {
-          int id = (int)docs.size();
+          int id = nextId++;
           batch.push_back(randomDoc(id, shape));
           ids.push_back(std::to_string(id));
+          if (i >= hole && i < holeEnd) {
+            // Every other segment has a field that only deleted documents use.
+            if (count % 2) batch.back().push_back({"gone_t", "gone"});
+            deletes.push_back(ids.back());
+          }
           docs[ids.back()] = batch.back();
         }
         ASSERT_TRUE(merged.indexAll(batch, UpdateMessage::COMMIT).success);
         if (!complete) for (int i : randomDeletes(size)) deletes.push_back(ids[(size_t)i]);
-        if (!deletes.empty()) {
-          ASSERT_TRUE(merged.deleteByIds(deletes, UpdateMessage::COMMIT).success);
-        }
+        remove(deletes);
+        if (!complete && !intact && rng.rint(3) == 0) overwrite(someIds(5));
       }
     };
     // The second pass merges the first output again. With large segments that is left to more effort.
@@ -205,8 +255,32 @@ protected:
       addSegments((int)whole.size() + 2 + (int)rng.rint(pass ? 3 : 8));
       ASSERT_TRUE(merged.index(flatdoc("id", "last" + std::to_string(pass)), UpdateMessage::COMMIT).success);
       docs["last" + std::to_string(pass)] = flatdoc("id", "last" + std::to_string(pass));
+      expectLiveDocs();
+      intact = false;
+      if (rng.rbool()) {
+        // Documents go away while a merge has already read them, or is about to.
+        SignalGate gate(rng.rbool() ? "mergeStart" : "mergeLiveDocsDiff", 1, 1);
+        auto merge = std::async(std::launch::async, [&] { forceMerge(merged); });
+        ASSERT_TRUE(gate.wait());
+        remove(someIds(200));
+        overwrite(someIds(5));
+        gate.open();
+        merge.get();
+        expectLiveDocs();
+        reset(fresh);
+        std::vector<Doc> batch;
+        for (const auto& id : idsInOrder(merged)) batch.push_back(docs.at(id));
+        if (!sorted) {
+          ASSERT_TRUE(fresh.indexAll(batch, UpdateMessage::COMMIT).success);
+          expectSameValues(merged, fresh);
+        }
+        // What is left to merge below.
+        ASSERT_TRUE(merged.index(flatdoc("id", "next" + std::to_string(pass)), UpdateMessage::COMMIT).success);
+        docs["next" + std::to_string(pass)] = flatdoc("id", "next" + std::to_string(pass));
+      }
       auto before = idsInOrder(merged);
       forceMerge(merged);
+      expectLiveDocs();
       auto order = idsInOrder(merged);
       if (sorted) {
         std::ranges::sort(before);
@@ -227,15 +301,18 @@ protected:
 };
 
 TEST_F(MergeEquivalenceTest, mergedSegmentsReadLikeFreshOnes) {
-  for (int i = 0; i < (int)scaleTestWork(4); ++i) {
+  for (int i = 0; i < (int)scaleTestWork(5); ++i) {
     SCOPED_TRACE(i);
-    // Whole numeric blocks, first at a block boundary of the output and then off it.
-    round(i % 4 == 3, i == 0 ? std::vector{4096, 4096} : i == 1 ? std::vector{100, 4096} : std::vector<int>{});
+    // Whole numeric blocks, first at a block boundary of the output and then
+    // off it, and then whole stored chunks around deletes.
+    bool holes = i == 2;
+    round(i % 4 == 3, i == 0 || holes ? std::vector{4096, 4096} : i == 1 ? std::vector{100, 4096} : std::vector<int>{}, holes);
     if (HasFailure()) return;
   }
   // Without these the comparison would pass by never copying anything.
   for (auto name : COPIES)
     EXPECT_GT(copied[name], 0) << name;
+  EXPECT_GT(copiedAroundDeletes, 0);
 }
 
 } // namespace

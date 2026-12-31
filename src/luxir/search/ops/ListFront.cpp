@@ -25,32 +25,32 @@ int64_t ListFront::found() const {
   });
 }
 
-// The list has as many rows as the page. At most as many of them as stand in front are
-// left out, so the others fill what remains.
-ListFront::Rows& ListFront::pageOf(MergeableCollector& list, int64_t end) {
+// Take up to rowsToKeep rows, putting the front first and filling the rest
+// from the main collector.
+ListFront::Rows& ListFront::prefixOf(MergeableCollector& list, int64_t rowsToKeep) {
   hits->withScoreArm([&](auto arm) {
     auto& complete = *(hits.get()->*arm);
     auto& all = *(list.*arm);
     constexpr bool grouped = requires { all.groups->keyAt(0); };
     boost::unordered_flat_set<int64_t> docs;
     boost::unordered_flat_map<CollapseKey, size_t, CollapseKeyHash> groups;
-    page.rows.clear();
-    page.groups.reset();
-    page.hits = all.totalHits();
+    prefix.rows.clear();
+    prefix.groups.reset();
+    prefix.hits = all.totalHits();
     if constexpr (grouped) {
-      page.groups = std::make_unique<Rows::Groups>();
-      page.groups->total = all.groups->totalGroups();
+      prefix.groups = std::make_unique<Rows::Groups>();
+      prefix.groups->total = all.groups->totalGroups();
     }
     auto add = [&](const auto& collector, const auto& hit) {
       docs.insert(std::bit_cast<int64_t>(hit.doc));
       if constexpr (grouped) {
         const CollapseKey& key = collector.groups->keyAt((size_t)hit.slot);
         groups[key]++;
-        page.groups->keys.push_back(key);
+        prefix.groups->keys.push_back(key);
       }
-      page.rows.push_back({hit.score, hit.doc, page.rows.size()});
+      prefix.rows.push_back({hit.score, hit.doc, prefix.rows.size()});
     };
-    auto isFull = [&] { return (int64_t)page.rows.size() >= end; };
+    auto isFull = [&] { return (int64_t)prefix.rows.size() >= rowsToKeep; };
     for (const auto& hit : complete.sort()) {
       if (isFull()) return;
       if (!line || isBefore(*line, {hit.score, hit.doc, 0})) break;
@@ -66,7 +66,7 @@ ListFront::Rows& ListFront::pageOf(MergeableCollector& list, int64_t end) {
       add(all, hit);
     }
   });
-  return page;
+  return prefix;
 }
 
 DomainHandle TopDocsReq::CalcBase::withFilters(IndexReader::Segment& segment, DomainHandle domain) {
@@ -154,12 +154,12 @@ void TopDocsReq::CalcBase::collectFrontTo(float line) {
     std::shared_ptr<DomainVariantPlan::Reservation> reservation;
     DomainHandle domain;
     if (!op.domainVariants.empty()) {
-      const DomainHandle& input = requiresWholeIndexPrepare ? inputDomains[ord] : frontInput[ord];
+      const DomainHandle& input = givenDomains()[ord];
       reservation = reserveProduction<false>(segment.maxDoc(), std::format("top_docs '{}' segment {}", op.name, ord));
       auto filters = materializeRoutedFilters<false>(segment.ord, input.get(), reservation, &input);
       domain = op.domainVariants.defaultDomain<false>(input, filters, nullptr);
     } else {
-      domain = requiresWholeIndexPrepare ? effectiveDomains[ord] : withFilters(segment, frontInput[ord]);
+      domain = requiresWholeIndexPrepare ? effectiveDomains[ord] : withFilters(segment, given[ord]);
     }
     collectFront(poolGuard.pool(), segment.ord, domain.get(), FrontPass::ROWS, line);
   }

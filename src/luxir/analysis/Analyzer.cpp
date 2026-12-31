@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <functional>
 #include <initializer_list>
@@ -1130,6 +1131,11 @@ static uint64_t fingerprintComponents(const Analyzer& analyzer, const api::Analy
   return std::max(uint64_t{1}, XXH3_64bits(bytes.data(), bytes.size()));
 }
 
+static uint64_t nextUnversionedAnalysisIdentity() {
+  static std::atomic<uint64_t> next{1};
+  return next.fetch_add(1, std::memory_order_relaxed);
+}
+
 Analyzer::Analyzer(std::unique_ptr<const TokenizerFactory> tok,
                    std::vector<std::unique_ptr<const TokenFilterFactory>> fs,
                    std::vector<std::unique_ptr<const CharFilterFactory>> cs, std::string canonical,
@@ -1143,7 +1149,8 @@ Analyzer::Analyzer(std::unique_ptr<const TokenizerFactory> tok,
                std::any_of(filters.begin(), filters.end(), [](const auto& f) { return f->stateful; })),
       tokenLocal(charFilters.empty() && tokenizer->tokenLocal &&
                  std::ranges::all_of(filters, [](const auto& f) { return f->tokenLocal; })),
-      componentFingerprint(fingerprintComponents(*this, def)) {}
+      componentFingerprint(fingerprintComponents(*this, def)),
+      localIdentity(componentFingerprint ? 0 : nextUnversionedAnalysisIdentity()) {}
 
 uint64_t Analyzer::fingerprint(TermPolicy longTerms) const {
   if (!componentFingerprint) return 0;

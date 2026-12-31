@@ -247,6 +247,7 @@ struct SearchParserImpl {
   const CollapsePlan* inheritedFacetMeasure = nullptr;
   std::span<ParsedFilter>* owningList = nullptr;
   std::string_view owningListChild;
+  bool inBucket = false;
   std::vector<std::shared_ptr<const FacetGroupPlan>> facetGroupPlans;
   // Root-level ops are depth 1. Ops nested past the configured cap are rejected
   // in addSubs, the single funnel for op recursion.
@@ -749,6 +750,9 @@ public:
 
   SearchOp* parseOp(std::string_view name, const luxir::api::SearchOp& searchOp,
                     int depth, OpsPlacement placement) {
+    bool previousBucket = inBucket;
+    inBucket |= placement == OpsPlacement::FACET_BUCKET || placement == OpsPlacement::GROUP_BUCKET;
+    auto restoreBucket = scope_guard([&]() noexcept { inBucket = previousBucket; });
     auto inherited = options;
     options = inherited.child(searchOp, name);
     auto restoreOptions = scope_guard([&]() noexcept { options = inherited; });
@@ -2501,16 +2505,19 @@ public:
         mandatory, std::span<Query*>{}, std::span<Query*>{}, filters);
   }
 
-  TopDocsReq::StepDomain stepDomain(const OpsMap& ops, Query* query,
-      std::span<ParsedFilter> filters, size_t explicitCount, const DomainVariantPlan& variants) {
-    auto selection = [&](size_t i) {
-      if (i >= explicitCount) return true;
-      return std::ranges::any_of(filters[i].exceptOps, [&](std::string_view key) {
+  void classifySelections(const OpsMap& ops, std::span<ParsedFilter> filters, size_t explicitCount) {
+    for (size_t i = 0; i < filters.size(); ++i) {
+      filters[i].selection = i >= explicitCount || std::ranges::any_of(filters[i].exceptOps, [&](std::string_view key) {
         const auto& kind = (**ops.find(key)).kind;
         return std::holds_alternative<api::FieldFacet>(kind) || std::holds_alternative<api::RangeFacet>(kind)
             || std::holds_alternative<api::QueryFacet>(kind) || std::holds_alternative<api::CompositeFacet>(kind);
       });
-    };
+    }
+  }
+
+  TopDocsReq::StepDomain stepDomain(Query* query, std::span<ParsedFilter> filters,
+                                  const DomainVariantPlan& variants) {
+    auto selection = [&](size_t i) { return filters[i].selection; };
     auto indexes = std::views::iota(size_t{0}, filters.size());
     if (std::ranges::none_of(indexes, selection)) return {};
     for (size_t v = 1; v < variants.variantCount(); ++v) {
@@ -2686,6 +2693,24 @@ public:
                            const luxir::api::TopDocs& topDocsReq,
                            TopDocsPlacement placement, Query* selectedRows = nullptr,
                            ListStep* list = nullptr) {
+    TopDocsPins* pins = nullptr;
+    if (!topDocsReq.pins.empty()) {
+      std::string_view unsupported;
+      if (placement == TopDocsPlacement::FUSION_SOURCE) unsupported = "pins are not supported on fusion sources";
+      else if (placement == TopDocsPlacement::ROW_OP) unsupported = "pins are not supported on row_ops lists";
+      else if (inBucket) unsupported = "pins are not supported in buckets";
+      else if (topDocsReq.diversify) unsupported = "pins are not supported with diversify";
+      else if (topDocsReq.collapse) {
+        const auto& collapse = *topDocsReq.collapse;
+        if (!collapse.head_sort.empty()) unsupported = "pins are not supported with collapse.head_sort";
+        else if (!collapse.sort.empty()) unsupported = "pins are not supported with collapse.sort";
+        else if (collapse.get_count || !collapse.ops.empty())
+          unsupported = "pins are not supported with collapse member replay (get_count or ops)";
+      }
+      if (!unsupported.empty()) throw RequestError(std::format("top_docs '{}': {}", name, unsupported));
+      if (!req.pinPlans) req.pinPlans = arenaCreate<TopDocsPinPlans>(req.arena);
+      pins = req.pinPlans->get(req, topDocsReq, name);
+    }
     if (topDocsReq.highlight) {
       if (placement == TopDocsPlacement::FUSION_SOURCE) {
         throw RequestError("fusion sources cannot highlight; put highlight on fusion");
@@ -2801,13 +2826,14 @@ public:
       headSort = parseSorts(topDocsReq.collapse->head_sort);
     }
 
-    // Reserve room for the first step's threshold. Materialization can use
-    // a page heap if the ranking stream can certify the threshold directly.
-    // Without a page, a count certifies it. Gates that always open read none.
-    int64_t topCount = pageEnd;
+    const int64_t rowsToKeep = pins ? TopDocsPins::rankingDepth(topDocsReq.pins, pageEnd, maxDoc) : pageEnd;
+    // The heap can also certify the step threshold. Materialization can drop
+    // that extra capacity when the ranking stream can tally matches directly.
+    // With no ranked rows, a count certifies it. Always-open gates need none.
+    int64_t topCount = rowsToKeep;
     if (list && list->enough > 0) {
-      if (limit > 0) {
-        topCount = std::max(pageEnd, std::min(list->enough, maxDoc));
+      if (rowsToKeep > 0) {
+        topCount = std::max(rowsToKeep, std::min(list->enough, maxDoc));
       } else if (countLimit == 0) {
         countLimit = -1;
         if (groupKeys) groupKeys->getNumber = true;
@@ -2845,7 +2871,7 @@ public:
         explicitFilters,
         prepareFacetSelections(
             topDocsReq, parseContext, parser,
-            specifiedLimit != 0 || countLimit != 0));
+            pins || specifiedLimit != 0 || countLimit != 0));
     ParsedDomains parsedDomains = parseChildDomains(topDocsReq.ops, parseContext);
 
     DomainVariantPlan domainVariants;
@@ -2862,12 +2888,12 @@ public:
     }
 
     constexpr int64_t quoteDepth = ListStep::OpenQuote::DEPTH;
-    bool tryQuote = quote && placement == TopDocsPlacement::ROOT_OP && list->step == 0
+    bool tryQuote = !pins && quote && placement == TopDocsPlacement::ROOT_OP && list->step == 0
         && !list->triedOpenQuote && limit > 0
         && countLimit <= quoteDepth && !collapse && !diversify
         && !req.resolvedFields && !req.testForcePrepare && !routedFilters
         && filters.size() == explicitFilters.size()
-        && !parsedSorts.useFieldSort && pageEnd <= quoteDepth && list->enough <= quoteDepth
+        && !parsedSorts.useFieldSort && rowsToKeep <= quoteDepth && list->enough <= quoteDepth
         && offset <= quoteDepth && offset < maxDoc
         && (specifiedLimit < 0 || specifiedLimit <= quoteDepth - offset)
         && !TopDocsReq::disableOpenQuoteTryForTests && !TopDocsReq::forgetFirstDocsForTests
@@ -2900,7 +2926,16 @@ public:
     bool countClauseDisabled =
         BooleanQuery::disableFilterClauseCountForTests
         && !requirements.needRankedDocs && requirements.needsCount();
-    bool foldFilters = !routedFilters && !filters.empty()
+    bool stepSelections = list && list->enough > 0
+        && (routedFilterSyntax || filters.size() != explicitFilters.size());
+    if (pins || stepSelections) classifySelections(topDocsReq.ops, filters, explicitFilters.size());
+    bool hasSelections = pins && std::ranges::any_of(filters, &ParsedFilter::selection);
+    bool pinBypassesListFilters = pins && !filters.empty()
+        && std::ranges::any_of(topDocsReq.pins, [hasSelections](const auto& pin) {
+          return pin.ignore == api::Pin::Ignore::FILTERS
+              || (hasSelections && pin.ignore == api::Pin::Ignore::SELECTIONS);
+        });
+    bool foldFilters = !pinBypassesListFilters && !routedFilters && !filters.empty()
         && !disableTopDocsFilterFold
         && !countClauseDisabled;
     if (foldFilters && requirements.needRankedDocs && topDocsReq.sort.empty()
@@ -2908,6 +2943,20 @@ public:
         && (requirements.needsCount() || requirements.needExactDomain)
         && query->prefersExternalFiltersForTally()) {
       foldFilters = false;
+    }
+    auto* planningContext = createPlanningContext(name);
+    auto visitFilterSources = [&](auto&& visit) {
+      for (const auto& filter : filters) {
+        for (size_t i = 0; i < filter.sourceCount(); i++) visit(*filter.source(i));
+      }
+    };
+    // Separate prepared filters give ranking and pins the same selection.
+    bool validatedFilters = pins && foldFilters;
+    if (validatedFilters) {
+      visitFilterSources([&](const Query& filter) {
+        filter.validateLogical(*planningContext);
+        if (filter.mayRequirePreparation() || logicalConsumesDomain(filter)) foldFilters = false;
+      });
     }
     if (foldFilters) {
       auto filterClauses = req.requestPool.make_span<Query*>(filters.size());
@@ -2929,7 +2978,6 @@ public:
       std::ranges::transform(filters, clauses.begin(), &ParsedFilter::query);
       quoteCountQuery = foldListFilters(withMinScore(resultQuery), clauses);
     }
-    auto* planningContext = createPlanningContext(name);
     // One unconditional serial pass validates the complete effective query,
     // including score decorations that an unscored Weight would not consume.
     // Folded filters are already children of query; passive filters remain
@@ -2943,13 +2991,8 @@ public:
       // separate createWeight root and must make the same explicit visit.
       domainQuery->validateLogical(*planningContext);
     }
-    if (!foldFilters) {
-      for (const auto& filter : filters) {
-        for (size_t i = 0; i < filter.sourceCount(); i++) {
-          filter.source(i)->validateLogical(*planningContext);
-        }
-      }
-    }
+    if (!foldFilters && !validatedFilters)
+      visitFilterSources([&](const Query& filter) { filter.validateLogical(*planningContext); });
     validateUnselectedQueryFacetQueries(
         topDocsReq.ops, *planningContext);
     validateDomainQueries(parsedDomains, *planningContext);
@@ -2961,10 +3004,8 @@ public:
       routedFilters = !domainVariants.empty();
     }
 
-    auto withoutSelections = list && list->enough > 0
-        && (routedFilterSyntax || filters.size() != explicitFilters.size())
-        ? stepDomain(topDocsReq.ops, domainQuery, filters, explicitFilters.size(), domainVariants)
-        : TopDocsReq::StepDomain{};
+    auto withoutSelections = stepSelections ? stepDomain(domainQuery, filters, domainVariants)
+                                            : TopDocsReq::StepDomain{};
     if (withoutSelections.query && withoutSelections.query != query)
       withoutSelections.query->validateLogical(*planningContext);
 
@@ -2980,7 +3021,8 @@ public:
     int32_t requestFlags = 0;
     if (requirements.needRankedDocs && (placement != TopDocsPlacement::ROW_OP || topDocsReq.query || selectedRows)
         && (topDocsReq.get_scores || parsedSorts.rankNeedsScores
-            || (headSort && headSort->rankNeedsScores))) {
+            || (headSort && headSort->rankNeedsScores)
+            || (pins && std::ranges::contains(topDocsReq.fields, std::string_view("_score_"))))) {
       requestFlags |= Query::NEED_SCORES;
     }
     // Document cardinality is not a distinct-group count; collapse totals
@@ -3022,7 +3064,7 @@ public:
     auto* qr = luxir::arenaCreate<TopDocsReq>(
         req.arena, req, view(), name, topDocsReq, *planningContext,
         query, resultQuery, filters, std::move(domainVariants), requirements,
-        topCount, pageEnd, reportCount, list,
+        pageEnd, rowsToKeep, topCount, reportCount, list,
         std::move(parsedSorts), collapse, diversify, std::move(headSort),
         scoreProfile, (requestFlags & Query::NEED_SCORES) != 0,
         TopDocsReq::Preparation{
@@ -3040,6 +3082,7 @@ public:
             .estimateCount = estimateCount && !tryQuote,
             .quoteCountQuery = quoteCountQuery,
         });
+    qr->pins = pins;
     matchKeys->plan(*planningContext);
     qr->matchKeys = matchKeys;
     if (tryQuote) {

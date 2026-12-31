@@ -11,22 +11,63 @@
 
 namespace luxir {
 namespace {
+template <typename OrganicRow>
+struct PinRows {
+  const TopDocsPins::Splice& splice;
+  OrganicRow organicRow;
+
+  size_t size() const { return splice.size(); }
+  TopDocsPins::Row operator[](size_t i) const { return splice.row(i, organicRow); }
+};
+
+ExtraColumn pinColumn(auto rows) {
+  return {"_pinned_", [rows](int64_t i, api::Val& out, std::pmr::memory_resource&) {
+    if (rows[(size_t)i].pinned) out.kind = true;
+  }};
+}
+
+void emitPinResults(api::DocList& list, SearchResponse& response, std::span<const api::PinResult> results) {
+  if (results.empty()) return;
+  if (response.last) list.pins = results;
+  else std::ranges::copy(results, build::allocArray(list.pins, results.size(), response.mr));
+}
+
 // A ranked source supplies member rows and exact keys/totals. Selection is
 // complete; enrichment and streaming preserve the same page/group protocol.
-template <typename RankedSource>
+template <bool Pinned = false, typename RankedSource>
 void emitPage(const CollapsedPageSettings& settings,
-              SearchOp::Calculator& calc, RankedSource& collector) {
+              SearchOp::Calculator& calc, RankedSource& collector,
+              std::optional<int64_t> addedGroups = {}, int64_t addedDocs = 0,
+              std::span<api::PinResult> pinResults = {}) {
   auto& qr = settings.owner;
-  auto getDocList = [&calc](SearchResponse* resp) -> api::DocList& {
-    return *calc.slotArm<api::DocList>(resp);
+  auto getDocList = [&calc, addedGroups, results = std::span<const api::PinResult>(pinResults)](
+      SearchResponse* resp) mutable -> api::DocList& {
+    auto& list = *calc.slotArm<api::DocList>(resp);
+    list.found_pinned = addedGroups;
+    emitPinResults(list, *resp, std::exchange(results, {}));
+    return list;
   };
   DocEmission emission = calc.onlyInFinalResponse() ? DocEmission::FINAL_RESPONSE : DocEmission::STREAM;
-  auto scoreDocs = pageRows(collector.sort(), settings.pageEnd);
   constexpr bool metricOrder = requires { collector.key((size_t)0); };
-  auto keyAt = [&](size_t slot) -> const CollapseKey& {
-    if constexpr (metricOrder) return collector.key(slot);
-    else return collector.groups->keys[slot];
+  auto keyOf = [&](const auto& row) -> const CollapseKey& {
+    if constexpr (requires { row.key; }) return *row.key;
+    else if constexpr (metricOrder) return collector.key((size_t)row.slot);
+    else return collector.groups->keys[(size_t)row.slot];
   };
+  auto ranked = collector.sort();
+  auto scoreDocs = [&] {
+    if constexpr (Pinned) {
+      auto& pinCalc = static_cast<TopDocsReq::CalcBase&>(calc);
+      auto organic = [ranked, keyOf](size_t i) -> TopDocsPins::Row {
+        const auto& row = ranked[i];
+        return {row.doc, (float)row.score, false, &keyOf(row)};
+      };
+      auto* splice = pinCalc.thisOp().pins->splice(qr.req, pinCalc.pinHits, ranked.size(),
+          (size_t)settings.pageEnd, organic, pinResults, pinCalc.pinKeys);
+      assert(splice);
+      return PinRows{*splice, organic};
+    } else return pageRows(ranked, settings.pageEnd);
+  }();
   int64_t groupCount;
   if constexpr (metricOrder) groupCount = collector.totalGroups();
   else groupCount = collector.groups->totalGroups();
@@ -60,7 +101,7 @@ void emitPage(const CollapsedPageSettings& settings,
   };
   std::shared_ptr<Page> page;
   int64_t offset = std::min<int64_t>(settings.offset, (int64_t)scoreDocs.size());
-  if (settings.members && offset < (int64_t)scoreDocs.size()) {
+  if constexpr (!Pinned) if (settings.members && offset < (int64_t)scoreDocs.size()) {
     page = std::make_shared<Page>(qr.req.memoryTracker);
     size_t size = scoreDocs.size() - (size_t)offset;
     page->keys.reserve(size);
@@ -69,7 +110,7 @@ void emitPage(const CollapsedPageSettings& settings,
     page->counts.resize(size);
     for (size_t i = (size_t)offset; i < scoreDocs.size(); i++) {
       const auto& rank = scoreDocs[i];
-      page->appendKey(keyAt((size_t)rank.slot));
+      page->appendKey(keyOf(rank));
       page->heads.push_back(rank.doc);
       page->scores.push_back(rank.score);
     }
@@ -201,10 +242,10 @@ void emitPage(const CollapsedPageSettings& settings,
     }
   }
   if (settings.releaseMembers) settings.releaseMembers(calc);
-  auto metadata = [&collector, scoreDocs, page, offset, &qr, settings,
-                   groupResults = settings.pageGroups, keyAt](
+  auto metadata = [&collector, scoreDocs, page, offset, &qr, settings, addedDocs,
+                   groupResults = settings.pageGroups, keyOf](
       luxir::api::DocList& list, int64_t begin, int64_t end, std::pmr::memory_resource& mr) {
-    if (settings.emitCount) list.found_docs = collector.totalHits();
+    if (settings.emitCount) list.found_docs = collector.totalHits() + addedDocs;
     list.found_complete = settings.foundComplete;
     auto* groupTable = build::allocMessage<luxir::api::GroupTable>(mr);
     list.groups = groupTable;
@@ -234,10 +275,10 @@ void emitPage(const CollapsedPageSettings& settings,
     for (int64_t i = begin; i < end; i++) {
       const auto& rank = scoreDocs[(size_t)i];
       settings.collapse.emit(keys[i - begin],
-          keyAt((size_t)rank.slot), mr, pool);
+          keyOf(rank), mr, pool);
       size_t slot = (size_t)(i - offset);
       if (counts) counts[i - begin] = page->counts[slot];
-      if constexpr (!metricOrder) {
+      if constexpr (!metricOrder && !Pinned) {
         if (ranks && (settings.alwaysRank || page->heads[slot] != rank.doc)) {
           emitCollapseRank(ranks[i - begin], settings.sort,
               *qr.view, rank.doc, rank.score, mr);
@@ -250,18 +291,26 @@ void emitPage(const CollapsedPageSettings& settings,
       else renderSortRanks(table.ranks, settings.sort, qr.flags, mr);
     }
   };
+  auto columns = settings.rowColumns;
+  std::vector<ExtraColumn> pinnedColumns;
+  if constexpr (Pinned) {
+    pinnedColumns.assign(columns.begin(), columns.end());
+    pinnedColumns.push_back(pinColumn(scoreDocs));
+    columns = pinnedColumns;
+  }
   emitDocsResponse(qr.req, *qr.view, qr.flags, getDocList,
     (int64_t)scoreDocs.size(),
     [scoreDocs, page, offset](int64_t i) {
       return page ? page->heads[(size_t)(i - offset)] : scoreDocs[(size_t)i].doc;
     },
     [scoreDocs, page, offset](int64_t i) {
-      return page ? page->scores[(size_t)(i - offset)] : scoreDocs[(size_t)i].score;
+      if constexpr (Pinned) return scoreDocs[(size_t)i].score;
+      else return page ? page->scores[(size_t)(i - offset)] : scoreDocs[(size_t)i].score;
     },
     groupCount, settings.fields,
     settings.batchSize, settings.offset,
     settings.emitCount, settings.getScores,
-    settings.documentFormat, emission, std::move(metadata), false, false, settings.rowColumns, qr.decorators,
+    settings.documentFormat, emission, std::move(metadata), false, false, columns, qr.decorators,
     &settings.sort);
 }
 CollapsedPageSettings pageSettings(TopDocsReq& op, TopDocsReq::CalcBase& calc) {
@@ -285,14 +334,22 @@ void emitCollapsedPage(const CollapsedPageSettings& settings,
 void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
     auto& qr = *this;
     auto* mergeableCollector = calc.collectorMerger.getData();
+    bool pagePins = pins && pageEnd > 0 && mergeableCollector
+        && std::ranges::any_of(calc.pinHits, &TopDocsPins::Hit::eligible);
+    std::span<api::PinResult> pinResults;
+    if (pins && topDocsProto.explain_pins.value_or(false)) {
+      pinResults = pins->results(req, calc.pinHits, !pagePins);
+    }
 
     if (mergeableCollector == nullptr) {
       auto& docListProto = *calc.slotArm<luxir::api::DocList>(nullptr);
       docListProto.offset = qr.topDocsProto.offset;
+      docListProto.pins = pinResults;
       // found is opt-in (see emitDocsResponse): only populate it when the
       // count was requested, so an empty index matches the non-empty contract.
       if (qr.reportCount) {
         docListProto.found = 0;
+        if (pins) docListProto.found_pinned = 0;
         docListProto.found_complete = calc.foundComplete();
         if (qr.collapse != nullptr) docListProto.found_docs = 0;
         if (qr.diversify != nullptr) docListProto.found_groups = 0;
@@ -302,15 +359,45 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
 
     // Resolve the DocList arm under the response lock: sub-op calculators
     // set the same arm through getTargetForSub while this emitter runs.
-    auto getDocList = [&calc, complete = calc.foundComplete()](SearchResponse* resp) -> luxir::api::DocList& {
+    std::optional<int64_t> added;
+    int64_t addedDocs = 0;
+    int64_t addedComplete = 0;
+    if (pins && reportCount) {
+      auto counts = TopDocsPins::additions(calc.pinHits);
+      addedDocs = counts.added;
+      if (collapse) {
+        // Relaxation has already used the organic tallies. Add pin keys now,
+        // while the merged admission still has its exact group membership.
+        auto& groups = mergeableCollector->useFieldSort ? *mergeableCollector->groupFieldCollector->groups
+                                                       : *mergeableCollector->groupScoreCollector->groups;
+        int64_t organic = groups.totalGroups();
+        calc.countPinnedGroups(groups, false);
+        added = groups.totalGroups() - organic;
+        if (auto* front = calc.front ? calc.front->getData() : nullptr) {
+          calc.countPinnedGroups(*front->hits->groupScoreCollector->groups, true);
+        }
+      } else {
+        added = addedDocs;
+        addedComplete = counts.complete;
+      }
+    }
+    auto complete = calc.foundComplete();
+    if (complete) *complete += addedComplete;
+    auto getDocList = [&calc, added, complete, results = std::span<const api::PinResult>(pinResults)](
+        SearchResponse* resp) mutable -> luxir::api::DocList& {
       auto& list = *calc.slotArm<luxir::api::DocList>(resp);
       list.found_complete = complete;
+      list.found_pinned = added;
+      emitPinResults(list, *resp, std::exchange(results, {}));
       return list;
     };
     DocEmission emission = calc.onlyInFinalResponse()
         ? DocEmission::FINAL_RESPONSE : DocEmission::STREAM;
     auto extra = qr.extraColumns();
-    auto emitDocs = [&](std::ranges::range auto rows, int64_t found, bool foundGte, bool foundEstimated) {
+    if (!pagePins && std::ranges::contains(topDocsProto.fields, std::string_view("_pinned_"))) {
+      extra.push_back({"_pinned_", [](int64_t, api::Val&, std::pmr::memory_resource&) {}});
+    }
+    auto emitDocs = [&](auto rows, int64_t found, bool foundGte, bool foundEstimated) {
       emitDocsResponse(qr.req, *qr.view, qr.flags, getDocList,
         (int64_t)rows.size(),
         [rows](int64_t i) { return rows[i].doc; },
@@ -324,6 +411,23 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
         qr.topDocsProto.document_format,
         emission, {}, foundGte, foundEstimated, extra, qr.decorators, &qr.sortPlan);
     };
+    auto emitRanking = [&](auto rows, int64_t found, bool foundGte, bool foundEstimated) {
+      found += added.value_or(0);
+      if (!pagePins) {
+        auto docs = pageRows(rows, pageEnd);
+        if constexpr (std::is_same_v<decltype(docs), std::span<TopDocsCollector::ScoreDoc>>) {
+          if (SkipStats::enabled) Signal::emit("topDocsSorted", &docs);
+        }
+        emitDocs(docs, found, foundGte, foundEstimated);
+        return;
+      }
+      auto organic = [rows](size_t i) -> TopDocsPins::Row { return {rows[i].doc, (float)rows[i].score, false}; };
+      auto* splice = pins->splice(req, calc.pinHits, rows.size(), (size_t)pageEnd, organic, pinResults);
+      assert(splice);
+      PinRows pinned{*splice, organic};
+      extra.push_back(pinColumn(pinned));
+      emitDocs(pinned, found, foundGte, foundEstimated);
+    };
 
     if (auto rows = qr.step ? qr.step->confirmedQuoteRows : std::nullopt) {
       std::ranges::sort(*rows, [](const auto& a, const auto& b) {
@@ -335,14 +439,17 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
     } else if (qr.collapse != nullptr) {
       auto settings = pageSettings(qr, calc);
       settings.rowColumns = extra;
-      settings.foundComplete = calc.foundComplete();
-      auto emit = [&](auto& rows) { emitPage(settings, calc, rows); };
-      if (mergeableCollector->useFieldSort) calc.withPage(*mergeableCollector, *mergeableCollector->groupFieldCollector, emit);
-      else calc.withPage(*mergeableCollector, *mergeableCollector->groupScoreCollector, emit);
+      settings.foundComplete = complete;
+      auto emit = [&](auto& rows) {
+        if (pagePins) emitPage<true>(settings, calc, rows, added, addedDocs, pinResults);
+        else emitPage(settings, calc, rows, added, addedDocs, pinResults);
+      };
+      if (mergeableCollector->useFieldSort) calc.withRankedRows(*mergeableCollector, *mergeableCollector->groupFieldCollector, emit);
+      else calc.withRankedRows(*mergeableCollector, *mergeableCollector->groupScoreCollector, emit);
     } else if (mergeableCollector->useFieldSort) {
       auto& collector = *mergeableCollector->fieldCollector;
-      calc.withPage(*mergeableCollector, collector, [&](auto& rows) {
-        emitDocs(pageRows(rows.sort(), qr.pageEnd), collector.totalHits(), false, false);
+      calc.withRankedRows(*mergeableCollector, collector, [&](auto& rows) {
+        emitRanking(rows.sort(), collector.totalHits(), false, false);
       });
     } else {
       auto& collector = *mergeableCollector->scoreCollector;
@@ -362,12 +469,8 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
       } else if (foundGte) {
         found = std::max(limit, calc.foundComplete().value_or(0));
       }
-      calc.withPage(*mergeableCollector, collector, [&](auto& rows) {
-        auto docs = pageRows(rows.sort(), qr.pageEnd);
-        if constexpr (std::is_same_v<decltype(docs), std::span<TopDocsCollector::ScoreDoc>>) {
-          if (SkipStats::enabled) Signal::emit("topDocsSorted", &docs);
-        }
-        emitDocs(docs, found, foundGte, foundEstimated);
+      calc.withRankedRows(*mergeableCollector, collector, [&](auto& rows) {
+        emitRanking(rows.sort(), found, foundGte, foundEstimated);
       });
     }
   }
@@ -406,14 +509,18 @@ bool TopDocsReq::fewerThan(CalcBase& calc, int64_t n) const {
   return data->useFieldSort ? few(*data->fieldCollector) : few(*data->scoreCollector);
 }
 
-int64_t TopDocsReq::countWithoutSelections(std::span<const DomainHandle> domains) const {
+int64_t TopDocsReq::countWithoutSelections(std::span<const DomainHandle> domains, std::span<const DomainHandle> given) const {
   auto segments = view->segments();
+  auto eligible = [&](const auto& seg) {
+    DocSet* docs = given.empty() ? nullptr : given[(size_t)seg.ord].get(seg);
+    return docs ? docs : seg.liveDocSet();
+  };
   std::unique_ptr<Query::Weight::PreparedWeight> prepared;
   if (stepCountWeight && stepCountWeight->needsPrepare()) {
-    std::vector<DocSet*> live;
-    live.reserve(segments.size());
-    for (auto& seg : segments) live.push_back(seg.liveDocSet());
-    Query::Weight::PrepareContext context{*view, live, req.tg, &record};
+    std::vector<DocSet*> docs;
+    docs.reserve(segments.size());
+    for (auto& seg : segments) docs.push_back(eligible(seg));
+    Query::Weight::PrepareContext context{*view, docs, req.tg, &record};
     prepared = stepCountWeight->prepare(context);
   }
   auto* keys = diversify ? &diversify->keys : collapse;
@@ -448,7 +555,7 @@ int64_t TopDocsReq::countWithoutSelections(std::span<const DomainHandle> domains
       scorer = pool.pool().make<QueryPrep::DocSetScorer>(matches, seg.maxDoc());
     } else scorer = pool.pool().make<AllQuery::Scorer>(seg);
     if (!scorer) continue;
-    DocSet* live = seg.liveDocSet();
+    DocSet* live = domains.empty() ? eligible(seg) : seg.liveDocSet();
     if (keyReader) keyReader->setSegment(seg.ord);
     uint32_t visited = 0;
     for (int32_t doc = scorer->next(); doc != PostingsReader::END; doc = scorer->next()) {
@@ -539,7 +646,7 @@ bool TopDocsReq::finishOpenQuote(CalcBase& calc) {
   // An exhausted heap has every phrase hit. With exact-count children it
   // can hand on the page once the hits also close every step gate.
   bool taken = exhausted ? (!hasChildren || confirmed >= (exactCount ? step->enough : asked))
-                         : confirmed >= std::max({pageEnd, step->enough, bound});
+                         : confirmed >= std::max({rowsToKeep, step->enough, bound});
   if (taken && !exhausted && quoteCountWeight
       && (quoteCountWeight->needsPrepare() || quoteCountWeight->consumesDomain())) taken = false;
   bool countPhrase = taken && exactCount && (!exhausted || hasChildren);
@@ -600,7 +707,7 @@ bool TopDocsReq::endStep(CalcBase& calc) {
     empty = view->segments().empty() || fewerThan(calc, 1);
     if (empty) reason = "none with selections";
     else if (few || logicalConsumesDomain(*preparation.domainQuery)) {
-      beforeSelections = countWithoutSelections(domains);
+      beforeSelections = countWithoutSelections(domains, calc.givenDomains());
       reason = "too few without selections";
     }
   }
@@ -613,11 +720,22 @@ bool TopDocsReq::endStep(CalcBase& calc) {
     if (preparation.withoutSelections) return false;
     return *threshold == step->enough ? few : fewerThan(calc, *threshold);
   };
-  // If the documents of step 0 fill the page, and only the page is asked for, nothing
-  // from behind them gets there.
-  bool full = step->step == 0 && pageEnd > 0 && !sortPlan.useFieldSort && !collapse && !diversify
+  // A behind-first gate can stay closed once the organic prefix covers the
+  // page and late pin positions, no count or domain is requested, and any
+  // emitted pin evidence belongs to a match already protected by step 0.
+  bool full = step->step == 0 && rowsToKeep > 0 && !sortPlan.useFieldSort && !collapse && !diversify
       && !requirements.needsCount() && !reportCount && !requirements.needExactDomain && !preparation.withoutSelections
-      && !fewerThan(calc, pageEnd);
+      && !fewerThan(calc, rowsToKeep);
+  if (full && pins && std::ranges::any_of(calc.pinHits, [](const auto& hit) {
+        return hit.eligible() && !hit.organicMatch();
+      })) {
+    auto columns = extraColumns();
+    if (sortValuesRequested(topDocsProto.fields)) columns.push_back(sortValuesColumn(&sortPlan, *view, flags));
+    bool needsMatch = topDocsProto.get_scores || !decorators.empty()
+        || std::ranges::contains(topDocsProto.fields, std::string_view("_score_"))
+        || std::ranges::any_of(columns, &ExtraColumn::requiresMatch);
+    full = !needsMatch;
+  }
   bool again = false, counted = false;
   for (size_t gate = 0; gate < step->gates.size(); ++gate) {
     if (full && step->gates[gate].behindFirst) continue;

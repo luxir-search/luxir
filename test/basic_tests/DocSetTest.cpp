@@ -104,6 +104,15 @@ TEST_F(DocSetTest, domainVariantOffersCostRankingAndProductionTogether) {
       10000, 10000, {}, filters, false, false, false);
   EXPECT_EQ(DomainVariantPlan::Offer::SHARED_M,
             rankedParent.offers[0].offer);
+  EXPECT_FALSE(rankedParent.offers[0].materializeSharedMatches);
+
+  auto separate = plan.selectOffer(
+      10000, 10000, {}, filters, false, false, false, 10000);
+  EXPECT_EQ(DomainVariantPlan::Offer::INDEPENDENT, separate.offers[0].offer);
+  EXPECT_EQ(4000 + 5000 + 4000, separate.offers[0].cpuCost);  // "sideways" leaves out the first filter
+  EXPECT_EQ(DomainVariantPlan::Offer::SHARED_M, separate.offers[1].offer);
+  EXPECT_EQ(10000 + 4000, separate.offers[1].cpuCost);
+  EXPECT_TRUE(separate.offers[1].materializeSharedMatches);
 }
 
 TEST_F(DocSetTest, unionTwoArrays) {

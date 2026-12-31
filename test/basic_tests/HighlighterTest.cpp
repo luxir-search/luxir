@@ -728,6 +728,45 @@ TEST_F(HighlighterTest, postingsWindowsMatchWholeText) {
   }
 }
 
+TEST_F(HighlighterTest, instantSynonymTargetsHighlightOnBothPaths) {
+  api::SchemaDef schema;
+  std::pmr::monotonic_buffer_resource arena;
+  ASSERT_TRUE(api::read_json(schema, R"({"fields":{"body_w":{"type":"text","stored":true,
+    "analyzer":{"tokenizer":"unicode_word","filters":["nfkc_cf",{"name":"stop","params":{"words":["of"]}}]}}}})", arena));
+  helper.collection().updateSchema(schema, api::SchemaRequest_::Mode::SET);
+  std::string filler;
+  for (int i = 0; i < 3000; ++i) filler += "filler ";
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "body_w", filler + "sofa"),
+      flatdoc("id", "2", "body_w", filler + "new york city"),
+      flatdoc("id", "3", "body_w", filler + "united states of america"),
+      flatdoc("id", "4", "body_w", filler + "wrong states united of america"),
+      flatdoc("id", "5", "body_w", filler + "united states america")}, UpdateMessage::COMMIT).success);
+  for (auto [text, target, marks] : {
+      std::tuple{"couch", "sofa", "<em>sofa</em>"},
+      {"nyc", "new york city", "<em>new</em> <em>york</em> <em>city</em>"},
+      {"usa", "united states of america", "<em>united</em> <em>states</em> of <em>america</em>"},
+      {"wrong", "united states of america", "<em>wrong</em> states united of america"}}) {
+    SCOPED_TRACE(text);
+    auto query = std::format(R"({{"instant_query":{{"q":"{}","fields":["body_w"],"prefix":false,
+        "typos":false,"spacing":false,"proximity":false,"relax":false,"synonyms":[{{"from":"{}","to":"{}"}}]}}}})",
+        text, text, target);
+    auto json = top(query, R"({"fragment_size":80,"max_fragments":1})");
+    HighlightPathStats stats;
+    auto fast = run(json, stats);
+    ASSERT_OK(fast);
+    ASSERT_EQ(std::string_view(text) == "wrong" ? 2 : 1, fast->docList()->row_count);
+    EXPECT_EQ((size_t)fast->docList()->row_count, stats.count(HighlightPath::POSTINGS));
+    bool marked = false;
+    for (int32_t row = 0; row < fast->docList()->row_count; ++row) {
+      auto fragments = tagged(*fast->docList(), (size_t)row);
+      ASSERT_EQ(1u, fragments.size());
+      marked |= fragments.front().contains(marks);
+    }
+    EXPECT_TRUE(marked);
+    expectWhole(json, *fast->docList());
+  }
+}
+
 TEST_F(HighlighterTest, contextMarksInAdjacentBuckets) {
   std::string text;
   for (int i = 0; i < 255; ++i) text += "filler ";

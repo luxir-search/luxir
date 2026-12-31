@@ -230,9 +230,9 @@ public:
         bool positions = proximity && proximity->fields[f].factor > 0.0f;
         for (const Spelling& s : edge.spellings) {
           if (s.in(f) == Spelling::Presence::ABSENT) continue;
-          if (lengths.enabled()) lengths.add(s, edge, f);
+          bool synonym = s.kind == Spelling::Kind::SYNONYM;
           bool free = s.kind == Spelling::Kind::NEIGHBORS;
-          bool split = (s.kind == Spelling::Kind::SPLIT || free) && !s.begun;
+          bool split = (s.phraseTerms() || free) && !s.begun;
           bool completes = s.kind == Spelling::Kind::COMPLETION;
           bool correctedBeginning = completes && s.edits > 0;
           if ((split || completes || s.begun) && scored) context.bindDeferredFieldNorms(query, *fields[f]);
@@ -245,7 +245,8 @@ public:
               .info = info,
               .phrase = split ? &s.phrase(context, typedFields[f].name) : nullptr,
               .field = (int32_t)f, .from = s.from, .typos = (uint8_t)s.edits,
-              .spacing = (uint8_t)(s.spacing + dividesPoint), .weight = free ? 0.0f : typedFields[f].weight * s.discount,
+              .spacing = (uint8_t)(s.spacing + (dividesPoint && !synonym)),
+              .weight = free ? 0.0f : typedFields[f].weight * s.discount,
               .wholeBoost = s.atCaret ? getFactors().wholeWord : 0.0f, .free = free});
           if (!s.counted.empty()) a.counted = &s.counted[f];
           if (completes) {
@@ -277,13 +278,23 @@ public:
                                              TERM_STATS | TERM_DOCS | (positions ? TERM_POSITIONS : 0));
             };
             ends = {get(s.term), get(s.second)};
-            std::array<CachedTermInfo*, 4> all = {ends[0], ends[1]};
-            size_t count = 2;
-            if (!s.middle.empty()) all[count++] = get(s.middle);
-            for (auto forms : {s.beside.before, s.beside.behind}) if (forms.size() == 1) all[count++] = get(forms.front());
             auto documents = [](const CachedTermInfo* term) { return term ? term->termStats.docFreq : 0; };
-            std::ranges::partial_sort_copy(std::span(all).first(count), a.halves, {}, documents, documents);
+            a.halves = ends;
+            if (documents(a.halves[1]) < documents(a.halves[0])) std::swap(a.halves[0], a.halves[1]);
+            auto offer = [&](const std::string_view term) {
+              auto* info = get(term);
+              if (documents(info) < documents(a.halves[0])) {
+                a.halves[1] = std::exchange(a.halves[0], info);
+              } else if (documents(info) < documents(a.halves[1])) a.halves[1] = info;
+            };
+            for (auto term : s.inner) offer(term);
+            for (auto forms : {s.beside.before, s.beside.behind}) if (forms.size() == 1) offer(forms.front());
+            if (synonym && !a.halves[0]) {
+              alternatives.pop_back();  // a reader overlay can rule out a target term
+              continue;
+            }
           }
+          if (lengths.enabled()) lengths.add(s, edge, f);
           if (proximity && free) {
             static constexpr Spelling NOTHING{.term = {}, .kind = Spelling::Kind::NEIGHBORS};
             proximityAlternatives.push_back({&NOTHING, {}, 1, false});
@@ -299,9 +310,9 @@ public:
             if (geometry[f].origin == TypedLayout::Origin::MARK && s.kind != Spelling::Kind::MARK) ++changes;
             if (geometry[f].origin != TypedLayout::Origin::ORIGINAL) changes += edge.places - 1;
             proximityAlternatives.push_back({&s, {shape, s.term, s.second, terms,
-                s.kind == Spelling::Kind::SPLIT ? ends[0] : a.info, ends[1],
-                exact != ProximityPlan::Exact::NONE, correctedBeginning, s.middle},
-                changes, exact == ProximityPlan::Exact::ORIGINAL});
+                split ? ends[0] : a.info, ends[1],
+                exact != ProximityPlan::Exact::NONE, correctedBeginning, s.inner, s.positions},
+                synonym ? 0 : changes, exact == ProximityPlan::Exact::ORIGINAL});
           }
           int64_t docFreq = edge.scoredDocFreq(s, f);
           a.everyday = docFreq > everyday;
@@ -326,7 +337,16 @@ public:
               bm25.b *= field.prefixLengthWeight;
             }
           }
-          a.bm25 = FieldBm25::make(pool, *fields[f], {.docFreq = docFreq}, Similarity(bm25));
+          Similarity similarity(bm25);
+          if (synonym) {
+            const auto& stats = fields[f]->fieldStats;
+            float cap = 0.0f;
+            for (auto source : s.synonymSource) {
+              const auto* word = context.getCachedTerminfo(*fields[f], source, TERM_STATS);
+              cap += similarity.idf(word ? word->termStats.docFreq : 0, stats.docsWithField);
+            }
+            a.bm25 = FieldBm25::withIdf(pool, *fields[f], std::min(cap, similarity.idf(docFreq, stats.docsWithField)), similarity);
+          } else a.bm25 = FieldBm25::make(pool, *fields[f], {.docFreq = docFreq}, similarity);
           if (shared) corrections = a.bm25;
         }
       }
@@ -421,6 +441,14 @@ public:
   // have, of which each match has at least one, or those of a needed one.
   int64_t mostMatches(IndexReader::Segment& segment) const {
     return leadsBeside(segment, 0, 0, Paths(query).omissible() + 1).docs;
+  }
+
+  // The share of a segment that has all words, taken as independent. None if words may be missing.
+  std::optional<double> matchShare(IndexReader::Segment& segment) const {
+    if (Paths(query).omissible() > 0) return std::nullopt;
+    double share = 1;
+    for (int64_t docs : placeCosts(segment)) share *= std::min(1.0, (double)docs / segment.maxDoc());
+    return share;
   }
 
   // Places beside those of an edge of which every match with it has one. None if there are not
@@ -1361,6 +1389,15 @@ public:
 
   int64_t cost() override { return docs; }
 
+  MembershipWork membershipWork(int32_t maxDoc) override {
+    auto work = Query::ScorerSupplier::membershipWork(maxDoc);
+    if (auto share = weight.matchShare(segment)) {
+      work.matches = *share * maxDoc;
+      work.knownMatches = true;
+    }
+    return work;
+  }
+
   // The scorer can start over: a phrase cannot, and scores go forward only.
   bool resets() const { return !weight.needsScores() && !weight.readsPositions(); }
 
@@ -1497,6 +1534,7 @@ uint64_t TypoQuery::hashImpl() const {
     for (float factor : factors.readings) value = mixHash(value, std::bit_cast<uint32_t>(factor));
     for (float factor : factors.omissions) value = mixHash(value, std::bit_cast<uint32_t>(factor));
     value = mixHash(value, std::bit_cast<uint32_t>(factors.wholeWord));
+    if (factors.synonyms != 1.0f) value = mixHash(value, std::bit_cast<uint32_t>(factors.synonyms));
   }
   for (const auto& field : typed.fields) {
     value = mixHash(value, field.name);
@@ -1506,6 +1544,18 @@ uint64_t TypoQuery::hashImpl() const {
     }
   }
   for (const auto& word : typed.words) value = mixHash(value, word.form);
+  if (typed.synonyms) {
+    value = mixHash(value, typed.synonyms->identity);
+    for (bool enabled : typed.synonyms->enabled) value = mixHash(value, enabled);
+    for (const auto& target : typed.synonyms->targets) {
+      value = mixHash(value, target.first);
+      value = mixHash(value, target.end);
+      value = mixHash(value, target.group);
+      for (auto term : target.source) value = mixHash(value, term);
+      for (auto term : target.target) value = mixHash(value, term);
+      for (int32_t position : target.positions) value = mixHash(value, position);
+    }
+  }
   if (proximity) {
     auto hashFloat = [&](std::optional<float> f) {
       value = mixHash(value, f ? std::bit_cast<uint32_t>(*f == 0.0f ? 0.0f : *f) : UINT32_MAX);
@@ -1627,11 +1677,28 @@ FilterKeyScope TypoQuery::appendFilterKey(FilterKeyBuilder& out, const FilterKey
   out.appendByte((uint8_t)typed.rules.loosest);
   out.appendBool(typed.rules.replaceMissing);
   out.appendBool(typed.rules.correctBeginnings);
+  if (typed.synonyms) {
+    out.appendUInt64(typed.synonyms->identity);
+    for (bool enabled : typed.synonyms->enabled) out.appendBool(enabled);
+    out.appendSize(typed.synonyms->targets.size());
+    for (const auto& target : typed.synonyms->targets) {
+      out.appendInt32(target.first);
+      out.appendInt32(target.end);
+      out.appendInt32(target.group);
+      for (auto terms : {target.source, target.target}) {
+        out.appendSize(terms.size());
+        for (auto term : terms) out.appendTerm(term);
+      }
+      out.appendSize(target.positions.size());
+      for (int32_t position : target.positions) out.appendInt32(position);
+    }
+  }
   if (std::ranges::any_of(typed.words, &TypedWords::Word::unfinished)) {
     return FilterKeyScope::UNCACHEABLE;
   }
   // What is left of the request's allowance may decide as well.
   if (ctx.limitedScans) return FilterKeyScope::REQUEST_STABLE;
+  if (typed.synonyms && !typed.synonyms->targets.empty()) return FilterKeyScope::READER_STABLE;
   // How frequent the neighbors of a word that may be missing can be depends on the living documents.
   if (std::ranges::any_of(typed.places, [](const auto& place) { return place.between; })
       || ((typed.rules.replaceMissing || typed.rules.loosest != Reading::TYPED)
@@ -1670,7 +1737,7 @@ void TypoQuery::visitImpl(QueryVisitor& visitor, Context& context, float boost) 
           s.prefixes[f]->visit(visitor, context, weight);
           continue;
         }
-        if (s.kind != Spelling::Kind::SPLIT) {
+        if (!s.phraseTerms()) {
           visitor.term(typed.fields[f].name, s.term, weight);
           continue;
         }
@@ -1684,7 +1751,7 @@ void TypoQuery::visitImpl(QueryVisitor& visitor, Context& context, float boost) 
           continue;
         }
         auto slots = s.slots(context.pool);
-        visitor.phrase(typed.fields[f].name, slots.all(), std::span(Spelling::Slots::POSITIONS).first(slots.count), 0, weight);
+        visitor.phrase(typed.fields[f].name, slots.words, slots.positions, 0, weight);
       }
     }
   }

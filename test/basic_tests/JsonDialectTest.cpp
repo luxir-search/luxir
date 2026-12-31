@@ -1073,7 +1073,7 @@ TEST(JsonDialect, InstantQueryForms) {
   EXPECT_EQ(R"({"instant_query":{"factors":{"typos":0.1,"spacing":0.25,"missing":0.2,"whole_word":32}}})",
             written(R"({"factors":{"typos":0.1,"spacing":0.25,"missing":0.2,"whole_word":32}})"));
   EXPECT_FALSE(P::read_json(q, R"({"instant_query":{"factors":{"typo":0.4}}})", mr, &error));
-  EXPECT_TRUE(error.contains("Use typos, spacing, missing, or whole_word"));
+  EXPECT_TRUE(error.contains("Use typos, spacing, missing, whole_word, or synonyms"));
   EXPECT_FALSE(P::read_json(q, R"({"simple_query":{"prefix":true}})", mr));
   EXPECT_FALSE(P::read_json(q, R"({"simple_query":{"caret":4}})", mr));
 }

@@ -360,7 +360,7 @@ public:
       openTerms(a, pool, segment.ord, bm25, split, minNorm);
     }
     if (!split) return lists[0]->raise(windows, distance, mostBlocks, to);
-    // A pair is no more frequent than either word.
+    // A phrase is no more frequent than either of its two bound terms.
     std::array<float, PRICE_BATCH> halves[2];
     size_t size = windows.count();
     for (size_t i = 0; i < 2; i++) {

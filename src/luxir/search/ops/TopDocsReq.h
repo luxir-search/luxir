@@ -16,6 +16,7 @@
 #include "FacetExecution.h"
 #include "ListFront.h"
 #include "MetricGroup.h"
+#include "TopDocsPins.h"
 #include "luxir/query/ListStep.h"
 #include "luxir/query/Query.h"
 #include "luxir/query/QueryShape.h"
@@ -47,6 +48,7 @@ struct ParsedFilter {
   // memberships independently from the cache. Ordinary filters and
   // single-value selections leave this empty and use query directly.
   std::span<Query* const> unionSources{};
+  bool selection = false;
 
   size_t sourceCount() const {
     return unionSources.empty() ? 1 : unionSources.size();
@@ -150,10 +152,10 @@ private:
   bool buildsSeparateExactDomain() const;
   bool mayRerouteMainWeight() const;
   bool mayComposeExactCountTopK() const;
-  // Materialization can give a score heap just the page and hold score
-  // pruning until it has seen enough matches to know whether another step follows.
+  // If the ranking heap cannot certify the gate threshold, tally matches
+  // before allowing score pruning.
   bool countsStepHits() const {
-    return step && topCount == pageEnd && topCount > 0
+    return step && topCount > 0
         && topCount < std::min<int64_t>(step->enough, view->maxDoc());
   }
   bool mayLackWords() const;
@@ -168,6 +170,7 @@ private:
       if (source) fn(source);
     }
     for (auto* source : filterWeights) fn(source);
+    for (auto* source : foldedPinFilterWeights) fn(source);
   }
   bool hasOwnSegmentState() const;
   void dropOwnState(IndexReader::Segment& segment) noexcept;
@@ -182,8 +185,10 @@ public:
   // Logical variant routes with their weights and uses filled in at materialization.
   DomainVariantPlan domainVariants;
   CollectionRequirements requirements;
-  int64_t topCount; // Collection depth: the page end, the step threshold, or the quote try.
-  int64_t pageEnd;  // offset + page size, capped by maxDoc.
+  TopDocsPins* pins = nullptr;
+  const int64_t pageEnd;    // Offset + page size, capped by maxDoc. Zero for count-only lists.
+  const int64_t rowsToKeep; // Ranked prefix needed before paging.
+  int64_t topCount;         // Collector capacity, including room for step counts or a quote try.
   bool reportCount; // The response has the count; otherwise a needed one only decides on the step.
   ListStep* step;   // Only for a list at the root of the request.
   const SimpleQueryWords* openQuote = nullptr;  // This collection is the word-only try.
@@ -212,6 +217,18 @@ public:
   bool forcedExactCountTopKComposition = false;
   std::span<const uint8_t> provedDensitySegments;
   std::span<Query::Weight*> filterWeights;
+  // Standalone eligibility probes when ranking owns the filters in its query.
+  std::span<Query::Weight*> foldedPinFilterWeights;
+  std::span<Query::Weight*> pinFilterWeights() const {
+    return preparation.foldFilters ? foldedPinFilterWeights : filterWeights;
+  }
+  std::span<FilterCache::Use*> pinFilterUses() const {
+    return preparation.foldFilters ? std::span<FilterCache::Use*>{} : filterUses;
+  }
+  void checkPinEligibility(IndexReader::Segment& segment, const DomainHandle& input,
+                           std::span<TopDocsPins::Hit> hits,
+                           std::span<const QueryPrep::PreparedSource> prepared);
+  void selectPinGroupHeads(std::span<TopDocsPins::Hit> hits, std::span<CollapseKey> keys, size_t& keyBytes);
   std::span<FilterCache::Use*> filterUses;
   // The requested quantity stays in requirements; exact routes need no hold.
   bool boundedCount = false;
@@ -258,7 +275,7 @@ public:
              std::string_view name, const ReqTopDocs& topDocsProto,
              Query::PlanningContext& planning, Query* query, Query* resultQuery,
              std::span<ParsedFilter> filters, DomainVariantPlan&& domainVariants,
-             CollectionRequirements requirements, int64_t topCount, int64_t pageEnd,
+             CollectionRequirements requirements, int64_t pageEnd, int64_t rowsToKeep, int64_t topCount,
              bool reportCount, ListStep* step, SortPlan&& sortPlan, CollapsePlan* collapse, DiversifyPlan* diversify,
              std::optional<SortPlan>&& headSort, Query::ScoreProfile scoreProfile,
              bool requestNeedsScores, Preparation preparation);
@@ -317,9 +334,10 @@ public:
   // leading 1/64, then 1/8, of kEstimateSlices evenly spaced doc ranges until
   // the sample holds kEstimateMinMatches matches (about 6% relative error for
   // doc order independent of the query), and scales by the sampled fraction.
-  // That visits at most 1/8 of the segment, the estimator's whole budget: a
-  // full count runs only when the matches provably fit the same budget, and a
-  // sample too thin to scale reports the lower bound the segment can prove.
+  // Sampling visits at most 1/8 of the segment. A separate exact pass runs
+  // only when the query bound or the filter fits the budget (at least 8192 docs).
+  // Probe the filter before sampling if it has too few docs to scale, or
+  // after a thin sample. Otherwise a thin sample gives a lower bound.
   static constexpr int32_t kEstimateSlices = 16;
   static constexpr int64_t kEstimateMinMatches = 256;
   static constexpr int32_t kEstimateSampleShifts[] = {6, 3};
@@ -764,7 +782,10 @@ public:
     CalcBase(TopDocsReq& op, Calculator* parent, int64_t slot, int64_t numSlots,
         const StructuralConstraint* structural = nullptr)
       : SearchOp::Calculator(op, parent, slot, numSlots, structural),
-        collectorMerger(nullptr, nullptr) {
+        collectorMerger(nullptr, nullptr),
+        pinHits(op.pins ? &pinMemory.emplace(op.req.memoryTracker, "pin hits and keys", "result list")
+                        : std::pmr::get_default_resource()),
+        pinKeys(pinHits.get_allocator().resource()) {
 
       collectorMerger.creator = [&op] { return op.newCollector(); };
       collectorMerger.destroyer = [](MergeableCollector* data) {
@@ -798,11 +819,14 @@ public:
       if (op.preparation.withoutSelections.variant) {
         stepDomains.resize(op.view->segments().size());
       }
+      if (op.pins) pinHits.resize(op.pins->pins().size());
       if (op.wordsWeight != nullptr) {
         front = std::make_unique<AtomicMerger<ListFront>>([&op] { return new ListFront(op.newCollector(op.sortPlan.useFieldSort)); },
                                                           [](ListFront* data) { delete data; });
         collectsFront = !op.followsFirstStep() && !(op.sortPlan.useFieldSort && op.countsDocuments());
-        if (op.followsFirstStep()) frontInput.resize(op.view->segments().size());
+      }
+      if ((op.wordsWeight != nullptr && op.followsFirstStep()) || op.preparation.withoutSelections.query) {
+        given.resize(op.view->segments().size());
       }
       if (op.enrichGroups()) {
         memberReplay = std::make_unique<MemberReplay>(op.req.memoryTracker,
@@ -816,6 +840,7 @@ public:
           break;
         }
       }
+      requiresWholeIndexPrepare |= QueryPrep::anyNeedsPrepare(op.foldedPinFilterWeights);
       if (!op.domainVariants.empty()
           && op.domainVariants.sourcesNeedPrepare()) {
         requiresWholeIndexPrepare = true;
@@ -826,9 +851,15 @@ public:
       return static_cast<TopDocsReq&>(op);
     }
 
-
+    ~CalcBase() override {
+      if (pinKeyBytes) op.req.memoryTracker.release(pinKeyBytes);
+    }
 
     AtomicMerger<MergeableCollector> collectorMerger;
+    std::optional<RequestMemResource> pinMemory;
+    std::pmr::vector<TopDocsPins::Hit> pinHits;
+    std::pmr::vector<CollapseKey> pinKeys;
+    size_t pinKeyBytes = 0;
     MaxScoreAccumulator scoreAccumulator;
     // Split bounded counts: the shared total, and a threshold open from the
     // first page for their ranking passes.
@@ -870,7 +901,8 @@ public:
     std::unique_ptr<MemberReplay> memberReplay;
     std::unique_ptr<AtomicMerger<ListFront>> front;  // if documents may lack words
     bool collectsFront = false;            // all of it, beside the list
-    std::vector<DomainHandle> frontInput;  // what the list was given, if its segments may be read again
+    std::vector<DomainHandle> given;  // what the list was given, if its segments may be read again
+    std::span<const DomainHandle> givenDomains() const { return requiresWholeIndexPrepare ? inputDomains : given; }
     std::unique_ptr<MetricGroupState> metricGroups;
     struct StructuralResetState {
       RequestMemResource resource;
@@ -948,6 +980,15 @@ public:
 
     // The documents that the filters beside the query leave of a domain.
     DomainHandle withFilters(IndexReader::Segment& segment, DomainHandle domain);
+    void preparePinEligibility(IndexReader::Segment& segment, const DomainHandle& input);
+    void countPinnedGroups(CollapseAdmission& groups, bool completeOnly) const;
+    bool gathersInput() {
+      auto& op = thisOp();
+      // Resolve competing pins across segments before any child sees their union.
+      return requiresWholeIndexPrepare || (op.pins && op.collapse);
+    }
+    bool probePins(IndexReader::Segment& segment);
+    DomainHandle withPins(IndexReader::Segment& segment, DomainHandle organic);
 
     // The documents of a segment that have all words, for the front of the list. Those
     // with less than the floor are not wanted, and as soon as there are enough others,
@@ -959,12 +1000,12 @@ public:
     // Takes the front from the rows of the list and the documents of its first step.
     void followFirstStep(MergeableCollector& list);
 
-    // Calls fn with the rows of the page, from the front too if there is one.
+    // Supply the ranking, repairing its prefix when the list has a front.
     template <typename Collector, typename Fn>
-    void withPage(MergeableCollector& list, Collector& collector, Fn&& fn) {
+    void withRankedRows(MergeableCollector& list, Collector& collector, Fn&& fn) {
       if (front && thisOp().followsFirstStep()) followFirstStep(list);
       auto* data = front && !list.useFieldSort ? front->getData() : nullptr;
-      if (data != nullptr) fn(data->pageOf(list, thisOp().pageEnd));
+      if (data != nullptr) fn(data->prefixOf(list, thisOp().rowsToKeep));
       else fn(collector);
     }
 
@@ -1126,17 +1167,18 @@ public:
     // ranking saw before it pruned. Exact counts are never replaced by a guess,
     // and a guess stays within the bounds index statistics prove.
     void estimateSegmentCount(MemPool& pool, IndexReader::Segment& seg, Query::Weight& weight,
-                              DocSet* collectorFilter, auto& collector, int64_t seen) {
+                              DocSet* collectorFilter, auto& collector, int64_t seen,
+                              int64_t organicLimit = std::numeric_limits<int64_t>::max()) {
       auto bounds = weight.countShortcut(seg, nullptr);
+      int64_t live = collectorFilter ? collectorFilter->card() : seg.numLive();
+      int64_t ceiling = std::max(seen, std::min({bounds.maxMatches, live, organicLimit}));
       if (collectorFilter == nullptr && bounds.how == Query::CountHow::METADATA) {
-        collector.estimatedHits += bounds.maxMatches;
+        collector.estimatedHits += ceiling;
         return;
       }
-      // Clamp to the bounds; minMatches ignores a collector filter.
-      int64_t floor = collectorFilter == nullptr
-          ? std::max(seen, bounds.minMatches) : seen;
-      int64_t ceiling = bounds.maxMatches;
-      if (floor >= ceiling) {
+      // minMatches ignores the collector filter.
+      int64_t floor = collectorFilter == nullptr ? std::clamp(bounds.minMatches, seen, ceiling) : seen;
+      if (floor == ceiling) {
         collector.estimatedHits += floor;
         return;
       }
@@ -1173,13 +1215,32 @@ public:
       int64_t budget = std::max(
           (int64_t) maxDoc >> TopDocsReq::kEstimateBudgetShift,
           TopDocsReq::kEstimateMinBudgetDocs);
-      if (ceiling <= budget) {
+      bool canProbeFilter = collectorFilter != nullptr && live <= budget;
+      auto probeFilter = [&] {
+        int64_t matches = 0;
+        auto* supplier = weight.scorerSupplier(pool, seg);
+        if (auto* scorer = supplier ? buildPullScorer(pool, *supplier, live) : nullptr) {
+          size_t visited = 0;
+          collectorFilter->forEach([&](int32_t doc) {
+            if ((visited++ & 4095) == 0) thisOp().req.control.check();
+            matches += scorer->advanceWindow(doc, doc + 1) == doc;
+          });
+        }
+        collector.estimatedHits += std::clamp(matches, floor, ceiling);
+      };
+      if (canProbeFilter && live < TopDocsReq::kEstimateMinMatches) {
+        probeFilter();
+        return;
+      }
+
+      // The count walks query matches, including those rejected by the filter.
+      if (bounds.maxMatches <= budget) {
         auto matches = countRanges([&](int32_t slice) {
           return std::pair(
               (int32_t) ((int64_t) maxDoc * slice / TopDocsReq::kEstimateSlices),
               (int32_t) ((int64_t) maxDoc * (slice + 1) / TopDocsReq::kEstimateSlices));
         });
-        collector.estimatedHits += std::max(matches.value_or(0), seen);
+        collector.estimatedHits += std::clamp(matches.value_or(0), seen, ceiling);
         return;
       }
 
@@ -1213,7 +1274,11 @@ public:
           return;
         }
       }
-      collector.estimatedHits += std::max(floor, matches);
+      if (canProbeFilter) {
+        probeFilter();
+        return;
+      }
+      collector.estimatedHits += std::clamp(matches, floor, ceiling);
       collector.countFloored = true;
     }
 
@@ -1941,6 +2006,7 @@ public:
         }
         DomainHandle base = result.inheritBases[
             op.domainVariants.inheritBase(variant)];
+        if (op.pins) base = withPins(op.view->segments()[(size_t)segnum], std::move(base));
         std::vector<DomainHandle> parts;
         parts.push_back(base);
         for (size_t source : op.domainVariants.extraSources(variant)) {
@@ -2041,12 +2107,18 @@ public:
           ? supplier->exactDocSet() : nullptr;
       int64_t rawCost = implicitMatches
           ? seg.maxDoc() : supplier == nullptr ? 0 : supplier->cost();
+      std::optional<double> estimatedMatches;
+      if (supplier != nullptr && reusableRaw == nullptr) {
+        auto work = supplier->membershipWork(seg.maxDoc());
+        if (work.knownMatches) estimatedMatches = work.matches;
+      }
       auto selection = op.domainVariants.selectOffer(
           rawCost, seg.maxDoc(), baseDomain, result.filters,
           implicitMatches, reusableRaw != nullptr,
           op.topCount == 0
               || (op.weight->isConstantScoring()
-                  && !op.sortPlan.useFieldSort));
+                  && !op.sortPlan.useFieldSort),
+          estimatedMatches);
       DomainVariantPlan::CostedOffer selected;
       [[maybe_unused]] bool admitted = false;
       if constexpr (Structural) {
@@ -2092,6 +2164,18 @@ public:
             result.inheritBases = op.domainVariants.produceSharedBases<Structural>(
                 std::move(rawMatches), result.filters,
               Structural ? &op.req.memoryTracker : nullptr);
+          } else if (selected.materializeSharedMatches) {
+            auto rawMatches = [&] {
+              auto scratch = pool.rewindScopeGuard();
+              auto docs = QueryPrep::materialize(supplier, pool, seg, baseDomain.get());
+              op.req.control.check();
+              return DomainHandle(std::move(docs)).scoped(seg);
+            }();
+            if constexpr (Structural) rawMatches = DomainVariantPlan::account(
+                std::move(rawMatches), op.req.memoryTracker, "routed query matches");
+            result.inheritBases = op.domainVariants.produceSharedBases<Structural>(
+                std::move(rawMatches), result.filters,
+                Structural ? &op.req.memoryTracker : nullptr);
           } else {
             // Capture M in the existing ranking walk. Bulk paths fall back to
             // scorer-driven collection because their in-window filtering does
@@ -2261,7 +2345,7 @@ public:
       auto& op = thisOp();
       assert(domainHandle.isDeliverable());
       DocSet* domain = domainHandle.get(op.view->segments()[segnum]);
-      if (!frontInput.empty()) frontInput[(size_t)segnum] = domainHandle;
+      if (!given.empty()) given[(size_t)segnum] = domainHandle;
 
       // A constant-scoring match-all is the identity on its domain: every doc
       // in the domain matches, all with the same score.  So the domain IS the
@@ -2285,8 +2369,15 @@ public:
       std::optional<int64_t> columnRangeCount;
 
       auto& seg = op.planning.topReader.segments()[segnum];
+      DomainHandle estimateIncoming;
+      if constexpr (!Collapsed) if (op.pins && op.estimateCount) estimateIncoming = domainHandle;
+      bool hasPins = false;
+      if constexpr (!Collapsed || (!MetricGroups && !Admission::isDiversified)) if (op.pins) {
+        if (!requiresWholeIndexPrepare && !op.collapse) preparePinEligibility(seg, domainHandle);
+        hasPins = probePins(seg);
+      }
       std::vector<std::string> details;
-      bool skipped = op.outputsEmpty(seg, domain, op.req.proto.profile ? &details : nullptr);
+      bool skipped = !hasPins && op.outputsEmpty(seg, domain, op.req.proto.profile ? &details : nullptr);
       if (skipped) {
         data.reset(skipSegment<Collapsed, MetricGroups>(seg, domainHandle, std::move(details)));
       } else {
@@ -2376,7 +2467,7 @@ public:
           bool exactDomain = false;
           DocSet* exactDomainDocs = nullptr;
           FilterCache::UseRegistry::SegmentScope cacheTiming(*op.planning.filterUses, (size_t)segnum);
-          if (!Collapsed && op.columnRange && domain == nullptr && !seg.hasDeletes()
+          if (!Collapsed && !hasPins && op.columnRange && domain == nullptr && !seg.hasDeletes()
               && !requiresWholeIndexPrepare && op.domainVariants.empty()) {
             bool all = data->topCount() == 0 && !subCalcs.empty();
             for (auto& calc : subCalcs) {
@@ -3289,8 +3380,17 @@ public:
               if (!pruned) {
                 scoreCollector->estimatedHits += seen;
               } else if (estimatorReady) {
+                int64_t organicLimit = std::numeric_limits<int64_t>::max();
+                if (op.pins) {
+                  auto* input = estimateIncoming.get();
+                  organicLimit = input ? input->card() : seg.numLive();
+                  for (const auto& pin : op.pins->inSegment(segnum)) {
+                    const auto& hit = pinHits[pin.index];
+                    organicLimit -= hit.eligible() && !hit.organicMatch();
+                  }
+                }
                 estimateSegmentCount(
-                    poolGuard.pool(), seg, *op.weight, estimateFilter, *scoreCollector, seen);
+                    poolGuard.pool(), seg, *op.weight, estimateFilter, *scoreCollector, seen, organicLimit);
               } else {
                 scoreCollector->estimatedHits += seen;
                 scoreCollector->countFloored = true;
@@ -3319,9 +3419,17 @@ public:
         output[(size_t)segnum] = canonicalLiveDomain(std::move(output[(size_t)segnum]));
       }
       if (!stepDomains.empty()) {
+        size_t variant = op.preparation.withoutSelections.variant;
         stepDomains[(size_t)segnum] = skipped ? DomainHandle::empty().scoped(seg)
-            : routedProduction->domains[op.preparation.withoutSelections.variant];
+            : op.pins ? routedProduction->inheritBases[op.domainVariants.inheritBase(variant)]
+                      : routedProduction->domains[variant];
       }
+      std::optional<DomainHandle> pinnedDefault;
+      auto inheritDefault = [&](DomainHandle organic) {
+        if (!hasPins) return organic;
+        if (!pinnedDefault) pinnedDefault = withPins(seg, std::move(organic));
+        return *pinnedDefault;
+      };
       auto childDomain = [&](size_t child) {
         DomainHandle newDomain;
         if (routedProduction.has_value()) {
@@ -3336,8 +3444,9 @@ public:
             }
             newDomain = routedProduction->domains[variant];
           }
+          if (variant == 0) newDomain = inheritDefault(std::move(newDomain));
         } else {
-          newDomain = skipped || matchEverything ? domainHandle : output[(size_t)segnum];
+          newDomain = inheritDefault(skipped || matchEverything ? domainHandle : output[(size_t)segnum]);
         }
         assert(newDomain.isDeliverable());
         return newDomain;
@@ -3401,10 +3510,13 @@ public:
             op.req.memoryTracker, op.view->segments().size());
         requiresWholeIndexPrepare |= op.bucketVariantsNeedCompleteInput(this->structural->hasSelection());
       }
-      if (requiresWholeIndexPrepare) {
+      if (gathersInput()) {
         auto numSegs = op.view->segments().size();
         inputDomains.resize(numSegs);
         inputDomainViews.resize(numSegs);
+      }
+      if (requiresWholeIndexPrepare) {
+        auto numSegs = op.view->segments().size();
         effectiveDomains.resize(numSegs);
         effectiveDomainViews.resize(numSegs);
       }
@@ -3418,7 +3530,7 @@ public:
         completeEmpty<MetricGroups>(tg);
         return;
       }
-      if (!requiresWholeIndexPrepare) {
+      if (!gathersInput()) {
         doCollect<Structural, MetricGroups, Admission>(tg, segnum, std::move(domain));
         return;
       }
@@ -3442,7 +3554,7 @@ public:
         completeEmpty<MetricGroups>(tg);
         return;
       }
-      if (!requiresWholeIndexPrepare) {
+      if (!gathersInput()) {
         dispatch<Structural, MetricGroups, Admission>(tg, domains);
         return;
       }
@@ -3502,7 +3614,7 @@ public:
   void fillMetricGroupResponse(CalcBase& calc);
   // Whether what `found` counts is less than `n`. Exact for n <= step->enough.
   bool fewerThan(CalcBase& calc, int64_t n) const;
-  int64_t countWithoutSelections(std::span<const DomainHandle> domains) const;
+  int64_t countWithoutSelections(std::span<const DomainHandle> domains, std::span<const DomainHandle> given) const;
   // True when the list needs a fresh run of step 0 with the phrase.
   bool finishOpenQuote(CalcBase& calc);
   // True when the list runs again with the next step and leaves its results out.

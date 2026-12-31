@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <format>
 #include <string>
+#include <utility>
 #include <vector>
 #include "luxir/index/IndexWriter.h"
 #include "luxir/query/CatalogPredicates.h"
@@ -31,15 +32,16 @@ namespace {
 constexpr const char* body = "body_w";
 constexpr const char* number = "number_i";
 
-// Each segment holds a dense or sparse INT RANGE column with points.
-void buildIndex(CollectionHelper& collection, int segments, bool sparse, bool lateMiss = false) {
+// Each segment holds a dense or sparse RANGE column with points.
+void buildIndex(CollectionHelper& collection, int segments, bool sparse, bool lateMiss = false,
+                api::FieldDef::FieldClass type = api::FieldDef::FieldClass::INT) {
   SchemaBuilder schema;
   auto& text = schema.field(body);
   text.type = api::FieldDef::FieldClass::TEXT;
   text.stored = false;
   schema.analyzer(text, "whitespace");
   auto& numeric = schema.field(number);
-  numeric.type = api::FieldDef::FieldClass::INT;
+  numeric.type = type;
   numeric.index = api::FieldDef::IndexMode::RANGE;
   schema.set(collection.collection());
   collection.getIndexWriter()->setMergeFactor(segments + 2);
@@ -122,12 +124,13 @@ bool asked(const StrictStorageCounters& counts, IndexReader::Segment& segment, c
 // or with a term in the term's postings wave; the answer matches direct images
 // and a warm repeat reads nothing.
 TEST(NumericRangeReadTest, ColdRangeReadsAllSegmentsInOneRound) {
-  for (bool sparse : {false, true}) {
+  using Type = api::FieldDef::FieldClass;
+  for (auto [type, sparse] : {std::pair(Type::INT, false), {Type::INT, true}, {Type::DATE, false}}) {
     for (int segments : {1, 2, 10}) {
-      SCOPED_TRACE(std::format("sparse={} segments={}", sparse, segments));
+      SCOPED_TRACE(std::format("type={} sparse={} segments={}", (int)type, sparse, segments));
       LuxirNode node;
       CollectionHelper collection(node);
-      ASSERT_NO_FATAL_FAILURE(buildIndex(collection, segments, sparse));
+      ASSERT_NO_FATAL_FAILURE(buildIndex(collection, segments, sparse, false, type));
       auto writer = collection.getIndexWriter();
       auto shared = std::shared_ptr<Directory>(writer, &writer->dir);
       auto direct = std::make_shared<IndexReader>(*shared);

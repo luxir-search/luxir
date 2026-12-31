@@ -7,28 +7,34 @@
 // The first step examines `shared` terms, and warns, for all of them.
 
 #include <algorithm>
+#include <array>
 #include <format>
 #include <latch>
 #include <map>
 #include <numeric>
 #include <optional>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "luxir/query/QueryRegistry.h"
 #include "luxir/query/TermQuery.h"
+#include "luxir/reader/SkipStats.h"
 #include "luxir/search/SearchEngine.h"
+#include "luxir/search/SearchOverrides.h"
 #include "luxir/search/ops/RootOp.h"
 #include "luxir/search/ops/TopDocsReq.h"
 #include "luxir/server/HttpServer.h"
+#include "luxir/server/JsonResponse.h"
 #include "luxir/util/Signal.h"
 #include "test/CanonicalJson.h"
 #include "test/CollectionHelper.h"
 #include "test/HttpReq.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
+#include "test/SchemaBuilder.h"
 #include "test/TestUtils.h"
 
 namespace luxir::test {
@@ -73,8 +79,14 @@ protected:
     for (int size : sizes) {
       if (i < size) for (int n = 0; n < terms; n++) text += std::format("w{} ", size);
     }
-    return flatdoc("id", std::to_string(i), "n_i", (int64_t)i, "g_s", std::format("g{}", i % 7),
-                   "h_s", std::format("h{}", i / 2), "c_s", std::format("c{}", i % 3), "t_w", text);
+    auto result = flatdoc("id", std::to_string(i), "n_i", (int64_t)i, "g_s", std::format("g{}", i % 7),
+                          "h_s", std::format("h{}", i / 2), "c_s", std::format("c{}", i % 3), "t_w", text);
+    if (i % 11 != 0) {
+      int64_t key = i < 120 ? i % 9 : i;
+      result.push_back({"pin_key_i", key});
+      result.push_back({"pin_key_s", std::format("key{}", key)});
+    }
+    return result;
   }
 
   void SetUp() override {
@@ -181,8 +193,15 @@ protected:
     return (int64_t)run(topDocs("q", query, paged(shape, -1)))->getAllDocs("q").size();
   }
 
-  static std::string topDocs(std::string_view name, const std::string& query, const std::string& shape) {
-    return std::format(R"("{}":{{"top_docs":{{"query":{},{}}}}})", name, query, shape);
+  // What the lists are given, of all documents.
+  std::string domain;
+  void randomDomain() {
+    static constexpr std::string_view domains[] = {"", "", R"("domain":{"filter":["n_i:<60"]},)", R"("domain":{"filter":["-n_i:<10","n_i:<25"]},)"};
+    domain = domains[rng.rint(std::size(domains))];
+  }
+
+  std::string topDocs(std::string_view name, const std::string& query, const std::string& shape) const {
+    return std::format(R"("{}":{{{}"top_docs":{{"query":{},{}}}}})", name, domain, query, shape);
   }
 
   // The results without the profile, and without bounded counts: how far one
@@ -242,6 +261,7 @@ protected:
 TEST_F(ListStepTest, tellsExactlyWhetherResultsAreTooFewForAnyPage) {
   for (int i : {2, 15, 18, 100}) helper.deleteById(std::to_string(i), UpdateMessage::COMMIT);
   for (int i = 0; i < 80 * effort; i++) {
+    randomDomain();
     auto shape = randomShape();
     std::string around = randomArms();
     std::string query = std::format("t_w:w{}", sizes[1 + rng.rint(std::size(sizes) - 1)]);
@@ -271,6 +291,7 @@ TEST_F(ListStepTest, tellsExactlyWhetherResultsAreTooFewForAnyPage) {
 TEST_F(ListStepTest, roundsAnswerAsTheStepThatTheCountsSelect) {
   for (int i : {2, 15, 18, 100}) helper.deleteById(std::to_string(i), UpdateMessage::COMMIT);
   for (int i = 0; i < 100 * effort; i++) {
+    randomDomain();
     int lists = 1 + rng.rint(3);
     std::string rounds, pinned;
     for (int l = 0; l < lists; l++) {
@@ -323,6 +344,447 @@ TEST_F(ListStepTest, facetsCountWithTheStepOfTheirList) {
         EXPECT_EQ(facet.counts[i], std::accumulate(counts.begin(), counts.end(), (int64_t)0)) << ops;
       }
     }
+  }
+}
+
+TEST_F(ListStepTest, pinnedPagesAndFacetsMatchAReference) {
+  const std::vector<int> deleted{4, 44, 120};
+  for (int id : deleted) ASSERT_TRUE(helper.deleteById(std::to_string(id), UpdateMessage::COMMIT).success);
+  const std::vector<std::string> steps{"t_w:w70", "t_w:w260"};
+  auto readIds = [](const LocalReq& req) {
+    std::vector<int> out;
+    for (const auto& doc : req.getAllDocs("q")) out.push_back(std::stoi(std::get<std::string>(*find(doc, "id"))));
+    return out;
+  };
+  for (int trial = 0; trial < 48; ++trial) {
+    SCOPED_TRACE(trial);
+    bool collapse = trial >= 24;
+    std::string_view missing = std::array{"expand", "drop", "group"}[(size_t)trial % 3];
+    auto group = [&](int id) -> std::optional<int> {
+      if (!collapse) return id;
+      if (id % 11 != 0) return id < 120 ? id % 9 : id;
+      if (missing == "drop") return {};
+      return missing == "group" ? -1 : docCount + id;
+    };
+    int low = rng.rint(65), high = low + 40 + rng.rint(100);
+    int hard = low + 25 + rng.rint(90), routed = low + 15 + rng.rint(65);
+    int enough = 1 + rng.rint(50), selected = rng.rint(7);
+    bool any = trial % 2 != 0, twoValues = trial % 4 == 3;
+    auto live = [&](int id) { return id < docCount && !std::ranges::contains(deleted, id); };
+    auto incoming = [&](int id) { return live(id) && id >= low && id < high; };
+    auto selection = [&](int id) { return id % 7 == selected || (twoValues && id % 7 == (selected + 1) % 7); };
+    auto listFilter = [&](int id) { return id < hard && id < routed && selection(id); };
+    std::string sort = trial % 3 == 0 ? R"("score desc")" : R"(["c_s asc","score desc"])";
+    std::set<int> beforeSelections, selectedHits;
+    for (int id = 0; id < 70; ++id) {
+      auto key = group(id);
+      if (!key || !incoming(id)) continue;
+      if (id < hard) beforeSelections.insert(*key);
+      if (listFilter(id)) selectedHits.insert(*key);
+    }
+    int step = selectedHits.empty() || (int)beforeSelections.size() < enough;
+    auto organicQuery = stepsQuery(steps, enough, step);
+    auto unpaged = run(topDocs("q", organicQuery, std::format(R"("limit":-1,"fields":["id"],"sort":{})", sort)));
+    ASSERT_OK(unpaged);
+    auto ranked = readIds(*unpaged);
+    auto organic = [&](int id) { return incoming(id) && (step != 0 || id < 70); };
+    std::erase_if(ranked, [&](int id) { return !organic(id) || !listFilter(id) || !group(id); });
+    const auto organicDocs = ranked;
+    std::set<int> organicGroups;
+    std::erase_if(ranked, [&](int id) { return !organicGroups.insert(*group(id)).second; });
+
+    std::vector<int> candidates(docCount + 5);
+    std::iota(candidates.begin(), candidates.end(), 0);
+    std::shuffle(candidates.begin(), candidates.end(), rng);
+    std::vector<int> places(2 * docCount);
+    std::iota(places.begin(), places.end(), 1);
+    std::shuffle(places.begin(), places.end(), rng);
+    std::string pins;
+    std::map<int, int> placed;
+    std::vector<int> automatic, eligible;
+    std::set<int> pinnedGroups;
+    int added = 0, addedDocs = 0;
+    for (int j = 0, n = 3 + rng.rint(20); j < n; ++j) {
+      int id = candidates[(size_t)j], ignore = rng.rint(3);
+      int at = rng.rint(3) == 0 ? places[(size_t)j] : 0;
+      if (!pins.empty()) pins += ',';
+      if (at == 0 && ignore == 0) pins += std::format(R"("{}")", id);
+      else pins += std::format(R"({{"id":"{}"{}{}}})", id,
+          at ? std::format(R"(,"at":{})", at) : "",
+          ignore ? std::format(R"(,"ignore":"{}")", ignore == 1 ? "selections" : "filters") : "");
+      if (!incoming(id) || (ignore != 2 && id >= hard) || (ignore == 0 && !listFilter(id))) continue;
+      auto key = group(id);
+      if (!key || !pinnedGroups.insert(*key).second) continue;
+      eligible.push_back(id);
+      added += !organicGroups.contains(*key);
+      addedDocs += !std::ranges::contains(organicDocs, id);
+      if (at) placed.emplace(at, id);
+      else automatic.push_back(id);
+    }
+    std::erase_if(ranked, [&](int id) { return pinnedGroups.contains(*group(id)); });
+    int next = 1;
+    for (int id : automatic) {
+      while (placed.contains(next)) ++next;
+      placed.emplace(next++, id);
+    }
+    for (auto [position, id] : placed) {
+      ranked.insert(ranked.begin() + std::min(position - 1, (int)ranked.size()), id);
+    }
+
+    domain = std::format(R"("domain":{{"filter":["-n_i:<{}","n_i:<{}"]}},)", low, high);
+    auto selectedJson = std::format(R"("g{}")", selected);
+    if (twoValues) selectedJson += std::format(R"(,"g{}")", (selected + 1) % 7);
+    std::string collapseJson = collapse ? std::format(R"("collapse":{{"field":"{}","missing":"{}"}},)",
+        trial % 2 ? "pin_key_i" : "pin_key_s", missing) : "";
+    auto page = [&](int limit, int offset, int parallel) {
+      return run(topDocs("q", stepsQuery(steps, enough), std::format(R"j(
+        "limit":{},"offset":{},"fields":["id"],"count_limit":-1,"sort":{},"pins":[{}],{}
+        "filter":["n_i:<{}",{{"query":"n_i:<{}","except_ops":["g"]}}],
+        "ops":{{"g":{{"field_facet":{{"field":"g_s","limit":-1,"selected":[{}],"selection_mode":"{}"}}}},
+                 "c":{{"domain":{{"filter":["n_i:<90"]}},"field_facet":{{"field":"c_s","limit":-1,"count_unit":"docs"}}}},
+                 "reset":{{"domain":{{"query":"n_i:<9"}},"field_facet":{{"field":"c_s","limit":-1}}}}}})j",
+        limit, offset, sort, pins, collapseJson, hard, routed, selectedJson, any ? "any" : "all")), parallel);
+    };
+    auto expectPage = [&](int limit, int offset, int parallel) {
+      auto req = page(limit, offset, parallel);
+      ASSERT_OK(req);
+      EXPECT_EQ(step, stepOf(*req).step);
+      auto* list = req->docList("q");
+      ASSERT_NE(list, nullptr);
+      EXPECT_EQ((int64_t)ranked.size(), list->found);
+      EXPECT_EQ(added, list->found_pinned);
+      if (collapse) {
+        EXPECT_EQ((int64_t)organicDocs.size() + addedDocs, list->found_docs);
+      }
+      size_t begin = std::min((size_t)offset, ranked.size());
+      size_t end = limit < 0 ? ranked.size() : std::min(begin + (size_t)limit, ranked.size());
+      EXPECT_EQ(std::vector(ranked.begin() + (ptrdiff_t)begin, ranked.begin() + (ptrdiff_t)end), readIds(*req));
+      auto counts = [&](std::string_view name) {
+        std::map<std::string, int64_t> got;
+        const auto& facet = *list->ops.at(name)->facetResult();
+        auto keys = std::get<api::ColStr>(facet.bucket_ids->kind).v;
+        for (size_t i = 0; i < keys.size(); ++i) if (facet.counts[i]) got[std::string(keys[i])] = facet.counts[i];
+        return got;
+      };
+      std::map<std::string, int64_t> g, c, reset;
+      std::set<std::pair<int, int>> gGroups, resetGroups;
+      for (int id = 0; id < docCount; ++id) {
+        bool pinned = std::ranges::contains(eligible, id);
+        auto key = group(id);
+        if (key && (pinned || (organic(id) && id < hard && (any || selection(id))))
+            && gGroups.emplace(id % 7, *key).second) ++g[std::format("g{}", id % 7)];
+        if (id < 90 && (pinned || (organic(id) && listFilter(id)))) ++c[std::format("c{}", id % 3)];
+        if (id < 9 && live(id) && key && resetGroups.emplace(id % 3, *key).second) ++reset[std::format("c{}", id % 3)];
+      }
+      EXPECT_EQ(g, counts("g"));
+      EXPECT_EQ(c, counts("c"));
+      EXPECT_EQ(reset, counts("reset"));
+    };
+    expectPage(-1, 0, -2);
+    if (trial == 0) expectPage(0, 0, -1);
+    expectPage(rng.rint(12), rng.rint(20), -1);
+    if (trial < 4) for (int offset = 0; offset <= (int)ranked.size(); offset += 7) expectPage(7, offset, -1);
+    if (trial >= 24 && trial < 27) {
+      for (int limit = 1; limit <= (int)ranked.size() + 1; ++limit) {
+        for (int offset = 0; offset <= (int)ranked.size(); offset += limit) expectPage(limit, offset, -1);
+      }
+    }
+    domain.clear();
+  }
+}
+
+TEST_F(ListStepTest, invalidPinsNameTheListAndPin) {
+  for (auto [body, list, error] : {
+      std::tuple{R"("q":{"top_docs":{"pins":[""]}})", "q", "id must not be empty"},
+      {R"("q":{"top_docs":{"pins":["a","a"]}})", "q", "duplicate id"},
+      {R"("q":{"top_docs":{"pins":[{"id":"a","at":1},{"id":"b","at":1}]}})", "q", "duplicate place"},
+      {R"("q":{"top_docs":{"pins":[{"id":"a","at":0}]}})", "q", "at must be at least 1"},
+      {R"("q":{"top_docs":{"pins":[{"id":"a","ignore":"all"}]}})", "q", "ignore must be"}}) {
+    auto req = runOn(helper, "list_step", body);
+    ASSERT_FALSE(req->ok()) << body;
+    EXPECT_TRUE(req->errorMsg().contains(std::format("top_docs '{}': pin ", list))) << req->errorMsg();
+    EXPECT_TRUE(req->errorMsg().contains(error)) << req->errorMsg();
+  }
+}
+
+TEST_F(ListStepTest, unsupportedPinsNameOnlyTheList) {
+  for (auto [body, list, error] : {
+      std::tuple{R"("q":{"top_docs":{"pins":["a"],"collapse":{"field":"g_s","get_count":true}}})", "q", "member replay"},
+      {R"j("q":{"top_docs":{"pins":["a"],"collapse":{"field":"g_s","ops":{"n":"count()"}}}})j", "q", "member replay"},
+      {R"("q":{"top_docs":{"pins":["a"],"collapse":{"field":"g_s","head_sort":"n_i asc"}}})", "q", "collapse.head_sort"},
+      {R"("q":{"top_docs":{"pins":["a"],"collapse":{"field":"g_s","sort":"n asc"}}})", "q", "collapse.sort"},
+      {R"("q":{"top_docs":{"pins":["a"],"diversify":{"field":"g_s","max_per_key":1}}})", "q", "with diversify"},
+      {R"("q":{"fusion":{"sources":{"s":{"pins":["a"]},"t":{"query":"*:*"}},"rrf":{}}})", "s", "on fusion sources"},
+      {R"("q":{"top_docs":{"row_ops":{"r":{"top_docs":{"pins":["a"]}}}}})", "r", "on row_ops lists"},
+      {R"("g":{"field_facet":{"field":"g_s","ops":{"q":{"top_docs":{"pins":["a"]}}}}})", "q", "in buckets"}}) {
+    auto req = runOn(helper, "list_step", body);
+    ASSERT_FALSE(req->ok()) << body;
+    EXPECT_TRUE(req->errorMsg().contains(std::format("top_docs '{}': pins are not supported ", list))) << req->errorMsg();
+    EXPECT_FALSE(req->errorMsg().contains("pin 1")) << req->errorMsg();
+    EXPECT_TRUE(req->errorMsg().contains(error)) << req->errorMsg();
+  }
+}
+
+TEST_F(ListStepTest, pinsUseFittedIdIdentity) {
+  std::string common(PackedTerm::MAX_LEN, 'x');
+  for (auto policy : {api::FieldDef::LongTerms::REJECT, api::FieldDef::LongTerms::TRUNCATE}) {
+    const char* collection = policy == api::FieldDef::LongTerms::REJECT ? "pin_id_reject" : "pin_id_truncate";
+    CollectionHelper custom(collection);
+    SchemaBuilder schema;
+    auto& id = schema.field("id");
+    id.type = api::FieldDef::FieldClass::ID;
+    id.long_terms = policy;
+    schema.set(custom.collection());
+    ASSERT_TRUE(custom.index(flatdoc("id", "seed"), UpdateMessage::COMMIT).success);
+    auto req = runOn(custom, collection,
+        std::format(R"("q":{{"top_docs":{{"pins":["{}a","{}b"]}}}})", common, common));
+    ASSERT_FALSE(req->ok());
+    const char* error = policy == api::FieldDef::LongTerms::REJECT ? "maximum is" : "duplicate id";
+    EXPECT_TRUE(req->errorMsg().contains(error)) << req->errorMsg();
+  }
+}
+
+TEST_F(ListStepTest, numericPinIdsUseDocumentText) {
+  auto req = run(R"("q":{"top_docs":{"query":"n_i:<1","pins":[42,{"id":7.0}],"fields":["id"]}})");
+  ASSERT_OK(req);
+  EXPECT_EQ((std::vector<std::string>{"42", "7", "0"}), ids(*req));
+  auto duplicate = runOn(helper, "list_step", R"("q":{"top_docs":{"pins":[42,{"id":42}]}})");
+  ASSERT_FALSE(duplicate->ok());
+  EXPECT_TRUE(duplicate->errorMsg().contains("duplicate id")) << duplicate->errorMsg();
+}
+
+TEST_F(ListStepTest, pinIdStorageRespectsTheRequestMemoryLimit) {
+  SearchOverridesGuard memory(forcedRequestMemoryMaxBytes);
+  forcedRequestMemoryMaxBytes = 128;
+  auto req = runOn(helper, "list_step", R"("q":{"top_docs":{"pins":["missing1","missing2","missing3",
+      "missing4","missing5","missing6","missing7","missing8"],"collapse":"g_s"}})");
+  ASSERT_FALSE(req->ok());
+  EXPECT_TRUE(req->errorMsg().contains("pin IDs")) << req->errorMsg();
+}
+
+TEST_F(ListStepTest, pinSpliceStopsProbingAfterTheLastReplacement) {
+  for (std::string_view collapse : {"", R"(,"collapse":"h_s")"}) {
+    SkipStatsScope stats;
+    auto req = run(std::format(R"("q":{{"top_docs":{{"pins":["0"],"sort":"n_i asc","limit":-1,"fields":["id"]{}}}}})",
+                               collapse));
+    ASSERT_OK(req);
+    auto rows = ids(*req);
+    ASSERT_GT(rows.size(), 100u);
+    EXPECT_EQ("0", rows.front());
+    EXPECT_EQ(1, SkipStats::pinSpliceProbes);
+  }
+}
+
+TEST_F(ListStepTest, firstPinLeadsItsGroupBeforePaging) {
+  constexpr auto ops = R"j("q":{"top_docs":{"query":"n_i:<3","sort":"n_i asc","count_limit":-1,
+      "limit":-1,"fields":["id"],"collapse":{"field":"pin_key_s","missing":"drop"},
+      "pins":[{"id":"10","at":3},{"id":"1","at":1},"113","11"],"explain_pins":true}})j";
+  auto got = run(ops, -1);
+  ASSERT_OK(got);
+  EXPECT_EQ((std::vector<std::string>{"113", "2", "10"}), ids(*got));
+  const auto* list = got->docList();
+  EXPECT_EQ(3, list->found);
+  EXPECT_EQ(4, list->found_docs);
+  EXPECT_EQ(1, list->found_pinned);
+  ASSERT_TRUE(list->groups.has_value());
+  EXPECT_EQ(3u, list->groups->keys.size());
+
+  auto body = renderSearchResponseBody(got->responses.back()->proto);
+  EXPECT_TRUE(body.contains(R"("pins":[{"id":"10","at":3},{"id":"1","dropped":"group"},{"id":"113","at":1},{"id":"11","dropped":"group"}])")) << body;
+}
+
+TEST_F(ListStepTest, pinsFollowTheCollapseMissingPolicy) {
+  for (auto [missing, heads, added] : {
+      std::tuple{"expand", std::vector<std::string>{"0", "11", "1", "2"}, 1},
+      {"group", {"0", "1", "2"}, 0}, {"drop", {"1", "2"}, 0}}) {
+    auto req = run(topDocs("q", R"("n_i:<3")", std::format(R"j("sort":"n_i asc","count_limit":-1,
+        "fields":["id"],"collapse":{{"field":"pin_key_i","missing":"{}"}},"pins":["0","11"])j", missing)));
+    ASSERT_OK(req);
+    EXPECT_EQ(heads, ids(*req));
+    EXPECT_EQ((int64_t)heads.size(), req->docList()->found);
+    EXPECT_EQ((int64_t)heads.size(), req->docList()->found_docs);
+    EXPECT_EQ(added, req->docList()->found_pinned);
+  }
+}
+
+TEST_F(ListStepTest, pinnedOutputAcrossFormats) {
+  auto body = [](std::string_view format, int limit = -1, int batchSize = 0) {
+    return std::format(R"j({{"collection":"list_step","query":{{"instant_query":{{"q":"w4 ","fields":["t_w"],"relax":false}}}},
+        "pins":["20","1",{{"id":"5","at":999999999999}}],"explain_pins":true,"sort":"n_i asc",
+        "limit":{},"batch_size":{},"count_limit":{},"get_scores":true,
+        "fields":["id","_sort_","_typos_"],"document_format":"{}"}})j", limit, batchSize, limit ? -1 : 0, format);
+  };
+  constexpr auto pinResults = R"("pins":[{"id":"20","at":1},{"id":"1","at":2},{"id":"5","at":6}])";
+  for (auto format : {"rows", "columns", "adaptive"}) {
+    auto req = localReq(helper.getSearchEngine());
+    ASSERT_TRUE(api::read_json(req->rawRequest(), build::arenaStr(req->mr, body(format)), req->mr));
+    req->execute(-2);
+    ASSERT_OK(req);
+    ASSERT_EQ(6, req->docList()->found);
+    ASSERT_EQ(2, req->docList()->found_pinned);
+    auto runs = renderDocRuns(req->responses.back()->proto);
+    ASSERT_EQ(1u, runs.size());
+    std::istringstream lines(runs.front().body);
+    std::string first, second, last;
+    ASSERT_TRUE((bool)std::getline(lines, first));
+    ASSERT_TRUE((bool)std::getline(lines, second));
+    for (std::string line; std::getline(lines, line);) last = std::move(line);
+    // Columns write null for a requested field without a value; rows leave it out.
+    auto unmatched = [&](std::string_view id) {
+      return canonicalJsonText(std::format(R"({{"id":"{}","_pinned_":true{}}})", id,
+          format == std::string_view("rows") ? "" : R"(,"_score_":null,"_sort_":null,"_typos_":null)"));
+    };
+    EXPECT_EQ(unmatched("20"), canonicalJsonText(first)) << format;
+    EXPECT_TRUE(second.contains(R"("id":"1")"));
+    for (auto key : {"_pinned_", "_score_", "_sort_", "_typos_"}) EXPECT_TRUE(second.contains(key)) << second;
+    EXPECT_EQ(unmatched("5"), canonicalJsonText(last)) << format;
+    auto envelope = renderSearchResponseBody(req->responses.back()->proto, true);
+    EXPECT_TRUE(envelope.contains(R"("found_pinned":2)"));
+    EXPECT_TRUE(envelope.contains(pinResults)) << envelope;
+
+    auto empty = localReq(helper.getSearchEngine());
+    ASSERT_TRUE(api::read_json(empty->rawRequest(), build::arenaStr(empty->mr, body(format, 0)), empty->mr));
+    empty->execute(-2);
+    ASSERT_OK(empty);
+    EXPECT_EQ(0, empty->docList()->row_count);
+    ASSERT_EQ(3u, empty->docList()->pins.size());
+    EXPECT_FALSE(empty->docList()->pins.back().at);
+    EXPECT_EQ(999999999999, empty->docList()->pins.back().reserved);
+  }
+
+  HttpServer server(helper.getNode(), 1, 0);
+  server.start();
+  constexpr auto url = "/collections/list_step/_search?format=docs";
+  auto reply = httpRequest(server.getPort(), http::verb::post, url, body("rows", -1, 1));
+  ASSERT_EQ(200, reply.result_int()) << reply.body();
+  EXPECT_TRUE(reply.body().contains(R"("found_pinned":2)"));
+  EXPECT_TRUE(reply.body().contains(R"("_pinned_":true)"));
+  EXPECT_TRUE(reply.body().contains(pinResults)) << reply.body();
+  EXPECT_EQ(reply.body().find(R"("pins":)"), reply.body().rfind(R"("pins":)"));
+  auto empty = httpRequest(server.getPort(), http::verb::post, url, body("rows", 0));
+  ASSERT_EQ(200, empty.result_int()) << empty.body();
+  EXPECT_TRUE(empty.body().contains(R"("pins":[{"id":"20","reserved":1},{"id":"1","reserved":2},{"id":"5","reserved":999999999999}])"))
+      << empty.body();
+}
+
+TEST_F(ListStepTest, explainsPinEligibilityWithoutRowsOrCounts) {
+  ASSERT_TRUE(helper.deleteById("4", UpdateMessage::COMMIT).success);
+  auto req = run(R"("q":{"domain":{"filter":["n_i:<30"]},"top_docs":{"limit":0,
+      "filter":["n_i:<20",{"query":"n_i:<10","except_ops":["g"]}],
+      "ops":{"g":{"field_facet":{"field":"g_s"}}},"explain_pins":true,
+      "pins":["missing","4","25","15",{"id":"31","ignore":"filters"},{"id":"7","at":17}]}})");
+  ASSERT_OK(req);
+  EXPECT_EQ(0, req->docList()->row_count);
+  EXPECT_FALSE(req->docList()->found.has_value());
+  auto body = renderSearchResponseBody(req->responses.back()->proto);
+  EXPECT_TRUE(body.contains(R"("pins":[{"id":"missing","dropped":"unavailable"},{"id":"4","dropped":"unavailable"},)"
+                            R"({"id":"25","dropped":"filter"},{"id":"15","dropped":"selection"},)"
+                            R"({"id":"31","dropped":"unavailable"},{"id":"7","reserved":17}])")) << body;
+}
+
+TEST_F(ListStepTest, missingAndOutOfDomainPinsHaveIdenticalResults) {
+  auto pinResult = [&] {
+    auto req = run(R"("q":{"domain":{"filter":["n_i:<30"]},"top_docs":{
+        "limit":1,"sort":"n_i asc","fields":["id"],"explain_pins":true,
+        "pins":[{"id":"330","ignore":"filters"},{"id":"7","at":17}]}})");
+    api::SearchResponse lists;
+    lists.ops = req->responses.back()->proto.ops;
+    return renderSearchResponseBody(lists, true);
+  };
+  auto missing = pinResult();
+  EXPECT_TRUE(missing.contains(R"("pins":[{"id":"330","dropped":"unavailable"},{"id":"7","reserved":17}])")) << missing;
+  ASSERT_TRUE(helper.index(doc(330), UpdateMessage::COMMIT).success);
+  EXPECT_EQ(missing, pinResult());
+}
+
+TEST_F(ListStepTest, explainsPinsInTheFinalStepAndResetDomains) {
+  auto req = run(topDocs("q", stepsQuery({"n_i:<1", "n_i:<10"}, 2), R"("ops":{
+      "child":{"top_docs":{"limit":0,"pins":["7"],"explain_pins":true}},
+      "reset":{"domain":{"query":"n_i:<12"},"top_docs":{
+          "limit":0,"filter":["n_i:<9"],"pins":["11"],"explain_pins":true}}})"));
+  ASSERT_OK(req);
+  const auto* child = req->docList()->ops.at("child")->docList();
+  ASSERT_EQ(1u, child->pins.size());
+  EXPECT_EQ("7", child->pins[0].id);
+  EXPECT_EQ(1, child->pins[0].reserved);
+  const auto* reset = req->docList()->ops.at("reset")->docList();
+  ASSERT_EQ(1u, reset->pins.size());
+  EXPECT_EQ(api::PinResult::DropReason::FILTER, reset->pins[0].dropped);
+}
+
+TEST_F(ListStepTest, explainsPinsInTheFusionDomain) {
+  auto req = run(R"("q":{"fusion":{"rrf":{},"sources":{"a":{"query":"n_i:<1","limit":1},
+      "b":{"query":"n_i:<10","sort":"n_i asc","limit":10}},"ops":{
+      "child":{"top_docs":{"limit":0,"pins":["7","11"],"explain_pins":true}}}}})");
+  ASSERT_OK(req);
+  const auto* child = req->docList()->ops.at("child")->docList();
+  ASSERT_EQ(2u, child->pins.size());
+  EXPECT_EQ(1, child->pins[0].reserved);
+  EXPECT_EQ(api::PinResult::DropReason::UNAVAILABLE, child->pins[1].dropped);
+}
+
+TEST_F(ListStepTest, resolvedPinExplainDoesNotDispatchRanking) {
+  auto rootStarts = std::make_shared<std::atomic<int>>(0);
+  Signal::listen("searchRootChildStart", [rootStarts](void*, void*, void*) -> void* {
+    ++*rootStarts;
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("searchRootChildStart"); });
+  auto explain = [&](std::string_view body) {
+    auto req = localReq(helper.getSearchEngine());
+    EXPECT_TRUE(api::read_json(req->rawRequest(), build::arenaStr(req->mr, body), req->mr));
+    req->rawRequest().collection = "list_step";
+    return helper.getSearchEngine().explain(req->rawRequest(), {});
+  };
+  auto missing = explain(R"({"pins":["missing"],"explain_pins":true,"limit":-1,"sort":"n_i asc"})");
+  EXPECT_FALSE(std::ranges::any_of(missing, [](const auto& note) { return note.contains("pin 'missing'"); }));
+  auto nested = topDocs("q", stepsQuery({"n_i:<1", "n_i:<10"}, 2),
+      R"("ops":{"child":{"top_docs":{"pins":["7"],"explain_pins":true}}})");
+  auto notes = explain(std::format(R"({{"ops":{{{}}}}})", nested));
+  EXPECT_FALSE(std::ranges::any_of(notes, [](const auto& note) { return note.contains("pin '7'"); }));
+  EXPECT_EQ(0, rootStarts->load());
+}
+
+TEST_F(ListStepTest, pinsKeepFoldedFiltersAndUnscoredFieldSort) {
+  auto req = run(R"("q":{"top_docs":{"filter":["n_i:<10"],"sort":"n_i asc","fields":["id","_sort_","_pinned_"],
+      "pins":["7","15"],"limit":1,"row_ops":{"self":{"top_docs":{"fields":["id"]}}}}})");
+  ASSERT_OK(req);
+  EXPECT_EQ((std::vector<std::string>{"7"}), ids(*req));
+  auto& root = static_cast<RootOp::Calc*>(req->rootCalc.get())->getOp();
+  auto& top = static_cast<TopDocsReq&>(*root.subOps.at("q"));
+  EXPECT_FALSE(top.requestNeedsScores);
+  EXPECT_FALSE(top.pinFilterWeights().empty());
+  EXPECT_TRUE(top.filterWeights.empty());
+}
+
+TEST_F(ListStepTest, filterBypassingPinsStillNeedTheInheritedDomain) {
+  auto req = run(R"j("q":{"domain":{"filter":["n_i:<10"]},"top_docs":{"limit":0,"ops":{"in":{"top_docs":{
+      "query":"n_i:<9","filter":["n_i:<4"],"count_limit":-1,"fields":["id"],"document_format":"rows",
+      "get_scores":true,"pins":[{"id":"7","ignore":"filters"},{"id":"11","ignore":"filters"}]}}}}})j");
+  ASSERT_OK(req);
+  const auto& list = *req->docList()->ops.at("in")->docList();
+  EXPECT_EQ(5, list.found);
+  EXPECT_EQ(1, list.found_pinned);
+  ASSERT_EQ(5u, list.docs.size());
+  EXPECT_EQ("7", std::get<std::string_view>(list.docs[0].fields.at("id")->kind));
+  EXPECT_TRUE(list.docs[0].fields.contains("_score_"));
+}
+
+TEST_F(ListStepTest, pinsProduceResultsWhenEveryOrganicSegmentIsEmpty) {
+  domain = R"("domain":{"filter":["n_i:<10"]},)";
+  for (int limit : {0, 1}) {
+    auto req = run(topDocs("q", R"("t_w:unindexed")", std::format(R"j(
+        "limit":{},"count_limit":-1,"fields":["id"],"pins":["5","6",{{"id":"11","ignore":"filters"}}],
+        "ops":{{"c":{{"field_facet":{{"field":"c_s"}}}},
+                 "g":{{"domain":{{"filter":["n_i:<5"]}},"field_facet":{{"field":"g_s"}}}}}})j", limit)), -1);
+    ASSERT_OK(req);
+    auto* list = req->docList();
+    EXPECT_EQ(limit, list->row_count);
+    EXPECT_EQ(2, list->found);
+    EXPECT_EQ(2, list->found_pinned);
+    auto counts = list->ops.at("c")->facetResult()->counts;
+    EXPECT_EQ(2, std::accumulate(counts.begin(), counts.end(), 0));
+    EXPECT_TRUE(list->ops.at("g")->facetResult()->counts.empty());
   }
 }
 

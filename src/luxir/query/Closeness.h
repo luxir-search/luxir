@@ -69,10 +69,10 @@ struct RunShares {
 
 } // namespace closeness
 
-// One occurrence at a tf-1 price, of one word or up to three in a row.
+// One occurrence at a tf-1 price, from its first to its last position,
+// inclusive of any gaps in a phrase.
 struct ClosenessPlace {
   enum class Kind : uint8_t { LITERAL, FINISHED, BEGUN };
-  static constexpr int32_t WIDEST = 2;  // last - first
 
   int32_t first;
   int32_t last;
@@ -89,6 +89,7 @@ struct ClosenessSlot {
   std::span<const ClosenessPlace> places;  // ascending by (first, last), with ties
   TypedLayout::Word typed;
   Pass pass = Pass::NEVER;
+  int32_t widest = 0;  // largest last - first in places
 };
 
 struct ClosenessValue {

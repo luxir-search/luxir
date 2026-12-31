@@ -126,7 +126,7 @@ public:
     assert(!opts.fields.empty() || !opts.instantFields.empty());
     assert(opts.schema != nullptr);
     if (!opts.fieldResolver) localFields.emplace(*opts.schema);
-    captureLayout = opts.words && (opts.proximity || opts.captureLayout || resolver().explains());
+    captureLayout = opts.words && (opts.proximity || opts.synonyms || opts.captureLayout || resolver().explains());
     if (!opts.analyzer.empty()) analyzer = globalAnalysisRegistry().compiledAnalyzer(opts.analyzer).get();
     request.binding.fields = list(opts.instantFields.empty() ? textFields(opts.fields) : textFields(opts.instantFields));
     if (opts.weighByOrder && resolver().explains()) {
@@ -186,6 +186,10 @@ private:
     });
   }
 
+  bool hasValueSynonyms(std::span<const Field> fields) const {
+    return opts.synonyms && std::ranges::any_of(fields, &Field::synonymValue);
+  }
+
   // The fields of a list that free text expands over.
   template <class Requested>
   std::vector<Field> textFields(std::span<const Requested> requested) {
@@ -223,6 +227,7 @@ private:
           f.proximity = specified->proximity;
           f.typos = specified->typos;
           f.spacing = specified->spacing;
+          f.synonyms = specified->synonyms;
           f.prefixLengthWeight = specified->prefixLengthWeight;
         }
       }
@@ -230,7 +235,7 @@ private:
     if (opts.caret) {
       for (auto& f : fields) f.prefix &= completes(*f.target);
     }
-    if (opts.words && !opts.literalOnly && std::ranges::any_of(fields, isText)) {
+    if (opts.words && !opts.literalOnly && (std::ranges::any_of(fields, isText) || hasValueSynonyms(fields))) {
       const std::string& path = fields.front().target->path;
       for (const Field& f : fields) {
         if (f.target->path == path) continue;
@@ -564,7 +569,8 @@ private:
     if (q.words && q.words->layout) {
       auto* copy = api::build::allocMessage<SimpleQueryWords>(arena);
       *copy = *q.words;
-      copy->layout = nullptr;
+      if (!copy->typed.synonyms) copy->layout = nullptr;
+      else copy->proximity = nullptr;
       q.words = copy;
     } else if (q.clauses) {
       SimpleQueryClauses lists = *q.clauses;
@@ -640,7 +646,8 @@ private:
 
   // If a request may relax the list, a plain place without '+' or a name can be missing.
   template <bool Quote = false>
-  Gathered gather(std::vector<const Operand*> operands, std::span<const std::string_view> optional, bool relaxes = false) {
+  Gathered gather(std::vector<const Operand*> operands, std::span<const std::string_view> optional,
+                  bool relaxes = false, bool withSynonyms = true) {
     auto isFree = [](const Operand* o) { return !o->plus && !o->named && (!Quote || !o->q.quote); };
     bool mayLack = relaxes && std::ranges::any_of(operands, isFree);
     std::vector<TypedText::Unit> units;
@@ -653,10 +660,12 @@ private:
                        .literal = !isFree(o), .caret = o->caret});
     }
     Gathered words{.operands = std::move(operands), .mayLack = mayLack};
-    auto layout = captureLayout ? layoutSource(words) : std::vector<TypedText::Source>{};
+    auto* synonyms = withSynonyms ? opts.synonyms : nullptr;
+    bool recordLayout = captureLayout && (withSynonyms || opts.proximity || opts.captureLayout || resolver().explains());
+    auto layout = recordLayout ? layoutSource(words) : std::vector<TypedText::Source>{};
     words.text = readTypedText(units, words.fields(), analyzer, resolver(), arena, layout, opts.noEditWords, opts.noEditAtCaret,
                                !opts.literalOnly && !opts.words->corrections.spacingOff,
-                               opts.fieldTypos ? &*opts.fieldTypos : nullptr, optional, quoted);
+                               opts.fieldTypos ? &*opts.fieldTypos : nullptr, optional, quoted, synonyms);
     auto& typed = words.text.words;
     typed.rules = *opts.words;
     if (quoted && units.size() == 1) typed.rules.loosest = Reading::TYPED;
@@ -708,9 +717,10 @@ private:
 
   // The operator holds for the places of a unit as for the units of a list: with
   // AND, wi-fi needs both of its places wherever it stands, with OR one.
-  SimpleQueryNode alone(const Operand* operand) {
+  SimpleQueryNode alone(const Operand* operand, bool withSynonyms = true) {
     auto optional = optionalWords(defaultAnd, 1, opts.proximity.has_value());
-    return node(noted(operand->q.quote ? gather<true>({operand}, optional) : gather({operand}, optional)), defaultAnd ? 0 : 1);
+    return node(noted(operand->q.quote ? gather<true>({operand}, optional, false, withSynonyms)
+                                      : gather({operand}, optional, false, withSynonyms)), defaultAnd ? 0 : 1);
   }
 
   // Tells ?explain=resolved which words are looked up together.
@@ -838,6 +848,7 @@ private:
     struct List {
       std::vector<const Operand*> operands{};
       bool stays = false;
+      bool withSynonyms = true;
     };
     std::map<Clause, List, decltype(alike)> lists;
     for (const Clause& c : clauses) {
@@ -848,7 +859,7 @@ private:
     std::vector<std::pair<size_t, Gathered>> voting;  // and where in out
     for (const Clause& clause : clauses) {
       List* list = isPlainWord(clause.operand) ? &lists[clause] : nullptr;
-      if (!list || list->stays) {
+      if (!list || list->stays || (!list->withSynonyms && !beginsValue(*clause.operand))) {
         out.push_back(clause);
         continue;
       }
@@ -858,7 +869,20 @@ private:
       bool sameDocument = here || (Quote && operands.front()->q.quote);
       bool relaxes = whole && clause.required && here;
       auto optional = optionalWords(clause.required, minMatch, opts.proximity && !(opts.literalOnly && some));
-      Gathered words = gather<Quote>(operands, optional, relaxes);
+      Gathered words = gather<Quote>(operands, optional, relaxes, list->withSynonyms);
+      if (list->withSynonyms && opts.synonyms && std::ranges::none_of(words.fields(), isText)
+          && (!words.text.words.synonyms || words.text.words.synonyms->targets.empty())) {
+        // Only a value at the caret would have been gathered without a synonym.
+        // Put the finished values back into their ordinary match leaves.
+        list->withSynonyms = false;
+        std::erase_if(list->operands, [](const Operand* o) { return !beginsValue(*o); });
+        list->stays = operands.empty();
+        if (list->stays || operands.front() != clause.operand) {
+          out.push_back(clause);
+          continue;
+        }
+        words = gather<Quote>(operands, optional, relaxes, false);
+      }
       bool literal = opts.literalOnly && !(sameDocument && words.hasOptional());
       std::vector<const Operand*> together;
       std::vector<std::pair<const Operand*, bool>> others;  // and whether the unit is looked up at all
@@ -870,13 +894,15 @@ private:
         else if (sameDocument && (unit.places == 1 || clause.required == defaultAnd)) together.push_back(operands[u]);
         else others.emplace_back(operands[u], true);
       }
-      if (!together.empty() && !others.empty()) words = gather<Quote>(together, optional, relaxes);
+      if (!together.empty() && !others.empty()) words = gather<Quote>(together, optional, relaxes, list->withSynonyms);
       if (opts.literalOnly && (some || !scoresCloseness(words.fields())) && (together.empty() || !words.hasOptional())) {
         list->stays = true;
         out.push_back(clause);
         continue;
       }
-      for (auto [operand, lookedUp] : others) out.push_back({lookedUp ? alone(operand) : operand->q, clause.required});
+      for (auto [operand, lookedUp] : others) {
+        out.push_back({lookedUp ? alone(operand, list->withSynonyms) : operand->q, clause.required});
+      }
       if (together.empty()) continue;
       words = noted(std::move(words));
       if (!clause.required && votes) voting.emplace_back(out.size(), std::move(words));
@@ -1146,15 +1172,17 @@ private:
     return chain.tail->incrementToken();
   }
 
+  static bool prefixValue(const Field& f) { return f.prefix && f.valueWord(); }
+  static bool beginsValue(const Lowered& word) {
+    return word.caret != 0 && std::ranges::any_of(word.fields, prefixValue);
+  }
+
   // A word without quotes, '*' and '~'.  One with a space in it is meant as it is.
   Lowered word(const Binding& binding, std::string_view text, const Unit& unit, const Scope& scope, size_t caret = 0) {
     Lowered out = match(binding, text);
     if (!opts.words || scope.excluded || unit.sign == Sign::PROHIBITED || binding.filter) return out;
     if (opts.literalOnly && opts.optionalBetween.empty() && !scoresCloseness(binding.fields)) return out;
-    auto prefixValue = [](const Field& f) {
-      return f.prefix && (f.type().type() == FieldType::STRING || f.type().type() == FieldType::ID);
-    };
-    if (std::ranges::none_of(binding.fields, isText)
+    if (std::ranges::none_of(binding.fields, isText) && !hasValueSynonyms(binding.fields)
         && (caret == 0 || std::ranges::none_of(binding.fields, prefixValue))) return out;
     for (Cursor cur(text); !cur.atEnd(); cur.advance()) {
       if (cur.wsLen()) return out;
@@ -1366,6 +1394,7 @@ private:
       field.proximity = specified->proximity;
       field.typos = specified->typos;
       field.spacing = specified->spacing;
+      field.synonyms = specified->synonyms;
       field.prefixLengthWeight = specified->prefixLengthWeight;
     }
     return Binding{name, list({field}), qualifier->filter};
