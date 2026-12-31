@@ -176,6 +176,25 @@ void SearchRequest::resolveRemainingTermReads(const TermReadBatch::Demand& initi
       }
     }
   }
+  resolveDeclaredTermReads(reads, &initiating);
+}
+
+void SearchRequest::lexicalReads(std::function_ref<void(ReadDeclarer&)> declare,
+                                 std::function_ref<void()> resolve) {
+  assert(round.stage == Stage::LOGICAL || round.stage == Stage::INACTIVE);
+  auto before = std::exchange(round.stage, Stage::LEXICAL_READS);
+  auto restore = scope_guard([&] { round.stage = before; });
+  checkTermRead(this);
+  if (reader->readFlags() & IndexReader::BASE) {
+    RequestMemResource projectionMemory(memoryTracker, "term reads", "lexical read projection");
+    ReadDeclarer reads(&projectionMemory);
+    declare(reads);
+    resolveDeclaredTermReads(reads);
+  }
+  resolve();
+}
+
+void SearchRequest::resolveDeclaredTermReads(const ReadDeclarer& reads, const TermReadBatch::Demand* initiating) {
   boost::container::small_vector<TermFactsCache*, 1> caches;
   if (termFacts) caches.push_back(&*termFacts);
   if (scopedStates) {
@@ -183,7 +202,10 @@ void SearchRequest::resolveRemainingTermReads(const TermReadBatch::Demand& initi
       if (state.termFacts) caches.push_back(&*state.termFacts);
     }
   }
-  TermReadResolver::resolveDeclared(readScope, {caches.data(), caches.size()}, checkpoint, &initiating, &reads);
+  if (!caches.empty()) {
+    TermReadResolver::resolveDeclared(readScope, {caches.data(), caches.size()},
+                                     {this, checkTermRead}, initiating, &reads);
+  }
 }
 
 OpRecord::OpRecord(SearchRequest& req, std::string_view name, MultiTermBudget* whole)

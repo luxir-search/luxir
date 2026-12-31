@@ -73,6 +73,9 @@ struct SimpleQueryUnit {
   std::string_view suffix{};       // PREFIX, FUZZY: what follows them, '*' or '~1'
   RangeSyntax tokenRange{};
   RangeSyntax valueRange{};       // when a name precedes the value
+  // A qualifier that claimed whitespace. The menu uses the joined bytes up to the caret.
+  std::optional<std::string_view> joinedPrefix{};
+  bool joinedBeginning = false;
 
   std::string_view name() const { return head.substr(0, head.size() - !head.empty()); }
 };

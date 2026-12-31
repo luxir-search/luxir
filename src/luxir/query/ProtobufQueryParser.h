@@ -44,6 +44,8 @@ struct SimpleQueryNode;
 struct SimpleQueryReadings;
 struct SimpleQueryResult;
 struct SimpleQueryOptions;
+struct GreedyQualifierRun;
+struct GreedyQualifierArms;
 struct TypedBox;
 class TypoSteps;
 
@@ -100,11 +102,12 @@ class ProtobufQueryParser {
   struct InstantSettings;
   InstantSettings instantSettings(const luxir::api::InstantQuery& iq);
   Query* parseInstantQuery(const luxir::api::InstantQuery& iq, StepSlot steps);
-  Query* parseTyped(std::string_view q, const SimpleQueryOptions& options, TypedBox& box, StepSlot steps = {});
+  SimpleQueryResult lowerTyped(std::string_view q, const SimpleQueryOptions&);
+  void resolveGreedy(std::span<GreedyQualifierRun>, GreedyQualifierArms);
   Query* parseTyped(const SimpleQueryResult& result, TypedBox* box, bool searchBox, StepSlot steps = {});
   Query* parse(const SimpleQueryNode& node, StepSlot steps = {});
   struct JoinSource;
-  Query* parseReadings(const SimpleQueryReadings& reads, const JoinSource* join);
+  Query* parseReadings(const SimpleQueryReadings& reads, const JoinSource* join, bool forProbe = false);
   Query* parseExpr(const luxir::api::ExprQuery& exprQuery, const luxir::api::Query& node, StepSlot steps);
   Query* parseConstantScore(const luxir::api::ConstantScoreQuery& constantScoreQuery, StepSlot steps);
   Query* parseToParent(const luxir::api::ToParentQuery& query);

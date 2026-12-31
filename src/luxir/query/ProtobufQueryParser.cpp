@@ -9,10 +9,13 @@
 #include <cstring>
 #include <format>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <variant>
 
 #include "luxir/analysis/AnalysisRegistry.h"
+#include "luxir/query/ReadDeclarer.h"
+#include "luxir/util/Signal.h"
 
 // Reached through the `luxir/...` path (not dir-relative quotes) so they resolve via the
 // -isystem src include, matching how every other TU sees them. A dir-relative quote makes
@@ -676,7 +679,7 @@ luxir::Query* ProtobufQueryParser::parseSimpleQuery(const luxir::api::SimpleQuer
   setTypoOptions(options, sq, false);
 
   TypedBox box{.required = steps.required};
-  Query* typed = parseTyped(sq.q, options, box);
+  Query* typed = parseTyped(lowerTyped(sq.q, options), &box, false);
   if (context.boxes) context.boxes->push_back(box);
   if (typed) return typed;
   // nothing parsed (e.g. all-whitespace q)
@@ -771,8 +774,9 @@ ProtobufQueryParser::InstantSettings ProtobufQueryParser::instantSettings(
     throw RequestError("Set 'prefix.length_weight' on an instant_query field entry.");
   }
   if (iq.caret && *iq.caret < 0) throw RequestError("instant_query 'caret' must not be negative");
+  options.valuePosition = iq.caret ? fuzzy_units::prefixBytes(iq.q, *iq.caret) : iq.q.size();
   if (!iq.prefix || !iq.prefix->off) {
-    options.caret = iq.caret ? fuzzy_units::prefixBytes(iq.q, *iq.caret) : iq.q.size();
+    options.caret = options.valuePosition;
   }
   bool ordered = setTypoOptions(options, iq, true);
   if (iq.factors) setInstantFactors(options, *iq.factors, ordered);
@@ -850,7 +854,7 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
       context.warnings = warnings;
       relaxing = nullptr;
     });
-    auto* typed = parseTyped(iq.q, options, box, steps);
+    auto* typed = parseTyped(lowerTyped(iq.q, options), &box, true, steps);
     if (!typed) return pool.make<luxir::AllQuery>();
     typed->planQuietly();
     // Filters and exclusions alone score 0, so multiplying could not order them.
@@ -875,8 +879,8 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
 TypedFacetQuery ProtobufQueryParser::parseTypedFacet(const luxir::api::InstantQuery& iq) {
   auto [options, relax] = instantSettings(iq);
   options.hasPopularity = false;
-  options.facetCaret = iq.caret ? fuzzy_units::prefixBytes(iq.q, *iq.caret) : iq.q.size();
-  auto input = luxir::parseSimpleQuery(iq.q, options, pool);
+  options.facetCaret = options.valuePosition;
+  auto input = lowerTyped(iq.q, options);
   if (!input.facet) return {};
   relax.typosBelow.reset();
   relax.missingBelow = 0;
@@ -896,10 +900,123 @@ TypedFacetQuery ProtobufQueryParser::parseTypedFacet(const luxir::api::InstantQu
 // that a user types would fail a request, depending on the queries around it.
 // That is safe: its nesting is bounded, and as it holds no query of its own
 // kind, a path from the root of the request gets this allowance at most once.
-luxir::Query* ProtobufQueryParser::parseTyped(std::string_view q, const SimpleQueryOptions& options,
-                                             TypedBox& box, StepSlot steps) {
-  SimpleQueryResult result = luxir::parseSimpleQuery(q, options, pool, options.caret);
-  return parseTyped(result, &box, options.searchBox, steps);
+SimpleQueryResult ProtobufQueryParser::lowerTyped(std::string_view q, const SimpleQueryOptions& options) {
+  auto* req = context.view.owner();
+  auto* view = context.view.get();
+  if (!req || !view || options.excluded || std::ranges::none_of(options.qualifiers, [&](const auto& entry) {
+        return entry.second.greedy.value_or(options.searchBox);
+      })) {
+    return luxir::parseSimpleQuery(q, options, pool, options.facetCaret ? std::nullopt : options.caret);
+  }
+  const void* fields = options.searchBox ? static_cast<const void*>(options.instantFields.data()) : options.fields.data();
+  auto key = SearchRequest::GreedyInputKey{q, options.qualifiers.data(), fields, view, options.caret,
+                                          options.valuePosition, options.min_prefix_length, options.searchBox};
+  auto kept = req->greedyInputs.find(key);
+  auto resolve = [&](std::span<GreedyQualifierRun> runs, GreedyQualifierArms arms) { resolveGreedy(runs, arms); };
+  auto save = [&](SimpleQueryInput&& input) { req->greedyInputs.emplace(key, std::move(input)); };
+  GreedyQualifierReads greedy{kept == req->greedyInputs.end() ? nullptr : &kept->second, resolve, save};
+  return luxir::parseSimpleQuery(q, options, pool, options.caret, &greedy);
+}
+
+void ProtobufQueryParser::resolveGreedy(std::span<GreedyQualifierRun> runs, GreedyQualifierArms arms) {
+  using Reading = api::TypedValue::Reading;
+  // Dictionary probes use the same typed-input allowance as the retained clauses.
+  int left = std::exchange(context.nestingBudget, SIMPLE_QUERY_UNIT_NESTING);
+  auto restore = scope_guard([&]() noexcept { context.nestingBudget = left; });
+  auto& req = *context.view.owner();
+  auto& planning = *req.createPlanningContext(*context.view.get());
+  std::map<std::string_view, Query::PlanningContext*> sources{{planning.topReader.path(), &planning}};
+  for (const auto& run : runs) for (const auto& cut : run.cuts) for (const auto& f : cut.fields) {
+    // The candidate's row joins must be registered while the request is being built.
+    if (!sources.contains(f.target->path)) {
+      sources.emplace(f.target->path, joinSource(*req.pinView(f.target->path), planning.topReader).planning);
+    }
+  }
+  auto probe = [&](const GreedyQualifierRun& run, const GreedyQualifierCut& cut, bool beginning,
+                   const api::Query** folded = nullptr) -> const FirstFoundQuery* {
+    auto readings = arms.build(run, cut, folded);
+    if (beginning && !readings.beginning) return nullptr;
+    readings.beginningFirst = beginning;
+    auto build = [&](const JoinSource* join = nullptr) { return parseReadings(readings, join, true); };
+    auto* query = run.path ? static_cast<ToParentQuery*>(inPath(*run.path, {RowReduction::MAXIMUM}, build))->getChild() : build();
+    return static_cast<const FirstFoundQuery*>(query);
+  };
+  QueryBuilder builder(pool, schema, context.coerceContext, context.opName, nullptr, &context.fields);
+  req.lexicalReads([&](ReadDeclarer& reads) {
+    for (const auto& run : runs) for (const auto& cut : run.cuts) if (cut.whole) {
+      for (const auto& f : cut.fields) reads.term(*sources.at(f.target->path), f.target->physicalName, f.term, TERM_STATS);
+    }
+  }, [&] {
+    for (auto& run : runs) {
+      std::vector<bool> possible(run.cuts.size(), true);
+      // With a scan limit even an unsuccessful case lookup can spend part of
+      // the allowance. Keep those lookups in their original order.
+      if (req.multiTermBudget.getLimits().maxTermsExamined == 0) {
+        boost::container::small_vector<GreedyQualifierField, 8> absent;
+        for (size_t j = 0; j < run.cuts.size(); ++j) {
+          const auto& cut = run.cuts[j];
+          if (cut.whole && cut.after == run.first + 1) continue;
+          possible[j] = std::ranges::any_of(cut.fields, [&](const auto& f) {
+            if (!f.caseless || !f.target->fieldType->supports(FieldType::PREFIX)) return true;
+            if (std::ranges::any_of(absent, [&](const auto& bound) {
+                  return f.target == bound.target && f.term.starts_with(bound.term);
+                })) return false;
+            if (f.target->fieldType->longTerms == TermPolicy::HASH128
+                && f.term.size() > PackedTerm::HASH128_PREFIX_LEN - 3) return true;
+            Query* prefix = nullptr;
+            try {
+              prefix = builder.createPrefixQuery(*f.target, cut.text, 0, true);
+            } catch (const ResourceExhaustedError&) {
+              throw;
+            } catch (const std::runtime_error&) {
+              // A pattern refused at construction establishes no bound.
+              return true;
+            }
+            auto* expansion = dynamic_cast<MultiTermQuery*>(prefix);
+            if (!expansion) return true;
+            Signal::emit("greedyQualifierPrefixLookup");
+            auto& scoped = *Query::Context::create(&req.arena, *sources.at(f.target->path));
+            if (expansion->termWitness(scoped).value_or(true)) return true;
+            absent.push_back(f);
+            return false;
+          });
+        }
+      }
+      std::optional<size_t> whole;
+      const api::Query* folded = nullptr;
+      for (size_t j = run.cuts.size(); j-- > 0;) {
+        if (!possible[j] || !run.cuts[j].whole) continue;
+        auto reading = probe(run, run.cuts[j], false, &folded)->wholeReading(planning, req.arena);
+        if (reading == Reading::AS_TYPED || reading == Reading::OTHER_CASE) {
+          whole = j;
+          break;
+        }
+      }
+      size_t firstLonger = whole ? *whole + 1 : 0;
+      Query* foldedWhole = nullptr;
+      for (size_t j = run.cuts.size(); j > firstLonger;) {
+        --j;
+        if (!possible[j] || !run.cuts[j].caretBeginning) continue;
+        auto* beginning = probe(run, run.cuts[j], true);
+        if (!beginning) continue;
+        if (whole && !foldedWhole) foldedWhole = parse(SimpleQueryNode{.unit = folded, .path = run.path});
+        if (beginning->admitMoreFrequentBeginning(foldedWhole, planning, req.arena)) {
+          run.chosen = j;
+          run.beginning = true;
+          break;
+        }
+      }
+      if (!run.chosen && whole && run.cuts[*whole].after > run.first + 1) run.chosen = whole;
+      if (context.fields.explains()) {
+        std::string note = std::format("op {}: qualifier runs", context.opName);
+        for (const auto& cut : run.cuts) std::format_to(std::back_inserter(note), " '{}'", cut.text);
+        if (run.chosen) std::format_to(std::back_inserter(note), "; chose '{}'{}", run.cuts[*run.chosen].text,
+                                       run.beginning ? " as a beginning" : "");
+        else note += "; kept the first word";
+        context.fields.note(std::move(note));
+      }
+    }
+  });
 }
 
 Query* ProtobufQueryParser::parseTyped(const SimpleQueryResult& result, TypedBox* box, bool searchBox,
@@ -907,6 +1024,7 @@ Query* ProtobufQueryParser::parseTyped(const SimpleQueryResult& result, TypedBox
   if (box) {
     box->values = result.values;
     box->caretValue = result.caretValue;
+    box->joinedValues = result.joinedValues;
   }
   for (const auto& w : result.warnings) context.warn(w.code, w.message);
   if (!result.root || (result.silent && searchBox)) return nullptr;
@@ -933,7 +1051,7 @@ ProtobufQueryParser::JoinSource ProtobufQueryParser::joinSource(IndexReader& sou
   return {req.createPlanningContext(source), &relation};
 }
 
-Query* ProtobufQueryParser::parseReadings(const SimpleQueryReadings& readings, const JoinSource* rowSource) {
+Query* ProtobufQueryParser::parseReadings(const SimpleQueryReadings& readings, const JoinSource* rowSource, bool forProbe) {
   using Kind = FirstFoundQuery::Kind;
   auto* exact = parse(*readings.exact);
   auto* req = context.view.owner();
@@ -947,7 +1065,7 @@ Query* ProtobufQueryParser::parseReadings(const SimpleQueryReadings& readings, c
   if (readings.beginning) arms.push_back({parse(*readings.beginning), Kind::BEGINNING});
   if (readings.limitedBeginning) arms.push_back({nullptr, Kind::LIMITED});
   if (readings.beginningFirst) std::rotate(arms.begin(), arms.end() - 1, arms.end());
-  if (arms.size() == 1 && readings.nearest.empty()) return exact;
+  if (!forProbe && arms.size() == 1 && readings.nearest.empty()) return exact;
 
   auto nearest = pool.make_span<FirstFoundQuery::NearestField>(readings.nearest.size());
   std::ranges::transform(readings.nearest, nearest.begin(), [&](const auto& f) {
@@ -963,7 +1081,7 @@ Query* ProtobufQueryParser::parseReadings(const SimpleQueryReadings& readings, c
   });
   auto* choice = pool.make<FirstFoundQuery>(pool.copy_span(std::span(arms.data(), arms.size())), nearest,
       req->multiTermBudget.getLimits(), rowSource ? rowSource->planning : nullptr);
-  if (!typedChoices.empty()) typedChoices[readings.value] = choice;
+  if (!forProbe && !typedChoices.empty()) typedChoices[readings.value] = choice;
   return choice;
 }
 

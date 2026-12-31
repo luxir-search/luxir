@@ -53,6 +53,7 @@ class SimpleQueryLowering {
     std::span<const Field> fields;
     bool filter = false;  // an exact value of any of them, which only restricts
     std::optional<FieldTypoPolicy> typos = {};
+    bool greedy = false;
   };
 
   // What units without a name of their own search: the request's fields, or
@@ -72,6 +73,8 @@ class SimpleQueryLowering {
     std::string_view name{};          // the spelling in the input, if it names its own field
     bool excluded = false;
     bool closedQuote = false;
+    bool joined = false;
+    bool joinedBeginning = false;
   };
 
   struct ValueReading {
@@ -157,6 +160,7 @@ class SimpleQueryLowering {
   std::span<const Operand> source;
   api::build::SpanBuilder<api::Warning> warnings;
   api::build::SpanBuilder<api::TypedValue> values;
+  api::build::SpanBuilder<size_t> joinedValues;
   std::string_view inputText;
   std::optional<size_t> valueCaret;  // byte offset, also inside excluded values
   std::optional<size_t> caretValue;
@@ -180,7 +184,7 @@ class SimpleQueryLowering {
 public:
   SimpleQueryLowering(const SimpleQueryOptions& opts, std::pmr::memory_resource& arena)
       : opts(opts), arena(arena), defaultAnd(opts.operator_ == api::Match_::Operator::AND),
-        captureLayout(false), warnings(arena), values(arena) {
+        captureLayout(false), warnings(arena), values(arena), joinedValues(arena) {
     assert(!opts.fields.empty() || !opts.instantFields.empty());
     assert(opts.schema != nullptr);
     if (!opts.fieldResolver) localFields.emplace(*opts.schema);
@@ -197,6 +201,10 @@ public:
       try {
         auto typos = qualifierPolicy(name, qualifier);
         if (qualifier.fields.empty()) {
+          if (qualifier.greedy.value_or(false) && !name.contains('*')) {
+            const auto* target = fieldFor(name, OpClass::SEARCH);
+            checkGreedy(qualifier, target && (qualifier.filter || !canScore(target)) && greedyField(*target));
+          }
           if (typos) {
             const auto* target = name.contains('*') ? nullptr : fieldFor(name, OpClass::SEARCH);
             if (target && (qualifier.filter || !canScore(target))) checkFilterTypos(std::span(&target, 1));
@@ -225,12 +233,14 @@ public:
     });
   }
 
-  SimpleQueryResult run(std::string_view q, std::optional<size_t> caret) {
+  void start(std::string_view q, std::optional<size_t> caret) {
     inputText = q;
     // A menu keeps the box's value caret without giving the lexer a word to complete.
     auto valuesAt = opts.facetCaret ? opts.caret : caret;
     if (opts.searchBox && !opts.excluded && valuesAt) valueCaret = std::min(*valuesAt, q.size());
-    auto input = parseSimpleQueryInput(q, arena, {opts.searchBox}, caret);
+  }
+
+  SimpleQueryResult finish(const SimpleQueryInput& input) {
     if (opts.facetCaret) {
       findFacetSlot(input.units, *opts.facetCaret, nullptr, {}, nullptr);
       if (!facet) return {};
@@ -239,7 +249,7 @@ public:
     // Beside the only unit there is nothing that could stand without it.  With a
     // name, which may be text, it is two.
     dropsSilent = opts.searchBox || !single || !single->head.empty();
-    if (input.caret) {
+    if (input.caret && !opts.facetCaret) {
       caretUnit = &input.units[input.caret->unit];
       caretOffset = input.caret->offset;
       singleWordAtCaret = single == caretUnit && caretUnit->kind == Kind::WORD;
@@ -251,10 +261,179 @@ public:
     if (captureLayout && resolver().explains()) noteLayout(root.q);
     // A menu only asks which documents match, and everything is easier to see bare.
     bool bare = !root.filter || facet;
-    return {bare ? root.q : withoutScore(root.q), root.silent, warnings.finish(), values.finish(), caretValue, facet};
+    return {bare ? root.q : withoutScore(root.q), root.silent, warnings.finish(), values.finish(),
+            caretValue, joinedValues.finish(), facet};
+  }
+
+  std::vector<GreedyQualifierRun> greedyRuns(const SimpleQueryInput& input) {
+    std::vector<GreedyQualifierRun> runs;
+    if (!opts.excluded) findRuns(input.units, 0, input.raw.size(), runs);
+    return runs;
+  }
+
+  SimpleQueryReadings greedyArms(const GreedyQualifierRun& run, const GreedyQualifierCut& cut,
+                                 const api::Query** folded) {
+    auto binding = bindingOf(run.name);
+    ValueReading read{&*binding, Kind::WORD, cut.text, fittingFields(*binding, cut.text)};
+    auto arms = stringArms(read, cut.active, folded);
+    arms.exact = match(read).q.unit;
+    return arms;
+  }
+
+  void joinRuns(SimpleQueryInput& input, std::span<const GreedyQualifierRun> runs) {
+    if (std::ranges::none_of(runs, [](const auto& run) { return run.chosen.has_value(); })) return;
+    std::vector<Unit> kept;
+    kept.reserve(input.units.size());
+    std::vector<size_t> offsets(input.units.size() + 1);
+    auto run = runs.begin();
+    for (size_t i = 0; i < input.units.size();) {
+      offsets[i] = kept.size();
+      auto& unit = kept.emplace_back(input.units[i]);
+      if (run == runs.end() || run->first != i) {
+        ++i;
+        continue;
+      }
+      auto chosen = run->chosen;
+      const auto& edit = *run++;
+      if (!chosen) {
+        ++i;
+        continue;
+      }
+      const auto& cut = edit.cuts[*chosen];
+      auto parts = std::span(input.units).subspan(i, cut.after - i);
+      unit.joinedPrefix = prefixThroughCaret(parts, cut);
+      unit.joinedBeginning = edit.beginning;
+      unit.value.end = unit.raw.end = cut.end;
+      unit.text = cut.text;
+      unit.token = api::build::arenaStr(arena, fmt::format("{}{}", unit.head, cut.text));
+      if (input.caret && input.caret->unit >= i && input.caret->unit < cut.after) input.caret.reset();
+      i = cut.after;
+    }
+    offsets.back() = kept.size();
+    for (size_t i = 0; i < input.units.size(); ++i) {
+      const auto& unit = input.units[i];
+      if (unit.kind == Kind::GROUP) kept[offsets[i]].members = offsets[i + unit.members + 1] - offsets[i] - 1;
+    }
+    if (input.caret) input.caret->unit = offsets[input.caret->unit];
+    input.units = std::move(kept);
   }
 
 private:
+  static bool plain(const Unit& unit, bool named) {
+    const auto& range = named ? unit.valueRange : unit.tokenRange;
+    return unit.kind == Kind::WORD && !unit.text.empty() && unit.suffix.empty()
+        && range.separator == Unit::RangeSyntax::NO_SEPARATOR
+        && range.comparison == Unit::RangeSyntax::Comparison::NONE;
+  }
+
+  bool whitespace(size_t from, size_t to) const {
+    if (from >= to) return false;
+    Cursor gap(inputText.substr(from, to - from));
+    gap.skipWs();
+    return gap.atEnd();
+  }
+
+  std::span<const Field> fittingFields(const Binding& binding, std::string_view text) {
+    boost::container::small_vector<Field, 8> fields;
+    std::ranges::copy_if(binding.fields, std::back_inserter(fields), [&](const auto& field) {
+      return normalized(field, text).size() <= PackedTerm::MAX_LEN;
+    });
+    return list(fields);
+  }
+
+  void findRuns(std::span<const Unit> units, size_t base, size_t boundary, std::vector<GreedyQualifierRun>& runs) {
+    auto pipe = [&](size_t i) { return i < units.size() && units[i].kind == Kind::PIPE; };
+    for (size_t i = 0; i < units.size(); ++i) {
+      const auto& head = units[i];
+      if (head.kind == Kind::GROUP) {
+        if (head.head.empty() && head.sign != Sign::PROHIBITED) {
+          findRuns(units.subspan(i + 1, head.members), base + i + 1, head.value.end, runs);
+        }
+        i += head.members;
+        continue;
+      }
+      if (head.head.empty() || head.sign == Sign::PROHIBITED || !plain(head, true) || (i > 0 && pipe(i - 1))) continue;
+      size_t after = i + 1;
+      while (after < units.size() && !pipe(after + 1)) {
+        const auto& next = units[after];
+        if (!next.head.empty() || next.sign != Sign::NONE || !plain(next, false)
+            || !whitespace(units[after - 1].raw.end, next.raw.start)) break;
+        ++after;
+      }
+      auto gapAfter = [&](size_t at) {
+        return valueCaret && !pipe(at + 1) && *valueCaret <= (at + 1 < units.size() ? units[at + 1].raw.start : boundary)
+            && whitespace(units[at].raw.end, *valueCaret);
+      };
+      if (after == i + 1 && !gapAfter(i)) continue;
+      auto binding = bindingOf(head.name());
+      if (!binding || !binding->greedy) continue;
+      auto run = GreedyQualifierRun{head.name(), commonPath(binding->fields), base + i, {}, {}};
+      auto cut = [&](std::string_view text, size_t next, size_t end, bool whole, bool caretBeginning) {
+        boost::container::small_vector<GreedyQualifierField, 8> fields;
+        bool hasPrefix = false, shortPrefix = false;
+        for (const auto& field : binding->fields) {
+          auto term = text;
+          if (auto* chain = resolver().chain(*field.target)) {
+            std::string normalizedTerm(text);
+            chain->normalizeTerm(normalizedTerm);
+            if (normalizedTerm.size() > PackedTerm::MAX_LEN) continue;
+            if (normalizedTerm != text) term = api::build::arenaStr(arena, normalizedTerm);
+          }
+          if (term.size() > PackedTerm::MAX_LEN) continue;
+          fields.push_back({field.target, term, caseable(field, term)});
+          if (field.prefix && field.type().supports(FieldType::PREFIX) && !term.empty()) {
+            hasPrefix = true;
+            shortPrefix |= opts.min_prefix_length > 0 && term.size() < (size_t)opts.min_prefix_length;
+          }
+        }
+        if (fields.empty()) return;
+        bool active = valueCaret && *valueCaret >= head.value.start && *valueCaret <= end;
+        std::span<const GreedyQualifierField> saved;
+        std::ranges::copy(fields, api::build::allocArray(saved, fields.size(), arena));
+        run.cuts.push_back({saved, text, base + next, end, whole, active,
+                            caretBeginning && hasPrefix && !shortPrefix});
+      };
+      std::string joined;
+      boost::container::small_vector<size_t, 8> ends;
+      for (const auto& word : units.subspan(i, after - i)) {
+        if (!ends.empty()) joined += ' ';
+        joined += word.text;
+        ends.push_back(joined.size());
+      }
+      if (gapAfter(after - 1)) joined += ' ';
+      auto text = api::build::arenaStr(arena, joined);
+      for (size_t at = i; at < after; ++at) {
+        const auto& word = units[at];
+        size_t length = ends[at - i];
+        bool activeWord = at != i && valueCaret && *valueCaret >= word.value.start && *valueCaret <= word.value.end;
+        cut(text.substr(0, length), at + 1, word.value.end, true, activeWord);
+        if (gapAfter(at)) cut(text.substr(0, length + 1), at + 1, *valueCaret, false, true);
+      }
+      if (std::ranges::any_of(run.cuts, [&](const auto& cut) {
+            return (cut.whole && cut.after > run.first + 1) || cut.caretBeginning;
+          })) runs.push_back(std::move(run));
+    }
+  }
+
+  std::string_view prefixThroughCaret(std::span<const Unit> parts, const GreedyQualifierCut& cut) {
+    size_t caret = opts.valuePosition.value_or(inputText.size());
+    if (caret >= cut.end) return cut.text;
+    std::string prefix;
+    size_t previousEnd = parts.front().value.start;
+    for (const auto& part : parts) {
+      if (caret <= part.value.start) {
+        if (!prefix.empty() && caret > previousEnd) prefix += ' ';
+        break;
+      }
+      if (!prefix.empty()) prefix += ' ';
+      auto raw = inputText.substr(part.value.start, std::min(caret, part.value.end) - part.value.start);
+      prefix += part.text.substr(0, typedValuePrefixBytes(raw));
+      if (caret <= part.value.end) break;
+      previousEnd = part.value.end;
+    }
+    return api::build::arenaStr(arena, prefix);
+  }
+
   // ---- request settings ----
 
   // An explicit field setting applies wherever this text names the same target.
@@ -479,7 +658,19 @@ private:
       }
     }
     if (!filter) checkWordPaths(fields);
-    return {name, list(fields), filter, filter ? typos : std::nullopt};
+    bool eligible = filter && !fields.empty() && std::ranges::all_of(fields, [](const auto& f) { return greedyField(*f.target); });
+    checkGreedy(qualifier, eligible);
+    return {name, list(fields), filter, filter ? typos : std::nullopt, eligible && qualifier.greedy.value_or(opts.searchBox)};
+  }
+
+  static bool greedyField(const ResolvedFieldHandle& field) {
+    return field.fieldType->type() == FieldType::STRING && field.fieldType->indexed() && field.flatPrefix.empty();
+  }
+
+  static void checkGreedy(const api::Qualifier& qualifier, bool eligible) {
+    if (!eligible && qualifier.greedy.value_or(false)) {
+      throw RequestError("'greedy': true requires a filter on indexed, unflattened STRING fields");
+    }
   }
 
   // The fields of a list that hold the exact value of a filter.
@@ -537,7 +728,7 @@ private:
       }
       size_t end = std::min(caret, unit.value.end);
       auto raw = inputText.substr(unit.value.start, end - unit.value.start);
-      auto prefix = unit.text.substr(0, typedValuePrefixBytes(raw));
+      auto prefix = unit.joinedPrefix.value_or(unit.text.substr(0, typedValuePrefixBytes(raw)));
       if (!unit.head.empty()) {
         if (auto named = bindingOf(unit.name())) setFacetSlot(unit, *named, unit.name(), span, prefix, excluded);
       } else if (scope) {
@@ -1742,7 +1933,9 @@ private:
         applyQualifierTypos(field, *qualifier->typos);
       }
     }
-    return Binding{name, list(std::span(&field, 1)), filter, typos};
+    bool eligible = filter && greedyField(*target);
+    checkGreedy(*qualifier, eligible);
+    return Binding{name, list(std::span(&field, 1)), filter, typos, eligible && qualifier->greedy.value_or(opts.searchBox)};
   }
 
   // name:* as a query, or null (degrade to text).
@@ -2039,6 +2232,8 @@ private:
       if (named) typed.name = unit.name();
     }
     typed.closedQuote = phrase && !unit.openQuote;
+    typed.joined = unit.joinedPrefix.has_value();
+    typed.joinedBeginning = unit.joinedBeginning;
     typed.excluded = scope.excluded || (unit.sign == Sign::PROHIBITED && (!unit.minusUnlessNamed || named));
     return typed;
   }
@@ -2051,6 +2246,7 @@ private:
     reportedPoint += fuzzy_units::count(inputText.substr(typed.source->start, typed.source->end - typed.source->start));
     reportedByte = typed.source->end;
     values.emplace_back(api::TypedValue{start, reportedPoint, typed.name.empty() ? binding.name : typed.name, change});
+    if (typed.joined) joinedValues.emplace_back(values.size() - 1);
     return values.size() - 1;
   }
 
@@ -2103,16 +2299,9 @@ private:
     return a.empty() && b.empty();
   }
 
-  SimpleQueryNode stringReadings(const ValueReading& read, const ParsedValue& typed) {
-    const Binding& binding = *read.binding;
-    bool enabled = binding.typos && !binding.typos->corrections.off && !opts.excluded && !typed.excluded;
-    if ((!opts.searchBox && !enabled) || !typed.source || !binding.filter || read.fields.empty()
-        || !std::ranges::all_of(read.fields, [](const Field& f) {
-          return f.valueWord() && f.type().indexed() && f.target->flatPrefix.empty();
-        })) {
-      return {};
-    }
-    const api::Val* literal = value(typed.text);
+  SimpleQueryReadings stringArms(const ValueReading& read, bool mayBegin, const api::Query** folded = nullptr,
+                                const FieldTypoPolicy* policy = nullptr) {
+    const api::Val* literal = value(read.text);
     auto arm = [&](std::span<const Field> fields, auto&& make) -> const api::Query* {
       if (fields.empty()) return nullptr;
       ValueReading selected = read;
@@ -2121,29 +2310,33 @@ private:
     };
     boost::container::small_vector<Field, 8> caseless, prefixes;
     boost::container::small_vector<SimpleQueryReadings::NearestField, 8> nearest;
-    auto path = commonPath(binding.fields);
-    bool mayBegin = mayComplete(binding, typed);
-    bool mayCorrect = enabled && !typed.closedQuote;
+    auto path = policy ? commonPath(read.binding->fields) : std::nullopt;
     for (const auto& f : read.fields) {
-      auto term = normalized(f, typed.text);
+      auto term = normalized(f, read.text);
       bool canIgnoreCase = caseable(f, term);
       if (canIgnoreCase) caseless.push_back(f);
       if (mayBegin && f.prefix && f.type().supports(FieldType::PREFIX) && !term.empty()) {
         prefixes.push_back(f);
       }
-      if (!mayCorrect || !canIgnoreCase || !f.type().supports(FieldType::FUZZY)) continue;
-      const auto& policy = *binding.typos;
+      if (!policy || !canIgnoreCase || !f.type().supports(FieldType::FUZZY)) continue;
       using Mode = TypedWords::NoEdits;
-      auto protects = [&](Mode mode) { return ((uint8_t)policy.corrections.noEdits & (uint8_t)mode) != 0; };
-      auto [one, two] = policy.corrections.lengths.value_or(std::pair(4, 7));
+      auto protects = [&](Mode mode) { return ((uint8_t)policy->corrections.noEdits & (uint8_t)mode) != 0; };
+      auto [one, two] = policy->corrections.lengths.value_or(std::pair(4, 7));
       int length = fuzzy_units::count(term);
       if (length < one || (protects(Mode::DIGIT_WORDS) && hasDecimalDigit(term))) continue;
-      if (std::ranges::any_of(policy.noEditWords, [&](auto word) { return sameLetters(term, normalized(f, word)); })) continue;
+      if (std::ranges::any_of(policy->noEditWords, [&](auto word) { return sameLetters(term, normalized(f, word)); })) continue;
       nearest.push_back({f.name.substr(namePrefix(path)), api::build::arenaStr(arena, term), length >= two ? 2 : 1,
                          protects(Mode::DIGITS), protects(Mode::FIRST_LETTER)});
     }
-    if (caseless.empty() && prefixes.empty() && nearest.empty()) return {};
-    bool limited = !prefixes.empty() && tooShort({binding.name, prefixes, true}, typed.text);
+    bool limited = !prefixes.empty() && tooShort({read.binding->name, prefixes, true}, read.text);
+    auto ignoresCase = [&](const Field& f) {
+      return std::ranges::any_of(caseless, [&](const Field& eligible) { return eligible.target == f.target; });
+    };
+    if (folded) *folded = arm(read.fields, [&](const Field& f) {
+      auto leaf = matchLeaf(f, literal, api::Match_::Operator::AND);
+      leaf.case_insensitive = ignoresCase(f);
+      return leaf;
+    });
     const auto* otherCase = arm(caseless, [&](const Field& f) {
       auto leaf = matchLeaf(f, literal, api::Match_::Operator::AND);
       leaf.case_insensitive = true;
@@ -2152,20 +2345,36 @@ private:
     const auto* beginning = limited ? nullptr : arm(prefixes, [&](const Field& f) {
       api::PrefixQuery leaf;
       leaf.field = f.name;
-      leaf.prefix = typed.text;
-      leaf.case_insensitive = std::ranges::any_of(caseless, [&](const Field& eligible) {
-        return eligible.target == f.target;
-      });
+      leaf.prefix = read.text;
+      leaf.case_insensitive = ignoresCase(f);
       return leaf;
     });
-    auto exact = match(read).q;
-    size_t slot = report(binding, typed, ValueChange::AS_TYPED);
-    bool plainBeginning = typed.kind == Kind::WORD && !prefixes.empty();
-    if (plainBeginning && !opts.facetCaret) caretValue = slot;
+    SimpleQueryReadings arms{nullptr, otherCase, beginning, {}, 0, limited, false};
+    std::ranges::copy(nearest, api::build::allocArray(arms.nearest, nearest.size(), arena));
+    return arms;
+  }
+
+  SimpleQueryNode stringReadings(const ValueReading& read, const ParsedValue& typed) {
+    const Binding& binding = *read.binding;
+    bool enabled = binding.typos && !binding.typos->corrections.off && !opts.excluded && !typed.excluded;
+    if ((!opts.searchBox && !enabled && !typed.joined) || !typed.source || !binding.filter || read.fields.empty()
+        || !std::ranges::all_of(read.fields, [](const Field& f) {
+          return f.valueWord() && f.type().indexed() && f.target->flatPrefix.empty();
+        })) {
+      return {};
+    }
+    auto path = commonPath(binding.fields);
+    auto* policy = enabled && !typed.closedQuote && !typed.joined ? &*binding.typos : nullptr;
+    auto arms = stringArms(read, mayComplete(binding, typed), nullptr, policy);
+    if (!typed.joined && !arms.otherCase && !arms.beginning && !arms.limitedBeginning && arms.nearest.empty()) return {};
+    arms.exact = match(read).q.unit;
+    arms.value = report(binding, typed, ValueChange::AS_TYPED);
+    bool plainBeginning = typed.kind == Kind::WORD && (arms.beginning || arms.limitedBeginning);
+    if (plainBeginning && !typed.joinedBeginning && !opts.facetCaret) caretValue = arms.value;
+    arms.beginningFirst = plainBeginning && (typed.joinedBeginning || opts.caretAsBeginning);
     auto* readings = api::build::allocMessage<SimpleQueryReadings>(arena);
-    *readings = {exact.unit, otherCase, beginning, {}, slot, limited, plainBeginning && opts.caretAsBeginning};
-    std::ranges::copy(nearest, api::build::allocArray(readings->nearest, nearest.size(), arena));
-    return {.readings = readings, .path = exact.path};
+    *readings = arms;
+    return {.readings = readings, .path = path};
   }
 
   static bool allOfType(const Binding& binding, FieldType::Type type) {
@@ -2311,6 +2520,11 @@ private:
   // A name may reject a value and let the enclosing field or request read it.
   // A readable filter with no possible matches still restricts its clause list.
   std::optional<ValueReading> readValue(const Binding& binding, ParsedValue typed) {
+    if (typed.joined) {
+      ValueReading read{&binding, typed.kind, typed.text, fittingFields(binding, typed.text)};
+      read.predicate = stringReadings(read, typed);
+      return read;
+    }
     if (hasRange(binding, typed)) return readRange(binding, typed);
 
     bool complete = mayComplete(binding, typed);
@@ -2514,8 +2728,25 @@ private:
 } // namespace
 
 SimpleQueryResult parseSimpleQuery(std::string_view q, const SimpleQueryOptions& options,
-                                   std::pmr::memory_resource& arena, std::optional<size_t> caret) {
-  return SimpleQueryLowering(options, arena).run(q, caret);
+                                   std::pmr::memory_resource& arena, std::optional<size_t> caret,
+                                   const GreedyQualifierReads* greedy) {
+  SimpleQueryLowering lowering(options, arena);
+  lowering.start(q, caret);
+  if (greedy && greedy->prepared) return lowering.finish(*greedy->prepared);
+  auto input = parseSimpleQueryInput(q, arena, {options.searchBox}, greedy && options.facetCaret ? options.caret : caret);
+  if (greedy) {
+    auto runs = lowering.greedyRuns(input);
+    if (!runs.empty()) {
+      greedy->resolve(runs, {[&](const GreedyQualifierRun& run, const GreedyQualifierCut& cut, const api::Query** folded) {
+        return lowering.greedyArms(run, cut, folded);
+      }});
+      lowering.joinRuns(input, runs);
+      auto result = lowering.finish(input);
+      greedy->save(std::move(input));
+      return result;
+    }
+  }
+  return lowering.finish(input);
 }
 
 } // namespace luxir

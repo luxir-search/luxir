@@ -59,7 +59,7 @@ TermFreqStats scan(IndexReader::Segment& segment, const DecodedFieldRecord& fiel
     if (frequency && (total.terms & 1023) < run.terms) pollReadRequest();
   }
   if (terms.stoppedAtVisitLimit()) budget.throwTermsExamined(query.describe());
-  if (frequency || limitPostings) charge();
+  if (frequency || (purpose == Scan::ALL && limitPostings)) charge();
   return total;
 }
 
@@ -147,22 +147,36 @@ int64_t PrefixFieldStats::estimate() const {
   return (int64_t)rounded;
 }
 
-bool MultiTermQuery::findsAnyTerm(Context& context, std::optional<std::function_ref<void(std::string_view)>> visit) {
+static bool findTerm(MultiTermQuery& query, Query::Context& context, Scan purpose,
+                     std::optional<std::function_ref<void(std::string_view)>> visit = {}) {
   assert(!context.hasCatalogRestriction());
-  auto* field = context.getCachedFieldInfo(getField());
+  auto* field = context.getCachedFieldInfo(query.getField());
   if (!field) return false;
   context.bindDictionaries(*field);
   auto& budget = context.multiTermBudget();
-  auto purpose = !visit && !budget.getLimits().limited() ? Scan::FIRST : Scan::ALL;
   bool found = false;
   for (auto& segment : context.topReader.segments()) {
     pollReadRequest();
     const auto* record = field->segInfos.at(segment);
     if (!record || !record->terms()) continue;
-    found |= scan(segment, *record, *this, budget, purpose, nullptr, visit).terms != 0;
+    found |= scan(segment, *record, query, budget, purpose, nullptr, visit).terms != 0;
     if (found && purpose == Scan::FIRST) break;
   }
   return found;
+}
+
+bool MultiTermQuery::findsAnyTerm(Context& context, std::optional<std::function_ref<void(std::string_view)>> visit) {
+  auto purpose = !visit && !context.multiTermBudget().getLimits().limited() ? Scan::FIRST : Scan::ALL;
+  return findTerm(*this, context, purpose, visit);
+}
+
+std::optional<bool> MultiTermQuery::termWitness(Context& context) {
+  try {
+    return findTerm(*this, context, Scan::FIRST);
+  } catch (const ResourceExhaustedError& error) {
+    if (!MultiTermBudget::isLimit(error)) throw;
+    return std::nullopt;
+  }
 }
 
 PrefixFrequency MultiTermQuery::declareFrequency(Context& context) {

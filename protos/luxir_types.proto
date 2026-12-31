@@ -1638,6 +1638,11 @@ message Qualifier {
   // Letter case is tried even for words protected from edits. For a scoring
   // name, override the field and query settings.
   Typos typos = 3;
+
+  // Take following plain words when they form a longer value of a STRING
+  // filter. Unset = true for eligible InstantQuery qualifiers and false for
+  // SimpleQuery. Quotes fix the end of a value.
+  optional bool greedy = 4;
 }
 
 // How facet selections filter the enclosing TopDocs results and its

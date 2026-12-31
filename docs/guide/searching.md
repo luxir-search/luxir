@@ -1168,14 +1168,15 @@ canonical address text in the `s` arm.
 ### Match keys
 
 The box that supplies the match keys also supplies the list's `typed_values`.
-This array appears in the first batch when a filter value was read differently,
-even on an empty list. Each entry gives the qualifier `name`, the `reading`
+This array appears in the first batch when a filter value was read differently
+or a greedy qualifier joined its words, even on an empty list. Each entry
+gives the qualifier `name`, the `reading`
 (such as `beginning`, `open_end` or `left_out` in JSON), and `start` and `end`
 in Unicode code points of the original `q`. The span includes escapes and quotes.
 An open end marks just the upper end. A missing value has an empty span.
 For `other_case`, `values` lists the indexed spellings that the query searches.
-For `not_found`, no reading found a value in the index. A value found
-`as_typed` has no entry in this array.
+For `not_found`, no reading found a value in the index. A value read `as_typed`
+appears here when a greedy qualifier joined its words.
 An `instant_query` infers a beginning only while the caret is in or directly
 after the filter value. If the list tries the value as a beginning after an
 empty result, `typed_values` describes the reading used for the returned list.

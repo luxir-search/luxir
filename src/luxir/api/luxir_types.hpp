@@ -1841,6 +1841,7 @@ struct Qualifier {
   std::span<const WeightedField> fields;
   bool filter = false;
   std::optional<Typos> typos = {};
+  std::optional<bool> greedy = {};
 };
 struct Proximity {
   bool off = false;

@@ -4,10 +4,12 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory_resource>
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/query/FieldResolver.h"
@@ -31,6 +33,7 @@ struct SimpleQueryOptions {
   std::span<const api::SimpleField> fields;
   std::span<const api::InstantField> instantFields;
   std::optional<size_t> caret;  // byte offset, for a search box with completion on
+  std::optional<size_t> valuePosition;  // the box's caret even with completion off
   std::optional<size_t> facetCaret;  // replace the named value here with truth
   bool caretAsBeginning = false;  // give a plain filter value at the caret its beginning reading
   // Arm selection by FieldType.  The schema snapshot is immutable for the
@@ -124,6 +127,42 @@ struct SimpleQueryReadings {
   bool beginningFirst;
 };
 
+struct GreedyQualifierField {
+  const ResolvedFieldHandle* target;
+  std::string_view term;
+  bool caseless;
+};
+
+struct GreedyQualifierCut {
+  std::span<const GreedyQualifierField> fields;
+  std::string_view text;
+  size_t after;
+  size_t end;
+  bool whole;
+  bool active;
+  bool caretBeginning;
+};
+
+struct GreedyQualifierRun {
+  std::string_view name;
+  std::optional<std::string_view> path;
+  size_t first;
+  std::vector<GreedyQualifierCut> cuts;
+  std::optional<size_t> chosen;
+  bool beginning = false;
+};
+
+struct GreedyQualifierArms {
+  std::function_ref<SimpleQueryReadings(const GreedyQualifierRun&, const GreedyQualifierCut&,
+                                        const api::Query** folded)> build;
+};
+
+struct GreedyQualifierReads {
+  const SimpleQueryInput* prepared;
+  std::function_ref<void(std::span<GreedyQualifierRun>, GreedyQualifierArms)> resolve;
+  std::function_ref<void(SimpleQueryInput&&)> save;
+};
+
 // A quoted leaf whose text ends at the caret. Its fields retain the choice
 // between an exact phrase and an open phrase independently.
 struct SimpleQueryQuote {
@@ -169,6 +208,7 @@ struct SimpleQueryResult {
   std::span<const api::Warning> warnings;  // arena-backed
   std::span<const api::TypedValue> values;
   std::optional<size_t> caretValue = {};  // a plain value with a beginning available
+  std::span<const size_t> joinedValues = {};  // reports that also keep AS_TYPED
   struct FacetSlot {
     std::string_view field;
     std::string_view prefix;
@@ -196,6 +236,7 @@ struct SimpleQueryResult {
 // The tree refers to q and to the names in the options, which must outlive it.
 // ProtobufQueryParser builds its units like any other query of a request.
 SimpleQueryResult parseSimpleQuery(std::string_view q, const SimpleQueryOptions& options,
-                                   std::pmr::memory_resource& arena, std::optional<size_t> caret = {});
+                                   std::pmr::memory_resource& arena, std::optional<size_t> caret = {},
+                                   const GreedyQualifierReads* greedy = nullptr);
 
 } // namespace luxir

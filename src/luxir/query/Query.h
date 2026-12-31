@@ -1478,7 +1478,7 @@ public:
     }
 
   public:
-    enum class Stage : uint8_t { INACTIVE, LOGICAL, MATERIALIZING, MATERIALIZED };
+    enum class Stage : uint8_t { INACTIVE, LOGICAL, LEXICAL_READS, MATERIALIZING, MATERIALIZED };
 
     struct Limits {
       // Request-wide multi-term work allowance, shared by every planning
@@ -1539,6 +1539,7 @@ public:
 
     bool inTermPlanningPhase() const noexcept {
       return requestStage == nullptr || *requestStage == Stage::MATERIALIZING
+          || *requestStage == Stage::LEXICAL_READS
           || *requestStage == Stage::INACTIVE;
     }
 #endif

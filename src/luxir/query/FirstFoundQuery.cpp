@@ -8,6 +8,7 @@
 #include "AutomatonQuery.h"
 #include "BooleanQuery.h"
 #include "BoostQuery.h"
+#include "PrefixFrequency.h"
 #include "ReadDeclarer.h"
 #include "TermInSetQuery.h"
 #include "TermQuery.h"
@@ -160,13 +161,14 @@ bool FirstFoundQuery::hasAlternateCase(const Query& query) {
   }
 }
 
-FirstFoundQuery::Reading FirstFoundQuery::choose(Context& context) const {
+FirstFoundQuery::Reading FirstFoundQuery::choose(Context& context, bool wholeOnly) const {
   Signal::emit("firstFoundDictionaryLookup");
   auto lookup = [&](PlanningContext& source) -> Context& {
     return &source == &context.planningContext() ? context : *Context::create(&context.arena(), source);
   };
   try {
     for (const auto& a : arms) {
+      if (wholeOnly && a.reading != Kind::AS_TYPED && a.reading != Kind::OTHER_CASE) continue;
       if (!a.query) return {a.reading};
       if (a.reading == Kind::OTHER_CASE) {
         RequestMemResource memory(context.planningContext().memoryTracker, {}, "typed case variants");
@@ -194,7 +196,7 @@ FirstFoundQuery::Reading FirstFoundQuery::choose(Context& context) const {
         if (found) return {a.reading};
       }
     }
-    if (!nearest.empty()) {
+    if (!wholeOnly && !nearest.empty()) {
       RequestMemResource memory(context.planningContext().memoryTracker, {}, "typed nearest values");
       using FieldTerms = std::pmr::set<std::pmr::string, std::less<>>;
       std::vector<FieldTerms> closest;
@@ -259,19 +261,65 @@ FirstFoundQuery::Reading FirstFoundQuery::choose(Context& context) const {
   return {Kind::NOT_FOUND, {}, !nearest.empty()};
 }
 
-const FirstFoundQuery::Reading& FirstFoundQuery::resolve(PlanningContext& view, google::protobuf::Arena& arena) const {
+const FirstFoundQuery::Reading& FirstFoundQuery::resolve(PlanningContext& view, google::protobuf::Arena& arena,
+                                                         bool wholeOnly) const {
   auto* use = view.getFilterUse(*this);
   if (auto* known = use ? use->loadFact() : nullptr) return static_cast<const Reading&>(*known);
-  auto reading = choose(*Context::create(&arena, view));
+  auto reading = choose(*Context::create(&arena, view), wholeOnly);
   // A menu has an allowance of its own, not a share of the request's. What that
   // refuses says nothing about the list.
   bool ownRefusal = reading.kind == Kind::LIMITED && !view.limits.multiTermBudget->isShare();
-  if (!use || ownRefusal) return *arenaCreate<Reading>(arena, std::move(reading));
+  if (!use || ownRefusal || (wholeOnly && reading.kind != Kind::AS_TYPED && reading.kind != Kind::OTHER_CASE)) {
+    return *arenaCreate<Reading>(arena, std::move(reading));
+  }
   auto kept = std::make_shared<Reading>(std::move(reading));
   // The other readings take a lookup or two, less than an entry is worth.
   if (kept->searched) use->storeFact(kept);
   else use->pinFact(kept);
   return *kept;
+}
+
+FirstFoundQuery::Kind FirstFoundQuery::wholeReading(PlanningContext& view, google::protobuf::Arena& arena) const {
+  return resolve(rows ? *rows : view, arena, true).kind;
+}
+
+bool FirstFoundQuery::admitMoreFrequentBeginning(Query* foldedWhole, PlanningContext& view,
+                                                 google::protobuf::Arena& arena) const {
+  assert(arms.front().reading == Kind::BEGINNING);
+  auto sum = [&](Query* query, PlanningContext& start) -> std::optional<int64_t> {
+    if (!query) return 0;
+    std::set<std::pair<IndexReader*, std::string_view>> fields;
+    int64_t total = 0;
+    bool refused = terms(*query, start, [&](Query& leaf, PlanningContext& planning) {
+      auto& context = *Context::create(&arena, planning);
+      int64_t freq = 0;
+      if (auto* expansion = dynamic_cast<MultiTermQuery*>(&leaf)) {
+        if (!fields.emplace(&planning.topReader, expansion->getField()).second) return false;
+        auto handle = expansion->declareFrequency(context);
+        if (!PrefixFrequency::collect(std::span(&handle, 1))) return true;
+        freq = handle.statistics().sum;
+      } else {
+        const auto& term = static_cast<const TermQuery&>(leaf);
+        if (!fields.emplace(&planning.topReader, term.getField()).second) return false;
+        if (auto* field = context.getCachedFieldInfo(term.getField())) {
+          if (auto* info = context.getCachedTerminfo(*field, term.getTerm(), TERM_STATS)) freq = info->termStats.docFreq;
+        }
+      }
+      if (__builtin_add_overflow(total, freq, &total)) throw std::overflow_error("value docFreq exceeds int64");
+      return false;
+    });
+    return refused ? std::nullopt : std::optional(total);
+  };
+  auto& source = rows ? *rows : view;
+  auto* use = source.getFilterUse(*this);
+  const auto* known = use ? static_cast<const Reading*>(use->loadFact()) : nullptr;
+  if (known && known->kind != Kind::BEGINNING) return false;
+  auto beginning = sum(arm(Kind::BEGINNING), source);
+  if (!beginning || *beginning == 0) return false;
+  auto whole = sum(foldedWhole, view);
+  if (!whole || *beginning <= *whole) return false;
+  if (use && !known) use->pinFact(std::make_shared<Reading>(Kind::BEGINNING));
+  return true;
 }
 
 std::optional<bool> FirstFoundQuery::prefixAdmission(const MultiTermQuery& prefix, PlanningContext& view) const {

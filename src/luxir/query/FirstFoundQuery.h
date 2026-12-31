@@ -62,8 +62,8 @@ private:
 
   Query* arm(Kind) const;
 
-  Reading choose(Context&) const;
-  const Reading& resolve(PlanningContext&, google::protobuf::Arena&) const;
+  Reading choose(Context&, bool wholeOnly) const;
+  const Reading& resolve(PlanningContext&, google::protobuf::Arena&, bool wholeOnly = false) const;
   Query* selected(const Reading&, PlanningContext&) const;
 
   bool equalsSameKind(const Query&) const override;
@@ -83,6 +83,8 @@ public:
   Weight* createWeight(Context&, int32_t, float) override;
 
   void declareReportReads(ReadDeclarer&, PlanningContext&) const;
+  Kind wholeReading(PlanningContext&, google::protobuf::Arena&) const;
+  bool admitMoreFrequentBeginning(Query* foldedWhole, PlanningContext&, google::protobuf::Arena&) const;
   void readReport(api::TypedValue&, PlanningContext&, google::protobuf::Arena&) const;
   std::optional<bool> prefixAdmission(const MultiTermQuery&, PlanningContext&) const;
   static bool hasAlternateCase(const Query&);

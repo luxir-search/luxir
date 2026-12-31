@@ -26,6 +26,7 @@
 #include "luxir/store/StorageReadError.h"
 #include "luxir/store/RAMReadSource.h"
 #include "luxir/store/cache/CacheDirectory.h"
+#include "luxir/util/Signal.h"
 
 #include <future>
 #include <numeric>
@@ -1283,6 +1284,56 @@ TEST_P(TermReadResolverTest, EngineWavesAndWarmAndDirectBypass) {
       }
     }
   }
+}
+
+TEST_P(TermReadResolverTest, GreedyQualifierBatchesWholeValueProbesBeforeLowering) {
+  LuxirNode node;
+  CollectionHelper helper(node);
+  std::vector<Doc> docs{flatdoc("id", "a", "brand_s", "Calvin Klein", "title_w", "jeans"),
+                        flatdoc("id", "b", "brand_s", "Calvin", "title_w", "klein jeans")};
+  for (int i = 0; i < 512; ++i) {
+    docs.push_back(flatdoc("id", std::to_string(i), "brand_s", std::format("Other{:04} {}", i, std::string(128, 'x'))));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto writer = helper.getIndexWriter();
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  auto sources = std::make_shared<TrackedSources>(std::shared_ptr<Directory>(writer, &writer->dir));
+  auto counts = counters();
+  StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+  auto cached = std::make_shared<IndexReader>(dir, snapshot);
+  ASSERT_TRUE(cached->hasCachedBaseImages());
+  counts->discardUnpinned();
+  auto req = localReq(node.getSearchEngine());
+  req->reader = cached;
+  ASSERT_TRUE(api::read_json(req->topDocs().fields({"id"}).withStats().rawQuery(), R"({"instant_query":{
+      "q":"brand:Calvin Klein jeans","fields":["title_w"],"prefix":false,"relax":false,
+      "qualifiers":{"brand":{"fields":["brand_s"],"filter":true}}}})", req->mr));
+  SkipStatsScope stats;
+  bool checked = false;
+  Signal::listen("firstFoundDictionaryLookup", [&](void*, void*, void*) -> void* {
+    if (std::exchange(checked, true)) return nullptr;
+    EXPECT_EQ(1, SkipStats::termReadBatches);
+    auto& facts = *req->createPlanningContext(*cached)->sharedTermFacts;
+    EXPECT_TRUE(facts.has_value());
+    if (facts) {
+      for (auto [text, df] : {std::pair("Calvin", 1), {"Calvin Klein", 1}, {"Calvin Klein jeans", 0}}) {
+        auto* term = facts->findTerm("brand_s", text);
+        EXPECT_TRUE(term && !term->unresolved) << text;
+        if (term) {
+          EXPECT_EQ(df, term->termStats.docFreq);
+        }
+      }
+    }
+    return nullptr;
+  });
+  auto restore = scope_guard([] { Signal::unlisten("firstFoundDictionaryLookup"); });
+  req->execute(-2);
+  ASSERT_OK(req);
+  EXPECT_TRUE(checked);
+  EXPECT_EQ(1, req->getMatchCount());
+  ASSERT_EQ(1u, req->docList()->typed_values.size());
+  EXPECT_EQ(18, req->docList()->typed_values.front().end);
 }
 
 TEST(TermReadRequestTest, MmapAndEmptyReadersSkipTheHandoff) {

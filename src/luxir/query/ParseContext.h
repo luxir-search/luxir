@@ -49,6 +49,7 @@ struct TypedBox {
   std::span<const api::TypedValue> values = {};
   std::span<FirstFoundQuery* const> choices = {};  // parallel to values when any reading needs a dictionary
   std::optional<size_t> caretValue = {};
+  std::span<const size_t> joinedValues = {};
 };
 
 // Request-scoped context threaded through query parsing and building: the

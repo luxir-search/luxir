@@ -189,6 +189,9 @@ type, with the same request:
   filter even if you leave out `"filter": true`. With years from 1982 to 2019,
   `year:19` finds the years in the 1900s. `year:1982` finds that exact year.
   `released:2012-04-1` finds dates from April 10 through 19.
+  A string filter takes the longest complete value it finds. `brand:calvin klein jeans`
+  searches for Calvin Klein and the word `jeans`. Use quotes to set the boundary
+  yourself, as in `brand:"amazon" fire tv`.
 - **What is meant exactly stays exact.** Closed quotes, exclusions and patterns
   such as `run*` are [never corrected](typo-tolerance.md#what-is-never-corrected).
   In a text phrase with an open quote, the last word can complete. An open quote
@@ -243,6 +246,8 @@ fields, a field without a column, or a nested or flattened field.
 
 Use the `typed.start` and `typed.end` code-point offsets to replace the value
 with the bucket's `text`, including its quotes. The quoted value is exact.
+When a greedy qualifier joins words, the menu matches from the start of the
+value up to the caret and replaces the whole joined value.
 If there is a `typed` span and no buckets, show an empty menu. If there is
 no span, close the menu.
 
@@ -627,6 +632,11 @@ While the caret is just after `blade year:` or `blade year:>`, the query leaves
 the year out. On a numeric filter, `price:-` or `price:.` at the caret
 also leaves the value out. At the caret, `price:19` matches 19 exactly within
 the field's bounds. Outside the bounds it matches values that start with 19.
+While a string value is being typed, the filter can take another word as part
+of its beginning. It does so if the continuation is more common than the
+shorter complete value in the index. A space after `brand:calvin` can keep
+Calvin Klein visible. Set `"greedy": false` on the qualifier to keep each
+unquoted value to one word.
 If the first reading of a bare number or string gives an empty list, the
 list tries its beginning before relaxing words, even with `"relax": false`.
 For example, `gaming laptop price:19` can find gaming laptops at 190 even

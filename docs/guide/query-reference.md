@@ -853,6 +853,10 @@ long form says what each name does, and can define names of your own:
   that searches text, the name's settings take precedence over the field's settings,
   then the query's. Settings that do not fit are an error of every request, also
   while nobody types the name.
+- `"greedy": true` lets a string filter take following plain words as part of
+  a value. Every field must be an indexed, unflattened STRING field. This is
+  the default for eligible `instant_query` qualifiers. `simple_query` requires
+  explicit opt-in. See [Filter values](#filter-values) for how the run is chosen.
 
 Beside any other clause, `|` makes a filter an ordinary alternative that adds no
 score: `dune | year:1965` finds either. `-year:1965` excludes the documents that
@@ -1243,6 +1247,20 @@ or directly after the value and uses the whole token. An explicit `*` works
 anywhere. For a string filter, the query tries the exact value across the
 name's fields, then the same value in other letter case, then, where a
 beginning is available, any value starting with those letters in any case.
+
+Greedy string filters take the longest run of plain words that forms a
+value in any of the qualifier's fields. `brand:Calvin klein` can take
+Calvin Klein even when Calvin is also a brand. Quotes, signs, ranges,
+operators, and group boundaries stop the run. Joined words belong to
+the filter and the list reports their full span in `typed_values`.
+
+While the caret is in or directly after the last word, or in the space after
+it, the run can also match a beginning. A beginning can extend a shorter
+whole value only when its summed dictionary document frequency is higher.
+Counts include case variants and retained deleted documents, and sum across
+the qualifier's fields. A tie or a server limit keeps the whole value.
+An empty-list retry keeps the chosen span.
+
 The choice asks the whole index, including terms outside the request's filters.
 ID fields take the typed letters for both the exact and beginning readings.
 A closed quote can use other letter case, but allows neither an inferred

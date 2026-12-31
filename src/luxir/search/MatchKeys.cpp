@@ -92,11 +92,14 @@ void MatchKeys::bindTypedValues() {
   }
   auto resolved = req.requestPool.make_span<api::TypedValue>(box->values.size());
   size_t reported = 0;
+  auto joined = box->joinedValues;
   for (size_t i = 0; i < box->values.size(); ++i) {
     auto value = box->values[i];
     if (const auto* choice = box->choices[i]) choice->readReport(value, *planning, req.arena);
     if (box->caretValue == i) caretReading = value.reading;
-    if (value.reading != api::TypedValue::Reading::AS_TYPED) resolved[reported++] = value;
+    bool keep = !joined.empty() && joined.front() == i;
+    if (keep) joined = joined.subspan(1);
+    if (keep || value.reading != api::TypedValue::Reading::AS_TYPED) resolved[reported++] = value;
   }
   values = resolved.first(reported);
 }
