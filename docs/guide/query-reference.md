@@ -1076,7 +1076,8 @@ complete ends. Shares and the field factor must be between 0 and 1.
 
 `instant_query` is for a search box that shows results while someone types. It
 reads the syntax of [`simple_query`](#simple-query), with defaults that suit most
-boxes as they are. [Instant search](instant-search.md) builds a page with it.
+boxes as they are. [Instant search](instant-search.md) builds a page with it, and
+shows [searches that combine the syntax with typos](instant-search.md#precise-searches-that-forgive-typos).
 
 ```json
 {
@@ -1185,8 +1186,8 @@ always matches as a regular phrase.
 `U+201C`, `U+201D`, `U+201E`, `U+201F`, `U+00AB`, `U+00BB` and `U+FF02` can
 also open or close a phrase in any combination with each other or `"`.
 
-Prefer `simple_query` where people know the syntax and expect it to do exactly
-what it says, where a page shows warnings about it, where any of the words is
+Prefer `simple_query` where nothing should be corrected, completed or left out
+unless asked for, where a page shows warnings about the syntax, where any of the words is
 enough and `min_match` sets how many, or where the fields are stemmed and other
 spellings would not help.
 

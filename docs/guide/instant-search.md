@@ -9,6 +9,10 @@ key. It needs no index of its own: it searches the text fields that are there. T
 page builds a film search with it, from the fields to the code in the browser. How
 misspelled words are found has a page of its own, [Typo tolerance](typo-tolerance.md).
 
+People can also type
+[alternatives, groups, phrases, exclusions and named fields](#precise-searches-that-forgive-typos).
+Completion and typo tolerance keep working in such a search.
+
 ## Try it
 
 Index a few films:
@@ -107,6 +111,87 @@ is how the list changes while someone types:
 - Words count more if they stand together as typed, begin the title, or are all of it.
 - The unfinished word can match as a whole word or as a beginning. `dont` can
   find `Don't` and `bladeru` can find `Blade Runner`.
+
+## Precise searches that forgive typos
+
+The box takes more than a list of words. Alternatives, groups, phrases, exclusions and
+named fields can all be combined, and **words in groups, alternatives and named fields are
+still completed and corrected**. People who know exactly what they want can say so, and
+don't have to spell it right:
+
+```text
+(blaed | fugitve) -genre:drama actor:"harrison fo
+```
+
+This asks for `blade` or `fugitive`, but no dramas, with an actor whose name goes on from
+`harrison fo`. It has two typos, and a quote that is still open:
+
+```http
+POST /collections/films/_search
+
+{
+  "query": {
+    "instant_query": {
+      "q": "(blaed | fugitve) -genre:drama actor:\"harrison fo",
+      "fields": ["title_name","cast_names"],
+      "qualifiers": {
+        "title": {"fields": ["title_name"]},
+        "actor": {"fields": ["cast_names"]},
+        "genre": {"fields": ["genre_ss"],"filter": true},
+        "year": {"fields": ["year_i"],"filter": true}
+      },
+      "popularity": {"field": "votes_i","reference": 100000}
+    }
+  },
+  "fields": ["title_name"]
+}
+```
+
+```json
+{
+  "docs": [
+    {
+      "title_name": "The Fugitive"
+    },
+    {
+      "title_name": "Blade Runner"
+    }
+  ]
+}
+```
+
+The list keeps up while such a search is typed. It shows films after every key of this
+one, and the same two are in front from the `f` of `fugitve` on. More of what people can
+type, with the same request:
+
+| Typed | First results |
+|---|---|
+| `blaed -trinity` | *Blade Runner*, *Blade Runner 2049* |
+| `"blade runner" \| fugitve` | *Blade Runner*, *The Fugitive*, *Blade Runner 2049* |
+| `(blaed runer) \| (hary sally)` | *When Harry Met Sally*, *Blade Runner*, *Blade Runner 2049* |
+| `actor:(harison \| goslin) blade` | *Blade Runner 2049*, *Blade Runner*, *The Fugitive* |
+| `title:harry actor:cai` | *Harry Brown* |
+| `genre:thriller -blade har` | *Harry Brown*, *The Fugitive* |
+| `year:(1982 \| 2017) blaed` | *Blade Runner*, *Blade Runner 2049* |
+
+- **Only names need a setting.** `qualifiers` lists the names that people can type, and what
+  each one searches. Without it, `actor:ford` is ordinary text, so no field is open to the
+  box by accident. Everything else works in every `instant_query`.
+- **A name can forgive or filter.** `actor` searches a text field, so `actor:har` completes and
+  `actor:harison` is corrected. `genre` and `year` have `"filter": true` and match only
+  the exact value: `year:19` finds nothing until the year is complete.
+- **What is meant exactly stays exact.** Quoted words, exclusions, filters and patterns
+  such as `run*` are [never corrected](typo-tolerance.md#what-is-never-corrected).
+  Only the last word of a quote that is still open is completed.
+- **`+` keeps a word.** A list with few results goes on with films that lack a word.
+  `+harison blaed` allows that for `blaed` only.
+- **Nobody has to know any of this.** The signs mean something only where a word begins or
+  ends, so `rock-n-roll` and `c++` are words, and no input is a syntax error.
+
+[`simple_query`](query-reference.md#simple-query) reads the same syntax for a search that
+is sent when it is complete, and corrects words too with `"typos": true`. Its reference
+lists everything that can be typed, and [Qualifiers](query-reference.md#qualifiers) says
+how names work in detail.
 
 ## Choose the fields
 
@@ -425,7 +510,8 @@ It is left out if counting stopped early (`count_limit`) before it came to such 
 ## Filters and facets
 
 A click on a facet belongs into [`selected`](faceting.md#easy-multi-select-with-selected),
-as on any page. For people who prefer to type, `qualifiers` gives names a meaning:
+as on any page. People who prefer to type can use the
+[names in `qualifiers`](#precise-searches-that-forgive-typos), and both work together:
 
 ```http
 POST /collections/films/_search
@@ -537,6 +623,7 @@ trying another value needs no change to the index.
 | `disableTypoToleranceOnWords` | none | `disableOnWords` | `no_edit_words` in `typos` |
 | `allowTyposOnNumericTokens` | `enable_typos_for_numerical_tokens`, `enable_typos_for_alpha_numerical_tokens` | `disableOnNumbers` | `no_edits` in `typos` |
 | `queryType` | `prefix` | `prefixSearch` | `prefix` |
+| `advancedSyntax`: phrases and excluded words | phrases and excluded words, always on | phrases and excluded words, always on | always on, and also [alternatives, groups and named fields](#precise-searches-that-forgive-typos) |
 | synonym records | `synonym_sets` | `synonyms` | [`synonyms`](typo-tolerance.md#synonyms) |
 | `minProximity`, the `proximity` criterion | part of `_text_match`, `prioritize_token_position` | the `proximity` rule, `proximityPrecision` | [`proximity`](query-reference.md#words-close-together) |
 | `removeWordsIfNoResults` | `drop_tokens_threshold` | `matchingStrategy` | `relax` |

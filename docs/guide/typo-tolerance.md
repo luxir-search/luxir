@@ -11,6 +11,12 @@ Two queries for a search box have it:
 | [`simple_query`](query-reference.md#simple-query) | off, `"typos": true` turns them on |
 | [`instant_query`](query-reference.md#instant-query) | on, for [results that appear while someone types](instant-search.md) |
 
+It is not only for plain lists of words. Both queries also correct words in groups,
+alternatives and named fields. With the name `author` in
+[`qualifiers`](query-reference.md#qualifiers), `author:(atwod | herbrt) -messiah` finds the
+books of *Atwood* and *Herbert* without *Dune Messiah*. See
+[Precise searches that forgive typos](instant-search.md#precise-searches-that-forgive-typos).
+
 There is nothing to prepare in the index: it works on the text fields that are
 there already. This page shows what is found, which fields suit it, and what to
 change if it finds too much or too little. The

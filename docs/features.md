@@ -308,6 +308,10 @@ Anywhere a query goes, it can be a structured object or an expression string.
   results while someone types. Completes the word at the caret, tolerates typos in it
   too, needs all words, each in its best field, boosts by popularity and recency, and
   goes on with documents that lack a word if a list has few results.
+- [Precise searches that forgive typos](guide/instant-search.md#precise-searches-that-forgive-typos):
+  both of these correct words inside groups, alternatives and named fields, and
+  `instant_query` completes them there too, as in
+  `(blaed | fugitve) -genre:drama actor:"harrison fo`.
 - `expr`, the [query language](guide/query-language.md) for developers: a
   bare string anywhere the JSON API takes a query. Fielded terms and phrases,
   AND/OR/NOT with real precedence, `+`/`-`, ranges (`year_i:[1960 TO 1970}`)
