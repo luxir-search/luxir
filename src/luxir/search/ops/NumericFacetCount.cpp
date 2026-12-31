@@ -95,8 +95,9 @@ void LUXIR_NOINLINE countFromTerms(
 
 // Counts a single-valued column zone by zone (forEachIntColZone): a zone of
 // one value adds its in-domain count at once, as do the runs of a RUNS
-// block, and a DICT block counts its codes before mapping them to values;
-// other blocks decode a frame at a time. add(value, count) is called with
+// block, a one-bit block counts 64 values at a time, and a DICT block counts
+// its codes before mapping them to values; other blocks decode a frame at a
+// time. add(value, count) is called with
 // positive counts.
 template <class Add>
 struct TermZoneCounter {
@@ -169,6 +170,10 @@ void IntFacetReq::Calc::countSegment(MergeableIntFacet& data, int32_t segnum, Do
     // All-docs walk / column, normalized per term: ~6 on both dense 64K
     // values (vector output) and 2M distinct values (hash output).
     constexpr double WALK_TERM_COST = 6;
+    // At most two values on a dense single-valued column: every mixed block
+    // packs a bit a value, which the zone walk counts by the word.
+    bool byWords = totals.numTerms <= 2 && view.bits != nullptr && !info->endValueRanks()
+        && info->docsWithField == maxDoc;
     double stageCost = denseSlots ? 1.0 : HASH_VALUE_COST;
     auto plan = FieldFacetCountPlan::select({
         .maxDoc = maxDoc,
@@ -185,7 +190,8 @@ void IntFacetReq::Calc::countSegment(MergeableIntFacet& data, int32_t segnum, Do
         .complementTermCost = WALK_TERM_COST + stageCost,
         .complementValueWork = view.compCard * pairsPerDoc * stageCost,
         // Words inverted in the domain and zeroed in the int32 staging array.
-        .complementSetupWork = (double)FixedBitSet::sizeInWords(maxDoc) + (double)denseSlots / 2
+        .complementSetupWork = (double)FixedBitSet::sizeInWords(maxDoc) + (double)denseSlots / 2,
+        .columnByWords = byWords
     }, forcedFieldFacetStrategy);
     if (profile != nullptr) {
       profile->wire.cardinality = totals.numTerms;

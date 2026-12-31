@@ -4,6 +4,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <functional>
+#include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -12,6 +16,7 @@
 #include "luxir/search/ops/DistinctFacetCounts.h"
 #include "luxir/search/ops/FacetTermFilter.h"
 #include "luxir/server/JsonRequest.h"
+#include "luxir/util/random.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
@@ -76,6 +81,7 @@ protected:
   struct Result {
     Buckets buckets;
     std::optional<int64_t> missing;
+    std::optional<int64_t> other;
     std::string error;
     bool ok = false;
   };
@@ -143,6 +149,141 @@ TEST_F(FacetTermFilterTest, prefixAcrossCounterReps) {
     EXPECT_EQ((Buckets{{"apricot", 4}, {"blueberry", 2}}),
               ok(R"json({"field":"cat_s","limit":2,"term_filter":{"regex":".*r.*"}})json"));
   }
+}
+
+// Counters cover only the filter's span of terms. Every way of counting must
+// give the counts taken from the documents.
+TEST_F(FacetTermFilterTest, filteredCountsMatchDocuments) {
+  struct Row { std::set<std::string> many, one; int64_t group; };
+  std::map<std::string, Row> rows;
+  CollectionHelper keyed;
+  keyed.clear();
+  keyed.getIndexWriter()->setMergeFactor(1000);
+  int64_t id = 0;
+  // The second segment has no env term, and no segment has every term. "one"
+  // holds one clustered value per doc, which its column stores as runs.
+  for (int segment = 0; segment < 3; segment++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 1000; i++, id++) {
+      SplitMix64 random((uint64_t)id);
+      Row row{{}, {}, (int64_t)random.rint(1000)};
+      if (segment != 1 && random.rint(10) != 0) row.many.insert("env/" + std::to_string(random.rint(segment + 2)));
+      if (segment != 1 && random.rint(20) == 0) row.many.insert("env/" + std::to_string(3 + random.rint(40)));
+      if (random.rint(8) != 0) row.many.insert("trace/" + std::to_string(random.rint(50000)));
+      if (random.rint(8) == 0) row.many.insert("app/" + std::to_string(random.rint(5) + segment));
+      const char* keys[] = {"app/", segment == 1 ? "trace/" : "env/", "trace/"};
+      row.one.insert(keys[i / 50 % 3] + std::to_string(i / 150 + segment));
+      auto key = std::to_string(id);
+      docs.push_back(flatdoc("id", key, "many_ss", std::vector<std::string>(row.many.begin(), row.many.end()),
+                             "one_s", *row.one.begin(), "g_i", row.group));
+      rows.emplace(key, std::move(row));
+    }
+    ASSERT_TRUE(keyed.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+
+  using Counts = std::map<std::string, int64_t>;
+  struct Domain { std::string query; int64_t below; };
+  struct Filter { std::string json; std::function<bool(const std::string&)> keeps; };
+  auto under = [](std::string prefix) {
+    return Filter{"\"prefix\":\"" + prefix + "\"", [=](const std::string& term) { return term.starts_with(prefix); }};
+  };
+  const std::vector<Filter> filters{
+      under("env/"), under("app/"), under("trace/"), under("none/"),
+      {R"json("prefix":"env/","exclude":["env/1","env/12"])json", [](const std::string& term) {
+         return term.starts_with("env/") && term != "env/1" && term != "env/12"; }},
+      {R"json("include":["app/2","env/2","env/30"])json", [](const std::string& term) {
+         return term == "app/2" || term == "env/2" || term == "env/30"; }}};
+  auto check = [&](const std::string& field, const Filter& filter, const Domain& domain) {
+    SCOPED_TRACE(field + " " + filter.json + " in " + domain.query);
+    Counts counts;
+    int64_t missing = 0;
+    for (const auto& [key, row] : rows) {
+      const auto& values = field == "one_s" ? row.one : row.many;
+      for (const auto& value : values) counts[value] += row.group < domain.below;
+      missing += values.empty() && row.group < domain.below;
+    }
+    Buckets kept;
+    for (const auto& bucket : counts) {
+      if (filter.keeps(bucket.first)) kept.push_back(bucket);
+    }
+    auto facet = [&](const std::string& options) {
+      auto req = localReq(keyed.getSearchEngine());
+      std::string json = "{\"ops\":{\"q\":{\"top_docs\":{\"limit\":0,\"query\":\"" + domain.query
+          + "\",\"ops\":{\"f\":{\"field_facet\":{\"field\":\"" + field + "\",\"term_filter\":{" + filter.json
+          + "}," + options + "}}}}}}}";
+      parseQueryRequest(json, req->rawRequest(), req->mr);
+      req->collection("main");
+      req->execute();
+      EXPECT_TRUE(req->ok()) << req->errorMsg();
+      Result result;
+      if (!req->ok()) return result;
+      const auto& body = *req->docList("q")->ops.at("f")->facetResult();
+      result.buckets = bucketsOf(body);
+      result.missing = body.missing;
+      result.other = body.sum_other_counts;
+      return result;
+    };
+    auto page = [](Buckets buckets, size_t limit, int64_t min) {
+      std::erase_if(buckets, [&](const auto& bucket) { return bucket.second < min; });
+      if (buckets.size() > limit) buckets.resize(limit);
+      return buckets;
+    };
+    auto byCount = kept;
+    std::ranges::stable_sort(byCount, std::greater{}, &Buckets::value_type::second);
+    auto top = facet(R"json("limit":3,"sum_other_counts":true)json");
+    EXPECT_EQ(page(byCount, 3, 1), top.buckets);
+    int64_t other = 0;
+    for (const auto& bucket : kept) other += bucket.second;
+    for (const auto& bucket : top.buckets) other -= bucket.second;
+    EXPECT_EQ(other, top.other);
+
+    auto ascending = facet(R"json("limit":5,"sort":["val"],"missing":true)json");
+    EXPECT_EQ(page(kept, 5, 1), ascending.buckets);
+    EXPECT_EQ(missing, ascending.missing);
+    Buckets reversed(kept.rbegin(), kept.rend());
+    EXPECT_EQ(page(reversed, 5, 1), facet(R"json("limit":5,"sort":["val desc"])json").buckets);
+    EXPECT_EQ(page(byCount, kept.size(), 0), facet(R"json("limit":-1,"mincount":0)json").buckets);
+
+    // Selected values on both sides of env, one that no document has.
+    auto selected = facet(R"json("limit":2,"missing":true,"selected":["app/2","trace/7","trace/x"])json");
+    EXPECT_EQ(missing, selected.missing);
+    auto countOf = [&](const char* term) { return counts.contains(term) ? counts.at(term) : 0; };
+    Counts expected{{"app/2", countOf("app/2")}, {"trace/7", countOf("trace/7")}, {"trace/x", 0}};
+    for (const auto& bucket : page(byCount, 2, 1)) expected.insert(bucket);
+    EXPECT_EQ(expected, Counts(selected.buckets.begin(), selected.buckets.end()));
+  };
+  std::atomic<int64_t> runWalks{0};
+  SearchOverridesGuard guard(forcedFacetCounterMode, forcedFieldFacetStrategy, ordRunWalksForTests);
+  ordRunWalksForTests = &runWalks;
+  auto everyWay = [&] {
+    for (auto mode : {FacetCounterMode::AUTO, FacetCounterMode::SPAN_GLOBAL, FacetCounterMode::SPAN_LOCAL,
+                      FacetCounterMode::FORCE_VECTOR, FacetCounterMode::FORCE_HASH,
+                      FacetCounterMode::SKINNY_GLOBAL, FacetCounterMode::SKINNY_LOCAL}) {
+      for (auto strategy : {FieldFacetStrategy::AUTO, FieldFacetStrategy::COLUMN_DOMAIN,
+                            FieldFacetStrategy::COLUMN_COMPLEMENT, FieldFacetStrategy::TERM_DRIVEN}) {
+        SCOPED_TRACE(std::format("mode={} strategy={}", (int)mode, (int)strategy));
+        forcedFacetCounterMode = mode;
+        forcedFieldFacetStrategy = strategy;
+        for (const char* field : {"many_ss", "one_s"}) {
+          for (const auto& filter : filters) {
+            // All docs, all but a few, most, and few.
+            for (const Domain& domain : {Domain{"*:*", 1000}, Domain{"g_i:[0 TO 989]", 990},
+                                         Domain{"g_i:[0 TO 799]", 800}, Domain{"g_i:[0 TO 39]", 40}}) {
+              check(field, filter, domain);
+            }
+          }
+        }
+      }
+    }
+  };
+  everyWay();
+  EXPECT_GT(runWalks.load(), 0);
+  std::vector<std::string> gone;
+  for (int64_t i = 0; i < id; i += 9) gone.push_back(std::to_string(i));
+  ASSERT_TRUE(keyed.deleteByIds(gone, UpdateMessage::COMMIT).success);
+  // Deleted docs leave their terms in the dictionary, at a count of zero.
+  for (const auto& key : gone) rows.at(key).group = 1000;
+  everyWay();
 }
 
 TEST_F(FacetTermFilterTest, skinnyOverflowRejected) {

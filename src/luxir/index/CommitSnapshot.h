@@ -27,6 +27,7 @@ struct CommitId {
 // The bytes are the wire manifest, without the local disk footer.
 struct CommitSnapshot {
   using Bytes = std::shared_ptr<const std::vector<std::byte>>;
+  using SegmentKey = std::pair<uint64_t, uint64_t>;
   Bytes bytes;
   std::shared_ptr<Schema> schema; // null only while a transport snapshot awaits its files
   CommitId id;
@@ -39,6 +40,8 @@ struct CommitSnapshot {
   // than mapping those segments again. Weak, so a pinned snapshot keeps no
   // segment mapped. Empty when the snapshot came from bytes (a replica's).
   std::vector<std::weak_ptr<SegmentCore>> openCores = {};
+  // Sorted by segment ID and creator epoch for caches that survive a refresh.
+  std::vector<SegmentKey> segmentKeys = {};
 
   std::string manifestName() const;
   // Transport can decode the inventory before the schema file has arrived.
@@ -49,6 +52,7 @@ struct CommitSnapshot {
   static std::string digestText(uint64_t digest);
   static uint64_t parseDigest(std::string_view text);
   static bool populatedOf(const api::IndexInfo& info);
+  static std::vector<SegmentKey> segmentKeysOf(const api::IndexInfo& info);
 };
 
 }

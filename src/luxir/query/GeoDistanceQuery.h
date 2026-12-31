@@ -85,6 +85,8 @@ public:
     return {centerLatitude, centerLongitude, radiusMeters};
   }
 
+  void declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
+                    float multiplier) const override;
   Query::Weight* createWeight(Context& context, int32_t flags,
                               float multiplier = 1.0f) override;
 };

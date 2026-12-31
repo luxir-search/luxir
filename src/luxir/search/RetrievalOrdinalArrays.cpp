@@ -40,6 +40,9 @@ void RetrievalBatch::OrdinalArrayRun::validate(RetrievalBatch& batch, size_t& to
   plan->validateIntervals(totalBytes, sizeof(std::string_view), [](const auto&) { return 1u; }, [&](size_t i) {
     if (!(i & 127)) batch.checkCancelled();
   });
+  if (output.multiple.empty()) {
+    for (auto& interval : input.intervals) interval.end = interval.begin + 1;
+  }
   progress.reset();
 }
 
@@ -55,18 +58,27 @@ void RetrievalBatch::OrdinalArrayRun::allocate(RetrievalBatch& batch) {
 
 void RetrievalBatch::OrdinalArrayRun::publish(RetrievalBatch& batch) {
   batch.checkCancelled();
-  for (size_t group = 0; group < input.intervals.size(); ++group) {
-    const auto& interval = input.intervals[group];
-    auto view = std::span(destinations[group], (size_t)(interval.end - interval.begin));
-    for (auto i = interval.firstOccurrence; i < interval.pastOccurrence; ++i) {
-      if (!(i & 127)) {
-        Signal::emit("retrievalArrayPublicationPoll", &i);
-        batch.checkCancelled();
+  auto publish = [&]<bool Scalar>() {
+    for (size_t group = 0; group < input.intervals.size(); ++group) {
+      const auto& interval = input.intervals[group];
+      auto view = std::span(destinations[group], (size_t)(interval.end - interval.begin));
+      for (auto i = interval.firstOccurrence; i < interval.pastOccurrence; ++i) {
+        if (!(i & 127)) {
+          Signal::emit("retrievalArrayPublicationPoll", &i);
+          batch.checkCancelled();
+        }
+        auto row = input.field.docsBitmap() ? input.ranked[i].row : input.rows[i];
+        if constexpr (Scalar) {
+          output.single[row] = view.front();
+          if (output.present) output.present[row] = 1;
+        } else {
+          output.multiple[row].v = view;
+        }
       }
-      auto row = input.field.docsBitmap() ? input.ranked[i].row : input.rows[i];
-      output.multiple[row].v = view;
     }
-  }
+  };
+  if (output.multiple.empty()) publish.template operator()<true>();
+  else publish.template operator()<false>();
   batch.checkCancelled();
 }
 

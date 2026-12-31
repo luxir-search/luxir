@@ -138,6 +138,7 @@ public:
   }
   void adopt(cache::Ledger& parent, cache::Ledger& round) noexcept override { inner->adopt(unwrap(parent), unwrap(round)); }
   void release(cache::Ledger& ledger) noexcept override { inner->release(unwrap(ledger)); }
+  void finishedReading(cache::FileState& file, ReadExtent extent) noexcept override { inner->finishedReading(file, extent); }
 };
 
 std::shared_ptr<cache::RangeCache> productionCore(const std::shared_ptr<AllocationAccount>& allocations) {
@@ -1292,8 +1293,8 @@ TEST(ReadFacadeTest, CachedRowAdviceSurvivesItsBatchWithoutPinning) {
     ahead.sparseAt(0, 2, [&](int64_t k) { ahead.queueRows(k * 2 * CHUNK, k * 2 * CHUNK + 1); });
   }
   // The batch has returned and its scope is gone while every source completion is held.
-  // The page-rounded windows protect their 16-byte overread into the following chunks.
-  for (int i = 0; i < 4; ++i) {
+  // Each row is read with its own chunk and no other.
+  for (int i = 0; i < 2; ++i) {
     awaitPending(*gate, 1);
     gate->complete(gate->pending().front());
   }

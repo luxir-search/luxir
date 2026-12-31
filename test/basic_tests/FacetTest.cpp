@@ -34,6 +34,7 @@
 #include "luxir/search/ops/FacetOp.h"
 #include "luxir/search/ops/StrFacetOp.h"
 #include "luxir/server/JsonRequest.h"
+#include "luxir/server/JsonResponse.h"
 #include "luxir/util/NumericUtils.h"
 
 using namespace luxir;
@@ -3621,6 +3622,104 @@ TEST_F(FacetTest, singleValueMultiSegmentsUseRangeFastPaths) {
       EXPECT_EQ(!points, SkipStats::rangeFacetZoneRuns > 0);
     }
   }
+}
+
+// A query that is only a range on the facet's own field clips the points
+// fences instead of materializing its matches, and answers like the walk.
+TEST_F(FacetTest, rangeFacetUnderItsOwnRangeUsesPoints) {
+  PointsRangeFacetTestGuard guard;
+  CollectionHelper helper;
+  helper.clear();
+  helper.getIndexWriter()->setMergeFactor(100);
+  using Class = api::FieldDef::FieldClass;
+  setRangeFacetSchema(helper, std::array{
+      RangeSchemaField{"n", true, false}, RangeSchemaField{"other", true, false},
+      RangeSchemaField{"scan", false, false},
+      RangeSchemaField{"ns", true, true}, RangeSchemaField{"x", true, false, Class::DOUBLE},
+      RangeSchemaField{"extreme", true, false}});
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  // Two clean segments (ns holds two values per doc in the second), one with a
+  // deleted doc, and one without the fields.
+  int next = 0;
+  for (int segment = 0; segment < 3; segment++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 1500; i++, next++) {
+      Doc doc = flatdoc("id", std::to_string(next), "tag_s", i % 2 ? "odd" : "even");
+      if (i % 7 != 3) {
+        int64_t n = (int64_t)next * 7919 % 2000 - 500;
+        double x = i % 101 == 0 ? std::numeric_limits<double>::quiet_NaN()
+            : i % 101 == 1 ? inf : i % 101 == 2 ? -inf : i % 101 == 3 ? -0.0 : (double)n / 4;
+        doc.push_back({"n", n});
+        doc.push_back({"scan", n});
+        doc.push_back({"other", n * 3 % 1000});
+        doc.push_back({"ns", segment == 1 ? vec_i(n, n + 50) : vec_i(n)});
+        doc.push_back({"x", x});
+        doc.push_back({"extreme", i % 3 == 0 ? std::numeric_limits<int64_t>::max()
+            : i % 3 == 1 ? std::numeric_limits<int64_t>::min() : n});
+      }
+      docs.push_back(doc);
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  ASSERT_TRUE(helper.indexAll(std::array{flatdoc("id", "bare")}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.deleteById("3002", UpdateMessage::COMMIT).success);
+
+  // top: the top_docs members beside its ops. Expected: segments counted from
+  // points, and segments whose match domain is materialized.
+  auto check = [&](std::string_view top, std::string_view facets, int arms, int domains) {
+    SCOPED_TRACE(std::format("{} {}", top, facets));
+    auto run = [&](bool disable) {
+      IntFacetRangeReq::disablePointsRangeFacetForTests = disable;
+      SkipStats::reset();
+      auto req = localReq(helper.getSearchEngine());
+      parseQueryRequest(api::build::arenaStr(req->mr, std::format(
+          R"({{"ops":{{"q":{{"top_docs":{{{},"ops":{{{}}}}}}}}}}})", top, facets)), req->rawRequest(), req->mr);
+      req->collection("main").execute(false);
+      EXPECT_TRUE(req->ok()) << req->errorMsg();
+      return req->ok() ? renderSearchResponseBody(req->responses[0]->proto) : std::string();
+    };
+    auto walked = run(true);
+    EXPECT_EQ(0, SkipStats::rangeFacetPointsArms);
+    EXPECT_EQ(walked, run(false));
+    EXPECT_EQ(arms, SkipStats::rangeFacetPointsArms);
+    EXPECT_EQ(domains, SkipStats::exactDomainDocSetCollections + SkipStats::exactDomainStreamFallbacks);
+  };
+  auto query = [](std::string_view expr) { return std::format(R"("query":{{"expr":"{}"}},"limit":0)", expr); };
+  auto facet = [](std::string_view field, bool data, std::string_view extra = "") {
+    return std::format(R"("h":{{"range_facet":{{"field":"{}",{},"gap":100,"missing":true{}}}}})", field,
+        data ? R"("bounds":"data")" : R"("start":-450,"end":1337)", extra);
+  };
+  for (bool data : {false, true}) {
+    auto h = facet("n", data);
+    for (auto range : {"[-100 TO 733]", "{-100 TO 733}", "[-100 TO 733}", "[* TO 250]", "[250 TO *]", "[7 TO 7]",
+                       "[-450 TO 1337}", "[-5000 TO 5000]", "[-5000 TO -450]", "[1450 TO 1499]"}) {
+      check(query(std::format("n:{}", range)), h, 2, 1);
+      check(std::format(R"("query":{{"expr":"*:*"}},"filter":[{{"expr":"n:{}"}}],"limit":0)", range), h, 2, 1);
+    }
+    // The metadata of every segment excludes these, or the range is empty.
+    check(query("n:[5000 TO 6000]"), h, 0, 0);
+    // Ranking and siblings over another field need the matches, and the facet
+    // still counts from points.
+    check(R"("query":{"expr":"n:[0 TO 733]"},"limit":3,"get_scores":true)", h, 2, 3);
+    check(query("n:[0 TO 733]"), h + R"(,"o":{"field_facet":{"field":"tag_s"}})", 2, 3);
+    check(query("n:[0 TO 733]"), h + R"(,"i":{"range_facet":{"field":"n","start":0,"end":500,"gap":7}})", 4, 1);
+    // Anything but one range on the facet's field.
+    check(query("n:[0 TO 733] AND tag_s:odd"), h, 0, 3);
+    check(query("other:[0 TO 733]"), h, 0, 3);
+    check(query("n:[0 TO 733] OR n:[900 TO 950]"), h, 0, 3);
+    check(query("*:* -n:[0 TO 733]"), h, 0, 4);
+    check(R"("query":{"expr":"n:[0 TO 733]"},"filter":[{"expr":"n:[50 TO 90]"}],"limit":0)", h, 0, 3);
+    check(query("n:[0 TO 733]"), facet("n", data, R"j(,"ops":{"m":"max(other)"})j"), 0, 3);
+    check(query("n:[0 TO 733]"), facet("n", data, R"(,"ops":{"t":{"field_facet":{"field":"tag_s"}}})"), 0, 3);
+    check(query("scan:[0 TO 733]"), facet("scan", data), 0, 3);
+    // The segment with two values per doc and the one with a delete walk.
+    check(query("ns:[0 TO 733]"), facet("ns", data), 1, 2);
+    for (auto range : {"[-10 TO 100.5]", "[0 TO *]", "[* TO 0]", "{0 TO 3}"}) {
+      check(query(std::format("x:{}", range)), facet("x", data), 2, 1);
+    }
+  }
+  check(query("extreme:[0 TO *]"), R"("h":{"range_facet":{"field":"extreme","start":0,"end":9223372036854775807,)"
+      R"("gap":1000000000000000000}})", 2, 1);
 }
 
 TEST_F(FacetTest, calendarRangeDocumentCountsAcrossTransitions) {

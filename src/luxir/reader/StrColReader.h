@@ -430,8 +430,9 @@ public:
       return reader.singleValueAt(docRank);
     }
 
-    /// For multi-valued fields, the [startValueRank, endValueRank) range for the current doc.
+    /// The [startValueRank, endValueRank) range for the current doc, in either layout.
     std::pair<int64_t, int64_t> valueRange() const {
+      if (!reader.multiValued()) return {docRank, docRank + 1};
       return reader.getStartEndValueRank(docRank);
     }
 
@@ -675,7 +676,7 @@ private:
         foundid = iter.advance(docid);
       }
       if (foundid == docid) {
-        auto [start, end] = multiValued() ? iter.valueRange() : std::pair<int64_t, int64_t>{iter.rank(), iter.rank() + 1};
+        auto [start, end] = iter.valueRange();
         if (start < end) found.push_back({idx, docid, start, end});
       } else if (foundid == Iterator::ENDDOC) {
         break;

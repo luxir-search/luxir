@@ -8,16 +8,25 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "bench/luxir_bench.h"
+#include "luxir/query/BooleanWeight.h"
 #include "luxir/query/NumericPredicateQuery.h"
+#include "luxir/query/QueryPrep.h"
+#include "luxir/query/TermQuery.h"
 #include "luxir/schema/Schema.h"
+#include "luxir/search/Collector.h"
 #include "luxir/util/random.h"
 #include "test/SchemaBuilder.h"
 #include "test/TestIndex.h"
@@ -354,6 +363,281 @@ void BM_NumericRangeTimestamp(benchmark::State& state, bool shuffled, BenchArm a
   state.counters["matches"] = (double)baseline;
 }
 
+// Ranges as requests consume them: a bulk plan where the supplier has one,
+// else its pull scorer. Fields without points, but for one.
+struct ConsumeShape {
+  std::string_view label;
+  std::string_view field;
+  int32_t bits;  // values are uniform below 1 << bits; 0 stores the docid
+  int64_t outlierEvery = 0;  // one value in this many is far above the rest
+  bool sparse = false;       // one doc in ten has no value
+  bool multi = false;        // a second value per doc
+};
+
+constexpr std::array<ConsumeShape, 9> CONSUME_SHAPES{{
+  {"w8", "consume_w8_i", 8},
+  {"w20", "consume_w20_i", 20},
+  {"w32", "consume_w32_i", 32},
+  {"w40", "consume_w40_i", 40},
+  {"w20_points", "consume_points_i", 20},
+  {"w20_outliers", "consume_outliers_i", 20, 500},
+  {"clustered", "consume_clustered_i", 0},
+  {"w20_sparse", "consume_sparse_i", 20, 0, true},
+  {"w20_multi", "consume_multi_is", 20, 0, false, true},
+}};
+constexpr int32_t W20 = 1, W32 = 2, W40 = 3, POINTS_SHAPE = 4;
+
+// Documents per thousand with each term, picked independently.
+struct ConsumeTerm {
+  const char* name;
+  int32_t perMille;
+};
+constexpr std::array<ConsumeTerm, 6> CONSUME_TERMS{{
+  {"t1", 1}, {"t5", 5}, {"t10", 10}, {"t100", 100}, {"t500", 500}, {"t30", 30},
+}};
+
+uint64_t sampleBits(int32_t doc, uint64_t stream) {
+  return SplitMix64(((uint64_t)doc << 8) | stream)();
+}
+
+class ConsumeIndex {
+  TestIndex index;
+  std::shared_ptr<Schema> schema;
+
+public:
+  int32_t numDocs = luxir::unit_tests ? 8192 : 1 << 20;
+  RAMBitDocSet live{numDocs};  // a domain that lacks one doc in a hundred
+
+  // The value of doc, or none. Multivalued docs have two.
+  std::optional<int64_t> value(const ConsumeShape& shape, int32_t doc, int32_t which = 0) const {
+    uint64_t stream = (uint64_t)(&shape - CONSUME_SHAPES.data()) * 4;
+    if (shape.sparse && sampleBits(doc, stream + 2) % 10 == 0) return std::nullopt;
+    if (shape.bits == 0) return doc;
+    int64_t base = (int64_t)(sampleBits(doc, stream + (uint64_t)which) & ((1ULL << shape.bits) - 1));
+    bool outlier = shape.outlierEvery != 0
+        && sampleBits(doc, stream + 3) % (uint64_t)shape.outlierEvery == 0;
+    return outlier ? base + (1LL << 50) : base;
+  }
+
+  static bool hasTerm(int32_t doc, size_t term) {
+    return (int32_t)(sampleBits(doc, 200 + term) % 1000) < CONSUME_TERMS[term].perMille;
+  }
+
+  ConsumeIndex() {
+    SchemaBuilder b;
+    auto& points = b.field(CONSUME_SHAPES[POINTS_SHAPE].field);
+    points.type = api::FieldDef::FieldClass::INT;
+    points.index = api::FieldDef::IndexMode::RANGE;
+    auto base = Schema::createDefaultSchema();
+    schema = b.build(base.get());
+    test::reserveIncarnation(index.dir);
+    index.iw = std::make_unique<IndexWriter>(index.snapshots, schema);
+    Inverter& inverter = index.getInverter();
+    auto& body = inverter.getIndexHandler("body_w");
+    for (int32_t doc = 0; doc < numDocs; doc++) {
+      inverter.startDoc();
+      std::string text = "all";
+      for (size_t term = 0; term < CONSUME_TERMS.size(); term++) {
+        if (hasTerm(doc, term)) text.append(" ").append(CONSUME_TERMS[term].name);
+      }
+      body.index(inverter, std::string_view(text));
+      for (const auto& shape : CONSUME_SHAPES) {
+        auto first = value(shape, doc);
+        if (!first) continue;
+        auto& handler = inverter.getIndexHandler(shape.field);
+        if (shape.multi) {
+          const int64_t both[] = {*first, *value(shape, doc, 1)};
+          handler.index(inverter, std::span<const int64_t>(both));
+        } else {
+          handler.index(inverter, *first);
+        }
+      }
+      inverter.finishDoc();
+      if (sampleBits(doc, 255) % 100 != 0) live.mutableBits().set(doc);
+    }
+    index.flush();
+    index.initReader();
+    if (index.reader->segments().size() != 1) throw std::logic_error("consume bench requires one segment");
+  }
+
+  IndexReader& reader() { return *index.reader; }
+
+  // An interior range over perMille of the values.
+  PointsReader::ValueRange range(const ConsumeShape& shape, int32_t perMille) const {
+    int64_t domain = shape.bits == 0 ? numDocs : 1LL << shape.bits;
+    int64_t lo = domain / 20;
+    return {lo, lo + std::max<int64_t>(1, domain * perMille / 1000) - 1};
+  }
+
+  bool matches(const ConsumeShape& shape, PointsReader::ValueRange range, int32_t doc) const {
+    for (int32_t which = 0; which < (shape.multi ? 2 : 1); which++) {
+      auto stored = value(shape, doc, which);
+      if (stored && range.lo <= *stored && *stored <= range.hi) return true;
+    }
+    return false;
+  }
+};
+
+ConsumeIndex& consumeIndex() {
+  static ConsumeIndex fixture;
+  return fixture;
+}
+
+enum class Consume {
+  MATERIALIZE,   // a filter or domain set
+  COUNT_LIVE,    // a count under deletes
+  TOP_EXACT,     // constant top 10 with an exact count
+  TOP_FIRST,     // constant top 10 that stops
+  FILTER_ONLY,   // a Boolean of filters: a term, or a second range
+  LEAD,          // a required term and the range as its filter
+  FILL_ZONE,     // 4096-doc window fills by each column producer
+  FILL_SCAN,
+};
+
+constexpr std::string_view consumeName(Consume consume) {
+  switch (consume) {
+    case Consume::MATERIALIZE: return "materialize";
+    case Consume::COUNT_LIVE: return "count_live";
+    case Consume::TOP_EXACT: return "top_exact";
+    case Consume::TOP_FIRST: return "top_first";
+    case Consume::FILTER_ONLY: return "filter_only";
+    case Consume::LEAD: return "lead";
+    case Consume::FILL_ZONE: return "fill_zone";
+    case Consume::FILL_SCAN: return "fill_scan";
+  }
+  return "unknown";
+}
+
+using ScorerArm = NumericPredicateQuery::ScorerArm;
+
+struct ConsumeCase {
+  Consume consume;
+  int32_t shape;
+  int32_t perMille;
+  int32_t term = -1;  // of CONSUME_TERMS; without one FILTER_ONLY takes a w32 range
+  std::optional<ScorerArm> arm = std::nullopt;
+};
+
+int64_t constantTop(MemPool& pool, Query::ScorerSupplier& supplier, IndexReader::Segment& segment, bool exact) {
+  constexpr int32_t K = 10;
+  TopDocsCollector collector(K);
+  Query::ScorerSupplier::BulkScorerContext context;
+  if (!exact) {
+    // As TopDocsReq estimates it.
+    double matches = (double)std::max<int64_t>(1, supplier.cost());
+    if (K < matches) context.prefixSpan = (int64_t)std::ceil(K / matches * segment.maxDoc());
+  }
+  auto plan = supplier.planBulk(exact ? Query::ExecutionUse::COUNT_WINDOWS
+      : Query::ExecutionUse::SCORED_WINDOWS, context);
+  if (plan.available == Query::ScorerSupplier::BulkAnswer::YES) {
+    collectFirstKConstantWindowed(segment.ord, supplier.buildBulk(pool, plan), nullptr, nullptr, collector,
+        segment.maxDoc(), exact ? ConstantScoreDrain::COMPLETE : ConstantScoreDrain::LIMIT_ONLY);
+  } else {
+    int64_t candidates = exact ? std::numeric_limits<int64_t>::max() : std::min<int64_t>(supplier.cost(), K);
+    auto* scorer = supplier.resolve(pool, supplier.makePlanContext(
+        Query::Demand::fromLeadCost(candidates)))->build(pool);
+    if (scorer == nullptr) return 0;
+    if (exact) collectTopK(segment.ord, scorer, nullptr, nullptr, collector, false);
+    else collectFirstKConstant(segment.ord, scorer, nullptr, collector, K);
+  }
+  int64_t docs = 0;
+  for (const auto& hit : collector.sort()) docs += hit.doc.docId() + 1;
+  return exact ? collector.hitCount : docs;
+}
+
+int64_t runConsume(ConsumeIndex& index, const ConsumeCase& spec) {
+  MemPool pool;
+  Query::Context context(pool, index.reader());
+  auto& segment = index.reader().segments()[0];
+  const auto& shape = CONSUME_SHAPES[(size_t)spec.shape];
+  const auto& second = CONSUME_SHAPES[W32];
+  auto bounds = index.range(shape, spec.perMille), other = index.range(second, spec.perMille);
+  NumericPredicateQuery range(shape.field, bounds.lo, bounds.hi), sibling(second.field, other.lo, other.hi);
+  range.forcedArm = spec.arm;
+  TermQuery term("body_w", spec.term < 0 ? "all" : CONSUME_TERMS[(size_t)spec.term].name);
+  std::array<Query*, 1> required{&term}, filter{&range};
+  std::array<Query*, 2> filters{spec.term < 0 ? (Query*)&sibling : &term, &range};
+  BooleanQuery filterOnly({}, {}, {}, filters), lead(required, {}, {}, filter);
+  Query& query = spec.consume == Consume::FILTER_ONLY ? (Query&)filterOnly
+      : spec.consume == Consume::LEAD ? (Query&)lead : (Query&)range;
+  auto* weight = query.createWeight(context, 0);
+  if (spec.consume == Consume::MATERIALIZE) {
+    return QueryPrep::materialize(*weight, nullptr, segment, nullptr)->card();
+  }
+  if (spec.consume == Consume::FILL_ZONE || spec.consume == Consume::FILL_SCAN) {
+    auto* numeric = static_cast<NumericPredicateQuery::Weight*>(weight);
+    auto* scorer = spec.consume == Consume::FILL_ZONE ? numeric->createZoneMapScorerForTests(pool, segment)
+        : numeric->createFullScanScorerForTests(pool, segment);
+    std::array<uint64_t, 64> words;
+    int64_t count = 0;
+    for (int32_t min = 0; min < segment.maxDoc(); min += 4096) {
+      words.fill(0);
+      scorer->fillWindowBits(words, min, std::min(min + 4096, segment.maxDoc()));
+      for (uint64_t word : words) count += std::popcount(word);
+    }
+    return count;
+  }
+  auto* supplier = weight->scorerSupplier(pool, segment);
+  if (supplier == nullptr) return 0;
+  if (spec.consume == Consume::TOP_EXACT || spec.consume == Consume::TOP_FIRST) {
+    return constantTop(pool, *supplier, segment, spec.consume == Consume::TOP_EXACT);
+  }
+  DocSet* domain = spec.consume == Consume::COUNT_LIVE ? &index.live : nullptr;
+  return QueryPrep::countSegment(pool, supplier, domain, segment.maxDoc());
+}
+
+int64_t expectedConsume(const ConsumeIndex& index, const ConsumeCase& spec) {
+  const auto& shape = CONSUME_SHAPES[(size_t)spec.shape];
+  const auto& second = CONSUME_SHAPES[W32];
+  auto bounds = index.range(shape, spec.perMille), other = index.range(second, spec.perMille);
+  bool pair = spec.consume == Consume::FILTER_ONLY && spec.term < 0;
+  int64_t count = 0, docs = 0;
+  for (int32_t doc = 0; doc < index.numDocs; doc++) {
+    if (!index.matches(shape, bounds, doc)
+        || (spec.term >= 0 && !ConsumeIndex::hasTerm(doc, (size_t)spec.term))
+        || (pair && !index.matches(second, other, doc))
+        || (spec.consume == Consume::COUNT_LIVE && !index.live.get(doc))) continue;
+    if (count++ < 10) docs += doc + 1;
+  }
+  return spec.consume == Consume::TOP_FIRST ? docs : count;
+}
+
+void BM_NumericRangeConsume(benchmark::State& state, ConsumeCase spec) {
+  luxir::test::TestReadScope reads;
+  if (luxir::unit_tests && spec.perMille != 500) {
+    state.SkipWithMessage("reduced unit-test selectivity sweep");
+    return;
+  }
+  auto& index = consumeIndex();
+  int64_t expected = expectedConsume(index, spec);
+  if (runConsume(index, spec) != expected) {
+    state.SkipWithError("numeric range consumer differs from generated data");
+    return;
+  }
+  for (auto _ : state) benchmark::DoNotOptimize(runConsume(index, spec));
+  SkipStatsScope stats;
+  runConsume(index, spec);
+  state.counters["result"] = (double)expected;
+  state.counters["scan"] = (double)SkipStats::numericPredicateScanArms;
+  state.counters["zone"] = (double)SkipStats::numericPredicateZoneArms;
+  state.counters["sv"] = (double)SkipStats::numericPredicateSparseVerifyArms;
+  state.counters["pts"] = (double)(SkipStats::numericPredicatePointsArms
+      + SkipStats::numericPredicateComplementArms);
+  state.counters["fills"] = (double)SkipStats::countBulkFillCalls;
+}
+
+void registerConsume(const ConsumeCase& spec) {
+  std::string name = "BM_NumericRangeConsume/";
+  name.append(consumeName(spec.consume)).append("/").append(CONSUME_SHAPES[(size_t)spec.shape].label);
+  if (spec.term >= 0) name.append("/").append(CONSUME_TERMS[(size_t)spec.term].name);
+  else if (spec.consume == Consume::FILTER_ONLY) name += "/range";
+  if (spec.arm) name += *spec.arm == ScorerArm::SCAN ? "/scan" : "/verify";
+  name += "/r" + std::to_string(spec.perMille);
+  benchmark::RegisterBenchmark(name, [spec](benchmark::State& state) {
+    BM_NumericRangeConsume(state, spec);
+  })->UseRealTime()->Unit(benchmark::kMicrosecond);
+}
+
 benchmark::Benchmark* registerTimingBenchmark(FieldShape shape, BenchArm arm) {
   const FieldSpec& field = FIELDS[(size_t)shape];
   std::string name = "BM_NumericRangePoints/" + std::string(field.label)
@@ -396,6 +680,29 @@ benchmark::Benchmark* registerSizeBenchmark(FieldShape shape) {
       benchmark::RegisterBenchmark(name, [shuffled, arm](benchmark::State& state) {
         BM_NumericRangeTimestamp(state, shuffled, arm);
       })->ArgName("ranges")->Arg(1)->Arg(16)->Arg(256)->UseRealTime();
+    }
+  }
+  for (int32_t shape = 0; shape < (int32_t)CONSUME_SHAPES.size(); shape++) {
+    for (int32_t perMille : {1, 10, 100, 500, 900}) {
+      for (auto consume : {Consume::MATERIALIZE, Consume::COUNT_LIVE, Consume::TOP_EXACT,
+                           Consume::TOP_FIRST, Consume::FILL_ZONE, Consume::FILL_SCAN}) {
+        registerConsume({consume, shape, perMille});
+      }
+    }
+  }
+  for (int32_t perMille : {1, 10, 500, 900}) {
+    registerConsume({Consume::FILTER_ONLY, W20, perMille});
+    for (int32_t term = 0; term < (int32_t)CONSUME_TERMS.size(); term++) {
+      registerConsume({Consume::FILTER_ONLY, W40, perMille, term});
+      registerConsume({Consume::FILTER_ONLY, W40, perMille, term, ScorerArm::SCAN});
+    }
+    for (int32_t term = 0; term < (int32_t)CONSUME_TERMS.size(); term++) {
+      registerConsume({Consume::FILTER_ONLY, W20, perMille, term});
+      registerConsume({Consume::FILTER_ONLY, W20, perMille, term, ScorerArm::SCAN});
+      registerConsume({Consume::LEAD, W20, perMille, term});
+      for (auto arm : {ScorerArm::SCAN, ScorerArm::SPARSE_VERIFY}) {
+        registerConsume({Consume::LEAD, W20, perMille, term, arm});
+      }
     }
   }
   return true;

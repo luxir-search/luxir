@@ -55,6 +55,25 @@ protected:
   }
 };
 
+TEST_F(FieldVariantsGenerationTest, longerTemplateInstanceRemainsMergeableAfterAddingVariant) {
+  CollectionHelper helper;
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(1000);
+  put(helper.collection(), R"({"templates":{"_tt":{"type":"text","analyzer":"whitespace"}}})");
+  auto name = std::string(123, 'x') + "_tt";
+  for (auto id : {"1", "2"}) {
+    ASSERT_TRUE(helper.index(flatdoc("id", id, name, "one two"), UpdateMessage::COMMIT).success);
+  }
+  put(helper.collection(), R"({"templates":{"_tt":{"type":"text","analyzer":"whitespace",
+                                     "variants":{"vv":"string"}}}})");
+  CollectionHelper::UpdateBuilder merge;
+  merge.commit(true, 1);
+  ASSERT_TRUE(helper.submit(merge).success);
+  EXPECT_EQ(1u, writer->snapshots.readers.getReader()->segments().size());
+  EXPECT_EQ((std::vector<std::string>{"1", "2"}), hits(helper, name + ":one"));
+  EXPECT_THROW(helper.collection().getSchema()->resolveInput(name), RequestError);
+}
+
 TEST_F(FieldVariantsGenerationTest, cachedRootVariantCoverageSurvivesReopenAndMerge) {
   uint64_t before, introduced;
   {
@@ -379,6 +398,44 @@ TEST_F(FieldVariantsGenerationTest, annOnlyChangePreservesIntroductionsAndCovera
       EXPECT_EQ(2u, b["ann"]["rabitq"]["bits"].get<uint64_t>());
     }
   }
+}
+
+TEST_F(FieldVariantsGenerationTest, analysisCoverageCountsLiveFieldDocuments) {
+  CollectionHelper helper;
+  auto writer = helper.getIndexWriter();
+  writer->setAutomaticMerges(false);
+  auto coverage = [&] {
+    return view(*writer)["fields"]["title"]["representations"]["self"]["analysis_coverage"].get<Json::object_t>();
+  };
+  auto define = [&](std::string_view analyzer, std::string_view index = "match") {
+    put(helper.collection(), std::format(R"({{"fields":{{"title":{{"type":"text","analyzer":"{}","index":"{}"}}}}}})",
+                                         analyzer, index));
+  };
+  define("whitespace");
+  EXPECT_EQ("empty", coverage().at("status").get<std::string>());
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "old", "title", "Some Tales"),
+                               flatdoc("id", "gone", "title", "A Tale"), flatdoc("id", "absent")},
+                              UpdateMessage::COMMIT).success);
+  EXPECT_EQ("same", coverage().at("status").get<std::string>());
+  define("english");
+  EXPECT_EQ("other", coverage().at("status").get<std::string>());
+  define("english", "none");
+  ASSERT_TRUE(helper.index(flatdoc("id", "unindexed", "title", "More Tales"), UpdateMessage::COMMIT).success);
+  define("english");
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "new", "title", "New Tales"), flatdoc("id", "gone")},
+                              UpdateMessage::COMMIT).success);
+  auto mixed = coverage();
+  EXPECT_EQ("mixed", mixed.at("status").get<std::string>());
+  for (auto bucket : {"same", "other", "unknown"}) {
+    EXPECT_EQ(1u, mixed.at(bucket)["segments"].get<uint64_t>());
+    EXPECT_EQ(1u, mixed.at(bucket)["documents"].get<uint64_t>());
+  }
+  CollectionHelper::UpdateBuilder merge;
+  ASSERT_TRUE(helper.submit(merge.commit(true, 1)).success);
+  auto unknown = coverage();
+  EXPECT_EQ("unknown", unknown.at("status").get<std::string>());
+  EXPECT_EQ(1u, unknown.at("unknown")["segments"].get<uint64_t>());
+  EXPECT_EQ(3u, unknown.at("unknown")["documents"].get<uint64_t>());
 }
 
 TEST_F(FieldVariantsGenerationTest, longTermsResolvedSettingsAndStoredSourceSurviveReopenAndMerge) {

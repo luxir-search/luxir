@@ -3,9 +3,11 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <new>
 #include <span>
@@ -45,6 +47,9 @@ struct CachedTermInfo {
     bool hasNoPositions = false; // A found term's segment uses a docs-only layout.
     bool requestedReady = false; // All dependencies of the declaration union are ready.
     ReadDemand* requested = nullptr; // Declaration union, distinct from each consumer's binding mask.
+    // Direct lookups, per segment once asked: 1 a membership overlay proves the
+    // term absent, 2 no proof. Empty until a segment with such an overlay is asked.
+    std::span<uint8_t> membershipAbsence = {};
   };
   Similarity::TermStats termStats = {};
   // Scored ordinary terms can reuse this view-wide, unit-boost scorer.
@@ -102,6 +107,13 @@ struct CachedTermInfo {
       return nullptr;
     }
     return targetPool.make<BasicDocsEnum<Tier>>(*state);
+  }
+
+  // The docs of a segment, null if it lacks the term. Throws if they are not bound.
+  const TermsEnum::PostingsState* docsState(size_t segment) const {
+    auto* state = postingsStates[segment];
+    if (state == nullptr) checkAbsent(segment, DocsEnumTier::DOCS);
+    return state;
   }
 
   // Metadata only: a returned state may have no usable streams yet.
@@ -285,6 +297,7 @@ class TermFactsCache {
   MemPool& pool;
   IndexReader& reader;
   FieldInfoMap fieldInfoMap;
+  std::map<std::pair<const DecodedFieldRecord*, int64_t>, bool> livePostingWitnesses;
   RequestMemTracker* memoryTracker;
   TermReadResolver::Checkpoint checkpoint;
   // Borrowed request slot, armed only during serial materialization.
@@ -298,9 +311,9 @@ class TermFactsCache {
   };
   boost::container::small_vector<Windowed, 1> windowed;
   std::vector<std::unique_ptr<ArrDocSet>> windowSets;
+  FailedOverlays failedOverlays;
 #ifndef NDEBUG
-  // Thread affinity for today's single-thread planning, set at first binding.
-  // Resumable planning will need serial-stage ownership instead.
+  // The planning thread of the request's round, set at first binding.
   std::thread::id owningThread;
 #endif
 
@@ -343,6 +356,12 @@ public:
   }
   TermFactsCache(const TermFactsCache&) = delete;
   ~TermFactsCache();
+  // This thread plans the next round.
+  void adopt() {
+#ifndef NDEBUG
+    owningThread = std::this_thread::get_id();
+#endif
+  }
 
 #ifndef NDEBUG
   void assertOwner() const {
@@ -446,9 +465,37 @@ private:
   }
 
   // A term outside this segment's catalog bounds contributes zero frequency.
-  bool termAbsent(CachedFieldInfo& field, size_t segnum, std::string_view term);
+  // `node`, the term's cache entry, memoizes the answer when given.
+  bool termAbsent(CachedFieldInfo& field, size_t segnum, std::string_view term, CachedTermInfo* node = nullptr);
+
+  // Whether a membership overlay of the segment proves `term` absent from the
+  // field. Reads only the overlay's own bytes, synchronously. `node`, the
+  // term's cache entry, memoizes the answer when given.
+  bool membershipAbsent(CachedFieldInfo& field, size_t segnum, std::string_view term, CachedTermInfo* node);
 
 public:
+  // Whether every segment's catalog or membership overlay proves `term` absent,
+  // so the term matches nothing and no segment need be opened for it. False
+  // when no segment has a membership overlay: the term's own lookup then
+  // applies the catalog bounds.
+  bool termAbsentEverywhere(CachedFieldInfo& field, std::string_view term) {
+    if (std::ranges::none_of(reader.segments(), &IndexReader::Segment::hasTermMembership)) return false;
+    // The answers are kept on the term's entry, which resolves later as usual.
+    auto iter = field.termInfos.find(term);
+    if (iter == field.termInfos.end()) {
+      iter = field.termInfos.try_emplace(ownKey(term)).first;
+      iter->second.unresolved = true;
+    }
+    auto* node = &iter->second;
+    for (size_t i = 0; i < numSegments(); ++i) {
+      if (!termAbsent(field, i, term, node)) return false;
+    }
+    return true;
+  }
+
+  bool hasLivePosting(const IndexReader::Segment& segment, const DecodedFieldRecord& field,
+                      TermsEnum& terms, int32_t deletes);
+
   // A shared staged bind can retain request-pool allocations for sibling weights.
   // Callers must not rewind the request pool across any staged bind.
   CachedTermInfo* getCachedTerminfo(CachedFieldInfo& cachedFieldInfo, std::string_view term,
@@ -475,7 +522,7 @@ public:
       // Keep the term node and dictionary cursors below the savepoint. Only
       // the temporary postings data is rewound when the term is absent.
       for (size_t i = 0; i < numSegs; i++) {
-        if (!termAbsent(cachedFieldInfo, i, term)) getTermsEnum(cachedFieldInfo, i);
+        if (!termAbsent(cachedFieldInfo, i, term, &result)) getTermsEnum(cachedFieldInfo, i);
       }
       auto savepoint = pool.getSavePoint();
       bool found = false;
@@ -484,7 +531,7 @@ public:
         // Statistics cover the whole view. Only a proof about this term's
         // absence can skip a segment, regardless of the root's other predicates.
         auto* termsEnum = cachedFieldInfo.termsEnums[i];
-        if (!termsEnum || termAbsent(cachedFieldInfo, i, term) || !termsEnum->seek(term)) {
+        if (!termsEnum || termAbsent(cachedFieldInfo, i, term, &result) || !termsEnum->seek(term)) {
           postingsStates[i] = nullptr;
           continue;
         }

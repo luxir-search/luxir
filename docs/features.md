@@ -135,7 +135,7 @@ whole machine. Designed from the start for parallelism on modern hardware.
   work while preserving exact top-k results.
 - **Sort pruning:** Field-sorted top-k queries skip whole blocks of values
   that cannot be competitive. Per-block min/max zone maps enable pruning
-  even without a points (BKD) index.
+  even without a points (BKD) index, also when some documents have no value.
 - **Range pruning:** Numeric ranges and value sets skip irrelevant column
   blocks, accept fully covered blocks, and inspect only the values that
   need it: crossing blocks are split by their 512-value leaf zones, and
@@ -299,6 +299,14 @@ Anywhere a query goes, it can be a structured object or an expression string.
   allow `name:value` terms: listed fields, patterns such as `*_attr`, or names of
   your own such as `year:1965`, which can search several fields or filter without
   scoring.
+- [Typo tolerance](guide/typo-tolerance.md) in `simple_query`: misspelled words
+  (`blaed runer`), and words that are split or joined differently (`wifi`, `wi-fi`,
+  `wi fi`), ranked behind what was typed. Word lengths, digits that must not
+  change and words to leave alone are configurable, for each field too.
+- [Instant search](guide/instant-search.md) with `instant_query`: the same syntax for
+  results while someone types. Completes the word at the caret, tolerates typos in it
+  too, needs all words, each in its best field, boosts by popularity and recency, and
+  goes on with documents that lack a word if a list has few results.
 - `expr`, the [query language](guide/query-language.md) for developers: a
   bare string anywhere the JSON API takes a query. Fielded terms and phrases,
   AND/OR/NOT with real precedence, `+`/`-`, ranges (`year_i:[1960 TO 1970}`)
@@ -378,6 +386,10 @@ Anywhere a query goes, it can be a structured object or an expression string.
   (`value_count`), distinct counts (`cardinality`), `percentile`, and exact `percentile_rank` over value
   expressions (`sum(price_f * qty_i) / sum(qty_i)`), at query level or per
   bucket; facets can sort by a named metric.
+- [Mergeable sketch states](guide/faceting.md#mergeable-sketch-states):
+  `percentile_state` and `cardinality_state` export versioned t-digest and
+  distinct-count states, and `percentile_merge` / `cardinality_merge` merge
+  states from other collections or shards server-side.
 - Easy [multi-select navigation](guide/faceting.md#easy-multi-select-with-selected):
   put choices in each facet's `selected` array. Luxir builds the filters and
   automatically counts alternatives with the other facets' selections applied.
@@ -484,10 +496,16 @@ Anywhere a query goes, it can be a structured object or an expression string.
 - Crash-safe commits: after a crash, Luxir reopens the last durable commit.
 - One writer per data directory, enforced by a lock; `--read-only` nodes serve
   a directory that another process is writing.
+- Index on a [shared filesystem](guide/operations.md#shared-filesystem) or on
+  [S3](guide/operations.md#direct-s3-writer-experimental) (experimental): a
+  writer can start, index, commit, and exit, and the next one with the same node
+  id continues from its last commit, on any machine. Only one writer at a time
+  can commit. While one is still running, a second one is refused on a shared
+  filesystem, and takes over on S3.
 - [Replication](guide/replication.md): followers keep a verified, continuously
   updated copy of a writer's collections and serve searches from it. Writes can
   wait until followers serve them, and reads can wait for a given commit.
-  Failover is manual (`luxir promote`).
+  `luxir promote` turns a follower's copy into a writer.
 - Background merging that parallelizes inside a single merge, admitted
   against a node-wide indexing-RAM budget. `--max-ram-mb` sizes the whole node
   from one number (25% of system or cgroup RAM by default).
@@ -506,7 +524,6 @@ Anywhere a query goes, it can be a structured object or an expression string.
 ## Status
 
 Luxir is pre-1.0 and moving fast; interfaces can change without
-back-compat. Each query runs on one node, and failover between replicas is
-manual. There is no distributed query execution or authentication. This page
-lists shipped capabilities; the [operations guide](guide/operations.md)
-states the deployment boundary and the current limitations.
+back-compat. There is no built-in authentication. This page lists shipped
+capabilities; the [operations guide](guide/operations.md) states the deployment
+boundary and the current limitations.

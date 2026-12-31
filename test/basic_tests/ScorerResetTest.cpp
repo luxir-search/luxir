@@ -543,7 +543,7 @@ TEST_F(ScorerResetTest, freshProductsAcrossProtocolsAndEncodings) {
   // One block of a sorted ramp: its linear fit leaves only the range edges
   // to verify, so the zone-map arm takes it.
   checkBulk(*reader, *sparse, true);
-  checkBulk(*reader, *scan, false);
+  checkBulk(*reader, *scan, std::nullopt);  // only counts have a plan
   checkBulk(*reader, *exists, false);
   checkBulk(*reader, *constant, true);
   {
@@ -687,7 +687,7 @@ TEST_F(ScorerResetTest, freshProductsAcrossProtocolsAndEncodings) {
   }
   // Scored bit fills must retain exact cursor state. In particular a sparse
   // predicate must not leave an unverified doc at the next window's start.
-  for (Query* query : {zone, sparse, scan, multi, all, prefix, pointBits}) {
+  for (Query* query : {zone, sparse, scan, multi, all, prefix, pointBits, exists, existsRare}) {
     for (int64_t leadCost : {int64_t(0), int64_t(N)}) {
       Products reused(*reader, *query, Query::NEED_SCORES);
       auto* scorer = reused.pullPlan(leadCost, Use::PULL)->build(reused.pool);
@@ -802,7 +802,7 @@ TEST_F(ScorerResetTest, freshProductsAcrossProtocolsAndEncodings) {
                     Query::PlanContext::MultiTermScorerMode::FORCE_HEAP}) {
     Products lazy(*reader, *prefix, Query::NEED_SCORES | Query::ALLOW_PRUNING);
     auto context = lazy.supplier->makePlanContext(Query::Demand::fromLeadCost(N));
-    context.multiTermScorerModeForTests = mode;
+    context.multiTermScorerMode = mode;
     EXPECT_FALSE(lazy.supplier->resolve(lazy.pool, context)->supportsReset());
   }
 

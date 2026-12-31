@@ -19,7 +19,7 @@ void CorruptionMarker::write(Directory& dir, std::span<const std::string> files,
 
 CorruptionMarker::Observation CorruptionMarker::read(Directory& dir) {
   std::vector<Directory::FileInfo> listing;
-  dir.listFiles(listing);
+  dir.listPrefix(kPrefix, listing);
   return read(dir, listing);
 }
 
@@ -47,7 +47,7 @@ CorruptionMarker::Observation CorruptionMarker::read(Directory& dir, std::span<c
 
 bool CorruptionMarker::present(Directory& dir) {
   std::vector<Directory::FileInfo> listing;
-  dir.listFiles(listing);
+  dir.listPrefix(kPrefix, listing);
   return std::ranges::any_of(listing, [](const auto& entry) { return isMarker(entry.name); });
 }
 

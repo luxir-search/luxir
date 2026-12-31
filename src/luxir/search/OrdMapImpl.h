@@ -384,9 +384,7 @@ public:
         capacity = std::min(capacity, ReadAdvice::dataCapacity(file));
       }
     }
-    // Each build uses a fraction of the cache, leaving room for prefetched
-    // windows, concurrent builds, point reads and physical chunk rounding.
-    auto width = cached ? std::min<uint64_t>(4 << 20, std::bit_floor(capacity / 8 / cached)) : 0;
+    auto width = cached ? TermsEnum::Scan::windowFor(capacity, cached) : 0;
     for (auto& entry : allTermsEnums) if (entry) entry->scan.emplace(entry->tenum, width);
     if (width) {
       try {

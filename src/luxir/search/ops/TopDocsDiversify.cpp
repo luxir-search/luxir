@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "TopDocsReq.h"
+#include "CollapsedPage.h"
 
 namespace luxir {
 
@@ -27,16 +28,6 @@ MergeableCollector* MergeableCollector::mergeDiversified(MergeableCollector* a, 
   return a;
 }
 
-void TopDocsReq::CalcBase::configureDiversify() {
-  auto& op = thisOp();
-  collectorMerger.creator = [&op]() {
-    auto* collector = new MergeableCollector(op.topCount, op.sortPlan, op.view.get(),
-                                            op.requestNeedsScores, *op.diversify);
-    if (collector->useFieldSort) collector->diverseFieldCollector->primaryValues = op.sortValues;
-    return collector;
-  };
-}
-
 SearchOp::Calculator* TopDocsReq::createDiversifyCalculator(
     Calculator* parent, int64_t slot, int64_t numSlots, const StructuralConstraint* scope) {
   if (scope && domainVariants.hasResetVariants()) {
@@ -46,24 +37,25 @@ SearchOp::Calculator* TopDocsReq::createDiversifyCalculator(
 }
 
 void TopDocsReq::fillDiversifyResponse(CalcBase& calc, MergeableCollector& data) {
-  auto extra = rowColumns();
+  auto extra = extraColumns();
   auto emit = [&](auto& collector) {
-    auto docs = collector.sort();
+    auto docs = pageRows(collector.sort(), pageEnd);
     auto target = [&](SearchResponse* response) -> api::DocList& {
       auto& list = *calc.slotArm<api::DocList>(response);
-      if (requirements.needsCount()) list.found_groups = collector.groups->totalGroups();
+      if (reportCount) list.found_groups = collector.groups->totalGroups();
+      list.found_complete = calc.foundComplete();
       return list;
     };
     emitDocsResponse(req, *view, flags, target, (int64_t)docs.size(),
         [docs](int64_t i) { return docs[i].doc; },
         [docs](int64_t i) { return docs[i].score; }, collector.totalHits(),
         topDocsProto.fields, topDocsProto.batch_size, topDocsProto.offset,
-        requirements.needsCount(), topDocsProto.get_scores, topDocsProto.document_format,
-        calc.underBucketSlot() ? DocEmission::FINAL_RESPONSE : DocEmission::STREAM,
+        reportCount, topDocsProto.get_scores, topDocsProto.document_format,
+        calc.onlyInFinalResponse() ? DocEmission::FINAL_RESPONSE : DocEmission::STREAM,
         {}, false, false, extra, decorators, &sortPlan);
   };
-  if (data.useFieldSort) emit(*data.diverseFieldCollector);
-  else emit(*data.diverseScoreCollector);
+  if (data.useFieldSort) calc.withRankedRows(data, *data.diverseFieldCollector, emit);
+  else calc.withRankedRows(data, *data.diverseScoreCollector, emit);
 }
 
 } // namespace luxir

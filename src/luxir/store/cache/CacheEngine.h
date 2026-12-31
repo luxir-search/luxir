@@ -117,6 +117,7 @@ struct Fetch : ReadQueueLink {  // Queued with an op to issue: the file's queue,
   bool metadata = false;   // Some ask it serves reads metadata. Under loadMu.
   ReadContextPtr context;  // Its starter's, or the first demand's to join it as unissued advice. Under loadMu.
   uint64_t metaBytes = 0;  // Reserved for the fetch and one source work item.
+  bool onePass = false;    // Every ask so far was CacheRead::onePass. Under loadMu.
   Fetch* planNext = nullptr;      // The plan that made it, until the plan joins the file's queue.
   std::shared_ptr<FetchOutcome> outcome;  // Shared with demands that joined this fill.
   Fetch(Engine& engine, std::shared_ptr<FileState> handle, uint32_t first) noexcept
@@ -280,6 +281,7 @@ struct PassResult {
   uint64_t freedBytes = 0;
   uint64_t claimedBytes = 0;  // Of freedBytes: kept charged for the asker that ran the pass.
   bool drainBlocked = false;
+  bool finishedOnly = false; // What one-pass readers finished with covered the need: the clock stood still.
 };
 
 // Where the independently created root ledgers of one pin account find the account's group. A bucket
@@ -460,6 +462,18 @@ class Engine {
   std::mutex closingMu;
   FileImpl* closedHead = nullptr;        // Files without handles, not yet destroyed. Under closingMu.
   std::atomic<uint32_t> closedFiles = 0;
+  // What one-pass readers finished with, oldest first. A full ring forgets its oldest range, whose
+  // chunks then age like any other, so readers of a cache without pressure cost no more than this.
+  static constexpr uint32_t kFinishedRanges = 1024;
+  struct FinishedRange { uint32_t file, first, last; };
+  std::mutex finishedMu;
+  std::array<FinishedRange, kFinishedRanges> finished;  // Ring. Under finishedMu, as the next two.
+  uint32_t finishedHead = 0;
+  uint32_t finishedCount = 0;
+  std::atomic<uint64_t> finishedEvictions = 0;
+  void selectFinished(uint64_t targetBytes, uint64_t& bytes) noexcept;
+  void forgetFinished(uint32_t file) noexcept;  // Before the file's id can be another's.
+  bool retire(FileImpl& file, uint32_t chunk, uint64_t& bytes) noexcept;
   std::atomic<uint32_t> stateWaiters = 0;  // Threads waiting for a FREEING chunk's outcome.
   std::atomic<uint32_t> freeSeq = 0;       // Bumped when FREEING chunks change state while someone waits.
   bool background = false; // A coordinator handles the reserve or headroom close grace.
@@ -507,7 +521,7 @@ class Engine {
     return stripes[(file.pin.id * 0x9E3779B1u + group) & (kStripes - 1)];
   }
   void setSummaryLocked(FileImpl& file, uint32_t group) noexcept;
-  void publish(FileImpl& file, uint32_t first, uint32_t end) noexcept;
+  void publish(FileImpl& file, uint32_t first, uint32_t end, bool onePass) noexcept;
   bool discard(FileImpl& file, uint32_t first, uint32_t count) noexcept;
   void depopulate(FileImpl& file, uint32_t first, uint32_t count) noexcept;
   void destroyFile(FileImpl* file) noexcept;
@@ -533,7 +547,7 @@ class Engine {
                                            Refusal refusal, uint64_t ownLoading, Lock& lock,
                                            RequestControl* caller) noexcept;
   void planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& plan, uint32_t first, uint32_t last,
-               Demand* demand, bool metadata, const ReadContextPtr& context,
+               Demand* demand, bool metadata, bool onePass, const ReadContextPtr& context,
                const std::shared_ptr<FileState>& handle, RequestControl* caller);
   void pump(FileImpl& file) noexcept;
   void onRead(Fetch* fetch, std::exception_ptr error) noexcept;
@@ -544,7 +558,7 @@ class Engine {
   void wakeFreeing() noexcept;
 
   // Reclaim.
-  PassResult pass(uint64_t targetBytes, bool force) noexcept;
+  PassResult pass(uint64_t neededBytes, uint64_t targetBytes, bool force, bool clockOnly = false) noexcept;
   void releaseFreed(FileImpl& file, uint64_t bytes) noexcept;  // Under reclaimMu: what a pass frees.
   void selectVictims(uint64_t targetBytes, bool respectAge, uint64_t& bytes, uint64_t& freed) noexcept;
   template <bool Hooks, class Visit> void scanNode(Node* node, Visit&& visit) noexcept;
@@ -595,6 +609,7 @@ public:
   AccountBucket& bucketOf(const PinAccount* account) noexcept { return accounts[bucketIndex(account)]; }
 
   CacheStats stats() const;
+  void finishedReading(FileImpl& file, uint32_t first, uint32_t last) noexcept;
   uint64_t reclaimNow(uint64_t targetBytes, bool force);
   void settleClosed();
   static size_t bucketIndex(const PinAccount* account) noexcept {

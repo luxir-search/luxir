@@ -3,6 +3,7 @@
 
 #include "luxir/util/Signal.h"
 #include <algorithm>
+#include <mutex>
 #include <optional>
 #include <future>
 #include <stdexcept>
@@ -20,7 +21,9 @@
 #include "luxir/reader/ReaderErrors.h"
 #include "luxir/store/OutputStream.h"
 #include "luxir/store/ReadScopeBinding.h"
+#include "luxir/store/ResourceReadScope.h"
 #include "luxir/store/StorageReadError.h"
+#include "luxir/reader/TermMembership.h"
 #include "luxir/server/LuxirNode.h"
 #include "test/StrictStorage.h"
 #include "luxir/server/UpdateSubmission.h"
@@ -353,6 +356,104 @@ public:
   }
 };
 
+namespace {
+
+// Claims every term with its prefix is absent from the covered fields, true or
+// not: the tests use it to show what pruning does with a proof. The proof
+// reads the overlay's own file, which must hold the byte it was built with.
+class AbsentPrefixOverlay final : public SegmentOverlayKind {
+  std::string prefix;
+
+public:
+  explicit AbsentPrefixOverlay(std::string prefix) : prefix(std::move(prefix)) {}
+  std::optional<SegmentOverlayOutput> build(const SegmentOverlayBuild& request) const override {
+    auto file = request.dir.createFile(request.fileName(0));
+    OutputStream os;
+    os.setFile(&*file);
+    os.write("-", 1);
+    os.close();
+    request.dir.finishFile(*file);
+    SegmentOverlayOutput output;
+    output.files.push_back(file->descriptor());
+    output.meta.assign((const std::byte*)prefix.data(), (const std::byte*)prefix.data() + prefix.size());
+    return output;
+  }
+};
+
+class AbsentPrefixReader final : public AuxReader, public TermMembership {
+  std::string name;
+  std::string prefix;
+  std::shared_ptr<InputFile> file;
+  mutable std::mutex mutex;
+  mutable int verified = 0;  // 0 not yet read, 1 the file holds its byte, 2 it does not
+
+public:
+  AbsentPrefixReader(const api::AuxIndexInfo& info, std::shared_ptr<InputFile> file)
+      : AuxReader(info.gen, info.built_core_gen), name(info.name),
+        prefix((const char*)info.opaque_meta.data(), info.opaque_meta.size()), file(std::move(file)) {}
+  std::string_view getKind() const override { return "example_absent_prefix"; }
+  std::string_view getName() const override { return name; }
+  const TermMembership* termMembership() const noexcept override { return this; }
+  bool provesAbsent(std::string_view, std::string_view term) const noexcept override {
+    try {
+      std::lock_guard lock(mutex);
+      if (verified == 0) {
+        // The integrity check: a synchronous read of the overlay's own byte.
+        ResourceReadScope reads(ReadRole::PERSISTENT);
+        ReadView bytes = reads.scope.pin(ReadPart::wholeFile(*file, PartKind::OVERLAY).whole());
+        verified = bytes.size() == 1 && bytes[0] == '-' ? 1 : 2;
+      }
+      return verified == 1 && term.starts_with(prefix);
+    } catch (...) {
+      return false;
+    }
+  }
+  std::string_view label() const noexcept override { return "example absent prefix"; }
+};
+
+std::shared_ptr<AuxReader> openAbsentPrefix(std::span<const std::shared_ptr<InputFile>> files,
+                                            const api::AuxIndexInfo& info, ReadRound&) {
+  if (overlayOpenMode == 1) throw SegmentCorruptError("example_absent_prefix: invalid bytes");
+  if (overlayOpenMode == 2) throw std::runtime_error("example_absent_prefix: storage failure");
+  return std::make_shared<AbsentPrefixReader>(info, files.front());
+}
+
+}  // namespace
+
+class RejectBadToken : public TokenFilter {
+public:
+  using TokenFilter::TokenFilter;
+
+  bool incrementToken() override {
+    if (!source().incrementToken()) return false;
+    if (token.text == "bad") throw std::runtime_error("example filter rejected bad");
+    return true;
+  }
+};
+
+class StackXFilter final : public TokenFilter {
+  bool pending = false;
+
+public:
+  using TokenFilter::TokenFilter;
+
+  void reset() override {
+    pending = false;
+    TokenFilter::reset();
+  }
+
+  bool incrementToken() override {
+    if (std::exchange(pending, false)) {
+      token.text = "y";
+      token.positionIncrement = 0;
+      return true;
+    }
+    if (!source().incrementToken()) return false;
+    pending = token.text == "x";
+    return true;
+  }
+};
+
 // Test-only plugin that exercises the plugin framework: analysis components,
 // query types, search ops, HTTP routes, the node lifecycle, and storage
 // backends and layers.
@@ -361,8 +462,9 @@ public:
   static inline std::atomic<bool> throwOnNodeStateCreation{false};
 
   static void registerFilter(Registries& r, std::string name,
-                             std::unique_ptr<TokenStream> (*make)(std::unique_ptr<TokenStream>)) {
-    r.analysis.addFilter(name, [name, make](const api::AnalyzerComponent& def) {
+                             std::unique_ptr<TokenStream> (*make)(std::unique_ptr<TokenStream>),
+                             std::string_view version = {}) {
+    r.analysis.addFilter(name, [name, make, version = std::string(version)](const api::AnalyzerComponent& def) {
       noParams(def);
       struct Factory : TokenFilterFactory {
         std::unique_ptr<TokenStream> (*make)(std::unique_ptr<TokenStream>);
@@ -372,6 +474,7 @@ public:
       };
       auto factory = std::make_unique<Factory>();
       factory->name = name;
+      factory->version = version;
       factory->make = make;
       return std::unique_ptr<TokenFilterFactory>(std::move(factory));
     });
@@ -380,6 +483,9 @@ public:
   PluginInfo info() const override { return {"example", "1.0", "exercises the plugin framework"}; }
 
   void registerComponents(Registries& r) override {
+    registerFilter(r, "example_stack_x", [](std::unique_ptr<TokenStream> source) -> std::unique_ptr<TokenStream> {
+      return std::make_unique<StackXFilter>(std::move(source));
+    }, "1");
     r.analysis.addFilter("example_reverse", [](const api::AnalyzerComponent& def) {
       noParams(def);
       struct Factory : TokenFilterFactory {
@@ -416,6 +522,9 @@ public:
     example.filters = filters;
     r.analysis.addAnalyzer("example", example);
 
+    registerFilter(r, "example_reject_bad", [](std::unique_ptr<TokenStream> source) -> std::unique_ptr<TokenStream> {
+      return std::make_unique<RejectBadToken>(std::move(source));
+    });
     registerFilter(r, "span2", [](std::unique_ptr<TokenStream> source) -> std::unique_ptr<TokenStream> {
       return std::make_unique<Span2Filter>(std::move(source));
     });
@@ -475,6 +584,14 @@ public:
     // label_len(field, "text"): string arguments.
     r.valueFunctions.add("abs_diff", std::make_unique<::example::AbsDiffFunction>());
     r.valueFunctions.add("label_len", std::make_unique<::example::LabelLenFunction>());
+
+    r.segmentOverlays.add("example_absent_prefix", {
+      .maker = [](const SegmentOverlayContext& ctx) -> std::unique_ptr<SegmentOverlayKind> {
+        return std::make_unique<AbsentPrefixOverlay>(std::string(ctx.params.requireString("prefix")));
+      },
+      .open = openAbsentPrefix,
+      .termMembership = true,
+    });
 
     r.query.add("doc_ids", ::example::docIdsDef());
     r.query.add("field_value", ::example::fieldValueDef());

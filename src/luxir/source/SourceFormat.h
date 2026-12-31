@@ -184,6 +184,11 @@ public:
   // writer) the writer uses it rather than preparing its own.
   void addDictionary(uint32_t dictId, std::string_view bytes, const ZSTD_CDict_s* prepared = nullptr);
 
+  // Adds and uses a dictionary once the blocks sealed so far hold
+  // `afterRawBytes`: every file carries its own copy, which one with less to
+  // compress would not earn back.  `bytes` must outlive the writer.
+  void deferDictionary(uint32_t dictId, std::string_view bytes, const ZSTD_CDict_s* prepared, uint64_t afterRawBytes);
+
   // The dictionary blocks are compressed with from now on (0 = none).
   uint32_t activeDictionary() const { return activeDict; }
 
@@ -213,8 +218,16 @@ private:
   uint64_t offset = 0;
   uint32_t nextOrdinal = 0;
   uint32_t blockFirst = 0;
+  uint64_t rawBytes = 0;  // held by the sealed blocks
   uint32_t activeDict = 0;
   const ZSTD_CDict_s* activeDictPtr = nullptr;
+  struct Deferred {
+    uint32_t dictId;
+    std::string_view bytes;
+    const ZSTD_CDict_s* prepared;
+    uint64_t afterRawBytes;
+  };
+  std::optional<Deferred> deferred;
   bool finished = false;
 
   // Pending records, column-wise.
@@ -235,6 +248,7 @@ private:
   void emitBlock(Codec codec, uint32_t dictId, uint32_t first, uint32_t nDocs, uint32_t rawLen,
                  std::string_view payload);
   void seal();
+  void startDeferred();
 };
 
 // Read side over the bytes of a whole file (mapped or in memory), which must
@@ -260,6 +274,13 @@ public:
   // header or the footer does not verify: such a file must be read whole and
   // scanned, with open().
   static std::optional<FileReader> openIndex(uint64_t size, const ReadRange& read, std::string* error = nullptr);
+
+  // The (offset, length) ranges openIndex reads after the header and `suffix`,
+  // the last bytes of a file of `size` bytes, so a caller can fetch those of
+  // several files together: the footer when `suffix` does not hold all of it,
+  // else the dictionaries.  Empty when nothing is left or the footer does not
+  // verify.
+  static std::vector<std::pair<uint64_t, uint64_t>> indexRangesAfter(uint64_t size, std::string_view suffix);
 
   // Offset and length of block `i` in the file, from the block's start up to
   // whatever follows it.  Only a reader from openIndex knows them; {0, 0} otherwise.
@@ -333,6 +354,7 @@ private:
   // it does not verify, with `footerLen` set when the footer is longer than `tail`.
   bool parseFooter(std::string_view tail, uint64_t size, std::vector<std::pair<uint32_t, uint64_t>>& dictAt,
                    uint64_t& footerLen);
+  std::vector<uint64_t> bodyStarts(std::span<const std::pair<uint32_t, uint64_t>> dictAt, uint64_t footerStart) const;
   void prepareDictionaries();
 };
 

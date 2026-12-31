@@ -84,12 +84,16 @@ private:
   InputFile* input;
   ReadExtent bounds;
   PartKind partKind;
+  bool readOnce = false;
   friend class ReadPart;
   ReadRange(InputFile& file, ReadExtent extent, PartKind kind) : input(&file), bounds(extent), partKind(kind) {}
 public:
   InputFile& file() const noexcept { return *input; }
   const ReadExtent& extent() const noexcept { return bounds; }
   PartKind kind() const noexcept { return partKind; }
+  // The same range as part of one pass over data larger than a cache should keep: see CacheRead::onePass.
+  ReadRange asOnePass() const noexcept { auto range = *this; range.readOnce = true; return range; }
+  bool onePass() const noexcept { return readOnce; }
 };
 
 } // namespace luxir

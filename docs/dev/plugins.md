@@ -303,7 +303,8 @@ resolved normally. A selection made only of extras does not project default
 fields; an empty selection still does. If default or wildcard discovery finds
 a field whose output name matches an extra, the request fails: use an explicit
 field list to omit that physical field or select the extra by name. `_score_`
-and `_version_` are reserved output names and cannot be extras. Duplicate extra
+and `_version_` are reserved output names and cannot be extras. A decorator cannot be
+called `_missing_`, `_typos_` or `_spacing_` either. Duplicate extra
 names are a plugin error (`std::logic_error`); field clashes are `RequestError`s.
 All checks run during resolution, before any column or loader is created.
 A plugin can also return a scalar or a `Map`. Nested op
@@ -564,6 +565,36 @@ entries no row names. A kind (`SegmentOverlayKindInfo`) has:
 - `policy`: an `OverlayPolicy`. `ADVISORY` (the default) overlays with invalid
   bytes read as absent for the life of the snapshot instead of taking the segment
   out of service; `REQUIRED` ones fail every use.
+- `termMembership`: the opened reader implements `TermMembership`
+  (`src/luxir/reader/TermMembership.h`) and can prove a term absent from its segment's
+  dictionary. The kind must be `ADVISORY`; `add()` rejects anything else.
+
+### Term membership
+
+A term membership overlay joins the catalog's term bounds in pruning. Term, phrase,
+terms-in-set, combined-field, dis-max and Boolean queries get it through their existing
+composition: a segment proven to lack a term is pruned, contributes no statistics (BM25
+scoring is unchanged) and is never opened for it, and a phrase with a term absent from every
+segment stops before the statistics lookups of its other terms. `provesAbsent(field, term)`
+takes the physical field and the term in dictionary form, may read only the overlay's own
+bytes, and answers true only when certain: it must cover every dictionary term of the
+field, deleted documents included. Fields of nested paths are not asked about: overlays are
+built from the root documents' fields. A wrong "absent" silently loses hits, so an uncovered
+field, a failed read or a checksum mismatch must answer false. An overlay that fails to open,
+or whose bytes are invalid, proves nothing and the segment is searched as without it.
+
+Probes are synchronous: `provesAbsent` runs on the thread planning the query and reads the
+overlay's own bytes there, outside the request's staged read rounds. Where a store stages a
+field's term reads, the probe runs before a segment's lookup is declared, so a proven-absent
+segment declares no dictionary, block or postings reads; the overlay's bytes themselves are
+not prefetched with a round. Keep what a probe reads small, or held after its first read.
+
+Opening the overlay is part of its first probe: it runs the kind's `open` on the requesting
+thread, a synchronous read of whatever `open` reads (keep it to a small header). An open that
+fails is remembered for the request, so a failing overlay costs an attempt in pruning and one in the
+term facts, not one per term; the next request opens it again. Running out of
+memory is not remembered. In a request, pruning and the term facts each remember their answers
+per term and segment.
 
 The kind's `version()` and `canonicalParams()` (both optional) go into the
 definition hash with the kind name and the sorted fields; `canonicalParams()`
@@ -736,7 +767,7 @@ function call. `missing`, `mode` and the direction stay the sort's options.
 Lookups try the built-in functions first; a plugin name must be lowercase
 `[a-z0-9_]`, not start with a digit, and not name a built-in function, an
 aggregate or a reserved word (`col`, `let`, `ln`, `score`, `_score`, `_score_`,
-`_docid_`). Registration closes when the registries freeze.
+`_docid_`, `_missing_`, `_typos_`, `_spacing_`). Registration closes when the registries freeze.
 
 - `PluginValueFunction::make(ValueCallContext&)` runs once per call when the request
   parses. The context checks the arity (`arity`) and reads arguments: `field(i)`
@@ -803,6 +834,11 @@ Rules:
   throws. Built-ins cannot be replaced.
 - Put expensive shared state (a word set, a dictionary) in the factory, which is shared by
   every field using the definition; stages are per chain and not thread-safe.
+- Set the factory's `version` to a stable string. Change it whenever the component's
+  code, defaults, or data can change the terms or positions it emits for the same
+  input. Include the version of any external analysis data in that string. A factory
+  with an empty version makes the field's analysis fingerprint unknown and prevents
+  postings-assisted reuse of stored text. Luxir trusts the declared version.
 - Follow the token borrow contract in `Analyzer.h`: a filter never writes the bytes it was
   given, it copies into its own buffer and repoints `token.text`. Set `normalizing = true`
   and override `normalizeTerm` only if the transformation is safe to apply to a multiterm

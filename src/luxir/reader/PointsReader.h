@@ -9,12 +9,15 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <vector>
 
+#include "ColumnRange.h"
 #include "PostingsReader.h"
 #include "luxir/codec/ForCodec.h"
+#include "luxir/codec/LinearPack.h"
 #include "luxir/index/PointsWriter.h"
 #include "luxir/util/screaming.h"
 
@@ -22,7 +25,8 @@ namespace luxir {
 
 // Reads one-dimensional point leaves and their value fences.
 class PointsReader {
-  const char* points = nullptr;  // Start of the encoded leaves.
+  const char* points = nullptr;  // Start of the encoded leaves, unless windowed.
+  ColumnRange* window = nullptr;  // Holds the leaves being decoded instead of all of them.
   const char* leafMins = nullptr;  // Least value per leaf.
   const char* leafMaxes = nullptr;  // Greatest value per leaf.
   const char* leafPointers = nullptr;  // Leaf offsets relative to the first leaf.
@@ -46,13 +50,23 @@ class PointsReader {
     context.invalid(reason, "PointsReader");
   }
 
-  void init(std::span<const char> leaves, std::span<const char> directory,
+  // When windowed, valid until another leaf is asked for. The pad is there as
+  // for the columns' packed reads; the directory provides it after the last leaf.
+  const char* leafBytes(uint32_t leafIndex) const {
+    auto start = leafFP(leafIndex);
+    if (!window) return points + start;
+    auto end = leafFP(leafIndex + 1);
+    if (end < start || end > metaOffset) invalid("leaf pointers are out of order");
+    return window->read(start, end - start + LinearPack::TAIL_PAD).data();
+  }
+
+  void init(const char* leaves, uint64_t leavesBytes, std::span<const char> directory,
             uint64_t directoryOffset) {
     static_assert(std::endian::native == std::endian::little);
-    if (leaves.empty()) invalid("points index is absent");
+    if (!leavesBytes) invalid("points index is absent");
     if (directory.size() < PointsWriter::FIXED_HEADER_SIZE) invalid("truncated metadata header");
-    points = leaves.data();
-    metaOffset = leaves.size();
+    points = leaves;
+    metaOffset = leavesBytes;
     const char* meta = directory.data();
     auto header = load<PointsWriter::FixedHeader>(meta);
     if (header.magic != PointsWriter::MAGIC) invalid("bad directory magic");
@@ -74,7 +88,7 @@ class PointsReader {
     if (PointsWriter::directoryBytes(directoryOffset, leavesCount) != directory.size()) {
       invalid("truncated leaf directory");
     }
-    byteSize = leaves.size() + directory.size();
+    byteSize = leavesBytes + directory.size();
     leafMins = meta + directoryOff;
     leafMaxes = leafMins + (uint64_t)leavesCount * sizeof(int64_t);
     leafPointers = leafMaxes + (uint64_t)leavesCount * sizeof(int64_t);
@@ -230,14 +244,24 @@ public:
     uint64_t valueBytes() const { return SplitForCodec::byteSize(count, valueFormat); }
   };
 
-  PointsReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo)
-      : context(segmentReadContext(reader.core(), fieldInfo, UINT32_MAX)) {
+  /// With `input`, only the leaves around the last one decoded stay pinned,
+  /// for a merge, which decodes them in order; validate() needs them all.
+  PointsReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, ColumnRange* input = nullptr)
+      : window(input), context(segmentReadContext(reader.core(), fieldInfo, UINT32_MAX)) {
     const auto* part = fieldInfo.points();
     if (!part) invalid("points index is absent");
     context.file = part->location.filenum();
     auto& core = reader.core();
     auto directory = fieldInfo.pointsDirectory();
-    init(core.slice(part->leaves(), PartKind::POINTS), core.slice(directory, PartKind::POINTS_INDEX), directory.location.offset());
+    const char* leaves = nullptr;
+    if (window) {
+      auto padded = part->leaves();
+      padded.bytes += LinearPack::TAIL_PAD;
+      window->bind(core.part(padded, PartKind::POINTS));
+    } else {
+      leaves = core.slice(part->leaves(), PartKind::POINTS).data();
+    }
+    init(leaves, part->leavesBytes, core.slice(directory, PartKind::POINTS_INDEX), directory.location.offset());
     if (leafCount() != fieldInfo.pointLeafCount() || maxPointsPerLeaf() != part->maxPointsPerLeaf
         || pointCount() != fieldInfo.pointCount()) invalid("directory counts disagree with field record");
   }
@@ -247,7 +271,7 @@ public:
     if (leavesOffset > size || leavesBytes > size - leavesOffset
         || directoryBytes > size - leavesOffset - leavesBytes) invalid("points slice is out of bounds");
     auto directoryOffset = leavesOffset + leavesBytes;
-    init({input.ptr(leavesOffset), leavesBytes}, {input.ptr(directoryOffset), directoryBytes}, directoryOffset);
+    init(input.ptr(leavesOffset), leavesBytes, {input.ptr(directoryOffset), directoryBytes}, directoryOffset);
   }
 
   uint64_t pointCount() const { return pointsCount; }
@@ -470,6 +494,78 @@ public:
     return leafOrdinalStart(lo) + bounds.lower;
   }
 
+  // The least and the greatest value in an inclusive range, or nothing when it
+  // holds no point. Decodes at most the two leaves the range's ends cut.
+  std::optional<ValueRange> extremesIn(const ValueRange& range, std::span<uint32_t> residualScratch,
+                                       std::span<int64_t> rawScratch) const {
+    int64_t leaves = leavesCount;
+    int64_t first = screaming::gallopLowerBound((int64_t)0, leaves, range.lo,
+        [&](int64_t index) { return leafMax((uint32_t)index); });
+    if (first == leaves || leafMin((uint32_t)first) > range.hi) return std::nullopt;
+    // The last leaf that starts within the range; at least `first`.
+    int64_t last = range.hi == std::numeric_limits<int64_t>::max() ? leaves
+        : screaming::gallopLowerBound(first, leaves, range.hi + 1,
+            [&](int64_t index) { return leafMin((uint32_t)index); });
+    last--;
+    ValueRange found{leafMin((uint32_t)first), leafMax((uint32_t)last)};
+    if (found.lo < range.lo) {
+      uint16_t count = decodeLeafValuesInto((uint32_t)first, rawScratch, residualScratch);
+      found.lo = *std::lower_bound(rawScratch.begin(), rawScratch.begin() + count, range.lo);
+      if (found.lo > range.hi) return std::nullopt;
+    }
+    if (found.hi > range.hi) {
+      uint16_t count = decodeLeafValuesInto((uint32_t)last, rawScratch, residualScratch);
+      found.hi = *(std::upper_bound(rawScratch.begin(), rawScratch.begin() + count, range.hi) - 1);
+    }
+    return found;
+  }
+
+  // Ordinals of the points of an inclusive value range (null: every point)
+  // for a walk over ascending edges. next() is ordinalOfFirstAtLeast among
+  // those points: the difference of two edges' ordinals counts the points in
+  // the range that lie between the edges. A leaf is decoded once however many
+  // edges fall inside it, so many narrow cells cost no more than its values.
+  // The scratch spans belong to the cursor while it is in use.
+  class OrdinalCursor {
+    const PointsReader& points;
+    const ValueRange* range;
+    std::span<uint32_t> residuals;
+    std::span<int64_t> raw;
+    uint64_t begin = 0, end = 0;
+    int64_t leaf = 0;    // the first leaf that may hold a value past the last edge
+    int64_t decoded = 0; // values of `leaf` in raw, 0 until it is decoded
+    int64_t position = 0;
+
+  public:
+    OrdinalCursor(const PointsReader& points, const ValueRange* range,
+                  std::span<uint32_t> residualScratch, std::span<int64_t> rawScratch)
+      : points(points), range(range), residuals(residualScratch), raw(rawScratch),
+        end(points.pointCount()) {
+      if (!range) return;
+      auto find = [&](int64_t value) { return points.ordinalOfFirstAtLeast(value, residuals, raw); };
+      begin = find(range->lo);
+      if (range->hi != std::numeric_limits<int64_t>::max()) end = std::max(begin, find(range->hi + 1));
+    }
+    uint64_t count() const { return end - begin; }
+    uint64_t next(int64_t edge) {
+      if (range && edge <= range->lo) return begin;
+      if (range && edge > range->hi) return end;
+      int64_t at = screaming::gallopLowerBound(leaf, (int64_t)points.leavesCount, edge,
+          [&](int64_t index) { return points.leafMax((uint32_t)index); });
+      if (at != leaf) {
+        leaf = at;
+        decoded = position = 0;
+      }
+      if (leaf == (int64_t)points.leavesCount) return points.pointsCount;
+      uint64_t start = points.leafOrdinalStart((uint32_t)leaf);
+      if (edge <= points.leafMin((uint32_t)leaf)) return start;
+      if (!decoded) decoded = points.decodeLeafValuesInto((uint32_t)leaf, raw, residuals);
+      position = screaming::gallopLowerBound(position, decoded, edge,
+          [&](int64_t index) { return raw[(size_t)index]; });
+      return start + (uint64_t)position;
+    }
+  };
+
   template <class EmitDoc, class EmitRun, class EmitWord>
   void emitDocids(uint32_t leafIndex, uint16_t begin, uint16_t end,
                   std::span<uint32_t> docScratch, EmitDoc emitDoc,
@@ -483,7 +579,7 @@ public:
       emitRun((int32_t)(info.docBase + begin), (int32_t)(info.docBase + end));
       return;
     }
-    const char* payload = points + leafFP(leafIndex) + info.headerBytes;
+    const char* payload = leafBytes(leafIndex) + info.headerBytes;
     if (info.docCodec == PointsWriter::DOC_BITSET) {
       uint32_t wordCount = info.docBytes / sizeof(uint64_t);
       int32_t wordBase = (int32_t)(info.docBase >> 6);
@@ -584,7 +680,7 @@ public:
       throw std::invalid_argument("PointsReader: leaf decode scratch is too small");
     }
 
-    const char* docPayload = points + leafFP(leafIndex) + info.headerBytes;
+    const char* docPayload = leafBytes(leafIndex) + info.headerBytes;
     if (info.docCodec == PointsWriter::DOC_CONTIG) {
       for (uint32_t i = 0; i < info.count; i++) docids[i] = info.docBase + i;
     } else if (info.docCodec == PointsWriter::DOC_FOR) {
@@ -623,6 +719,7 @@ public:
   }
 
   void validate() const {
+    assert(!window);
     uint64_t countedPoints = 0;
     std::vector<int64_t> values(leafSizeMax);
     std::vector<uint32_t> residuals(leafSizeMax);
@@ -738,7 +835,7 @@ public:
     } else if (info.docCodec != PointsWriter::DOC_CONTIG) {
       invalid("reserved docid codec");
     }
-    const char* header = points + leafFP(leafIndex);
+    const char* header = leafBytes(leafIndex);
     info.docBase = load<uint32_t>(header);
     auto valueByte = (uint8_t)header[4];
     info.valueFormat = valueByte & PointsWriter::VALUE_BITS_MASK;
@@ -780,7 +877,7 @@ private:
       return;
     }
     if (info.valueFormat > 64) invalid("invalid value format");
-    const char* payload = points + leafFP(leafIndex) + info.headerBytes + info.docBytes;
+    const char* payload = leafBytes(leafIndex) + info.headerBytes + info.docBytes;
     uint64_t residual = 0;
     if (info.valueFormat <= 32) {
       ForCodec::decode(payload, count, info.valueFormat, residualScratch);

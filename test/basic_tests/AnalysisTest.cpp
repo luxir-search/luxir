@@ -89,11 +89,11 @@ TEST_F(AnalysisTest, englishPossessive) {
   auto chain = ft.createAnalyzer("body");
   for (auto [input, expected] : {
          std::pair{"Winter's", "Winter"}, {"JAMES'S", "JAMES"},
-         {"Winter\xe2\x80\x99s", "Winter"}, {"Winter\xef\xbc\x87S", "Winter"},
-         {"'s", ""}, {"\xe2\x80\x99S", ""}, {"\xef\xbc\x87s", ""},
+         {"Winter\u2019s", "Winter"}, {"Winter\uFF07S", "Winter"},
+         {"'s", ""}, {"\u2019S", ""}, {"\uFF07s", ""},
          {"it's", "it"}, {"don't", "don't"}, {"dogs'", "dogs'"},
-         {"dogs\xe2\x80\x99", "dogs\xe2\x80\x99"},
-         {"winter\xe2\x80\x98s", "winter\xe2\x80\x98s"},
+         {"dogs\u2019", "dogs\u2019"},
+         {"winter\u2018s", "winter\u2018s"},
          {"winter's's", "winter's"}, {"s", "s"}, {"'", "'"}}) {
     std::string source = input;
     auto out = analyze(*chain, source);
@@ -125,7 +125,7 @@ TEST_F(AnalysisTest, possessiveKstemConfigurationAndChainParity) {
       "english_possessive",{"name":"kstem","params":{"possessive":false}}]})", arena));
     separate = Analyzer::compile(def)->createChain();
   }
-  std::string source = "WINTER'S Tale American\xe2\x80\x99s PONIES\xef\xbc\x87S winter's's";
+  std::string source = "WINTER'S Tale American\u2019s PONIES\uFF07S winter\u2018s's";
   auto expected = analyze(*separate, source);
   auto actual = analyze(*integrated, source);
   EXPECT_EQ((std::vector<std::string>{"winter", "tale", "america", "pony", "winter's"}), actual.terms);
@@ -979,6 +979,40 @@ std::pair<std::vector<std::string>, std::vector<std::string>> composedVsFused(st
 }
 }  // namespace
 
+TEST_F(AnalysisTest, unicodeWordApostrophes) {
+  std::string_view input = "\u2018CAF\u00c9\u2019S\u2019 \u20191\u20182\u2018 3\u20194 O\u2018NE\u2019IL";
+  for (WordFold fold : ALL_WORD_FOLDS) {
+    SCOPED_TRACE((int) fold);
+    auto head = makeStandardTokenizer(fold);
+    Tokenizer& tokenizer = *head;
+    TokenChain chain(tokenizer, std::move(head), true);
+    std::string first = fold == WordFold::NONE ? "CAF\u00c9'S"
+        : fold == WordFold::NFKC_CF_ACCENTS ? "cafe's" : "caf\u00e9's";
+    auto out = analyze(chain, input);
+    EXPECT_EQ((std::vector<std::string>{first, "1'2", "3'4", fold == WordFold::NONE ? "O'NE'IL" : "o'ne'il"}), out.terms);
+    EXPECT_EQ((std::vector<int>{0, 1, 2, 3}), out.positions);
+    EXPECT_EQ((std::vector<int>{3, 19, 28, 34}), out.starts);
+    EXPECT_EQ((std::vector<int>{12, 24, 33, 45}), out.ends);
+
+    std::string term = "CAF\u00c9\u2018S\u2019";
+    chain.normalizeTerm(term);
+    EXPECT_EQ(first + "'", term);
+
+    const char* fullwidth = fold == WordFold::NONE || fold == WordFold::LOWERCASE ? "a\uFF07b" : "a'b";
+    EXPECT_EQ((std::vector<std::string>{"a\u02BCb", "a", "b", "a", "b", "a", "b", fullwidth}),
+              analyze(chain, "a\u02BCb a`b a\u00B4b a\u2032b a\uFF07b").terms);
+  }
+
+  auto tokenizer = makeUnicodeWordTokenizer();
+  for (std::string_view word : {"caf\u00e9", "don't"}) {
+    tokenizer->setValue(word);
+    tokenizer->reset();
+    ASSERT_TRUE(tokenizer->incrementToken());
+    EXPECT_EQ(word, tokenizer->getToken().text);
+    EXPECT_EQ(word.data(), tokenizer->getToken().text.data());
+  }
+}
+
 // Adversarial equivalence for the StandardTokenizer fast paths: the safe-split
 // region dispatch, the ASCII word-break DFA, and the bulk ASCII lowercase must
 // be invisible next to the composed chain. Curly apostrophes/quotes and accents
@@ -986,7 +1020,7 @@ std::pair<std::vector<std::string>, std::vector<std::string>> composedVsFused(st
 // join rules; format/combining/emoji codepoints the region boundary logic.
 TEST_F(AnalysisTest, standardFusionAdversarialEquivalence) {
   const char* cases[] = {
-      "don’t can’t won’t",                  // curly apostrophe is MidNumLet
+      "\u2018don\u2019t\u2019 \u2019can\u2018t\u2018 1\u20182 3\u20194",
       "“Quoted” and—dashed",                // curly quotes, em dash
       "Pávlovna said don't go before 3.14 or 1,000",
       "a:b 1:2 a,b b;c 1;2 a.b.c x..y can't. 'tis 'quoted'",
@@ -1187,7 +1221,7 @@ TEST_F(AnalysisTest, unicodeWordLowercaseFuses) {
   EXPECT_EQ("école ponies", term);
 }
 
-// unicode_word without a fold filter: segmentation only, original bytes preserved.
+// unicode_word without a fold filter preserves case and accents.
 TEST_F(AnalysisTest, chainUnicodeWordNoFilter) {
   TextFieldType ft("w", FieldType::INDEX_DOCS_FREQS_POSITIONS, "unicode_word");
   auto chain = ft.createAnalyzer("w");

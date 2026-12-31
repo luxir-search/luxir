@@ -94,7 +94,7 @@ public:
   CachedIndex(CollectionHelper& collection, std::shared_ptr<StrictStorageCounters> counts,
               std::shared_ptr<FilterCache> filterCache = nullptr)
       : dir(std::shared_ptr<Directory>(collection.getIndexWriter(), &collection.getIndexWriter()->dir),
-            counts, StrictWholeFiles::DENY), reader(dir, snapshot(collection), nullptr, std::move(filterCache)) {}
+            counts, StrictWholeFiles::DENY), reader(dir, snapshot(collection), nullptr, {std::move(filterCache)}) {}
 };
 
 struct ProjectedWeight {

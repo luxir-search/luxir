@@ -168,6 +168,9 @@ struct SkipStats {
   static inline int64_t mandOptBulkCompactions = 0;
   static inline int64_t mandOptBulkOptDrivenWindows = 0;
   static inline int64_t mandOptBulkScalarFillFallbacks = 0;
+  static inline int64_t rescoreWindowDocs = 0;
+  static inline int64_t rescoreRawDocs = 0;
+  static inline int64_t rescoreZoneProbes = 0;
   // Min-score child windows filtered, and candidate scores checked. Bulk
   // checks are added once per window; pull checks count verifier calls.
   static inline int64_t minScoreBulkWindows = 0;
@@ -286,6 +289,8 @@ struct SkipStats {
   static inline int64_t conjPlanUnknownIslandOther = 0;
   static inline int64_t multitermExpansions = 0;
   static inline int64_t multitermUnionBuilds = 0;
+  static inline int64_t multitermOrdinalVerifies = 0;
+  static inline int64_t prefixProofDocs = 0;
   static inline int64_t sparseFilteredTopKReroutes = 0;
   static inline int64_t sparseFilteredTopKUnionReroutes = 0;
   static inline int64_t sparseFilteredTopKDensityRejects = 0;
@@ -360,6 +365,9 @@ struct SkipStats {
   static inline int64_t fieldSortDocOrderSweeps = 0;
   static inline int64_t fieldSortSweepLeaves = 0;
   static inline int64_t fieldSortWalkHandOffs = 0;
+  // Segments whose domain was a value range of the sort column, read off the
+  // column with no set or scorer built.
+  static inline int64_t fieldSortRangeDomains = 0;
   // Seeded two-pass query-driven driver: route activations, seed leaves the
   // scorer actually enumerated, seeds the maturing bottom classified away
   // before any postings work, seed-schedule aborts (underfilled heap or a
@@ -370,7 +378,7 @@ struct SkipStats {
   static inline int64_t fieldSortSeedFillAborts = 0;
   static inline int64_t fieldSortSeedRounds = 0;
   static inline int64_t fieldSortSeedPass2Skips = 0;
-  // Plugin sort keys (SortKeyPruner): segments seeded through seedWindows,
+  // Sparse numeric columns and plugin sort keys: segments seeded by windows,
   // and the windows run before their sweep; the seeded segments that ran
   // through a pull scorer (no match-window product); the rounds after the
   // first one asked for more windows because the heap was not full; the
@@ -439,7 +447,9 @@ struct SkipStats {
   static inline int64_t numericPredicateProofIndexes = 0;
   static inline int64_t numericPartRounds = 0;
   static inline int64_t existsPartRounds = 0;
+  static inline int64_t pointPartRounds = 0;  // Rounds of geo and range field queries.
   static inline int64_t rangeFacetPointsArms = 0;
+  static inline int64_t rangeExtremePointsArms = 0;
   // Range facet zones (blocks or leaves) counted whole, without a decode.
   static inline int64_t rangeFacetZoneRuns = 0;
   // Range facet zones added whole to sub-op bucket domains.
@@ -452,6 +462,9 @@ struct SkipStats {
   static inline int64_t rangeFieldBKDArms = 0;
   static inline int64_t rangeFieldScanArms = 0;
   static inline int64_t rangeFieldSparseVerifyArms = 0;
+  // Column leaves a range field scan passed over, or accepted whole, by zone.
+  static inline int64_t rangeFieldLeavesSkipped = 0;
+  static inline int64_t rangeFieldLeavesAccepted = 0;
   // Codec skipBlock calls on landing-block traversal only: header-level
   // leaps (skipToBlock over whole blocks) bypass freq planes by byte length
   // without charging this counter, so it undercounts under jumped windows.
@@ -496,8 +509,48 @@ struct SkipStats {
   static inline std::array<int64_t, MAX_SWEEP_LEVELS> maxScoreMatchesByLevel{};
   static inline std::array<int64_t, MAX_SWEEP_LEVELS> maxScoreCompactionInputByLevel{};
   static inline std::array<int64_t, MAX_SWEEP_LEVELS> maxScoreCompactionKeptByLevel{};
+  // Dictionary terms examined for the corrections of typed words (Spellings).
+  static inline int64_t typoTermsExamined = 0;
+  static inline int64_t typoPairSampleDocs = 0;  // documents in blocks read to sample neighboring words
+  static inline int64_t quoteListsRead = 0;      // of the words that end an open quote, again for each span
+  static inline int64_t pinSpliceProbes = 0;     // ranked rows checked for replacement
+  static inline int64_t quoteCheckLiteralLists{};
+  static inline int64_t quoteCheckRowDocs{};
+  static inline int64_t quoteCheckTextDocs{};
+  static inline int64_t quoteCheckPostingDocs{};
+  static inline size_t pairPositionsHeld = 0;  // the most owed positions held in one batch
+  // Documents scored by each reading of typed words that all have to match.
+  static inline std::array<int64_t, 3> typoDocsByReading{};
+  static inline int64_t typoDocsPassedOver{};
+  static inline int64_t typoCeilingCuts{};      // of those, by the lengths and codes of a factor
+  static inline int64_t typoFactorCuts{};       // of those, by the factor alone
+  static inline int64_t typoCeilingRuns{};      // windows they were cut from that were read in several runs
+  static inline int64_t typoDocsScored{};       // by any reading, for a list or its front
+  static inline int64_t proximityPositionDocs{};
+  static inline int64_t proximityTextCuts{};
+  static inline int64_t proximityFactCuts{};
+  static inline int64_t proximitySingletonProofs{};
+  static inline int64_t proximityEssentialCuts{};
+  static inline int64_t proximityUnionWalks{};
+  static inline int64_t proximityUnionPostings{};
+  static inline int64_t proximityTexts{};       // documents read from their stored text
+  static inline int64_t proximityTextListsRead{};
+  static inline int64_t proximityAnalysisMismatch{};  // segment fields rejected before reading text
+  static inline int64_t proximityOtherTexts{};  // stored texts with other words than the postings
+  static inline int64_t typoFrontDocsScored{};  // for the front of a list alone
 
   static void reset() {
+    typoTermsExamined = typoPairSampleDocs = quoteListsRead = 0;
+    pinSpliceProbes = 0;
+    quoteCheckLiteralLists = quoteCheckRowDocs = quoteCheckTextDocs = quoteCheckPostingDocs = 0;
+    pairPositionsHeld = 0;
+    typoDocsByReading = {};
+    typoDocsPassedOver = typoCeilingCuts = typoFactorCuts = typoCeilingRuns = 0;
+    typoDocsScored = typoFrontDocsScored = 0;
+    proximityPositionDocs = proximityTextCuts = proximityFactCuts = proximitySingletonProofs = 0;
+    proximityEssentialCuts = proximityUnionWalks = proximityUnionPostings = proximityTexts = 0;
+    proximityTextListsRead = 0;
+    proximityAnalysisMismatch = proximityOtherTexts = 0;
     rowOperationRows = rowOperationLeafPlans = 0;
     docBlocksDecoded = 0;
     catalogVisits = 0;
@@ -573,6 +626,9 @@ struct SkipStats {
     mandOptBulkCompactions = 0;
     mandOptBulkOptDrivenWindows = 0;
     mandOptBulkScalarFillFallbacks = 0;
+    rescoreWindowDocs = 0;
+    rescoreRawDocs = 0;
+    rescoreZoneProbes = 0;
     minScoreBulkWindows = 0;
     minScoreChecks = 0;
     scoreBlockArrayWindows = 0;
@@ -679,6 +735,8 @@ struct SkipStats {
     conjPlanUnknownIslandOther = 0;
     multitermExpansions = 0;
     multitermUnionBuilds = 0;
+    multitermOrdinalVerifies = 0;
+    prefixProofDocs = 0;
     sparseFilteredTopKReroutes = 0;
     sparseFilteredTopKUnionReroutes = 0;
     sparseFilteredTopKDensityRejects = 0;
@@ -724,6 +782,7 @@ struct SkipStats {
     fieldSortSweepLeaves = 0;
     fieldSortDomainScans = 0;
     fieldSortWalkHandOffs = 0;
+    fieldSortRangeDomains = 0;
     fieldSortSeededActivations = 0;
     fieldSortSeedLeaves = 0;
     fieldSortSeedClassifiedOut = 0;
@@ -793,7 +852,9 @@ struct SkipStats {
     numericPredicateProofIndexes = 0;
     numericPartRounds = 0;
     existsPartRounds = 0;
+    pointPartRounds = 0;
     rangeFacetPointsArms = 0;
+    rangeExtremePointsArms = 0;
     rangeFacetZoneRuns = 0;
     rangeFacetZoneDomainRuns = 0;
     bkdPrefixScanDocs = 0;
@@ -803,6 +864,8 @@ struct SkipStats {
     rangeFieldBKDArms = 0;
     rangeFieldScanArms = 0;
     rangeFieldSparseVerifyArms = 0;
+    rangeFieldLeavesSkipped = 0;
+    rangeFieldLeavesAccepted = 0;
     docsOnlyFreqBlocksSkipped = 0;
     docsOnlyWordProbeAdvances = 0;
     scoredWordProbeAdvances = 0;

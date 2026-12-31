@@ -132,8 +132,8 @@ Bounds readBounds(Reader& in, BoundsKind kind) {
           : in.readPackedTerm("upper dictionary endpoint outside record");
       return DictionaryBounds{lower, upper, lowerMode, upperMode};
     }
-    case BoundsKind::GEO: return GeoBounds{{in.readLittleEndian32(), in.readLittleEndian32()},
-                                          {in.readLittleEndian32(), in.readLittleEndian32()}};
+    case BoundsKind::GEO: return GeoBounds{{in.readLittleEndian<int32_t>(), in.readLittleEndian<int32_t>()},
+                                          {in.readLittleEndian<int32_t>(), in.readLittleEndian<int32_t>()}};
     case BoundsKind::INTERVAL: return IntervalBounds{readScalarBounds(in), readScalarBounds(in)};
   }
   std::unreachable();
@@ -222,6 +222,8 @@ void checkHeader(const Errors& errors, const FieldRecordHeader& header, int32_t 
     errors.invalid("nonphysical field type");
   }
   if (auto* reason = FieldType::typeParametersError(type, header.typeParameters)) errors.invalid(reason);
+  if (header.analysisFingerprint && !FieldRecordHeader::hasAnalysisFingerprint(type, flags))
+    errors.invalid("analysis fingerprint on incompatible field");
   if (flags & FieldType::SCHEMA_ROLES) errors.invalid("schema role in field flags");
   if (flags & ~FieldType::KNOWN_FLAGS) errors.invalid("unknown flags");
   if (type == FieldType::SPARSE_VECTOR && flags != SparseVectorFieldType::FLAGS) {
@@ -247,6 +249,9 @@ void checkHeader(const Errors& errors, const FieldRecordHeader& header, int32_t 
       || type != FieldType::VECTOR || !(flags & FieldType::MULTI_VALUED))) errors.invalid("reverse owners on non-multivalue vector");
   if (parts.has(FieldPart::FILTER) && (type != FieldType::ID || !parts.has(FieldPart::TERMS))) {
     errors.invalid("id filter without an id dictionary");
+  }
+  if (parts.has(FieldPart::FREQUENT_TERMS) && header.columnKind() != ColumnKind::VALUE_ENDS) {
+    errors.invalid("frequent terms without text value ends");
   }
 
   auto storage = FieldType::storage(type);
@@ -312,6 +317,7 @@ FieldRecordHeader readHeader(Reader& in) {
     auto terms = (int64_t)in.readVarUInt(INT64_MAX);
     auto df = terms + (int64_t)in.readVarUInt(INT64_MAX - terms);
     header.indexedTotals = {terms, df, df + (int64_t)in.readVarUInt(INT64_MAX - df)};
+    if (header.type == FieldType::TEXT) header.analysisFingerprint = in.readLittleEndian<uint64_t>();
   }
   if (state & HAS_BOUNDS) {
     auto kind = boundsKind(header.type, header.flags);
@@ -418,6 +424,18 @@ public:
     if (!NumColumnFormat::validBlockBytes(column.blocksBytes, numValues)) io.invalid("numeric payload size");
     if (column.indexBytes < NumColumnFormat::LeafMeta::minimumIndexBytes(numValues)) io.invalid("truncated numeric index");
     if (!NumColumnFormat::LeafMeta::validIndexSize(column.indexBytes, numValues)) io.invalid("numeric sketch size");
+  }
+
+  void part(const Errors& io, const ValueEnds& column) {
+    if (column.bounds.min < ValueEnds::UNKNOWN || column.bounds.empty()
+        || column.bounds.max >= INT32_MAX
+        || (column.bounds.max == ValueEnds::UNKNOWN && header.numValues != header.docsWithField)) {
+      io.invalid("invalid text value end bounds");
+    }
+    part(io, column.number);
+    if (column.number.indexBytes != NumColumnFormat::LeafMeta::minimumIndexBytes(header.numValues)) {
+      io.invalid("unexpected numeric statistics for text value ends");
+    }
   }
 
   void part(const Errors& io, const OrdColumn& column) {
@@ -547,6 +565,14 @@ public:
         extents.add(io, slice);
         if (slice.bytes < IdFilter::HEADER_BYTES) io.invalid("id filter size");
         break;
+      case FieldPart::FREQUENT_TERMS:
+        extents.add(io, slice);
+        if ((uint64_t)header.indexedTotals.numTerms > UINT32_MAX) io.invalid("frequent term ordinal range");
+        if (frequentTermLocalCutoff(header.docsWithField) == 1
+            && slice.bytes != (uint64_t)header.indexedTotals.numTerms) {
+          io.invalid("dense frequent term summary size");
+        }
+        break;
       default: std::unreachable();
     }
   }
@@ -672,6 +698,16 @@ void readPart(Reader& in, NumberColumn& column) {
   column.location = readLocation(in);
   column.blocksBytes = in.readVarUInt();
   column.indexBytes = in.readVarUInt();
+}
+
+void writePart(Writer& out, const ValueEnds& column) {
+  writePart(out, column.number);
+  writeBounds(out, column.bounds);
+}
+
+void readPart(Reader& in, ValueEnds& column) {
+  readPart(in, column.number);
+  column.bounds = readScalarBounds(in);
 }
 
 void writePart(Writer& out, const OrdColumn& column) {
@@ -804,13 +840,14 @@ constexpr size_t descriptorBytes() {
 constexpr std::array partBytes{
     descriptorBytes<Terms>(), size_t(0), descriptorBytes<Points>(), descriptorBytes<Norms>(),
     descriptorBytes<Stored>(), descriptorBytes<Slice>(), descriptorBytes<Slice>(), descriptorBytes<Slice>(),
-    descriptorBytes<Slice>()
+    descriptorBytes<Slice>(), descriptorBytes<Slice>()
 };
 static_assert(partBytes.size() == NUM_PARTS);
 
 constexpr size_t columnBytes(ColumnKind kind) {
   switch (kind) {
     case ColumnKind::NUMBER: return descriptorBytes<NumberColumn>();
+    case ColumnKind::VALUE_ENDS: return descriptorBytes<ValueEnds>();
     case ColumnKind::ORD: return descriptorBytes<OrdColumn>();
     case ColumnKind::BYTES: return descriptorBytes<BytesColumn>();
     case ColumnKind::NONE: return 0;
@@ -834,7 +871,8 @@ static_assert([] {
   size_t bytes = sizeof(DecodedFieldRecord) + NUM_PARTS * sizeof(PartOffset) + MAX_ALIGN - 1
       + sizeof(IndexedTotals) + std::max({boundsBytes(BoundsKind::SCALAR), boundsBytes(BoundsKind::DICTIONARY),
                                         boundsBytes(BoundsKind::GEO), boundsBytes(BoundsKind::INTERVAL)})
-      + std::max({columnBytes(ColumnKind::NUMBER), columnBytes(ColumnKind::ORD), columnBytes(ColumnKind::BYTES)});
+      + std::max({columnBytes(ColumnKind::NUMBER), columnBytes(ColumnKind::ORD), columnBytes(ColumnKind::BYTES),
+                  columnBytes(ColumnKind::VALUE_ENDS)});
   for (auto size : partBytes) bytes += size;
   return bytes <= std::numeric_limits<PartOffset>::max();
 }());
@@ -890,6 +928,7 @@ void outputParts(Writer& out, const IndexFieldInfo& field, PartChecks* checks) {
   if (parts.has(FieldPart::COLUMN)) {
     switch (columnKind(header)) {
       case ColumnKind::NUMBER: outputPart(out, checks, field.number); break;
+      case ColumnKind::VALUE_ENDS: outputPart(out, checks, field.valueEnds); break;
       case ColumnKind::ORD: outputPart(out, checks, field.ord); break;
       case ColumnKind::BYTES: outputPart(out, checks, field.bytes); break;
       case ColumnKind::NONE: std::unreachable();
@@ -902,6 +941,8 @@ void outputParts(Writer& out, const IndexFieldInfo& field, PartChecks* checks) {
   if (parts.has(FieldPart::VALUE_RANKS)) outputSlice(out, checks, FieldPart::VALUE_RANKS, field.endValueRanks);
   if (parts.has(FieldPart::OWNERS)) outputSlice(out, checks, FieldPart::OWNERS, field.owners);
   if (parts.has(FieldPart::FILTER)) outputSlice(out, checks, FieldPart::FILTER, field.idFilter);
+  if (parts.has(FieldPart::FREQUENT_TERMS))
+    outputSlice(out, checks, FieldPart::FREQUENT_TERMS, field.frequentTerms);
 }
 
 } // namespace
@@ -929,6 +970,7 @@ void FieldRecordCodec::encode(OutputStream& stream, const IndexFieldInfo& fieldI
     out.writeVarUInt(numTerms);
     out.writeVarUInt(df - numTerms);
     out.writeVarUInt(ttf - df);
+    if (header.type == FieldType::TEXT) out.writeLittleEndian(header.analysisFingerprint);
   }
   if (hasBounds) {
     switch (boundsKind(header.type, header.flags)) {
@@ -949,6 +991,64 @@ FieldRecordHeader FieldRecordCodec::fieldHeader(std::span<const char> bytes, int
   checkHeader(in, header, maxDoc);
   if (consumed) *consumed = bytes.size() - in.remaining().size();
   return header;
+}
+
+struct FieldRecordLayoutBuilder {
+  static FieldRecordPtr build(const FieldRecordHeader& header, int32_t ordinal,
+                              const BlockLayout& layout, int32_t runCount, BoundsKind bounds) {
+    auto parts = header.parts;
+    auto totalsOffset = DecodedFieldRecord::totalsOffset(parts);
+    auto boundsOffset = DecodedFieldRecord::boundsOffset(parts, header.type, header.flags);
+    auto* base = (char*)::operator new(layout.allocationBytes(runCount));
+    FieldRecordPtr record(::new (base) DecodedFieldRecord(header, ordinal));
+
+    auto* table = ::new (base + sizeof(DecodedFieldRecord)) PartOffset[parts.size()];
+    for (auto offset : layout.offsets) {
+      if (offset) *table++ = offset;
+    }
+    if (header.flags & FieldType::INDEX_DOCS) ::new (base + totalsOffset) IndexedTotals(header.indexedTotals);
+    auto* boundsData = base + boundsOffset;
+    if (FieldRecordHeader::hasAnalysisFingerprint(header.type, header.flags))
+      ::new (boundsData - sizeof(uint64_t)) uint64_t(header.analysisFingerprint);
+    switch (bounds) {
+      case BoundsKind::SCALAR: ::new (boundsData) ScalarBounds(std::get<ScalarBounds>(header.bounds)); break;
+      case BoundsKind::DICTIONARY: ::new (boundsData) DictionaryBounds(std::get<DictionaryBounds>(header.bounds)); break;
+      case BoundsKind::GEO: ::new (boundsData) GeoBounds(std::get<GeoBounds>(header.bounds)); break;
+      case BoundsKind::INTERVAL: ::new (boundsData) IntervalBounds(std::get<IntervalBounds>(header.bounds)); break;
+      case BoundsKind::NONE: break;
+    }
+    return record;
+  }
+
+  static FieldRecordPtr valueEnds(PackedTerm name, const DecodedFieldRecord& source, FieldType::flag_type flags) {
+    auto* ends = source.valueEnds();
+    assert(ends);
+    FieldRecordHeader header;
+    header.name = name;
+    header.type = FieldType::INT;
+    header.flags = FieldType::COLUMN_STORED | FieldType::DERIVED
+        | (flags & (FieldType::MULTI_VALUED | FieldType::MULTI_ARRAY));
+    header.docsWithField = source.docsWithField;
+    header.numValues = source.numValues;
+    header.bounds = ends->bounds;
+    header.parts.add(FieldPart::COLUMN);
+    header.parts.set(FieldPart::DOCS, bool(source.docsBitmap()));
+    header.parts.set(FieldPart::VALUE_RANKS, bool(source.endValueRanks()));
+    auto offset = DecodedFieldRecord::boundsOffset(header.parts, header.type, header.flags);
+    BlockLayout layout(offset + sizeof(ScalarBounds), header.parts, ColumnKind::NUMBER);
+    auto record = build(header, -1, layout, 0, BoundsKind::SCALAR);
+    auto* base = reinterpret_cast<char*>(const_cast<DecodedFieldRecord*>(record.get()));
+    layout.place<NumberColumn>(base, FieldPart::COLUMN) = ends->number;
+    if (header.parts.has(FieldPart::DOCS)) layout.place<Slice>(base, FieldPart::DOCS) = source.docsBitmap();
+    if (header.parts.has(FieldPart::VALUE_RANKS))
+      layout.place<Slice>(base, FieldPart::VALUE_RANKS) = source.endValueRanks();
+    return record;
+  }
+};
+
+FieldRecordPtr FieldRecordCodec::projectValueEnds(PackedTerm name, const DecodedFieldRecord& source,
+                                                FieldType::flag_type flags) {
+  return FieldRecordLayoutBuilder::valueEnds(name, source, flags);
 }
 
 FieldRecordPtr FieldRecordCodec::decode(std::span<const char> bytes, int32_t maxDoc, FileSizes files, int32_t ordinal,
@@ -973,29 +1073,14 @@ FieldRecordPtr FieldRecordCodec::decode(std::span<const char> bytes, int32_t max
   auto kind = columnKind(header);
   auto bounds = std::holds_alternative<std::monostate>(header.bounds)
       ? BoundsKind::NONE : boundsKind(header.type, header.flags);
-  auto totalsOffset = DecodedFieldRecord::totalsOffset(parts);
-  auto boundsOffset = DecodedFieldRecord::boundsOffset(parts, header.flags);
+  auto boundsOffset = DecodedFieldRecord::boundsOffset(parts, header.type, header.flags);
   BlockLayout layout(boundsOffset + boundsBytes(bounds), parts, kind);
   static_assert(alignof(TermRun) <= MAX_ALIGN && std::is_trivially_destructible_v<TermRun>);
   static_assert((uint64_t)Postings::MAX_TERM_BLOCKS * sizeof(TermRun)
                 + std::numeric_limits<PartOffset>::max() <= UINT32_MAX);
   static_assert(std::is_trivially_destructible_v<DecodedFieldRecord>);
-  auto* base = (char*)::operator new(layout.allocationBytes(runCount));
-  FieldRecordPtr record(::new (base) DecodedFieldRecord(header, ordinal));
-
-  auto* table = ::new (base + sizeof(DecodedFieldRecord)) PartOffset[parts.size()];
-  for (auto offset : layout.offsets) {
-    if (offset) *table++ = offset;
-  }
-  if (header.flags & FieldType::INDEX_DOCS) ::new (base + totalsOffset) IndexedTotals(header.indexedTotals);
-  auto* boundsData = base + boundsOffset;
-  switch (bounds) {
-    case BoundsKind::SCALAR: ::new (boundsData) ScalarBounds(std::get<ScalarBounds>(header.bounds)); break;
-    case BoundsKind::DICTIONARY: ::new (boundsData) DictionaryBounds(std::get<DictionaryBounds>(header.bounds)); break;
-    case BoundsKind::GEO: ::new (boundsData) GeoBounds(std::get<GeoBounds>(header.bounds)); break;
-    case BoundsKind::INTERVAL: ::new (boundsData) IntervalBounds(std::get<IntervalBounds>(header.bounds)); break;
-    case BoundsKind::NONE: break;
-  }
+  auto record = FieldRecordLayoutBuilder::build(header, ordinal, layout, runCount, bounds);
+  auto* base = reinterpret_cast<char*>(const_cast<DecodedFieldRecord*>(record.get()));
 
   PartChecks checks(header, maxDoc, files);
   if (parts.has(FieldPart::TERMS)) {
@@ -1007,6 +1092,9 @@ FieldRecordPtr FieldRecordCodec::decode(std::span<const char> bytes, int32_t max
     switch (kind) {
       case ColumnKind::NUMBER:
         readCheckedPart(in, checks, layout.place<NumberColumn>(base, FieldPart::COLUMN));
+        break;
+      case ColumnKind::VALUE_ENDS:
+        readCheckedPart(in, checks, layout.place<ValueEnds>(base, FieldPart::COLUMN));
         break;
       case ColumnKind::ORD: {
         auto& column = layout.place<OrdColumn>(base, FieldPart::COLUMN);
@@ -1042,6 +1130,7 @@ FieldRecordPtr FieldRecordCodec::decode(std::span<const char> bytes, int32_t max
   if (parts.has(FieldPart::VALUE_RANKS)) read(FieldPart::VALUE_RANKS);
   if (parts.has(FieldPart::OWNERS)) read(FieldPart::OWNERS);
   if (parts.has(FieldPart::FILTER)) read(FieldPart::FILTER);
+  if (parts.has(FieldPart::FREQUENT_TERMS)) read(FieldPart::FREQUENT_TERMS);
   checks.finish(in);
   in.requireEnd();
   return record;

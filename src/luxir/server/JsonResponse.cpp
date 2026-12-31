@@ -531,6 +531,30 @@ void appendOps(std::string& out,
   out += '}';
 }
 
+template <bool Int64Str>
+void appendPinResults(std::string& out, std::span<const luxir::api::PinResult> pins) {
+  appendArray(out, pins, [&](const auto& pin) {
+    out += R"({"id":)";
+    appendJsonString(out, pin.id);
+    if (pin.at) {
+      out += R"(,"at":)";
+      appendInt<Int64Str>(out, *pin.at);
+    } else if (pin.reserved) {
+      out += R"(,"reserved":)";
+      appendInt<Int64Str>(out, *pin.reserved);
+    }
+    using Reason = luxir::api::PinResult::DropReason;
+    switch (pin.dropped) {
+      case Reason::NONE: break;
+      case Reason::UNAVAILABLE: out += R"(,"dropped":"unavailable")"; break;
+      case Reason::FILTER: out += R"(,"dropped":"filter")"; break;
+      case Reason::SELECTION: out += R"(,"dropped":"selection")"; break;
+      case Reason::GROUP: out += R"(,"dropped":"group")"; break;
+    }
+    out += '}';
+  });
+}
+
 // Members shared by a named DocList and an unwrapped shorthand response.
 template <bool Int64Str>
 void appendDocListMembers(std::string& out, const luxir::api::DocList& docs) {
@@ -543,6 +567,11 @@ void appendDocListMembers(std::string& out, const luxir::api::DocList& docs) {
     if (docs.found_gte) out += R"("found_gte":true,)";
     if (docs.found_estimated) out += R"("found_estimated":true,)";
   }
+  if (docs.found_complete.has_value()) {
+    out += R"("found_complete":)";
+    appendInt<Int64Str>(out, *docs.found_complete);
+    out += ',';
+  }
   if (docs.found_docs.has_value()) {
     out += R"("found_docs":)";
     appendInt<Int64Str>(out, *docs.found_docs);
@@ -551,6 +580,16 @@ void appendDocListMembers(std::string& out, const luxir::api::DocList& docs) {
   if (docs.found_groups.has_value()) {
     out += R"("found_groups":)";
     appendInt<Int64Str>(out, *docs.found_groups);
+    out += ',';
+  }
+  if (docs.found_pinned.has_value()) {
+    out += R"("found_pinned":)";
+    appendInt<Int64Str>(out, *docs.found_pinned);
+    out += ',';
+  }
+  if (!docs.pins.empty()) {
+    out += R"("pins":)";
+    appendPinResults<Int64Str>(out, docs.pins);
     out += ',';
   }
   out += R"("docs":)";
@@ -806,18 +845,21 @@ bool frameDocRun(const DocRun& run, DocLinesState& state,
   bool firstForOp =
       std::find(state.headeredOps.begin(), state.headeredOps.end(), run.op) ==
       state.headeredOps.end();
-  // Found goes out with the op's first run; request warnings and the request
-  // id with the stream's first header. Degraded execution must not be silent,
+  // Found and the op's warnings go out with its first run, the request id with
+  // the stream's first header. Degraded execution must not be silent,
   // and neither may correlation, so either forces a header even without
   // nonzero count_limit.
   bool haveFound = firstForOp && docs.found.has_value();
   bool haveFoundDocs = firstForOp && docs.found_docs.has_value();
   bool haveFoundGroups = firstForOp && docs.found_groups.has_value();
-  bool haveWarnings = !state.anyHeaderEmitted && !warnings.empty();
+  bool haveFoundPinned = firstForOp && docs.found_pinned.has_value();
+  bool havePins = firstForOp && !docs.pins.empty();
+  bool haveWarnings = firstForOp && !warnings.empty();
   bool haveRequestId = !state.anyHeaderEmitted && !state.requestId.empty();
   // Multi-op framing: any change of op needs a marker for attribution.
   bool needMarker = state.multiOp && (firstForOp || run.op != state.currentOp);
-  bool haveContent = haveFound || haveFoundDocs || haveFoundGroups || haveWarnings || haveRequestId;
+  bool haveContent = haveFound || haveFoundDocs || haveFoundGroups || haveFoundPinned || havePins
+      || haveWarnings || haveRequestId;
   if (run.body.empty() && !haveContent) return false;  // nothing to say
 
   if (haveContent || needMarker) {
@@ -840,6 +882,10 @@ bool frameDocRun(const DocRun& run, DocLinesState& state,
       appendInt<Int64Str>(marker, *docs.found);
       if (docs.found_gte) marker += R"(,"found_gte":true)";
       if (docs.found_estimated) marker += R"(,"found_estimated":true)";
+      if (docs.found_complete) {
+        marker += R"(,"found_complete":)";
+        appendInt<Int64Str>(marker, *docs.found_complete);
+      }
       first = false;
     }
     if (haveFoundDocs) {
@@ -852,6 +898,18 @@ bool frameDocRun(const DocRun& run, DocLinesState& state,
       if (!first) marker += ',';
       marker += R"("found_groups":)";
       appendInt<Int64Str>(marker, *docs.found_groups);
+      first = false;
+    }
+    if (haveFoundPinned) {
+      if (!first) marker += ',';
+      marker += R"("found_pinned":)";
+      appendInt<Int64Str>(marker, *docs.found_pinned);
+      first = false;
+    }
+    if (havePins) {
+      if (!first) marker += ',';
+      marker += R"("pins":)";
+      appendPinResults<Int64Str>(marker, docs.pins);
       first = false;
     }
     if (haveWarnings) {

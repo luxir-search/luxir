@@ -11,6 +11,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <boost/unordered/unordered_node_map.hpp>
 #include <boost/unordered/unordered_flat_map.hpp>
@@ -46,6 +47,12 @@ private:
   using FieldMemo = boost::unordered_flat_map<std::string, std::optional<IndexReader::FieldSegments>,
                                                PackedTermHash, PackedTermEqual>;
   std::map<const IndexReader*, FieldMemo> fields;
+
+  // Membership overlay answers by field and term, so a term is probed once
+  // however many clauses ask about it. One byte per segment: 0 not asked,
+  // 1 proven absent, 2 no proof.
+  boost::unordered_flat_map<std::string, std::vector<uint8_t>> membershipProofs;
+  FailedOverlays failedOverlays;
 
 public:
   // Disables every proof, including the skipped statistics seeks, so pruned

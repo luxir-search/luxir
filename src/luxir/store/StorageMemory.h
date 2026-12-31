@@ -91,6 +91,12 @@ public:
     return *this;
   }
   bool charged() const { return memory != nullptr; }
+  void grow(uint64_t added) {
+    if (memory) {
+      memory->reserve(added);
+      bytes += added;
+    }
+  }
   ~StorageCharge() { if (memory) memory->release(bytes); }
 };
 

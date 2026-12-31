@@ -4,7 +4,6 @@
 #pragma once
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -26,6 +25,12 @@ class RescoreQuery final : public Query {
   Query* child;
   ValueProgram* program;
   std::optional<float> constantOutput;
+
+  // Where a weight finds the codes of a column.
+  struct Codes {
+    ColumnCodesSearch& search;
+    const IndexReader& reader;
+  };
 
   bool childNeedsScore(int32_t flags) const {
     return (flags & NEED_SCORES) != 0 && program->needsScore;
@@ -84,16 +89,88 @@ class RescoreQuery final : public Query {
         std::nextafter(outHigh, std::numeric_limits<float>::infinity())};
   }
 
+  static uint32_t factorNode(const ValueProgram& program);
+
+  static BoundValueProgram* bindExpression(
+      MemPool& pool, const ValueProgram& program, IndexReader::Segment& segment,
+      ValueFieldInfos fields) {
+    auto* expression = program.bind(pool, segment, fields);
+    if (expression->bounds(program.rootNode).alwaysMissing) {
+      throw RequestError(
+          "rescore expression is always missing for a matchable "
+          "segment; use def() in the expression or exists() in the "
+          "child query");
+    }
+    return expression;
+  }
+
+  static float factorCeiling(const ValueBounds& bounds);
+
+  // The least score of the child that can reach a positive floor with a factor
+  // of at most `ceiling`.
+  static float childFloor(float floor, float multiplier, double ceiling) {
+    return Query::unscaleScoreFloor(Query::unscaleScoreFloor(floor, multiplier), ceiling);
+  }
+
+  enum class ConversionError { MISSING, EXPRESSION_RANGE, OUTPUT_RANGE };
+  [[noreturn, gnu::cold]] static void throwConversionError(ConversionError error, int32_t doc);
+
+  static LUXIR_INLINE float convertResult(const ValueResult& result, float multiplier, int32_t doc) {
+    if (!result.valid) {
+      throwConversionError(ConversionError::MISSING, doc);
+    }
+    constexpr double MAX_FLOAT = (double)std::numeric_limits<float>::max();
+    float output;
+    if (result.type == ValueType::DOUBLE) {
+      double value = result.doubleValue;
+      if (!std::isfinite(value) || value < -MAX_FLOAT || value > MAX_FLOAT) {
+        throwConversionError(ConversionError::EXPRESSION_RANGE, doc);
+      }
+      output = (float)value;
+    } else {
+      output = (float)result.intValue;
+    }
+    output *= multiplier;
+    if (!std::isfinite(output)) {
+      throwConversionError(ConversionError::OUTPUT_RANGE, doc);
+    }
+    return output;
+  }
+
+  // Failed zone probes space out by powers of two. A profitable zone
+  // restores the normal cadence for either scoring drive.
+  struct ColumnWindowBackoff {
+    int32_t retry = 0;
+    int32_t misses = 0;
+
+    void observe(int32_t doc, bool skipped) {
+      constexpr int32_t patience = 32;
+      if (skipped) {
+        misses = 0;
+      } else if (++misses >= patience) {
+        int32_t shift = std::min(misses - patience, 8);
+        retry = (int32_t)std::min<int64_t>(
+            (int64_t)doc + ((int64_t)NumColumnFormat::LEAF_ZONE_SIZE << shift),
+            PostingsReader::END);
+      }
+    }
+  };
+
+  static double scalarFactor(const ScalarValueResult& result, ValueType type, int32_t doc);
+  class DocumentFloors;
+  struct FactorParts;
+
   class Scorer final : public Query::Scorer {
     Query::Scorer* child;
     BoundValueProgram* expression;
     float multiplier;
     float minCompetitiveScore = -std::numeric_limits<float>::infinity();
+    float* documentFloor;
+    float ceiling;  // of the factor, for a child that gains by a floor, or none
     ScoreBounds shallowBounds;
     int32_t doc = -1;
     int32_t shallowUpTo = -1;
     int32_t cachedDoc = -1;
-    uint32_t cachedChildScoreBits = 0;
     float cachedOutput = 0.0f;
     bool needsChildScore;
     bool pruning;
@@ -104,40 +181,7 @@ class RescoreQuery final : public Query {
     bool columnWindowNew = false;
     int32_t columnWindowFrom = -1;
     int32_t columnWindowEnd = -1;
-    // Column windows that failed to skip in a row, and the doc before which
-    // no new one is attempted (see columnWindowOutcome).
-    int32_t columnWindowMisses = 0;
-    int32_t columnRetryDoc = 0;
-
-    float convertResult(const ValueResult& result) const {
-      if (!result.valid) {
-        throw RequestError(fmt::format(
-            "rescore expression is missing for matched segment doc {}; use def() "
-            "in the expression or exists() in the child query",
-            doc));
-      }
-      constexpr double MAX_FLOAT = (double)std::numeric_limits<float>::max();
-      float output;
-      if (result.type == ValueType::DOUBLE) {
-        double value = result.doubleValue;
-        if (!std::isfinite(value) || value < -MAX_FLOAT || value > MAX_FLOAT) {
-          throw RequestError(fmt::format(
-              "rescore expression result is outside the finite float score range "
-              "at segment doc {}",
-              doc));
-        }
-        output = (float)value;
-      } else {
-        output = (float)result.intValue;
-      }
-      output *= multiplier;
-      if (!std::isfinite(output)) {
-        throw RequestError(fmt::format(
-            "rescore output is outside the finite float score range at segment doc {}",
-            doc));
-      }
-      return output;
-    }
+    ColumnWindowBackoff columnBackoff;
 
     ScoreBounds composeBounds(int32_t upTo, bool refined) {
       ScoreBounds childBounds = refined
@@ -155,11 +199,11 @@ class RescoreQuery final : public Query {
     int32_t shallowWindow(int32_t target) {
       int32_t upTo = child->advanceShallow(target);
       if (!columnWindows) return upTo;
-      if (target < columnRetryDoc) {
+      if (target < columnBackoff.retry) {
         // Bounds stay segment-wide, and the window stops at the retry doc
         // so a child offering no blocks of its own still gets there.
         columnWindowFrom = -1;
-        return std::min(upTo, columnRetryDoc - 1);
+        return std::min(upTo, columnBackoff.retry - 1);
       }
       if (columnWindowFrom < 0 || target > columnWindowEnd) {
         columnWindowFrom = target;
@@ -167,25 +211,6 @@ class RescoreQuery final : public Query {
         columnWindowNew = true;
       }
       return std::min(upTo, columnWindowEnd);
-    }
-
-    // Columns whose leaves all reach the threshold (a decay around a common
-    // value, say) never skip. Back off so they cost what the child's own
-    // windows cost, retrying at growing doc distances.
-    void columnWindowOutcome(int32_t candidate, bool skipped) {
-      if (!columnWindowNew) return;
-      columnWindowNew = false;
-      if (skipped) {
-        columnWindowMisses = 0;
-        return;
-      }
-      constexpr int32_t PATIENCE = 32;
-      constexpr int32_t MAX_BACKOFF_SHIFT = 8;
-      if (++columnWindowMisses < PATIENCE) return;
-      int32_t shift = std::min(columnWindowMisses - PATIENCE, MAX_BACKOFF_SHIFT);
-      columnRetryDoc = (int32_t)std::min<int64_t>(
-          (int64_t)candidate + ((int64_t)NumColumnFormat::LEAF_ZONE_SIZE << shift),
-          PostingsReader::END);
     }
 
     int32_t skipUncompetitive(bool approximation, int32_t candidate) {
@@ -202,7 +227,10 @@ class RescoreQuery final : public Query {
             shallowUpTo = shallowWindow(candidate);
             shallowBounds = getScoreBounds(shallowUpTo);
           }
-          columnWindowOutcome(candidate, shallowBounds.hi < minCompetitiveScore);
+          if (columnWindowNew) {
+            columnWindowNew = false;
+            columnBackoff.observe(candidate, shallowBounds.hi < minCompetitiveScore);
+          }
           shallowBoundsValid = true;
         }
         assert(shallowBoundsValid);
@@ -224,13 +252,11 @@ class RescoreQuery final : public Query {
 
   public:
     Scorer(Query::Scorer* child, BoundValueProgram* expression,
-           float multiplier, bool needsChildScore, bool pruning)
-      : child(child), expression(expression), multiplier(multiplier),
+           float multiplier, bool needsChildScore, bool pruning, float* documentFloor, float ceiling)
+      : child(child), expression(expression), multiplier(multiplier), documentFloor(documentFloor), ceiling(ceiling),
         needsChildScore(needsChildScore), pruning(pruning),
         columnWindows(pruning && expression->hasColumnWindows()) {
-      // Re-run env-sensitive validation against the child's actual global
-      // interval as part of scorer binding, before any matching begins.
-      composeBounds(PostingsReader::END, false);
+      expression->boundsForScore(scoreEnvironment(child->getScoreBounds(PostingsReader::END)));
     }
 
     [[gnu::cold]] void prepareMembership() override {
@@ -278,24 +304,15 @@ class RescoreQuery final : public Query {
 
     float matchCost() override { return child->matchCost(); }
 
-    float score() override {
-      if (cacheValid && cachedDoc == doc) {
-        return cachedOutput;
-      }
-      float childScore = needsChildScore ? child->score() : 0.0f;
-      uint32_t scoreBits = std::bit_cast<uint32_t>(childScore);
-      if (!cacheValid || cachedDoc != doc
-          || cachedChildScoreBits != scoreBits) {
-        cachedOutput = convertResult(expression->evalPoint(doc, childScore));
-        cachedDoc = doc;
-        cachedChildScoreBits = scoreBits;
-        cacheValid = true;
-      }
-      return cachedOutput;
-    }
+    float score() override;
 
     void setMinCompetitiveScore(float minScore) override {
-      minCompetitiveScore = std::max(minCompetitiveScore, minScore);
+      if (!(minScore > minCompetitiveScore)) return;
+      minCompetitiveScore = minScore;
+      if (documentFloor) *documentFloor = minCompetitiveScore;
+      if (ceiling > 0.0f && minCompetitiveScore > 0.0f) {
+        child->setMinCompetitiveScore(childFloor(minCompetitiveScore, multiplier, ceiling));
+      }
     }
 
     float getMaxScore(int32_t upTo) override {
@@ -332,7 +349,10 @@ class RescoreQuery final : public Query {
     }
   };
 
+  class BulkScorer;
+
   class Supplier final : public Query::ScorerSupplier {
+    MemPool& pool;
     Query::ScorerSupplier* childSupplier;
     ValueProgram* program;
     ValueFieldInfos fieldInfos;
@@ -340,6 +360,26 @@ class RescoreQuery final : public Query {
     float multiplier;
     bool needsChildScore;
     bool pruning;
+    bool tallying;
+    uint32_t factor;  // that the score is multiplied with, if a floor can use it
+    Codes codes;
+
+    struct BulkState : BulkBuildState {
+      BulkPlan childPlan;
+      BoundValueProgram* expression;
+      uint32_t factor;
+      float ceiling;
+    };
+
+    static BulkScorerContext canonicalContext(BulkScorerContext context) {
+      context.requireCanonicalWindowScores = true;
+      return context;
+    }
+
+    static Query::PlanContext pullChildContext(Query::PlanContext context) {
+      context.scoresAfterMembership = true;
+      return context;
+    }
 
     class Plan final : public Query::ScorerPlan {
       Query::ScorerPlan* childPlan;
@@ -349,24 +389,12 @@ class RescoreQuery final : public Query {
       float multiplier;
       bool needsChildScore;
       bool pruning;
+      uint32_t factor;
+      bool batches;
+      Codes codes;
 
     protected:
-      Query::Scorer* buildScorer(MemPool& targetPool) override {
-        Query::Scorer* childScorer = childPlan->build(targetPool);
-        if (childScorer == nullptr) return nullptr;
-        BoundValueProgram* expression =
-            program->bind(targetPool, *segment, fieldInfos);
-        const ValueBounds& root =
-            expression->bounds(program->rootNode);
-        if (root.alwaysMissing) {
-          throw RequestError(
-              "rescore expression is always missing for a matchable "
-              "segment; use def() in the expression or exists() in the "
-              "child query");
-        }
-        return targetPool.make<Scorer>(
-            childScorer, expression, multiplier, needsChildScore, pruning);
-      }
+      Query::Scorer* buildScorer(MemPool& targetPool) override;
 
     public:
       Plan(Supplier& supplier,
@@ -374,22 +402,23 @@ class RescoreQuery final : public Query {
            const Query::ScorerShape& shape, int64_t cost,
            Query::ScorerPlan* childPlan, ValueProgram* program,
            IndexReader::Segment* segment, float multiplier,
-           bool needsChildScore, bool pruning)
+           bool needsChildScore, bool pruning, uint32_t factor, bool batches)
         : Query::ScorerPlan(
               planContext, shape, cost),
           childPlan(childPlan), program(program), fieldInfos(supplier.fieldInfos), segment(segment),
           multiplier(multiplier), needsChildScore(needsChildScore),
-          pruning(pruning) {}
+          pruning(pruning), factor(factor), batches(batches), codes(supplier.codes) {}
     };
 
   public:
-    Supplier(Query::ScorerSupplier* childSupplier,
+    Supplier(MemPool& pool, Query::ScorerSupplier* childSupplier,
              ValueProgram* program, ValueFieldInfos fieldInfos, IndexReader::Segment* segment,
              float multiplier,
-             bool needsChildScore, bool pruning)
-      : childSupplier(childSupplier), program(program), fieldInfos(fieldInfos), segment(segment),
+             bool needsChildScore, bool pruning, bool tallying, Codes codes)
+      : pool(pool), childSupplier(childSupplier), program(program), fieldInfos(fieldInfos), segment(segment),
         multiplier(multiplier), needsChildScore(needsChildScore),
-        pruning(pruning) {}
+        pruning(pruning), tallying(tallying),
+        factor(pruning && needsChildScore && multiplier > 0.0f ? factorNode(*program) : UINT32_MAX), codes(codes) {}
 
     int64_t cost() override { return childSupplier->cost(); }
 
@@ -402,7 +431,7 @@ class RescoreQuery final : public Query {
 
     Query::ScorerShape describeScorer(
         const Query::PlanContext& buildContext) const override {
-      Query::ScorerShape child = childSupplier->describeScorer(buildContext);
+      Query::ScorerShape child = childSupplier->describeScorer(pullChildContext(buildContext));
       return {
         .matchState = child.matchState,
         .directKind = Query::DirectScorerKind::OTHER,
@@ -418,24 +447,27 @@ class RescoreQuery final : public Query {
 
     Query::UnresolvedSupplierCause unresolvedScorerCause(
         const Query::PlanContext& buildContext) const override {
-      return childSupplier->unresolvedScorerCause(buildContext);
+      return childSupplier->unresolvedScorerCause(pullChildContext(buildContext));
     }
 
     bool fillExpansionMemo(
         const Query::PlanContext& buildContext) override {
-      return childSupplier->fillExpansionMemo(buildContext);
+      return childSupplier->fillExpansionMemo(pullChildContext(buildContext));
     }
 
     Query::ScorerPlan* resolve(
         MemPool& planPool,
         const Query::PlanContext& planContext) override {
+      auto childContext = pullChildContext(planContext);
       Query::ScorerPlan* childPlan =
-          childSupplier->resolve(planPool, planContext);
+          childSupplier->resolve(planPool, childContext);
       assert(childPlan != nullptr);
+      // Batching ahead would price matches an enclosing sparse lead never sees.
+      bool batches = factor != UINT32_MAX && planContext.demand.candidates >= childSupplier->cost();
       return planPool.make<Plan>(
           *this, planContext, describeScorer(planContext),
           childPlan->cost(), childPlan, program, segment, multiplier,
-          needsChildScore, pruning);
+          needsChildScore, pruning, factor, batches);
     }
 
     Query::PlanContext makePlanContext(
@@ -444,34 +476,24 @@ class RescoreQuery final : public Query {
     }
 
     BulkPlan planBulk(
-        BulkUse use, const BulkScorerContext& bulkContext) override {
-      if (!bulkContext.requireConstantCount) {
-        BulkPlan plan{
-          BulkAnswer::NO, BulkAnswer::NO, BulkAnswer::NO,
-          BulkAnswer::NO,
-        };
-        // Candidates are rescored through the child, so only a child that
-        // needs no rescoring lets the program compose with an exact count.
-        if (use == BulkUse::EXACT_CANDIDATE_SCORING) {
-          plan.rankingScoresExact =
-              childSupplier->planBulk(use, bulkContext).rankingScoresExact;
-        }
-        return plan;
-      }
-      return childSupplier->planBulk(use, bulkContext);
-    }
+        BulkUse use, const BulkScorerContext& bulkContext) override;
+
+    void recordBulkPlanCommitment(
+        BulkUse use, const BulkScorerContext& bulkContext, const BulkPlan& plan) override;
+
+    luxir::BulkScorer* buildBulk(MemPool& targetPool, const BulkPlan& plan) override;
   };
 
   static Query::ScorerSupplier* wrapSupplier(
       MemPool& targetPool, IndexReader::Segment& segment,
       Query::SegmentSource& childSource, ValueProgram& program, ValueFieldInfos fieldInfos,
-      float multiplier, bool needsChildScore, bool pruning,
+      float multiplier, bool needsChildScore, bool pruning, bool tallying, Codes codes,
       Query::SupplierExecutionMode executionMode) {
     Query::ScorerSupplier* childSupplier =
         childSource.scorerSupplier(targetPool, segment, executionMode);
     if (childSupplier == nullptr) return nullptr;
     return targetPool.make<Supplier>(
-        childSupplier, &program, fieldInfos, &segment, multiplier, needsChildScore, pruning);
+        targetPool, childSupplier, &program, fieldInfos, &segment, multiplier, needsChildScore, pruning, tallying, codes);
   }
 
 public:
@@ -493,6 +515,14 @@ public:
 
   Query* getChild() const { return child; }
   ValueProgram& getProgram() const { return *program; }
+  bool hasScoreFactor() const { return factorNode(*program) != UINT32_MAX; }
+  bool hasPositionalPrices() const noexcept override {
+    return childNeedsScore(NEED_SCORES) && child->hasPositionalPrices();
+  }
+  bool prefersExternalFiltersForTally() const noexcept override {
+    return child->getKind() == QueryKind::TYPO && hasScoreFactor();
+  }
+  Query* takeFilters(MemPool& pool, std::span<Query*> filter, std::span<Query*> prohibited) const override;
   const std::optional<float>& getConstantOutput() const {
     return constantOutput;
   }
@@ -531,6 +561,8 @@ public:
     float multiplier;
     bool scored;
     bool needsChildScore;
+    bool tallying;
+    Codes codes;
 
     class Prepared final : public Query::Weight::PreparedWeight {
       QueryPrep::PreparedSource child;
@@ -540,13 +572,14 @@ public:
       bool scored;
       bool needsChildScore;
       bool pruning;
+      Codes codes;
 
     public:
       Prepared(QueryPrep::PreparedSource&& child, ValueProgram* program, ValueFieldInfos fieldInfos,
                float multiplier, bool scored, bool needsChildScore,
-               bool pruning)
+               bool pruning, Codes codes)
         : child(std::move(child)), program(program), fieldInfos(fieldInfos), multiplier(multiplier),
-          scored(scored), needsChildScore(needsChildScore), pruning(pruning) {}
+          scored(scored), needsChildScore(needsChildScore), pruning(pruning), codes(codes) {}
 
       Query::Scorer* createScorerImpl(
           MemPool& targetPool, IndexReader::Segment& segment) override {
@@ -566,7 +599,7 @@ public:
           return source.scorerSupplier(targetPool, segment, executionMode);
         }
         return wrapSupplier(targetPool, segment, source, *program, fieldInfos, multiplier,
-                            needsChildScore, pruning, executionMode);
+                            needsChildScore, pruning, false, codes, executionMode);
       }
 
       void releaseSegmentState(IndexReader::Segment& segment) noexcept override {
@@ -592,14 +625,25 @@ public:
            float multiplier)
       : Query::Weight(context, query, flags), program(query.program),
         multiplier(multiplier), scored((flags & NEED_SCORES) != 0),
-        needsChildScore(query.childNeedsScore(flags)) {
+        needsChildScore(query.childNeedsScore(flags)), codes{context.columnCodes(), context.topReader} {
       if (scored) fieldInfos = program->resolveFields(context.pool, context.topReader);
       childWeight = context.buildForwardedChildWeight(query, *query.child, childFlags(flags, needsChildScore), 1.0f);
+      bool product = needsChildScore && multiplier > 0.0f && query.hasScoreFactor();
+      // Only the typed producer guarantees both tallying and canonical,
+      // nonnegative scored windows on every matching segment.
+      tallying = product && query.prefersExternalFiltersForTally() && childWeight->tallies();
       traits = childWeight->getFlags() & ~IS_CONSTANT_SCORING;
+      if (product) {
+        // The child's separate count may have relied on an exact candidate
+        // scorer. This wrapper composes through the proved-density route.
+        traits &= ~CAN_COMPOSE_EXACT_COUNT_TOPK;
+      }
       if (!scored || query.constantOutput.has_value()) {
         traits |= IS_CONSTANT_SCORING;
       }
     }
+
+    bool tallies() const noexcept override { return tallying; }
 
     std::unique_ptr<Query::Weight::PreparedWeight> prepareImpl(
         Query::Weight::PrepareContext& ctx) override {
@@ -610,7 +654,7 @@ public:
       }
       return std::make_unique<Prepared>(
           std::move(source), program, fieldInfos, multiplier, scored, needsChildScore,
-          allowsPruning());
+          allowsPruning(), codes);
     }
 
     Query::Scorer* createScorerImpl(
@@ -631,8 +675,8 @@ public:
             targetPool, segment, executionMode);
       }
       return wrapSupplier(targetPool, segment, *childWeight, *program, fieldInfos,
-                          multiplier, needsChildScore, allowsPruning(),
-                          executionMode);
+                          multiplier, needsChildScore, allowsPruning(), tallying,
+                          codes, executionMode);
     }
 
     void releaseSegmentState(IndexReader::Segment& segment) noexcept override {

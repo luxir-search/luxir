@@ -113,6 +113,23 @@ void service(Renderer& r, const api::ServiceStats& s) {
                                 {"siblings_only", f.siblings_only}, {"saturated", f.saturated}})
     r.counter("luxir_search_fanout_decisions_total", fanoutDecisions, (double)count, PrometheusText::label("outcome", outcome));
   r.counter("luxir_search_fanout_shares_total", "Fan-out shares submitted by adaptive evaluations.", (double)f.shares);
+  const auto& scheduling = s.search_scheduling;
+  constexpr std::string_view placed = "Searches over HTTP and gRPC, by where they ran.";
+  for (auto [place, count] : {std::pair{"receiver", scheduling.receiver}, {"light", scheduling.light}, {"queue", scheduling.queued}})
+    r.counter("luxir_search_placed_total", placed, (double)count, PrometheusText::label("place", place));
+  constexpr std::string_view waiting = "Searches waiting for a light thread or, in the queue, for a worker.";
+  r.gauge("luxir_search_waiting", waiting, (double)scheduling.light_waiting, PrometheusText::label("place", "light"));
+  r.gauge("luxir_search_waiting", waiting, (double)scheduling.queue_waiting, PrometheusText::label("place", "queue"));
+  r.gauge("luxir_search_queue_running", "Searches from the queue that run on workers.", (double)scheduling.queue_running);
+  r.gauge("luxir_search_light_threads", "Light threads started for cheap searches.", (double)scheduling.light_threads);
+  constexpr std::string_view placeWait = "Waits for a light thread or, in the queue, for a worker.";
+  r.histogram("luxir_search_place_wait_seconds", placeWait, s.request_duration_bounds, scheduling.light_wait,
+              PrometheusText::label("place", "light"));
+  r.histogram("luxir_search_place_wait_seconds", placeWait, s.request_duration_bounds, scheduling.queue_wait,
+              PrometheusText::label("place", "queue"));
+  r.histogram("luxir_search_receiver_held_seconds",
+              "How long searches kept the HTTP thread that received them, while its other connections wait.",
+              s.request_duration_bounds, scheduling.receiver_held);
   r.activity("luxir_index_batches", "luxir_index_batch_duration_seconds", s.index_batches, s.request_duration_bounds);
   r.histogram("luxir_index_update_wait_seconds", "Update messages waiting in a writer, from submission to the start of processing.",
               s.request_duration_bounds, s.update_wait);
@@ -125,6 +142,8 @@ void service(Renderer& r, const api::ServiceStats& s) {
   r.counter("luxir_ingest_delete_ids_total", "Accepted delete IDs, not the number of matching documents removed.", (double)s.delete_ids_accepted);
   for (auto [kind, activity] : {std::pair{"flush", &s.flush}, {"commit", &s.commit}, {"merge_publish", &s.merge_publish},
                                 {"delete_pass", &s.delete_pass}, {"merge", &s.merge}, {"vector_build", &s.vector_build},
+                                {"fuzzy_table_build", &s.fuzzy_table_build},
+                                {"word_rows_build", &s.word_rows_build}, {"column_codes_build", &s.column_codes_build},
                                 {"reader_refresh", &s.reader_refresh},
                                 {"reader_wait", &s.reader_wait}})
     r.activity("luxir_background", "luxir_background_duration_seconds", *activity, s.background_duration_bounds,
@@ -215,6 +234,32 @@ void memory(Renderer& r, const api::MemoryStats& m) {
     auto labels = PrometheusText::label("part", part);
     r.gauge("luxir_field_metadata_objects", "Cached field metadata objects. The live_view part counts child live-doc views and vector rank-liveness views, including those that borrow bitmap words.", (double)count, labels);
     r.gauge("luxir_field_metadata_bytes", "Cached field metadata payload bytes, excluding allocator overhead.", (double)bytes, labels);
+  }
+  const auto& t = m.fuzzy_tables;
+  r.gauge("luxir_fuzzy_tables", "Tables in memory for finding similar terms, one for each segment and field that has one.", (double)t.tables);
+  r.gauge("luxir_fuzzy_tables_bytes", "Memory of those tables and of the builds under way.", (double)t.bytes);
+  if (t.max_bytes) r.gauge("luxir_fuzzy_tables_max_bytes", "Limit on that memory; zero means that no tables are built. Absent when unlimited.", (double)*t.max_bytes);
+  r.counter("luxir_fuzzy_tables_refusals_total", "Builds of such tables that found no room.", (double)t.refused);
+  r.counter("luxir_fuzzy_tables_evictions_total", "Tables that gave way to others.", (double)t.evicted);
+  constexpr std::string_view lookups = "Searches of a segment's terms for similar ones, by whether a table was there; fields with few terms, which need none, are not counted.";
+  for (auto [table, count] : {std::pair{"yes", t.lookups_with_table}, {"no", t.lookups_without_table}})
+    r.counter("luxir_fuzzy_tables_lookups_total", lookups, (double)count, PrometheusText::label("table", table));
+  for (auto [name, what, demand, stats] : {
+           std::tuple{"luxir_word_rows", "positional word-row", "Scored proximity demands", &m.word_rows},
+           {"luxir_column_codes", "column-code", "Segments of typed searches ranked by a column", &m.column_codes}}) {
+    auto named = [&](std::string_view suffix) { return std::string(name).append(suffix); };
+    auto told = [&](std::string_view text) { return fmt::format(fmt::runtime(text), what); };
+    r.gauge(name, told("Number of {} tables in memory."), (double)stats->tables);
+    r.gauge(named("_bytes"), told("Charged bytes for {} tables and their builds."), (double)stats->bytes);
+    r.gauge(named("_max_bytes"), told("Limit on charged bytes for {} tables."), (double)stats->max_bytes);
+    r.gauge(named("_ready_bytes"), told("Bytes of completed {} tables."), (double)stats->ready_bytes);
+    r.gauge(named("_peak_bytes"), told("Peak charged bytes for {} tables."), (double)stats->peak_bytes);
+    r.counter(named("_refusals_total"), told("Builds of {} tables refused for lack of room."), (double)stats->refused);
+    r.counter(named("_evictions_total"), told("Evicted {} tables."), (double)stats->evicted);
+    for (auto [table, count] : {std::pair{"yes", stats->lookups_with_table}, {"no", stats->lookups_without_table}}) {
+      r.counter(named("_lookups_total"), std::string(demand).append(" by table availability."),
+                (double)count, PrometheusText::label("table", table));
+    }
   }
   r.gauge("luxir_allocator_stats_available", "Whether jemalloc statistics are available.", m.jemalloc.has_value());
   if (!m.jemalloc) return;
@@ -411,6 +456,7 @@ void collections(Renderer& r, const api::StatsResponse& stats) {
     r.counter("luxir_snapshot_pin_drops_total", "Snapshot pins dropped before release.", (double)index.pin_idle_drops, labels + ",reason=\"idle\"");
     r.counter("luxir_snapshot_pin_drops_total", "Snapshot pins dropped before release.", (double)index.pin_budget_drops, labels + ",reason=\"budget\"");
     r.gauge("luxir_merge_tasks", "Outstanding merge tasks, including queued work.", (double)index.active_merges, labels);
+    r.gauge("luxir_vector_overlay_builds", "Running commits asked to build vector overlays, through publication.", (double)index.vector_overlay_builds_running, labels);
     r.gauge("luxir_inverters", "Indexing inverters by state.", (double)index.inverters_busy, labels + ",state=\"busy\"");
     r.gauge("luxir_inverters", "Indexing inverters by state.", (double)index.inverters_idle, labels + ",state=\"idle\"");
     r.gauge("luxir_inverters", "Indexing inverters by state.", (double)index.inverters_flushing, labels + ",state=\"flushing\"");
@@ -682,6 +728,7 @@ std::string renderPrometheus(const api::StatsResponse& stats) {
   }
   if (stats.unclean_exit) uncleanExit(r, *stats.unclean_exit);
   r.counter("luxir_multiterm_expansion_refills_total", "Process-wide multi-term expansion refills.", (double)stats.multiterm_expansion_refills);
+  r.counter("luxir_uncorrected_words_total", "Process-wide times that the corrections or completions of a typed word were given up at a multi-term limit.", (double)stats.uncorrected_words);
   r.gauge("luxir_stats_duration_seconds", "Time gathering this response, excluding serialization and transmission.", stats.duration_seconds);
   return out.str();
 }

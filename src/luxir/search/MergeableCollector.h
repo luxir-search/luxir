@@ -62,31 +62,33 @@ public:
     else return fieldCollector.get();
   }
 
+  /// Calls fn with the member that holds the active arm.
+  template <typename Fn>
+  decltype(auto) withArm(Fn&& fn) const {
+    if (diverseFieldCollector) return fn(&MergeableCollector::diverseFieldCollector);
+    if (groupFieldCollector) return fn(&MergeableCollector::groupFieldCollector);
+    if (useFieldSort) return fn(&MergeableCollector::fieldCollector);
+    return withScoreArm(fn);
+  }
+
+  /// The same for one that sorts by score.
+  template <typename Fn>
+  decltype(auto) withScoreArm(Fn&& fn) const {
+    assert(!useFieldSort);
+    if (diverseScoreCollector) return fn(&MergeableCollector::diverseScoreCollector);
+    if (groupScoreCollector) return fn(&MergeableCollector::groupScoreCollector);
+    return fn(&MergeableCollector::scoreCollector);
+  }
+
   /// Number of docs the active arm keeps; 0 for a count-only collection.
   int64_t topCount() const {
-    if (diverseFieldCollector) return diverseFieldCollector->topCount;
-    if (diverseScoreCollector) return diverseScoreCollector->topCount;
-    if (groupFieldCollector) return groupFieldCollector->topCount;
-    if (groupScoreCollector) return groupScoreCollector->topCount;
-    return useFieldSort ? fieldCollector->topCount : scoreCollector->topCount;
+    return withArm([&](auto arm) { return (int64_t)(this->*arm)->topCount; });
   }
 
   /// Add matches the active arm did not see individually, for callers that
   /// derive part of the count instead of collecting it doc by doc.
   void addHits(int64_t hits) {
-    if (diverseFieldCollector) {
-      diverseFieldCollector->hitCount += hits;
-    } else if (diverseScoreCollector) {
-      diverseScoreCollector->hitCount += hits;
-    } else if (groupFieldCollector) {
-      groupFieldCollector->hitCount += hits;
-    } else if (groupScoreCollector) {
-      groupScoreCollector->hitCount += hits;
-    } else if (useFieldSort) {
-      fieldCollector->hitCount += hits;
-    } else {
-      scoreCollector->hitCount += hits;
-    }
+    withArm([&](auto arm) { (this->*arm)->hitCount += hits; });
   }
 
   static MergeableCollector* mergeDiversified(MergeableCollector* a, MergeableCollector* b);

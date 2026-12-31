@@ -60,7 +60,10 @@ public:
 
   public:
     Index(PostingsReader& reader, const DecodedFieldRecord& info)
-        : core(reader.core()), column(*info.numberColumn()) {
+        : Index(reader, info, *info.numberColumn()) {}
+
+    Index(PostingsReader& reader, const DecodedFieldRecord& info, const field_parts::NumberColumn& number)
+        : core(reader.core()), column(number) {
       auto part = column.index();
       auto bytes = core.slice(part, PartKind::COLUMN_INDEX);
       directory = bytes.data();
@@ -81,9 +84,17 @@ public:
   };
 
   IntColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, ColumnRange* input = nullptr)
+      : IntColReader(reader, fieldInfo, fieldInfo.numberColumn(), input) {}
+
+  IntColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo,
+               const field_parts::ValueEnds& ends, ColumnRange* input = nullptr)
+      : IntColReader(reader, fieldInfo, &ends.number, input) {}
+
+private:
+  IntColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo,
+               const field_parts::NumberColumn* number, ColumnRange* input)
       : docs(reader, fieldInfo), window(input),
         arrayMode((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0) {
-    const auto* number = fieldInfo.numberColumn();
     if (!number) missingColumn(fieldInfo, "number");
     if (window) {
       // The block directory follows these bytes in the same file. Packed
@@ -94,12 +105,13 @@ public:
     }
     else payload = reader.core().slice(number->blocks(), PartKind::COLUMN);
     payloadSize = number->blocks().bytes;
-    Index index(reader, fieldInfo);
+    Index index(reader, fieldInfo, *number);
     leaves = index.leafMeta();
     values = index.bindValues(payload.data());
     endValueRanks = MonoReader::openEndValueRanks(reader, fieldInfo);
   }
 
+public:
   IntColReader(std::span<const char> blocks, std::span<const char> index, int64_t numValues)
       : docs((int32_t)numValues), payload(blocks), payloadSize(blocks.size()) {
     leaves = readNumericLeafMeta(index, numValues);
@@ -179,12 +191,14 @@ public:
     NumericBlockInfo info{};
     NumColumn block;
     std::optional<NumColumn::Bulk> bulk;
-    void seekBlock(int64_t next) {
-      if (current != next) {
-        block = source.readBlock(next, info);
-        if (!arbitrary) bulk.emplace(block);
-        current = next;
-      }
+    LUXIR_NOINLINE void loadBlock(int64_t next) {
+      block = source.readBlock(next, info);
+      if (!arbitrary) bulk.emplace(block);
+      current = next;
+    }
+
+    LUXIR_INLINE void seekBlock(int64_t next) {
+      if (current != next) loadBlock(next);
     }
   public:
     BlockValues(IntColReader& source, bool arbitrary) : source(source), arbitrary(arbitrary) {}
@@ -359,7 +373,7 @@ public:
 
   /// Retrieves the start value rank for the given doc rank.
   /// only valid if multiValued() is true
-  int64_t getStartValueRank(int32_t docRank) {
+  int64_t getStartValueRank(int32_t docRank) const {
     return docRank == 0 ? 0 : endValueRanks.valueAt(docRank - 1);
   }
 
@@ -522,10 +536,17 @@ public:
       return maxRank;
     }
 
-    /// for single-valued fields only!  For multi-valued
-    /// use values() to get the start and end ranks.
+    // Scalar access takes the first value at the row's rank. A scalar
+    // schema can still read segments written with an array rank map.
+    template <bool Ranked>
     LUXIR_INLINE int64_t value() {
-      return valueIter.valueAt(docRank);
+      assert(col.multiValued() == Ranked);
+      if constexpr (Ranked) return valueIter.valueAt(col.getStartValueRank(docRank));
+      else return valueIter.valueAt(docRank);
+    }
+
+    LUXIR_INLINE int64_t value() {
+      return col.multiValued() ? value<true>() : value<false>();
     }
 
     // TODO: directly expose docsIter (or the screaming set) here to enable bulk / direct operations on them?
@@ -622,7 +643,7 @@ public:
       }
       if (foundid == docid) {
         if (!multiValued()) {
-          auto val = iter.value();
+          auto val = iter.value<false>();
           callback(idx, docid, val, 0, 1);
         } else {
           auto [start, end] = getStartEndValueRank(iter.rank());
@@ -653,22 +674,19 @@ public:
   static void getSingleValues(MemPool& pool, PostingsReader& postingsReader,
                         const DecodedFieldRecord& fieldInfo, std::ranges::input_range auto&& sortedDocIds, auto&& callback) {
     IntColReader intColReader(postingsReader, fieldInfo);
-    IntColReader::Iterator iter(intColReader);
-    assert(!intColReader.multiValued());
-    int32_t foundid = -1;
-    size_t idx = 0;
-    for (int32_t docid : sortedDocIds) {
-      if (foundid < docid) {
-        foundid = iter.advance(docid);
+    auto project = [&]<bool Ranked>() {
+      IntColReader::Iterator iter(intColReader);
+      int32_t foundid = -1;
+      size_t idx = 0;
+      for (int32_t docid : sortedDocIds) {
+        if (foundid < docid) foundid = iter.advance(docid);
+        if (foundid == docid) callback(idx, docid, iter.value<Ranked>());
+        else if (foundid == IntColReader::ENDDOC) break;
+        idx++;
       }
-      if (foundid == docid) {
-        auto v = iter.value();
-        callback(idx, docid, v);
-      } else if (foundid == IntColReader::ENDDOC) {
-        break;
-      }
-      idx++;
-    }
+    };
+    if (intColReader.multiValued()) project.template operator()<true>();
+    else project.template operator()<false>();
   }
 
 

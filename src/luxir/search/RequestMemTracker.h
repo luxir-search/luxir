@@ -31,6 +31,11 @@ public:
       if (chargedBytes.compare_exchange_weak(current, current + bytes, std::memory_order_relaxed)) return true;
     }
   }
+  // Whether a charge would go through now.
+  bool hasRoom(size_t bytes) const {
+    size_t current = this->bytes();
+    return bytes <= SIZE_MAX - current && (maxBytes == 0 || current + bytes <= maxBytes);
+  }
   void release(size_t bytes) { chargedBytes.fetch_sub(bytes, std::memory_order_relaxed); }
   // A request failed on the node-wide ceiling.
   void countRejection() { rejectedCount.fetch_add(1, std::memory_order_relaxed); }
@@ -69,6 +74,12 @@ public:
   void charge(size_t bytes, std::string_view breaker,
               std::string_view detail);
   bool tryCharge(size_t bytes);
+  // Whether that would go through now. For plans that may not be carried out.
+  bool hasRoom(size_t bytes) const {
+    size_t current = this->bytes();
+    return bytes <= SIZE_MAX - current && (maxBytes == 0 || current + bytes <= maxBytes)
+        && (node == nullptr || node->hasRoom(bytes));
+  }
   size_t chargeUpTo(size_t preferredBytes, size_t minimumBytes,
                     std::string_view breaker, std::string_view detail);
   [[noreturn]] void chargeOverflow(std::string_view breaker,

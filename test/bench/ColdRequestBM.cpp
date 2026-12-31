@@ -41,6 +41,7 @@
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <numbers>
 #include <numeric>
 #include <semaphore>
 #include <set>
@@ -904,6 +905,7 @@ public:
   }
   void adopt(cache::Ledger& parent, cache::Ledger& round) noexcept override { core->adopt(parent, round); }
   void release(cache::Ledger& ledger) noexcept override { core->release(ledger); }
+  void finishedReading(cache::FileState& file, ReadExtent extent) noexcept override { core->finishedReading(file, extent); }
 };
 
 using Chunks = std::set<std::pair<std::string, uint64_t>>;
@@ -1908,6 +1910,174 @@ void numericPage(benchmark::State& state, int segments, bool sparse, bool constr
   state.counters["warm_calls"] = (double)warmCalls / ok;
   state.counters["bytes"] = (double)bytes / ok;
   state.counters["failures"] = (double)failures;
+}
+
+// Geo and range field queries over points spread evenly: 90% of the locations in a region of 25 by 40
+// degrees, the rest over the world, and intervals of up to 1e5 in 1e9.
+struct PointsFixture {
+  std::shared_ptr<RAMDir> dir = std::make_shared<RAMDir>();
+  CommitSnapshot snapshot;
+  uint64_t bytes = 0;
+};
+
+void pointsSchema(CollectionHelper& helper) {
+  SchemaBuilder schema;
+  auto& text = schema.field(body);
+  text.type = api::FieldDef::FieldClass::TEXT;
+  text.stored = false;
+  schema.analyzer(text, "whitespace");
+  auto& location = schema.field("location");
+  location.type = api::FieldDef::FieldClass::GEO_POINT;
+  location.index = api::FieldDef::IndexMode::RANGE;
+  location.column = true;
+  auto& span = schema.field("span");
+  span.type = api::FieldDef::FieldClass::LONG_RANGE;
+  span.index = api::FieldDef::IndexMode::RANGE;
+  schema.set(helper.collection());
+}
+
+// The index of the last segment count asked for; every cell of a count shares it.
+const PointsFixture& pointsFixture(int segments) {
+  static int built = 0;
+  static std::optional<PointsFixture> fixture;
+  if (built == segments) return *fixture;
+  fixture.emplace();
+  built = segments;
+  LuxirNode node;
+  CollectionHelper helper(node);
+  pointsSchema(helper);
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(segments + 2);
+  writer->perInverterRamBytes = 512ULL << 20;
+  int docs = (unit_tests ? 1 << 14 : 1 << 21) / segments;
+  SplitMix64 rng(17);
+  auto uniform = [&](double lo, double hi) { return lo + (hi - lo) * (double)(rng() >> 11) * 0x1p-53; };
+  auto slot = [](api::Map& map, std::string_view name, auto& mr) -> auto& {
+    return api::build::mapSlot<api::Val>(map.fields, 3, name, mr)->kind;
+  };
+  for (int segment = 0; segment < segments; ++segment) {
+    for (int start = 0; start < docs; start += 4096) {
+      CollectionHelper::UpdateBuilder batch;
+      for (int doc = start; doc < std::min(start + 4096, docs); ++doc) {
+        batch.addRaw([&](api::Map& map, std::pmr::memory_resource& mr) {
+          slot(map, body, mr) = std::string_view(rng() % 100 ? "filler" : "needle");
+          bool region = rng() % 10 != 0;
+          auto& point = slot(map, "location", mr).template emplace<api::ArrDouble>();
+          auto* lonLat = api::build::allocArray(point.v, 2, mr);
+          lonLat[0] = region ? uniform(-10, 30) : uniform(-180, 180);
+          lonLat[1] = region ? uniform(35, 60) : uniform(-90, 90);
+          auto& interval = slot(map, "span", mr).template emplace<api::Map>();
+          int64_t from = (int64_t)(rng() % 1'000'000'000);
+          api::build::mapSlot<api::Val>(interval.fields, 2, "gte", mr)->kind = from;
+          api::build::mapSlot<api::Val>(interval.fields, 2, "lte", mr)->kind = from + (int64_t)(rng() % 100'000);
+        });
+      }
+      require(helper.submit(batch).success, "points indexing failed");
+    }
+    helper.commit();
+  }
+  fixture->snapshot = *writer->snapshots.snapshot();
+  fixture->snapshot.openCores.clear();
+  for (const auto& file : fixture->snapshot.files) {
+    fixture->dir->copyFile(writer->dir, file.name);
+    fixture->bytes += file.size;
+  }
+  return *fixture;
+}
+
+enum class PointsUse { COUNT, PAGE, TERM };
+enum class PointsStore { COLD, REPEAT, CACHED, DIRECT };
+
+// Each iteration of a cold cell opens a fresh cache over the delayed source. The others repeat one
+// request: over a cache holding what it read the first time, or every point, or over direct images.
+void pointsRequest(benchmark::State& state, std::string_view query, int segments, PointsUse use, PointsStore store) {
+  const auto& fixture = pointsFixture(segments);
+  LuxirNode node;
+  CollectionHelper helper(node);
+  pointsSchema(helper);
+  auto direct = std::make_shared<IndexReader>(*fixture.dir, fixture.snapshot);
+  require(direct->segments().size() == (size_t)segments, "wrong segment count");
+  auto run = [&](const auto& reader, std::string_view query, PointsUse use) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = reader;
+    auto& top = req->topDocs("q").countLimit().getScores().documentFormat(api::DocFormat::COLUMNS).fields({"_score_"});
+    auto& mr = top.mr();
+    auto build = [&]() -> api::Query {
+      if (query == "box_small") return qb::geoBox(mr, "location", 48.0, 48.5, 2.0, 2.5);
+      if (query == "box_medium") return qb::geoBox(mr, "location", 45.0, 50.0, 2.0, 7.0);
+      if (query == "box_half") return qb::geoBox(mr, "location", 34.0, 61.0, -11.0, 11.0);
+      if (query == "box_most") return qb::geoBox(mr, "location", 34.0, 61.0, -11.0, 25.0);
+      if (query == "box_global") return qb::geoBox(mr, "location", -89.0, 89.0, -179.0, 179.0);
+      if (query == "distance") return qb::geoDistance(mr, "location", 48.0, 2.0, 20'000);
+      if (query == "polygon") {
+        qb::GeoRing ring;
+        for (int i = 0; i < 64; ++i) {
+          double angle = i * std::numbers::pi / 32, radius = i % 2 ? 1.0 : 1.5;
+          ring.emplace_back(48 + radius * std::sin(angle), 10 + radius * std::cos(angle));
+        }
+        return qb::geoPolygon(mr, "location", {{ring}});
+      }
+      if (query == "range_all") return qb::range(mr, "span", qb::valI64(mr, 0), nullptr, {}, nullptr);
+      return qb::range(mr, "span", qb::valI64(mr, 500'000'000), nullptr, qb::valI64(mr, 500'100'000), nullptr);
+    };
+    if (use == PointsUse::TERM) top.matchQuery(body, "needle").filter(build());
+    else top.rawQuery() = build();
+    top.limit(use == PointsUse::COUNT ? 0 : pageHits);
+    req->execute(-2);
+    require(req->ok(), req->ok() ? "" : req->errorMsg());
+    return req;
+  };
+  auto expected = run(direct, query, use)->getMatchCount("q");
+  auto delay = sourceDelay();
+  cache::CacheOptions options;
+  options.capacityBytes = 2 * fixture.bytes + (64ULL << 20);
+  options.chunkBytes = envNumber("LUXIR_BENCH_POINTS_CHUNK", "65536");
+  options.reclaimReserveBytes = 0;
+  options.mergeGapBytes = envNumber("LUXIR_BENCH_COLD_GAP", "0");
+  auto open = [&](const auto& counted) {
+    auto cache = std::make_shared<CacheStorage>(options, std::make_shared<StorageMemory>());
+    auto directory = std::make_shared<CacheDirectory>(counted, cache);
+    return std::pair(directory, std::make_shared<IndexReader>(*directory, fixture.snapshot));
+  };
+  auto timed = [&](const auto& reader) {
+    auto start = std::chrono::steady_clock::now();
+    auto matches = run(reader, query, use)->getMatchCount("q");
+    state.SetIterationTime(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+    require(matches == expected, "answer differs from direct");
+  };
+  state.counters["matches"] = (double)expected;
+  if (store == PointsStore::DIRECT) {
+    for (auto _ : state) timed(direct);
+    return;
+  }
+  if (store == PointsStore::REPEAT || store == PointsStore::CACHED) {
+    auto [directory, reader] = open(std::make_shared<MeasuredDirectory>(fixture.dir, fixture.snapshot.files, ReadDelay()));
+    if (store == PointsStore::CACHED) {
+      // The first reads every leaf, the second every value.
+      auto all = query == "range_field" ? "range_all" : "box_global";
+      run(reader, all, PointsUse::PAGE);
+      run(reader, all, PointsUse::TERM);
+    }
+    run(reader, query, use);
+    for (auto _ : state) timed(reader);
+    return;
+  }
+  uint64_t ops = 0, bytes = 0, waves = 0;
+  for (auto _ : state) {
+    auto counted = std::make_shared<MeasuredDirectory>(fixture.dir, fixture.snapshot.files, delay);
+    auto [directory, reader] = open(counted);
+    auto before = counted->mark();
+    counted->dispatch->resetPeak();
+    timed(reader);
+    for (const auto& [file, after] : counted->mark()) {
+      ops += after.ops - before.at(file).ops;
+      bytes += after.bytes - before.at(file).bytes;
+    }
+    waves += counted->dispatch->waves;
+  }
+  state.counters["requests"] = (double)ops / state.iterations();
+  state.counters["mb"] = (double)bytes / 1e6 / state.iterations();
+  if (delay.slows()) state.counters["waves"] = (double)waves / state.iterations();
 }
 
 using ColdClock = std::chrono::steady_clock;
@@ -3207,6 +3377,27 @@ const bool registered = [] {
             if (unit_tests) ADD_FAILURE() << label << ": " << error.what();
           }
         })->UseManualTime()->Unit(benchmark::kMillisecond);
+      }
+    }
+  }
+  for (int n : {1, 8}) {
+    for (auto query : {"box_small", "box_medium", "box_half", "box_most", "box_global", "distance", "polygon",
+                       "range_field"}) {
+      for (auto [use, useName] : {std::pair(PointsUse::COUNT, "count"), std::pair(PointsUse::PAGE, "page"),
+                                  std::pair(PointsUse::TERM, "term")}) {
+        for (auto [store, storeName] : {std::pair(PointsStore::COLD, "cold"), std::pair(PointsStore::REPEAT, "repeat"),
+                                        std::pair(PointsStore::CACHED, "cached"),
+                                        std::pair(PointsStore::DIRECT, "direct")}) {
+          auto label = std::format("BM_PointsRequest/{}/{}/segments:{}/{}", query, useName, n, storeName);
+          benchmark::RegisterBenchmark(label, [=](benchmark::State& state) {
+            try {
+              pointsRequest(state, query, n, use, store);
+            } catch (const std::exception& error) {
+              state.SkipWithError(error.what());
+              if (unit_tests) ADD_FAILURE() << label << ": " << error.what();
+            }
+          })->UseManualTime()->Unit(benchmark::kMillisecond);
+        }
       }
     }
   }

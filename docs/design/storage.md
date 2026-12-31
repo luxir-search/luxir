@@ -176,7 +176,11 @@ commit timestamps and publication stalls do not shorten the window. Readers on
 other nodes must refresh their view more often than X. `--store.retention-ms`
 sets X: by default 0 on exclusive stores and 5 minutes on shared stores.
 A new writer holds every older manifest and its files for a full X from startup,
-since their supersession times are unknown. Snapshot holds need no new metadata.
+since their supersession times are unknown. If its opening listing has an older
+manifest, it holds every unreferenced file of older epochs there, so the older
+manifests are not read and the open takes no longer with more of them. Files no
+commit ever referenced then wait for the same deadline. Snapshot holds need no
+new metadata.
 
 A previously active incarnation also keeps its tree for X after retirement.
 The catalog records its retirement wall time after retirement is visible, so
@@ -348,6 +352,16 @@ cache without charging scope pins. Advice has no result slot. A required slot
 that joins an advisory fill receives that fill's error if it fails.
 Direct advisory ranges use mmap advice.
 
+`ReadRange::asOnePass()` marks data a reader takes once, in order, and does not
+expect back, such as the windows of a flat vector scan. The reader names each
+range with `InputFile::finishedReading()` when it is done. A reclaim pass takes
+those chunks before the clock looks at any other, oldest first; without pressure
+they stay. A chunk whose fill an ordinary read joined, or that one hit since, is
+kept like any other; a hit before the cache first runs short may not count. The
+hint changes neither results nor the memory bound: fills and pins are charged as
+usual, and the cache remembers a fixed number of finished ranges. It concerns
+this cache only; layers below it, such as a disk cache, do not see it.
+
 A round captures the caller at its first nonempty cached declaration, including advice.
 The caller and the scope are independent borrows. A signaled caller leaves
 an unpublished round by throwing RequestInterrupted and dropping all its
@@ -373,6 +387,22 @@ supplier reaches them). They join the postings wave of the request's terms,
 in the segments the root's proof leaves possible, and stay pinned for the
 request. A request with no term to resolve reads them in one shared round
 when the first supplier is built.
+
+Geo and range field queries choose their leaves of the points index. They
+declare only its directory (or the column of a segment without points), which
+is enough to price a segment's plan: subtrees and leaf bounds are in it, and
+every leaf but the last is full. The first leaf or column value that is not
+resident then starts one round for all segments execution visits. In each it
+reads what the plan predicted there needs: the leaves the shape contains or
+crosses, only the crossing ones for an exact count, or the column where the
+plan checks or scans values. A page that may stop early reads the first segment
+it visits alone, and shares rounds from the second on. Nearby leaves are read
+together, across 16 KiB or the source's gap if that is wider. The whole part is
+read once when the leaves are four fifths of it, where each run of them after
+the first counts as another eighth of the part, at most 1 MiB. Leaves are
+pinned in the scope of the reader that decodes them, and a wrong prediction
+costs that segment a round of its own. Direct images, and leaves that are all
+resident, are read through one pointer.
 
 Snapshot open puts headers and catalogs from all new segments in one transient
 round. It drains started reads and reports the lowest failing segment's error.
@@ -555,8 +585,9 @@ followed by its bytes.
 
 A numeric column's index holds per-block metadata, min/max zones per
 4096-value block and per 512-value leaf, the leaf visit orders, and a counted
-value sketch. Scalar INT, DATE, BOOLEAN and DECIMAL columns append the exact
-sum of each leaf's stored integers. Each sum occupies 10 bytes (an unsigned
+value sketch. INT, DATE, BOOLEAN and DECIMAL columns with one value per document,
+however the field is declared, append the exact sum of each leaf's stored
+integers. Each sum occupies 10 bytes (an unsigned
 low 64 bits followed by a signed high 16 bits). The counted sketch fixes the
 trailer offset. A nonempty trailer must contain one sum per leaf.
 
@@ -591,13 +622,16 @@ Monotonic sidecars, version and ownership columns and OrdMap columns stay
 FOR.
 
 Readers use a kind's structure rather than decoding where they can. Range
-filters compare FOR residuals, DICT codes and the ALP integers of a block
-without exceptions against bounds mapped into the slot domain once per
-block (`NumBlockInfo::slotComparable`). A RUNS block is not compared in its
+filters compare FOR residuals, DICT codes, ALP integers and patched
+residuals against bounds mapped into the slot domain once per block
+(`NumBlockInfo::slotComparable`); the bits of a block's exceptions, whose
+slots read 0, are then replaced by what their stored values say. An exact
+set tests each value a slot of at most 8 bits can stand for once per block,
+and probes the slots in the resulting bits. In a multivalued column, exact
+sets and blocks with exceptions decode instead. A RUNS block is not compared in its
 slot domain: its run values are decoded and each run is compared once
 against the value bounds, which settles the block's leaves one compare per
-run (a block whose matching runs are adjacent as one interval). Patched
-blocks decode the values they must check. Zone walks (`walkIntColZones`, used
+run (a block whose matching runs are adjacent as one interval). Zone walks (`walkIntColZones`, used
 by metrics, range facets and date histograms, and int term facets) hand a
 constant block or a RUNS block's runs to the consumer whole, as a value with
 its in-domain count or documents, and a DICT block's values as its
@@ -745,7 +779,9 @@ errors. Weight construction checks the fields that execution uses.
 | term, term set, combined fields | a term is absent if its field has no record or no indexed terms, or its dictionary bounds exclude the term. Every alternative must be absent for a term set or combined-field query. |
 | phrase | an absent term, or a segment without positions where verification is disabled or the stored resource is absent. The field's absence within a stored resource is found on open. |
 | prefix, term range | no record, no indexed terms, or dictionary bounds disjoint from the prefix or range |
-| fuzzy and other expansions | no record or no indexed terms |
+| wildcard, regexp | as prefix, for the literal every match starts with; as a term when only one matches |
+| fuzzy | as prefix, for the first `prefix_length` characters |
+| other expansions | no record or no indexed terms |
 | numeric range or value set | no record or no admitted value inside the scalar bounds |
 | exists | no record |
 | geo box, distance, polygon | no record or a query bounding box disjoint from the geo bounds |
@@ -754,7 +790,10 @@ errors. Weight construction checks the fields that execution uses.
 | match-no-docs | always |
 
 Term comparisons use the analyzed and fitted bytes used for the dictionary
-seek. An exact lower or inclusive upper endpoint may itself be present. A
+seek. A segment overlay that implements `TermMembership` may also prove a term
+absent from a segment (see docs/dev/plugins.md); its proof is consulted where
+the term bounds are, with the same effect. An exact lower or inclusive upper
+endpoint may itself be present. A
 `ROUNDED` lower endpoint is a strict prefix of the smallest term. An
 `EXCLUSIVE` upper endpoint is greater than every term. An `UNBOUNDED` upper
 endpoint supplies no upper limit.

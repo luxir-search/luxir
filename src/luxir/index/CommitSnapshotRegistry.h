@@ -104,9 +104,17 @@ private:
   // Records failures for later retirements. Callers hold retirementMutex.
   void unlinkFiles(std::span<const std::string> names) noexcept;
   void notifyChange() noexcept;
+  void sweepOrphans(std::vector<Directory::FileInfo> listing, uint64_t writerEpoch);
   void retireUnreferenced(std::span<const Directory::FileInfo> listing);
   Clock::time_point retentionDeadline();
   void retain(const CommitSnapshot& snapshot, Clock::time_point until);
+  void holdLocked(const std::string& name, uint64_t size, Clock::time_point until);
+  // The deadline for history imported from disk; empty once it has passed.
+  std::optional<Clock::time_point> historyWindowLocked();
+  // Holds every listed file the current snapshot does not use, if the listing
+  // has older commits. Only for files no later commit can reference again.
+  void retainListed(std::span<const Directory::FileInfo> listing, const CommitSnapshot& current);
+  // Holds the files of each older commit in the listing, reading its root.
   void retainHistory(std::span<const Directory::FileInfo> listing, const CommitSnapshot& current);
   void requireHeld(const FileDescriptor& descriptor);
   auto openPinned(const CommitId& id, std::string_view name, std::stop_token* cancellation, auto&& open);
@@ -154,7 +162,11 @@ public:
   bool publishShared(SharedObservation observation);
   // Control executor only: follow the exact STATE tip and confirm catalog selection before publication.
   bool refreshShared(Clock::time_point started, const std::function<bool()>& selected, bool localWriter);
+  // Retires what writers before writerEpoch left unreferenced: with the
+  // open's own listing, or with a fresh one at any time while the writer that
+  // opened the given commit runs.
   void sweepOrphans(Manifest& manifest, uint64_t writerEpoch);
+  void sweepOrphans(const CommitSnapshot& opened, uint64_t writerEpoch);
   void sweepOrphans();
   static std::vector<std::string> obsoleteFiles(const CommitSnapshot& previous,
       const CommitSnapshot& next, boost::unordered_flat_set<std::string> retained = {});

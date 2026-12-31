@@ -472,7 +472,7 @@ void SegmentCore::listParts(const std::function<bool(std::string_view space, std
       navigation(record->termTrie(), PartKind::TERM_TRIE);
       if (const auto* number = record->numberColumn()) navigation(number->index(), PartKind::COLUMN_INDEX);
       navigation(record->ordBlockMetadata(space.maxDoc), PartKind::COLUMN_INDEX);
-      navigation(record->endValueRanks(), PartKind::COLUMN_INDEX);
+      if (!record->valueEnds()) navigation(record->endValueRanks(), PartKind::COLUMN_INDEX);
       navigation(record->owners(), PartKind::COLUMN_INDEX);
       if (record->points()) navigation(record->pointsDirectory(), PartKind::POINTS_INDEX);
       if (const auto* stored = record->stored()) {
@@ -497,6 +497,12 @@ void SegmentCore::listParts(const std::function<bool(std::string_view space, std
     extent(record->docsBitmap(), PartKind::DOCS_BITMAP);
     extent(record->normsValues(maxDoc), PartKind::NORMS);
     if (const auto* number = record->numberColumn()) extent(number->blocks(), PartKind::COLUMN);
+    if (const auto* ends = record->valueEnds()) {
+      extent(record->frequentTerms(), PartKind::COLUMN);
+      extent(ends->number.index(), PartKind::COLUMN_INDEX);
+      extent(record->endValueRanks(), PartKind::COLUMN_INDEX);
+      extent(ends->number.blocks(), PartKind::COLUMN);
+    }
     if (const auto* ord = record->ordColumn()) extent(ord->values(), PartKind::COLUMN);
     if (const auto* bytes = record->bytesColumn()) {
       extent(bytes->values, record->type == FieldType::VECTOR ? PartKind::VECTORS : PartKind::COLUMN);

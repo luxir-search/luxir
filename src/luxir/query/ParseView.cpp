@@ -6,9 +6,14 @@
 
 namespace luxir {
 
+void FieldResolver::requireProjection(std::string_view name) {
+  reader->field(name);
+}
+
 ParseView::ParseView(Schema& schema, std::vector<std::string>* explanations,
                     const std::shared_ptr<IndexReader>* reader, SearchRequest* request)
-    : fields(schema, explanations, reader ? (*reader)->path() : std::string_view{}), request(request), current(reader) {}
+    : fields(schema, explanations, reader ? (*reader)->path() : std::string_view{},
+             reader ? reader->get() : nullptr), request(request), current(reader) {}
 
 ParseView::Scope::Scope(ParseView& view, std::string_view target)
     : view(view), previous(view.current), path(view.fields.path()) {

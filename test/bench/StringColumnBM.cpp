@@ -18,7 +18,8 @@ using namespace luxir::test;
 // corpora: a few hundred file paths, tens of thousands of client addresses,
 // a unique id, a two-valued flag and a small tag set. `host_sc` holds a few
 // hundred host names clustered by doc, as a time-ordered log has them, so
-// predicted ordinals pack tight. `mid_sc` holds 33-byte values, each in about
+// predicted ordinals pack tight; `hosts_ssc` holds the same values, declared
+// multi-valued. `mid_sc` holds 33-byte values, each in about
 // 1.7 docs, whose dictionary would take about two thirds of the plain bytes:
 // past the 1/2 budget, it stays plain. Cells index and flush, merge, sort by a
 // column and fetch a column at scattered rows; each reports the column bytes
@@ -27,7 +28,7 @@ namespace {
 
 constexpr int64_t STRCOL_DOCS = 2'000'000;
 constexpr int32_t STRCOL_SEGMENTS = 4;
-constexpr const char* FIELDS[] = {"path_sc", "ip_sc", "uuid_sc", "flag_sc", "tags_ssc", "host_sc", "mid_sc"};
+constexpr const char* FIELDS[] = {"path_sc", "ip_sc", "uuid_sc", "flag_sc", "tags_ssc", "host_sc", "hosts_ssc", "mid_sc"};
 
 int64_t strColDocs() {
   return luxir::unit_tests ? LuxirTest::scaleTestWork(400) : STRCOL_DOCS;
@@ -49,6 +50,7 @@ void indexStrColDocs(CollectionHelper& helper, int64_t docs, int32_t segments) {
     auto& flagH = inv.getIndexHandler("flag_sc");
     auto& tagsH = inv.getIndexHandler("tags_ssc");
     auto& hostH = inv.getIndexHandler("host_sc");
+    auto& hostsH = inv.getIndexHandler("hosts_ssc");
     auto& midH = inv.getIndexHandler("mid_sc");
     int64_t begin = docs * s / segments, end = docs * (s + 1) / segments;
     for (int64_t doc = begin; doc < end; doc++) {
@@ -72,6 +74,7 @@ void indexStrColDocs(CollectionHelper& helper, int64_t docs, int32_t segments) {
       tagsH.index(inv, std::span<const std::string_view>(tags, (size_t)n));
       host = std::format("web-{:03}.dc1.example.internal", (doc / 5000 + r.rint(3)) % 300);
       hostH.index(inv, host);
+      hostsH.index(inv, host);
       // 3 distinct values per 5 docs, in any segment.
       SplitMix64 m((uint64_t)(doc * 3 / 5) + 0x9e3779b97f4a7c15ull);
       mid = std::format("m{:016x}{:016x}", m(), m());
@@ -228,8 +231,10 @@ LUXIR_BENCHMARK_CAPTURE(BM_StringColumnRead, sort_uuid, "uuid_sc", "uuid_sc", 10
 LUXIR_BENCHMARK_CAPTURE(BM_StringColumnRead, sort_flag, "flag_sc", "flag_sc", 100);
 LUXIR_BENCHMARK_CAPTURE(BM_StringColumnRead, sort_tags, "tags_ssc", "tags_ssc", 100);
 LUXIR_BENCHMARK_CAPTURE(BM_StringColumnRead, sort_host, "host_sc", "host_sc", 100);
+LUXIR_BENCHMARK_CAPTURE(BM_StringColumnRead, sort_hosts, "hosts_ssc", "hosts_ssc", 100);
 LUXIR_BENCHMARK_CAPTURE(BM_StringColumnRead, fetch_path, "path_sc", "rnd_i", 1000);
 LUXIR_BENCHMARK_CAPTURE(BM_StringColumnRead, fetch_ip, "ip_sc", "rnd_i", 1000);
 LUXIR_BENCHMARK_CAPTURE(BM_StringColumnRead, fetch_uuid, "uuid_sc", "rnd_i", 1000);
 LUXIR_BENCHMARK_CAPTURE(BM_StringColumnRead, fetch_tags, "tags_ssc", "rnd_i", 1000);
 LUXIR_BENCHMARK_CAPTURE(BM_StringColumnRead, fetch_host, "host_sc", "rnd_i", 1000);
+LUXIR_BENCHMARK_CAPTURE(BM_StringColumnRead, fetch_hosts, "hosts_ssc", "rnd_i", 1000);

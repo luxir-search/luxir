@@ -35,21 +35,23 @@ encoding, which needs a frozen copy of its own before that.
   anywhere else (a second call for one doc, or one before `startDoc`).
 - **Merges move pointers, not bytes.** The merged map is the inputs' runs over
   the same files, following the merge's own document mapping
-  (`SegmentMerger::docMapping`), so a merge that reorders documents only produces
-  more runs. A file is referenced as it is while at least `min_live_ratio`
-  (default 0.5) of its documents is live, it is at least `min_file_bytes`
-  (default 4 MiB), and it holds at least `1/max_files` (default 32) of the
-  segment's live source bytes. Any other file has its live records copied into
-  one new file (`mergeSources` over a `SourceRelocation`): full blocks
-  compressed with the current codec and dictionary are copied without
-  recompression, and partial blocks (a flush's last block) and blocks of an
-  older codec or dictionary are repacked, so trickle ingest does not leave
-  files of tiny blocks and old blocks move to the dictionary. A segment
-  therefore references at most `max_files + 1` files (more only when a file
-  the cap would relocate cannot be verified and stays referenced), and space amplification
-  per referenced file is at most `1 / min_live_ratio`. When more than
-  `max_files` files qualify, the ones with the most live bytes stay referenced,
-  since they cost the most to copy.
+  (`SegmentMerger::docMapping`), so a merge that reorders documents only
+  produces more runs. A file is referenced as it is while at least
+  `min_live_ratio` (default 0.5) of its documents is live, it is at least
+  `min_file_bytes` (default 4 MiB), and it holds at least `1/max_files`
+  (default 32) of the segment's live source bytes. Any other file has its live
+  records copied into one new file (`mergeSources` over a `SourceRelocation`):
+  full blocks compressed with the current codec and dictionary are copied
+  without recompression, and partial blocks (a flush's last block) and blocks
+  of an older codec or dictionary are repacked. A block a flush wrote (its file
+  header's origin tells) is also recompressed, at a higher level: that happens
+  once, and source is written once and kept for as long as its documents.
+  Trickle ingest then does not leave files of tiny blocks and old blocks move
+  to the dictionary. A segment therefore references at most `max_files + 1`
+  files (more only when a file the cap would relocate cannot be verified and
+  stays referenced), and space amplification per referenced file is at most `1
+  / min_live_ratio`. When more than `max_files` files qualify, the ones with
+  the most live bytes stay referenced, since they cost the most to copy.
 - The layout code (`SourceMerge`) knows files, ordinals and runs; what a record
   holds is the source format's business, behind the relocation seam.
 - **Switching the store off deletes existing sources.** With
@@ -108,14 +110,20 @@ than 62.
 
 A file carries the dictionary its blocks were compressed with as a dictionary
 block. The id is derived from the dictionary bytes, so a block can be copied
-verbatim into another file that carries the same dictionary. The store keeps one
-dictionary (`StoredDictionaryRegistry`, slot `_source_`, the same epoch rules
-as the inline resources). The first merge whose inputs hold at least the sample
-budget of source trains it from bodies sampled across their blocks. Flushes and
-relocations after that use it, and a restart takes the latest dictionary of the
-largest live source file. With 16 KiB blocks a dictionary saves about as much as
-quadrupling the block size, without the fetch cost of decompressing larger
-blocks, so the block size stays 16 KiB. The format grows only through new codec ids, record flag bits and block
+verbatim into another file that carries the same dictionary. The store keeps
+one dictionary (`StoredDictionaryRegistry`, slot `_source_`, the same epoch
+rules as the inline resources). The first merge whose inputs hold 512 KiB of
+source trains it from bodies sampled across their blocks. Every file that uses
+the dictionary carries it, so it is at most a hundredth of its sample, and a
+merge that can sample twice as much trains a larger one until a sample fills
+the budget (a hundred times `zstd_dictionary_bytes`, at most 8 MiB). For the
+same reason a file uses it only from 16 times its size of uncompressed
+documents: a flush switches to it once it has written that much, and a merge,
+which knows what it will copy, uses it from the first block or not at all. A
+restart takes the latest dictionary of the largest live source file. With 16
+KiB blocks a dictionary saves about as much as quadrupling the block size,
+without the fetch cost of decompressing larger blocks, so the block size stays
+16 KiB. The format grows only through new codec ids, record flag bits and block
 kinds; a reader skips block kinds it does not know. The parser refuses a block
 whose claimed record count its payload cannot hold before allocating for it.
 
@@ -205,9 +213,11 @@ scope (see the storage design's "Held ranges"), so on local storage they are
 views of the mapping and cost nothing. The hits of a response are prefetched in
 windows (`SourceReader::prefetch`): the first index read of each file not read
 yet (its head and tail), then the blocks, each step in one read round over all
-files; the cursor's scope keeps the blocks until the next window. A footer
-longer than the tail and each dictionary cost one more read each, made one
-after the other, once per file. A file at most the size of that first index
+files; the cursor's scope keeps the blocks until the next window. The first
+window of every segment is read together, source maps included, so a page of
+hits spread over many segments waits for the rounds of one segment. A footer
+longer than the tail and the dictionaries cost one more round each, once per
+file. A file at most the size of that first index
 read and a file whose footer does not verify (it is scanned) are read whole,
 pinned for the reader's lifetime. A restarted writer reads the dictionary it
 seeds from the same way.

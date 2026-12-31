@@ -12,7 +12,7 @@ class NumBlockCodec {
 public:
   // `payload` holds the payload of a non-FOR plan (NumBlockPlanner); a FOR
   // or raw plan needs none.
-  static void write(OutputStream& out, size_t origin, std::span<const int64_t> values,
+  static LUXIR_INLINE void write(OutputStream& out, size_t origin, std::span<const int64_t> values,
                     NumColumnFormat::BlockPlan& plan, std::span<const uint64_t> quotients,
                     NumBlockPlanner::Payload* payload = nullptr) {
     if (plan.raw()) out.align(MAX_ALIGN);
@@ -59,7 +59,7 @@ public:
   }
 
 private:
-  static void encode(const NumColumnFormat::BlockPlan& plan,
+  static LUXIR_NOINLINE void encode(const NumColumnFormat::BlockPlan& plan,
                      const NumBlockPlanner::Payload& payload,
                      std::vector<char>& bytes) {
     if (plan.kind == NumBlockKind::DICT) {
@@ -118,7 +118,7 @@ private:
     return true;
   }
 
-  static void pack(LinearPack::Writer& writer, size_t count,
+  static LUXIR_INLINE void pack(LinearPack::Writer& writer, size_t count,
                    const NumColumnFormat::BlockPlan& plan, std::span<const uint64_t> quotients) {
     if (plan.bits == 0) return;
     if (plan.fit.scaledSlope == 0) {

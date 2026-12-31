@@ -91,9 +91,10 @@ struct PluginToken {
 class OutputSink;
 
 // A document's values of the outputs a type's project() reads, in the order
-// of PluginFieldType::projects: an int64 (or ArrInt when multi) for integer
-// outputs, a string (or ArrStr) for column-only string outputs, null when the
-// document has none.
+// of PluginFieldType::projects: an int64 (or ArrInt) for integer outputs, a
+// string (or ArrStr) for column-only string outputs, null when the document has
+// none. A multi output gives arrays from the segments where some document has
+// several values, and scalars from the others.
 class OutputValues {
 public:
   std::span<const api::Val> values;

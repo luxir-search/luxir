@@ -461,12 +461,13 @@ public:
     auto& core = field.reader->core();
     const auto* points = column ? info->points() : nullptr;
     bool sparse = info->docsWithField != field.reader->maxDoc();
+    bool choosesLeaves = info->type == FieldType::GEO_POINT || info->type == FieldType::INTERVAL;
     const std::array<std::tuple<Slice, PartKind, uint8_t>, 6> parts{{
         {sparse ? info->docsBitmap() : Slice{}, PartKind::DOCS_BITMAP, PART_BITMAP},
         {column ? column->blocks() : Slice{}, PartKind::COLUMN, PART_BLOCKS},
         {column ? column->index() : Slice{}, PartKind::COLUMN_INDEX, PART_INDEX},
         {column ? info->endValueRanks() : Slice{}, PartKind::COLUMN_INDEX, PART_RANKS},
-        {points ? points->leaves() : Slice{}, PartKind::POINTS, PART_LEAVES},
+        {points && !choosesLeaves ? points->leaves() : Slice{}, PartKind::POINTS, PART_LEAVES},
         {points ? info->pointsDirectory() : Slice{}, PartKind::POINTS_INDEX, PART_POINTS_INDEX}}};
     for (const auto& [part, kind, component] : parts) {
       if (!(needed & component)) continue;
@@ -618,6 +619,12 @@ public:
     }
     auto* info = lookup.field.info;
     bool excluded = !QueryPruning::disableForTests && proof::recordExcludesTerm(info, lookup.target->key);
+    // A membership overlay's proof reads the overlay's own bytes synchronously,
+    // so a proven-absent segment declares no dictionary, block or postings reads.
+    if (!excluded && info && info->terms()) {
+      auto& seed = *lookup.field.seed;
+      excluded = seed.cache->membershipAbsent(*seed.field, lookup.field.segment, lookup.target->key, lookup.target->info);
+    }
     if (!info || !info->terms() || (excluded && !QueryPruning::verifyTermAbsenceForTests)) {
       commit(lookup, Status::ABSENT);
       return false;

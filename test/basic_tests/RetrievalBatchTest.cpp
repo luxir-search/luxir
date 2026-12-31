@@ -6894,7 +6894,9 @@ bool indexDenseNumericFixture(CollectionHelper& helper) {
     docs.reserve(denseNumericDocsPerSegment);
     for (int doc = 0; doc < denseNumericDocsPerSegment; ++doc) {
       auto value = doc == 0 ? INT64_MIN : (doc == 1 ? INT64_MAX : (int64_t)rng());
-      docs.push_back(flatdoc("id", std::to_string(seg * denseNumericDocsPerSegment + doc), "sample_i", value));
+      // z_i keeps sample_i out of the chunk opening the segment reads.
+      docs.push_back(flatdoc("id", std::to_string(seg * denseNumericDocsPerSegment + doc), "sample_i", value,
+                             "z_i", (int64_t)rng()));
     }
     if (!helper.indexAll(docs, UpdateMessage::COMMIT).success) return false;
   }

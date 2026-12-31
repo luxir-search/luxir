@@ -82,7 +82,7 @@ size_t ReadRound::require(ReadRange range) try {
   }
   impl->slots.push_back(slot);
   if (slot.round) {
-    try { impl->slots.back().index = slot.round->require({file.imageState, extent, range.kind()}); }
+    try { impl->slots.back().index = slot.round->require({file.imageState, extent, range.kind(), range.onePass()}); }
     catch (...) { impl->slots.pop_back(); throw; }
     impl->cachedRanges++;
     impl->cachedBytes += extent.length();
@@ -94,12 +94,7 @@ void ReadRound::advise(ReadRange range) {
   impl->building();
   auto& file = range.file();
   if (!range.extent().length()) return;
-  // Operation scopes opened under a request charge that request's budget.
-  auto* budget = impl->scope.adviceBudget;
-  if (!budget) {
-    if (auto* ambient = currentReadScope()) budget = ambient->adviceBudget;
-  }
-  if (budget && !budget->take(range.extent().length())) return;  // Over the cap: read on demand.
+  if (!impl->scope.takeAdvice(range.extent().length())) return;  // Over the cap: read on demand.
   if (file.directImage) {
     try { impl->directAdvice.push_back(range); }
     catch (...) { /* Advice is optional, including its plan allocation. */ }
@@ -107,7 +102,7 @@ void ReadRound::advise(ReadRange range) {
   }
   impl->captureCaller();
   file.checkRead(range.extent(), range.kind());
-  try { impl->group(file).advice.push_back({file.imageState, range.extent(), range.kind()}); }
+  try { impl->group(file).advice.push_back({file.imageState, range.extent(), range.kind(), range.onePass()}); }
   catch (...) { /* Advisory admission, including ledger allocation, never fails demand. */ }
 }
 

@@ -7,6 +7,7 @@
 #include "test/SchemaBuilder.h"
 #include "test/QueryBuild.h"
 #include "test/TestUtils.h"
+#include "luxir/query/SimpleQueryLowering.h"
 #include "luxir/server/JsonRequest.h"
 
 using namespace luxir;
@@ -487,15 +488,24 @@ TEST_F(FieldVariantsQueryTest, scopesBindEachLeafAndSelectorsFreeze) {
 TEST_F(FieldVariantsQueryTest, simpleQueryDeduplicatesAliases) {
   auto req = run(R"({"query":{"simple_query":{"q":"Le","fields":["author","author__self"]}},"fields":["id"],"limit":-1})");
   EXPECT_EQ((std::vector<std::string>{"a", "c", "d"}), ids(*req));
-  const auto& top = std::get<api::TopDocs>(req->rawRequest().ops.at("q")->kind);
-  ASSERT_NE(nullptr, std::get_if<api::Match>(&top.query->kind));
-  EXPECT_EQ("author", std::get<api::Match>(top.query->kind).field);
+  auto schema = helper.collection().getSchema();
+  auto lowered = [&](std::vector<api::SimpleField> fields) {
+    SimpleQueryOptions options(CoerceContext{});
+    options.fields = fields;
+    options.schema = schema.get();
+    return parseSimpleQuery("Le", options, req->mr).root.unit;
+  };
+  const auto* one = lowered({{"author", {}}, {"author__self", {}}});
+  ASSERT_NE(nullptr, one);
+  ASSERT_NE(nullptr, std::get_if<api::Match>(&one->kind));
+  EXPECT_EQ("author", std::get<api::Match>(one->kind).field);
 
   auto weighted = run(R"({"query":{"simple_query":{"q":"Le","fields":["author","title","author__self^3"]}},"fields":["id"],"limit":-1})");
   EXPECT_EQ((std::vector<std::string>{"a", "c", "d"}), ids(*weighted));
-  const auto& weightedTop = std::get<api::TopDocs>(weighted->rawRequest().ops.at("q")->kind);
+  const auto* several = lowered({{"author", {}}, {"title", {}}, {"author__self", 3.0f}});
+  ASSERT_NE(nullptr, several);
   std::string tree;
-  ASSERT_TRUE(api::write_json(*weightedTop.query, tree));
+  ASSERT_TRUE(api::write_json(*several, tree));
   EXPECT_EQ(R"({"boolean":{"optional":[{"boost":{"query":{"match":{"field":"author","val":"Le"}},"boost":3}},{"match":{"field":"title","val":"Le"}}]}})", tree);
 }
 

@@ -204,6 +204,7 @@ int luxir_main(int argc, char** argv, void (*addPlugins)(PluginRegistry&)) {
 
   try {
     config.normalize();
+    if (!*pull && !*promote) config.server.checkPorts();
     config.apply();
   } catch (const std::exception &e) {
     LOG_ERROR("Invalid configuration: {}", e.what());
@@ -281,10 +282,10 @@ int luxir_main(int argc, char** argv, void (*addPlugins)(PluginRegistry&)) {
     std::optional<NodeSummary> summary;
     if (config.log.summary_interval_s > 0) summary.emplace(node, std::chrono::seconds(config.log.summary_interval_s));
 
-    // Data and admin listeners per protocol, or one combined listener each.
     const auto& srv = config.server;
     bool split = !srv.admin.combined;
-    ListenerRole dataRole = split ? ListenerRole::DATA : ListenerRole::ALL;
+    int httpThreads = srv.http.resolveThreads();
+    int grpcThreads = srv.grpc.resolveThreads();
     if (split && srv.host != srv.admin.host) {
       LOG_INFO("Admin listeners bind {}, data listeners bind {}", srv.admin.host, srv.host);
     }
@@ -296,62 +297,87 @@ int luxir_main(int argc, char** argv, void (*addPlugins)(PluginRegistry&)) {
                srv.host);
     }
 
-    // The HTTP/JSON servers run on their own connection-I/O shards and accept
-    // threads; start them (non-blocking) before gRPC.
-    std::optional<HttpServer> httpServer;
-    std::optional<HttpServer> adminHttpServer;
-    if (srv.http.enabled) {
-      httpServer.emplace(node, srv.http.resolveThreads(), srv.http.port);
-      httpServer->listen(srv.host, dataRole);
-      if (srv.tls.enabled()) httpServer->listenTls(srv.tls);
-      httpServer->start();
-      if (split) {
-        adminHttpServer.emplace(node, 1, srv.admin.http_port);
-        adminHttpServer->listen(srv.admin.host, ListenerRole::ADMIN);
-        if (srv.tls.enabled()) adminHttpServer->listenTls(srv.tls);
-        adminHttpServer->start();
+    struct Listener {
+      ListenerRole role;
+      const std::string& host;
+      std::optional<int> httpPort;
+      std::optional<int> grpcPort;
+      int httpThreads = 1;
+      int grpcThreads = 1;
+      std::optional<HttpServer> http = {};
+      std::optional<GRPCServer> grpc = {};
+      std::thread grpcThread = {};
+    } listeners[] = {
+        {split ? ListenerRole::DATA : ListenerRole::ALL, srv.host, srv.http.port, srv.grpc.port,
+         httpThreads, grpcThreads},
+        {ListenerRole::ADMIN, srv.admin.host,
+         split ? std::optional{srv.admin.http_port} : std::nullopt,
+         split ? std::optional{srv.admin.grpc_port} : std::nullopt},
+        {ListenerRole::SEARCH, srv.search.host, srv.search.http_port, srv.search.grpc_port,
+         httpThreads, grpcThreads},
+    };
+
+    // HTTP has its own accept and I/O threads. Start it before blocking on gRPC.
+    for (auto& listener : listeners) {
+      if (srv.http.enabled && listener.httpPort) {
+        listener.http.emplace(node, listener.httpThreads, *listener.httpPort);
+        listener.http->listen(listener.host, listener.role);
+        if (srv.tls.enabled()) listener.http->listenTls(srv.tls);
+        listener.http->start();
       }
+      if (listener.grpcPort) {
+        listener.grpc.emplace(node, listener.grpcThreads, *listener.grpcPort);
+        listener.grpc->listen(listener.host, listener.role, srv.tls);
+      }
+    }
+    if (!srv.grpc.unix_socket.empty()) {
+      listeners[0].grpc->listenUnix(srv.grpc.unix_socket, unixSocketMode(srv.grpc.unix_socket_mode));
     }
 
-    GRPCServer server(node, srv.grpc.resolveThreads(), srv.grpc.port);
-    server.listen(srv.host, dataRole, srv.tls);
-    std::optional<GRPCServer> adminServer;
-    if (split) {
-      adminServer.emplace(node, 1, srv.admin.grpc_port);
-      adminServer->listen(srv.admin.host, ListenerRole::ADMIN, srv.tls);
-    }
     // Declared after the servers so it is joined before they are destroyed.
     SignalWatcher signals{stop};
-    std::thread grpcThread([&] { server.run(); stop.release(); });
-    std::thread adminThread;
-    if (adminServer) {
-      try {
-        adminThread = std::thread([&] { adminServer->run(); stop.release(); });
-      } catch (...) {
-        server.shutdown();
-        grpcThread.join();
-        throw;
+    auto stopGrpc = [&] {
+      // Each waits for its open calls, at most the drain timeout: all at once,
+      // or the timeouts add up while the later ones still take calls.
+      std::vector<std::jthread> stopping;
+      for (auto& listener : listeners) {
+        if (listener.grpcThread.joinable()) stopping.emplace_back([&listener] { listener.grpc->shutdown(); });
       }
+      stopping.clear();
+      for (auto& listener : listeners) if (listener.grpcThread.joinable()) listener.grpcThread.join();
+    };
+    try {
+      for (auto& listener : listeners) {
+        if (listener.grpc) {
+          listener.grpcThread = std::thread([server = &*listener.grpc, &stop] {
+            server->run();
+            stop.release();
+          });
+        }
+      }
+      started = std::ranges::all_of(listeners, [](Listener& listener) {
+        return !listener.grpc || listener.grpc->waitForStart();
+      });
+      if (started) {
+        systemd::notify("READY=1");
+        const auto& data = listeners[0];
+        if (watchdog && data.http) watchdog->probe(data.host, data.http->getPort(), srv.tls.enabled());
+        stop.acquire();
+        systemd::notify("STOPPING=1");
+      }
+    } catch (...) {
+      stopGrpc();
+      throw;
     }
-    started = server.waitForStart() && (!adminServer || adminServer->waitForStart());
-    if (started) {
-      systemd::notify("READY=1");
-      if (watchdog && httpServer) watchdog->probe(srv.host, httpServer->getPort(), srv.tls.enabled());
-      stop.acquire();
-      systemd::notify("STOPPING=1");
-    }
+
     // Load balancers take the node out of rotation (GET /ready) while it
     // drains. systemd does not enforce the watchdog while the unit stops.
     node.beginDrain();
     watchdog.reset();
 
     // Drain: stop accepting, let in-flight requests finish, then join threads.
-    server.shutdown();
-    if (adminServer) adminServer->shutdown();
-    grpcThread.join();
-    if (adminThread.joinable()) adminThread.join();
-    if (httpServer) httpServer->shutdown();
-    if (adminHttpServer) adminHttpServer->shutdown();
+    stopGrpc();
+    for (auto& listener : listeners) if (listener.http) listener.http->shutdown();
   } catch (const std::exception &e) {
     LOG_ERROR("Startup failed: {}", e.what());
     return 1;

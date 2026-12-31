@@ -8,11 +8,14 @@
 #include "luxir/util/LoadSignal.h"
 #include "luxir/server/Collections.h"
 #include "luxir/query/KnnTuning.h"
+#include "luxir/server/UnixSocket.h"
+#include <arpa/inet.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
 #include <algorithm>
+#include <format>
 #include <fstream>
 #include <limits>
 #include "luxir/util/log.h"
@@ -202,9 +205,10 @@ void LuxirConfig::addOptions(CLI::App& app) {
                  "Seconds between node activity summary lines (0 disables)")
       ->default_val(log.summary_interval_s);
   app.add_option("--query-cache-bytes", queryCacheBytes,
-                 "Per-shard query cache payload budget (0 disables it)")
+                 "Query cache payload budget of each collection (0 disables it)")
       ->transform(CLI::AsSizeValue(false))
-      ->default_str("64MB");
+      ->check(CLI::NonNegativeNumber)
+      ->default_str("a 32nd of --max-ram-mb, from 64MiB to 256MiB");
   // No default_val: the -1 sentinel in the bound field is what tells
   // resolveRamBudgets() the user did not set one.
   app.add_option("--max-ram-mb", max_ram_mb,
@@ -216,6 +220,12 @@ void LuxirConfig::addOptions(CLI::App& app) {
   // No default_val: leaving the bound field at its sentinel (<0) lets normalize()
   // derive the gRPC port as http.port + 1 unless the user sets one explicitly.
   app.add_option("--server.grpc.port", server.grpc.port, "gRPC listen port (default: HTTP port + 1)");
+  app.add_option("--server.grpc.unix-socket", server.grpc.unix_socket,
+                 "Serve the gRPC data listener on this Unix domain socket (path or unix:///path); "
+                 "its TCP port is not opened unless --server.grpc.port is also given");
+  app.add_option("--server.grpc.unix-socket-mode", server.grpc.unix_socket_mode,
+                 "Octal permissions of the Unix domain socket")
+      ->default_val(server.grpc.unix_socket_mode);
   app.add_option("--server.grpc.threads", server.grpc.threads, "Number of server threads (0 = auto)")
       ->default_val(server.grpc.threads);
   app.add_option("--server.grpc.max-receive-message-size", server.grpc.max_receive_message_size,
@@ -248,6 +258,12 @@ void LuxirConfig::addOptions(CLI::App& app) {
                  "Admin gRPC listen port (default: gRPC port + 2)");
   app.add_flag("--server.admin.combined", server.admin.combined,
                "Serve the admin surface on the data listeners instead of separate ones (development only)");
+  app.add_option("--server.search.host", server.search.host, "Address the search-only listeners bind")
+      ->default_val(server.search.host);
+  app.add_option("--server.search.http.port", server.search.http_port, "Search-only HTTP listen port (disabled if omitted)")
+      ->check(CLI::Range(0, 65535));
+  app.add_option("--server.search.grpc.port", server.search.grpc_port, "Search-only gRPC listen port (disabled if omitted)")
+      ->check(CLI::Range(0, 65535));
 
   app.add_option("--tls.cert", server.tls.cert, "PEM certificate chain; enables TLS on every listener");
   app.add_option("--tls.key", server.tls.key, "PEM private key for --tls.cert");
@@ -270,7 +286,8 @@ void LuxirConfig::addOptions(CLI::App& app) {
   app.add_option("--fips.config", fips.config,
                  "fipsmodule.cnf written by `openssl fipsinstall` for this host (default: <module-dir>/fipsmodule.cnf)");
 
-  app.add_flag("--server.http.enabled,!--no-http", server.http.enabled, "Enable the HTTP/JSON server")
+  app.add_flag("--server.http.enabled,!--no-http,!--grpc-only", server.http.enabled,
+               "Enable the HTTP/JSON server (--grpc-only and --no-http disable it)")
       ->default_val(server.http.enabled);
   // -p is the HTTP port: the HTTP/JSON API is the surface developers hit first.
   app.add_option("--server.http.port,-p", server.http.port, "HTTP/JSON listen port")
@@ -550,6 +567,11 @@ void LuxirConfig::addOptions(CLI::App& app) {
                  "Max nesting depth of search operations in one request")
       ->default_val(search.max_op_depth)
       ->check(CLI::PositiveNumber);
+  app.add_option("--search.cheap-max-us", search.cheap_max_us,
+                 "Searches that recently took a thread for at most this many microseconds run at once; "
+                 "others wait for a worker, and collections take turns (0 = off)")
+      ->default_val(search.cheap_max_us)
+      ->check(CLI::Range((int64_t)0, (int64_t)60'000'000));
   app.add_option("--search.fanout-grain-us", search.fanout_grain_us,
                  "Adaptive fan-out grain and credit in microseconds (-1 = never publish)")
       ->default_val(search.fanout_grain_us)
@@ -576,6 +598,24 @@ void LuxirConfig::addOptions(CLI::App& app) {
       ->transform(CLI::AsSizeValue(false))
       ->check(CLI::NonNegativeNumber)
       ->default_str("half of --max-ram-mb");
+  app.add_option("--search.fuzzy-tables-max-bytes",
+                 search.fuzzy_tables_max_bytes,
+                 "Node-wide memory for the tables that make fuzzy queries fast (0 = none are built)")
+      ->transform(CLI::AsSizeValue(false))
+      ->check(CLI::NonNegativeNumber)
+      ->default_str("a sixteenth of --max-ram-mb");
+  app.add_option("--search.word-rows-max-bytes",
+                 search.word_rows_max_bytes,
+                 "Node-wide memory for positional word rows and their builds (0 = none are built)")
+      ->transform(CLI::AsSizeValue(false))
+      ->check(CLI::NonNegativeNumber)
+      ->default_str("an eighth of --max-ram-mb, at least 256MiB or half of it");
+  app.add_option("--search.column-codes-max-bytes",
+                 search.column_codes_max_bytes,
+                 "Node-wide memory for the codes that rank typed text by a column without reading it (0 = none are built)")
+      ->transform(CLI::AsSizeValue(false))
+      ->check(CLI::NonNegativeNumber)
+      ->default_str("a sixteenth of --max-ram-mb");
   app.add_option("--search.multiterm-max-expansions",
                  search.multiterm_max_expansions,
                  "Operator opt-in term cap per segment for prefix/wildcard/regex/range; "
@@ -649,6 +689,34 @@ void LuxirConfig::resolveRamBudgets() {
     search.node_request_memory_max_bytes = max_ram_mb > 0 ? max_ram_mb * 1024 * 1024 / 2 : 0;
   }
 
+  if (search.fuzzy_tables_max_bytes < 0) {
+    // They take one to ten bytes for each distinct term, so this is seldom
+    // reached, and then the tables that are used least have to go.
+    search.fuzzy_tables_max_bytes = max_ram_mb > 0 ? max_ram_mb * 1024 * 1024 / 16 : INT64_MAX;
+  }
+
+  if (search.word_rows_max_bytes < 0) {
+    // The positions of a million long texts need more than a hundred MiB, and
+    // without them typing in such a field takes twice as long.  Tables are only
+    // built where they are used, so a small node may give them up to half.
+    constexpr int64_t least = 256LL << 20;
+    int64_t bytes = max_ram_mb * 1024 * 1024;
+    search.word_rows_max_bytes = max_ram_mb > 0 ? (std::max)(bytes / 8, (std::min)(least, bytes / 2)) : least;
+  }
+
+  if (queryCacheBytes < 0) {
+    // Each collection has a cache of its own, so the share is small. A cache keeps no set larger
+    // than a fifth of it, and with less than 64 MiB that leaves out those of large segments.
+    constexpr int64_t least = 64LL << 20, most = 256LL << 20;
+    queryCacheBytes = max_ram_mb > 0 ? std::clamp(max_ram_mb * 1024 * 1024 / 32, least, most) : most;
+  }
+
+  if (search.column_codes_max_bytes < 0) {
+    // A byte for each document and column that ranks typed text, seldom more
+    // than a few columns.
+    search.column_codes_max_bytes = max_ram_mb > 0 ? max_ram_mb * 1024 * 1024 / 16 : INT64_MAX;
+  }
+
   if (index.max_inverter_ram_mb < 0) {
     // One inverter may hold the whole indexing budget - with a single stream
     // there is nothing else to hold it - but never more, and never more than
@@ -684,6 +752,40 @@ void LogConfig::validate() const {
   if (summary_interval_s < 0) throw std::invalid_argument("log.summary-interval-s must not be negative");
 }
 
+// Two listeners may have one port only at different IP addresses, where the
+// system decides. A name can stand for several addresses, and gRPC starts when
+// only some of them are free: clients of the others reach the other listener.
+void ServerConfig::checkPorts() const {
+  struct Listener { const char* option; const std::string& host; int port; };
+  std::vector<Listener> listeners;
+  if (grpc.port >= 0) listeners.push_back({"server.grpc.port", host, grpc.port});
+  if (http.enabled) listeners.push_back({"server.http.port", host, http.port});
+  if (!admin.combined) {
+    listeners.push_back({"server.admin.grpc.port", admin.host, admin.grpc_port});
+    if (http.enabled) listeners.push_back({"server.admin.http.port", admin.host, admin.http_port});
+  }
+  if (search.grpc_port) {
+    listeners.push_back({"server.search.grpc.port", search.host, *search.grpc_port});
+  }
+  if (http.enabled && search.http_port) {
+    listeners.push_back({"server.search.http.port", search.host, *search.http_port});
+  }
+  auto isAddress = [](const std::string& name) {
+    in6_addr buffer;
+    return inet_pton(AF_INET, name.c_str(), &buffer) == 1 || inet_pton(AF_INET6, name.c_str(), &buffer) == 1;
+  };
+  for (size_t i = 0; i < listeners.size(); ++i) {
+    for (size_t j = 0; j < i; ++j) {
+      const auto& a = listeners[j];
+      const auto& b = listeners[i];
+      if (a.port == 0 || a.port != b.port) continue;
+      if (a.host != b.host && isAddress(a.host) && isAddress(b.host)) continue;
+      throw std::invalid_argument(std::format("{} and {} are both {}: each listener needs its own port", a.option,
+                                              b.option, a.port));
+    }
+  }
+}
+
 void LuxirConfig::normalize() {
   if (!node.id.empty()) node.validate();
   log.validate();
@@ -704,11 +806,18 @@ void LuxirConfig::normalize() {
   }
 
   // Default the gRPC port to one past the HTTP port unless it was set explicitly.
-  if (server.grpc.port < 0) server.grpc.port = server.http.port + 1;
+  // With a Unix socket an unset port stays <0: no TCP listener.
+  int grpcPort = server.grpc.port >= 0 ? server.grpc.port : server.http.port + 1;
+  if (server.grpc.unix_socket.empty()) {
+    server.grpc.port = grpcPort;
+  } else {
+    server.grpc.unix_socket = unixSocketPath(server.grpc.unix_socket);
+    unixSocketMode(server.grpc.unix_socket_mode);
+  }
   // Each admin port sits two above its data port (9402, 9403 by default); an
   // OS-assigned data port (0) makes its admin port OS-assigned too.
   if (server.admin.http_port < 0) server.admin.http_port = server.http.port ? server.http.port + 2 : 0;
-  if (server.admin.grpc_port < 0) server.admin.grpc_port = server.grpc.port ? server.grpc.port + 2 : 0;
+  if (server.admin.grpc_port < 0) server.admin.grpc_port = grpcPort ? grpcPort + 2 : 0;
   server.tls.validate("tls", true);
   replication.tls.validate("replication.tls", false);
 

@@ -219,7 +219,11 @@ public:
   [[nodiscard]] WrittenColumn<field_parts::BytesColumn> writeColumn(Inverter& inverter) {
     auto& postingsWriter = inverter.getPostingsWriter();
     auto& tmpPool = MemPool::threadLocal();
-    bool multiValued = (fieldType->flags_ & FieldType::MULTI_VALUED) != 0;
+    // The layout follows the values: a field declared multi-valued whose docs
+    // hold one value each is written, and read, as a single-valued column.
+    // Vector columns keep the declared layout, which their owners map needs.
+    bool multiValued = (fieldType->flags_ & FieldType::MULTI_VALUED) != 0
+        && (writesOwners() || numValues != docsWithField);
     // When there are no values (e.g., multi-valued field with only empty arrays),
     // minSize was never updated.  Treat that as fixed-size 0.
     bool fixedSize = (numValues == 0) || (minSize == maxSize);

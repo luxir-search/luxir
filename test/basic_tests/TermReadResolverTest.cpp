@@ -904,7 +904,7 @@ TEST_P(TermReadResolverTest, DeadPhraseUsesInLiveBooleans) {
     auto counts = counters();
     StrictDirectory directory(sources, counts, StrictWholeFiles::DENY);
     auto filters = mode == FILTERED ? std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 1}) : nullptr;
-    auto cached = std::make_shared<IndexReader>(directory, snapshot, nullptr, filters);
+    auto cached = std::make_shared<IndexReader>(directory, snapshot, nullptr, ReaderCaches{filters});
     if (filters) {
       ASSERT_TRUE(filters->onReaderPublished(*cached));
     }
@@ -1736,12 +1736,12 @@ TEST_P(TermReadResolverTest, EngineResidentFilterOmitsReadsAndFreezesSharedKey) 
   Corpus corpus(1);
   LuxirNode node;
   auto filters = std::make_shared<FilterCache>();
-  auto direct = std::make_shared<IndexReader>(*corpus.ram, corpus.snapshot, nullptr, filters);
+  auto direct = std::make_shared<IndexReader>(*corpus.ram, corpus.snapshot, nullptr, ReaderCaches{filters});
   ASSERT_TRUE(filters->onReaderPublished(*direct));
   auto sources = std::make_shared<TrackedSources>(corpus.ram);
   auto counts = counters();
   StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
-  auto cached = std::make_shared<IndexReader>(dir, corpus.snapshot, nullptr, filters);
+  auto cached = std::make_shared<IndexReader>(dir, corpus.snapshot, nullptr, ReaderCaches{filters});
   const auto& first = corpus.large[80].name;
   const auto& second = corpus.large[81].name;
   TermQuery a("large_w", first), b("large_w", second);
@@ -1855,9 +1855,11 @@ static void buildNumericPartRound(CollectionHelper& helper) {
   schema.set(helper.collection());
   auto writer = helper.getIndexWriter();
   writer->setMergeFactor(10);
+  // Enough chunks that the open does not bring in the column with its own reads.
+  const int docs = 3000 * (int)(minCacheChunk() / 4096);
   for (int seg : {0, 1}) {
     std::vector<Doc> rows;
-    for (int i = 0; i < 3000; ++i) {
+    for (int i = 0; i < docs; ++i) {
       rows.push_back(flatdoc("id", std::format("s{}d{}", seg, i), "number_i", (int64_t)((i * 7919 + seg) % 6000)));
     }
     ASSERT_TRUE(helper.indexAll(rows).success);
@@ -2159,7 +2161,7 @@ TEST_P(TermReadResolverTest, EngineProjectsScopedResetBeforeBindingItsMapper) {
   for (bool rawIds : {true, false}) {
     SCOPED_TRACE(rawIds);
     auto filters = std::make_shared<FilterCache>(FilterCacheConfig{.admissionThreshold = 1});
-    IndexReader publisher(writer->dir, snapshot, nullptr, filters);
+    IndexReader publisher(writer->dir, snapshot, nullptr, ReaderCaches{filters});
     ASSERT_TRUE(filters->onReaderPublished(publisher));
     auto publishChild = publisher.view("child_nested");
     TermQuery alpha("child_nested.body_w", "alpha"), beta("child_nested.body_w", "beta");
@@ -2182,7 +2184,7 @@ TEST_P(TermReadResolverTest, EngineProjectsScopedResetBeforeBindingItsMapper) {
       ASSERT_TRUE(planning.lookupExistingFilterUse(conjunction, false, true));
       EXPECT_EQ(rawIds, planning.lookupExistingFilterUse(conjunction, false).has_value());
     }
-    auto cached = std::make_shared<IndexReader>(dir, snapshot, nullptr, filters);
+    auto cached = std::make_shared<IndexReader>(dir, snapshot, nullptr, ReaderCaches{filters});
     auto child = cached->view("child_nested");
     ASSERT_EQ(1u, child->segments().size());
     auto& children = child->segments().front();

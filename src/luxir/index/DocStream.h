@@ -53,6 +53,12 @@ public:
     lastDoc = docid;
   }
 
+  LUXIR_INLINE void addRange(MemPool& pool, int32_t first, int32_t count) {
+    assert(count > 0);
+    addDoc(pool, first);
+    lastDoc = first + (count - 1);
+  }
+
   /// Calls sink.startDoc(int docid) only for each doc.
   /// pool is the source pool that was used to build the stream.
   template <class PostingsConsumer>

@@ -22,6 +22,7 @@
 #include <boost/unordered/unordered_flat_map.hpp>
 
 #include "luxir/reader/IntColReader.h"
+#include "luxir/reader/PointsReader.h"
 #include "luxir/reader/SharedPartRound.h"
 #include "luxir/search/DocSet.h"
 #include "luxir/search/DomainVariantPlan.h"
@@ -98,16 +99,19 @@ private:
     uint16_t positions[MAX_DOCS];
     int64_t raw[MAX_DOCS];
     uint32_t size = 0;
-    if (iterator != nullptr) {
-      IntColReader::BulkIterator& values = *iterator;
+    auto stage = [&]<bool Ranked>(IntColReader::BulkIterator& values) {
       for (size_t i = 0; i < n; i++) {
         int32_t doc = docs[i];
         if (values.docId() < doc) values.advance(doc);
         if (values.docId() == doc) {
           positions[size] = (uint16_t)i;
-          raw[size++] = values.value();
+          raw[size++] = values.value<Ranked>();
         }
       }
+    };
+    if (iterator != nullptr) {
+      if (reader->multiValued()) stage.template operator()<true>(*iterator);
+      else stage.template operator()<false>(*iterator);
     }
     column.size = size;
     column.dense = size == n;
@@ -366,6 +370,7 @@ public:
   std::vector<TopDocsReq*> rowOps;
   std::vector<ExtraColumn> rowColumns();
   SearchRequest& req;
+  OpRecord& record;  // of the operation at the root that this one belongs to
   const std::shared_ptr<IndexReader>& view;
   std::string_view name;
   uint64_t flags = 0; // effective packed options, set by the parser
@@ -380,7 +385,7 @@ public:
   // one has to come before the other.  The parser currently sets subOps and parent
   // after construction, so do not inspect these fields in the constructor.
   SearchOp(SearchRequest& req, const std::shared_ptr<IndexReader>& view, std::string_view name)
-    : segmentStateRetentions(view->segments().size()), req(req), view(view), name(name) {
+    : segmentStateRetentions(view->segments().size()), req(req), record(*req.record), view(view), name(name) {
   }
 
   // Runs once, serially, after construction from parsed, validated inputs and
@@ -445,6 +450,13 @@ public:
     }
   };
 
+  // A segment domain that is exactly the documents with a value of a numeric
+  // column in [values.lo, values.hi], known without materializing them.
+  struct ColumnRange {
+    std::string_view field;
+    PointsReader::ValueRange values;
+  };
+
   class Calculator;
   class InlineCalculator;
   virtual Calculator* createCalculator(
@@ -477,6 +489,10 @@ public:
   virtual bool canEmitAsBucketChild() const {
     return false;
   }
+
+  // Whether a further round of the request may replace what this operation
+  // and those beneath it found.
+  virtual bool mayRunAgain() const { return false; }
 
   // Resident state retained by one ordinary per-bucket calculator while its
   // segments are fed. Stateless operations keep the default zero estimate.
@@ -540,11 +556,11 @@ public:
   // Opt an operation into request profiling. Other operations can adopt this
   // hook independently without changing request dispatch or response assembly.
   void enableExecutionProfile() {
-    executionProfile = req.addExecutionProfileOp(name);
+    executionProfile = record.addExecutionProfileOp(name);
   }
 
   ExecutionProfileRun* addExecutionProfileRun() {
-    return req.addExecutionProfileRun(executionProfile);
+    return record.addExecutionProfileRun(executionProfile);
   }
 
   class Calculator {
@@ -670,13 +686,15 @@ public:
       visitor(slotTarget<ArrayArm>(val, mr));
     }
 
-    // True when this calculator or any ancestor fills a facet bucket slot.
-    // Results beneath a bucket assemble into the final response only: an
-    // intermediate response would carry a skeletal path, and bucket bindings
-    // do not outlive their bucket.
-    bool underBucketSlot() const {
-      for (const Calculator* c = this; c != nullptr; c = c->parent) {
-        if (c->slot != -1) return true;
+    // Whether this calculator's documents assemble into the final response
+    // only. That holds in a facet bucket slot and beneath one: an intermediate
+    // response would carry a skeletal path, and bucket bindings do not outlive
+    // their bucket. It also holds beneath a list that may run again, even
+    // when this step turns out to be enough: only the end of the list tells.
+    bool onlyInFinalResponse() const {
+      if (slot != -1) return true;
+      for (const Calculator* c = parent; c != nullptr; c = c->parent) {
+        if (c->slot != -1 || c->op.mayRunAgain()) return true;
       }
       return false;
     }
@@ -763,6 +781,22 @@ public:
     // segnum=-1 is also used for an empty index reader (no segments).
     virtual void calc(FanoutScope* tg, int32_t segnum,
                       DomainHandle domain) = 0;
+
+    // Whether calcColumnRange may deliver this segment in place of calc: the
+    // calculator answers from the column's index what the domain's documents
+    // would give, and each of them holds one value of the column. Asked only
+    // when the segment has no deleted documents.
+    virtual bool takesColumnRange(int32_t segnum, const ColumnRange& range) {
+      unused(segnum);
+      unused(range);
+      return false;
+    }
+    virtual void calcColumnRange(int32_t segnum, const ColumnRange& range) {
+      unused(segnum);
+      unused(range);
+      assert(false);
+      std::unreachable();
+    }
 
     // Extra cost, in documents, for a share's private accumulator and merge.
     virtual uint64_t fanoutStealUnits(int32_t segnum, uint64_t docs) { return 0; }

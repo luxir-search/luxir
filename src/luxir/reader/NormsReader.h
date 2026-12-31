@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstdint>
 #include <limits>
+#include <span>
 
 #include "DocsReader.h"
 #include "NormsLayout.h"
@@ -153,11 +154,19 @@ public:
     return values && mode == NormsMode::PACKED;
   }
 
+  // The packed dictionary can contain unused entries. Every byte a row
+  // can decode to is present here; flat and sparse streams have no dictionary.
+  std::span<const uint8_t> possibleCodes() const {
+    if (isConstant()) return {&constant, 1};
+    if (isPacked()) return std::span(table).first((size_t)codeMask + 1);
+    return {};
+  }
+
   bool isPackedByDoc() const noexcept {
     return isPacked() && byDoc;
   }
 
-  // True when byDocValue(doc) is the norm of every doc in the segment, 0 for
+  // True when byDocValue and byDocValues can read every doc in the segment, 0 for
   // a doc without the field: FLAT, docid-addressed PACKED, and CONSTANT
   // without a docs bitmap.
   bool isByDoc() const noexcept {
@@ -187,14 +196,18 @@ public:
     return packedValue(doc);
   }
 
-  // Bulk norms by docid for CONSTANT and docid-addressed PACKED (FLAT callers
-  // index flatBase() directly); see isByDoc for docs without the field.
+  // Bulk norms by docid for any isByDoc() layout. For CONSTANT with a docs
+  // bitmap, the inputs must all have the field.
   // Scorers decode a block of docs through this once and then read plain
   // bytes, as they do for FLAT: decoding doc by doc inside a scoring loop
   // reloads the layout fields for every doc, since the loop's byte stores may
   // alias them. Kept out of line so that each caller holds one call rather
   // than a loop per code width.
   LUXIR_NOINLINE void byDocValues(const int32_t* docIds, int32_t count, uint8_t* out) const {
+    if (mode == NormsMode::FLAT) {
+      for (int32_t i = 0; i < count; ++i) out[i] = values[docIds[i]];
+      return;
+    }
     if (mode == NormsMode::CONSTANT) {
       std::fill(out, out + count, constant);
       return;
@@ -226,6 +239,11 @@ public:
     if (mode == NormsMode::CONSTANT) return constant;
     return packedValue(rank);
   }
+
+  // Lowest norm under an aligned word of document bits. Returns 256 for an
+  // empty selection. Missing docs read as zero in doc-addressed layouts and
+  // are ignored in rank-addressed layouts.
+  int32_t minimum(int32_t doc, uint64_t mask) const;
 
   class Iterator {
     const NormsReader& reader;

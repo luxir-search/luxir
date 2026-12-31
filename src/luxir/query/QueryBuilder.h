@@ -312,11 +312,69 @@ private:
     }
   }
 
-  // The chain that analyzes TEXT match/phrase input: the query-named
-  // analyzer when one is set, else the field's own.
-  TokenChain& textChain(const ResolvedFieldHandle& target) {
-    return analyzer ? fields.analyzerChain(*analyzer) : *fields.chain(target);
+  // Return the exclusive end for continuous analysis, or the extra positions
+  // that explicit coordinates must carry through to the end mark.
+  template<bool Fit = true>
+  int64_t analyzePhraseWords(const ResolvedFieldHandle& target, std::span<const std::string_view> values,
+                             std::span<const int32_t> valuePositions,
+                             std::vector<std::string_view>& terms, std::vector<int64_t>& positions,
+                             bool* endsInWord = nullptr) {
+    TokenChain& tc = textChain(target);
+    Token& tok = tc.getToken();
+    TokenStream& tail = *tc.tail;
+
+    auto emit = [&](int64_t position) {
+      if constexpr (Fit) terms.push_back(poolCopy(fitTerm(target, tok.text)));
+      else terms.push_back(poolCopy(tok.text));
+      positions.push_back(position);
+    };
+
+    if (valuePositions.empty()) {
+      int64_t pos = -1;  // first token's positionIncrement (>= 1) lands it at >= 0
+      for (std::string_view value : values) {
+        auto read = [&] {
+          tc.reset();
+          while (tail.incrementToken()) {
+            pos += (int64_t) tok.positionIncrement;
+            emit(pos);
+            if (endsInWord) *endsInWord = tc.sourceOffset(tok.endOffset, true) == (int)value.size();
+          }
+          pos += (int64_t) tc.end();
+        };
+        if (endsInWord) {
+          auto keepStop = tc.keepStopWord(value, value.size());
+          read();
+        } else {
+          tc.setValue(value);
+          read();
+        }
+      }
+      return pos + 1;
+    } else {
+      int64_t carry = 0;  // extra positions consumed by prior values' expansion
+      for (size_t i = 0; i < values.size(); i++) {
+        int64_t base = (int64_t) valuePositions[i] + carry;
+        int64_t relPos = -1;  // position within this value, relative to base
+        tc.setValue(values[i]);
+        tc.reset();
+        while (tail.incrementToken()) {
+          relPos += (int64_t) tok.positionIncrement;
+          emit(base + relPos);
+        }
+        relPos += (int64_t) tc.end();
+        // A single-token value spans relPos 0 (no overflow); a value spanning
+        // relPos slots pushes the rest by relPos, including trailing holes.
+        // An empty value (relPos < 0) leaves following positions untouched.
+        if (relPos > 0) {
+          carry += relPos;
+        }
+      }
+      return carry;
+    }
   }
+
+  // The chain that analyzes TEXT match/phrase input.
+  TokenChain& textChain(const ResolvedFieldHandle& target) { return fields.textChain(target, analyzer); }
 
   void requireTextForAnalyzer(const ResolvedFieldHandle& target) {
     if (analyzer && target.fieldType->type() != FieldType::TEXT) {
@@ -373,7 +431,8 @@ private:
   // terms and positions must already live in storage that outlives the query
   // tree (the pool, or the caller's source bytes for pass-through terms).
   Query* buildPhrase(const ResolvedFieldHandle& target, std::span<std::string_view> inputTerms,
-                     std::span<const int64_t> inputPositions, int32_t slop, float boost = 1.0f) {
+                     std::span<const int64_t> inputPositions, int32_t slop, float boost = 1.0f,
+                     PhraseAnchors anchors = {}, std::string_view endColumn = {}) {
     auto field = poolCopy(target.physicalName);
     if (slop < 0) {
       throw std::runtime_error("Phrase query slop must be nonnegative");
@@ -387,7 +446,7 @@ private:
     positions.reserve(inputPositions.size());
     constexpr size_t SCANNED = 16;  // terms among which a scan beats a set
     boost::unordered_flat_set<std::pair<std::string_view, int32_t>> seen;
-    int64_t base = inputPositions.empty() ? 0 : inputPositions[0];
+    int64_t base = anchors.any() || inputPositions.empty() ? 0 : inputPositions[0];
     for (size_t i = 0; i < inputTerms.size(); i++) {
       std::string_view term = fitTerm(target, inputTerms[i]);
       int64_t normalized = inputPositions[i] - base;
@@ -408,10 +467,10 @@ private:
       }
     }
 
-    if (terms.empty()) {
+    if (terms.empty() && !anchors.any()) {
       return pool.make<MatchNoDocsQuery>();
     }
-    if (terms.size() == 1) {
+    if (terms.size() == 1 && !anchors.any()) {
       return pool.make<TermQuery>(field, terms[0], boost);
     }
     auto& type = textFieldType(target);
@@ -422,7 +481,7 @@ private:
     auto termSpan = pool.copy_span(std::span<std::string_view>(terms.data(), terms.size()));
     auto positionSpan = pool.copy_span(std::span<int32_t>(positions.data(), positions.size()));
     std::optional<PhraseQuery::StoredSource> stored;
-    if (type.storedPhrases) {
+    if (type.storedPhrases && !anchors.any()) {
       const auto& source = *(target.owner ? target.owner->primary.get() : target.fieldType);
       if (!source.hasStoredPhraseSource()) {
         throw std::runtime_error(std::format("stored_phrases requires a stored source for field: {}", field));
@@ -430,7 +489,7 @@ private:
       stored.emplace(type, poolCopy(target.logicalName), poolCopy(source.storedResource_),
                      buildPhraseConjunction(field, termSpan));
     }
-    Query* phrase = pool.make<PhraseQuery>(field, termSpan, positionSpan, slop, stored);
+    Query* phrase = pool.make<PhraseQuery>(field, termSpan, positionSpan, slop, stored, anchors, endColumn);
     if (boost == 1.0f) return phrase;
     return pool.make<BoostQuery>(phrase, boost);
   }
@@ -471,6 +530,44 @@ public:
           "Exists query requires an indexed or column-stored field: {}", field));
     }
     return pool.make<ExistsQuery>(field);
+  }
+
+  // std::sort in byte order. Large membership lists (permission filters run
+  // to thousands of values) compare an inline 8-byte key first, so most
+  // comparisons neither call memcmp nor chase the term bytes. The key starts
+  // past the prefix all terms share: namespaced values ("tenant/role:...")
+  // would otherwise tie on every key.
+  static void sortTerms(std::vector<std::string_view>& terms) {
+    if (terms.size() < 64) {
+      std::sort(terms.begin(), terms.end());
+      return;
+    }
+    std::string_view first = terms[0];
+    size_t shared = first.size();
+    for (size_t i = 1; shared > 0 && i < terms.size(); i++) {
+      std::string_view term = terms[i];
+      size_t limit = std::min(shared, term.size());
+      shared = (size_t) (std::mismatch(first.begin(), first.begin() + limit,
+                                       term.begin()).first - first.begin());
+    }
+    struct Keyed {
+      uint64_t key;
+      std::string_view term;
+    };
+    std::vector<Keyed> keyed;
+    keyed.reserve(terms.size());
+    for (std::string_view term : terms) {
+      // Big-endian and zero padded: unequal keys order as the terms do.
+      uint64_t key = 0;
+      for (size_t i = shared; i < shared + 8; i++) {
+        key = (key << 8) | (i < term.size() ? (uint8_t) term[i] : 0);
+      }
+      keyed.push_back({key, term});
+    }
+    std::sort(keyed.begin(), keyed.end(), [](const Keyed& a, const Keyed& b) {
+      return a.key != b.key ? a.key < b.key : a.term < b.term;
+    });
+    for (size_t i = 0; i < terms.size(); i++) terms[i] = keyed[i].term;
   }
 
   CanonicalValueSet canonicalizeFieldValues(
@@ -552,7 +649,7 @@ public:
         }
       }
     }
-    std::sort(terms.begin(), terms.end());
+    sortTerms(terms);
     terms.erase(std::unique(terms.begin(), terms.end()), terms.end());
     auto stored = pool.copy_span(std::span<std::string_view>(terms));
     if (preserveInputOrder) {
@@ -577,9 +674,6 @@ public:
             field));
       }
       auto encoded = values.numerics();
-      if (encoded.size() == 1) {
-        return pool.make<NumericPredicateQuery>(field, encoded[0], encoded[0]);
-      }
       auto intervals = pool.make_span<PointsReader::ValueRange>(encoded.size());
       size_t intervalCount = 0;
       for (int64_t value : encoded) {
@@ -592,8 +686,12 @@ public:
           intervals[intervalCount++] = {value, value};
         }
       }
+      // Members without a gap are a range, which compares and prices better.
+      if (intervalCount == 1) {
+        return pool.make<NumericPredicateQuery>(field, intervals[0].lo, intervals[0].hi);
+      }
       return pool.make<NumericPredicateQuery>(
-          field, encoded, intervals.first(intervalCount));
+          field, encoded, intervals.first(intervalCount), NumericPredicateQuery::makeMemberBits(pool, encoded));
     }
 
     assert(values.termBacked());
@@ -712,7 +810,8 @@ private:
       std::string_view pattern, bool caseInsensitive,
       automaton::ByteDfa (*compile)(std::string_view, automaton::Budget&,
                                   const automaton::CodepointFolder*, bool)) {
-    target.fieldType->requireCapability(FieldType::PATTERN, std::format("{} query", label), target.physicalName);
+    target.fieldType->requireCapability(
+        FieldType::PATTERN, [&] { return std::format("{} query", label); }, target.physicalName);
     checkIndexedField(label, target);
     auto* chain = fields.chain(target);
     FieldCodepointFolder folder(chain);
@@ -904,6 +1003,7 @@ public:
                           const FuzzyOptions& opts) {
     validateFuzzyOptions(opts);
     target.fieldType->requireCapability(FieldType::FUZZY, "Fuzzy query", target.physicalName);
+    checkIndexedField("Fuzzy", target);
     term = normalizeLiteral(target, term, false);
     return makeFuzzyQuery(target, term, opts);
   }
@@ -1020,6 +1120,7 @@ private:
   Query* createMatchQueryImpl(const ResolvedFieldHandle& target, FieldType::TermWindow window,
                               Operator op, int minMatch, float boost, bool caseInsensitive,
                               const FuzzyOptions* fuzzy = nullptr) {
+    checkIndexedField("Match", target);
     auto field = poolCopy(target.physicalName);
     FieldType& fieldType = *target.fieldType;
     if (!window.point()) {
@@ -1057,7 +1158,6 @@ private:
           // Character mappings can span scalars or be non-idempotent. In
           // that case use the analyzed bytes verbatim for case expansion.
           if (chain->hasCharFilters() || !automaton::caseAlternatesFoldToSelf(term, folder)) {
-            checkIndexedField("Match", target);
             return makeCaseInsensitiveTerm(AutomatonQuery::Kind::MATCH, target, field, term, boost);
           }
           return pool.make<TermQuery>(field, fitTerm(target, term), boost);
@@ -1077,7 +1177,6 @@ private:
           return boost == 1.0f ? query : pool.make<BoostQuery>(query, boost);
         }
         if (caseInsensitive) {
-          checkIndexedField("Match", target);
           return makeCaseInsensitiveTerm(AutomatonQuery::Kind::MATCH, target, field,
                                          normalizeLiteral(target, value, false), boost);
         }
@@ -1236,52 +1335,37 @@ public:
     return pool.make<BooleanQuery>(none, clauses, none, none, k);
   }
 
-  // Fields with the same expanded analyzer definition and long-term policy
-  // share one analysis pass and one BM25F query per term. Group
-  // order follows physical field order, independent of request order and the
-  // query text.
+  // Fields that analyze text alike share one analysis pass and one BM25F query
+  // per term, which has to be the same function in all of them. Group order
+  // follows physical field order, independent of request order and the query text.
   Query* createMultiMatchCombined(std::span<const ResolvedWeightedField> resolved,
                                   std::string_view text, Operator op, int minMatch,
                                   float tie = 1.0f) {
+    auto grouped = groupFields(resolved, [](const FieldType& a, const FieldType& b) {
+      if (a.type() != FieldType::TEXT || b.type() != FieldType::TEXT) return false;
+      const auto& x = (const TextFieldType&)a;
+      const auto& y = (const TextFieldType&)b;
+      return x.analyzesLike(y) && x.bm25.k1 == y.bm25.k1 && x.bm25.b == y.bm25.b;
+    });
     struct Group {
       const ResolvedFieldHandle* target;
       std::span<std::string_view> fields;
       std::span<float> weights;
-      size_t count;
     };
-    auto groups = pool.make_span<Group>(resolved.size());
-    auto groupIndices = pool.make_span<size_t>(resolved.size());
-    size_t numGroups = 0;
-    for (size_t i = 0; i < resolved.size(); i++) {
-      const auto& target = *resolved[i].target;
-      size_t group = numGroups;
-      if (target.fieldType->type() == FieldType::TEXT) {
-        auto* type = (TextFieldType*)target.fieldType;
-        for (group = 0; group < numGroups; group++) {
-          if (groups[group].target->fieldType->type() != FieldType::TEXT) continue;
-          auto* other = (TextFieldType*)groups[group].target->fieldType;
-          if (type->analyzer_->sameDefinitionAs(*other->analyzer_)
-              && type->longTerms == other->longTerms
-              && type->bm25.k1 == other->bm25.k1 && type->bm25.b == other->bm25.b) break;
-        }
+    auto groups = pool.make_span<Group>(grouped.first.size());
+    for (size_t g = 0; g < groups.size(); g++) {
+      size_t size = (size_t)std::ranges::count(grouped.group, (int32_t)g);
+      groups[g] = {resolved[grouped.first[g]].target, pool.make_span<std::string_view>(size),
+                   pool.make_span<float>(size)};
+      size_t count = 0;
+      for (size_t i = grouped.first[g]; count < size; i++) {
+        if (grouped.group[i] != (int32_t)g) continue;
+        groups[g].fields[count] = poolCopy(resolved[i].target->physicalName);
+        groups[g].weights[count++] = resolved[i].weight;
       }
-      if (group == numGroups) groups[numGroups++] = {&target, {}, {}, 0};
-      groupIndices[i] = group;
-      groups[group].count++;
-    }
-    groups = groups.first(numGroups);
-    for (auto& group : groups) {
-      group.fields = pool.make_span<std::string_view>(group.count);
-      group.weights = pool.make_span<float>(group.count);
-      group.count = 0;
-    }
-    for (size_t i = 0; i < resolved.size(); i++) {
-      auto& group = groups[groupIndices[i]];
-      group.fields[group.count] = poolCopy(resolved[i].target->physicalName);
-      group.weights[group.count++] = resolved[i].weight;
     }
 
-    auto optional = pool.make_span<Query*>(numGroups);
+    auto optional = pool.make_span<Query*>(groups.size());
     size_t count = 0;
     for (const auto& group : groups) {
       if (group.target->fieldType->type() != FieldType::TEXT) {
@@ -1315,6 +1399,10 @@ public:
   Query* createMultiMatchField(const ResolvedWeightedField& field,
                               std::string_view text, Operator op, int minMatch,
                               std::optional<int32_t> phraseSlop = {}) {
+    if (phraseSlop && hasValueMarks(text)) {
+      return createMarkedPhrase(*field.target, std::span<const std::string_view>(&text, 1),
+          {}, *phraseSlop, PhraseInput::TEXT, field.weight);
+    }
     if (phraseSlop && field.target->fieldType->type() == FieldType::TEXT) {
       return createPhraseQuery(*field.target, std::span<const std::string_view>(&text, 1),
           {}, *phraseSlop, field.weight);
@@ -1363,6 +1451,10 @@ public:
     bool hasLte = bounds[2] != nullptr, hasLt = bounds[3] != nullptr;
 
     if (!numeric) {
+      if (!fieldType.indexed()) {
+        if (!hasGte && !hasGt && !hasLte && !hasLt) return createExistsQuery(target);
+        checkIndexedField("Range", target);
+      }
       auto termBound = [&](const api::Val& v) -> std::string_view {
         char buf[coerce::TEXT_BUF_SIZE];
         std::string_view t = fieldType.coerceTerm(v, field, buf);
@@ -1390,10 +1482,44 @@ public:
     }
 
     auto domain = interval ? ((RangeFieldType&)fieldType).domainBounds() : FieldType::IntWindow{};
+    // The column orders NaN above Infinity. Only a range with no bounds, an exists query, matches it.
+    if (hasGte || hasGt || hasLte || hasLt) {
+      constexpr double inf = std::numeric_limits<double>::infinity();
+      if (fieldType.type() == FieldType::FLOAT) domain.hi = floatToSortableInt32((float)inf);
+      else if (fieldType.type() == FieldType::DOUBLE) domain.hi = doubleToSortableInt64(inf);
+    }
     auto window = foldRangeBounds(bounds, domain,
         [&](const api::Val& value, FieldType::LiteralUse use) { return coerceIntWindow(target, value, use); });
     return interval ? createRangeFieldPredicate(field, window, relation) : createNumericPredicate(field, window);
   }
+
+  enum class PhraseInput { TEXT, WORDS, TERMS, PREFIX };
+
+private:
+  struct MarkedPhraseInput {
+    std::vector<std::string_view> terms;
+    std::vector<int64_t> positions;
+    PhraseAnchors anchors;
+    std::string_view endColumn;
+    bool marksOnly = false;
+  };
+
+  MarkedPhraseInput analyzeMarkedPhrase(const ResolvedFieldHandle& target,
+      std::span<const std::string_view> values, std::span<const int32_t> positions,
+      int32_t slop, PhraseInput input);
+
+  Query* buildPhrasePrefix(const ResolvedFieldHandle& target, std::span<const std::string_view> tokens,
+      std::span<const int64_t> positions, int32_t slop, int32_t maxExpansions,
+      PhraseAnchors anchors = {}, std::string_view endColumn = {}, Query* limitFallback = nullptr,
+      std::optional<float> prefixLengthWeight = {});
+
+public:
+  Query* createOpenPhrasePrefix(std::string_view field, std::string_view text, std::optional<float> prefixLengthWeight = {});
+
+  Query* createMarkedPhrase(const ResolvedFieldHandle& target,
+                            std::span<const std::string_view> values,
+                            std::span<const int32_t> positions, int32_t slop, PhraseInput input,
+                            float boost = 1.0f);
 
   // Build a phrase query from un-analyzed input by running the field's analyzer.
   // `values` is the raw text to analyze: a single element for a whole text
@@ -1425,51 +1551,9 @@ public:
       throw std::runtime_error("Phrase query slop must be nonnegative");
     }
     textFieldType(target);
-    TokenChain& tc = textChain(target);
-    Token& tok = tc.getToken();
-    TokenStream& tail = *tc.tail;
-
-    // Collected here, then copied into pool-backed spans. Query parsing is a
-    // per-request cold path, so a transient std::vector is fine.
     std::vector<std::string_view> terms;
     std::vector<int64_t> positions;
-
-    auto emit = [&](int64_t position) {
-      terms.push_back(poolCopy(fitTerm(target, tok.text)));
-      positions.push_back(position);
-    };
-
-    if (valuePositions.empty()) {
-      int64_t pos = -1;  // first token's positionIncrement (>= 1) lands it at >= 0
-      for (std::string_view value : values) {
-        tc.setValue(value);
-        tc.reset();
-        while (tail.incrementToken()) {
-          pos += (int64_t) tok.positionIncrement;
-          emit(pos);
-        }
-        pos += (int64_t) tc.end();
-      }
-    } else {
-      int64_t carry = 0;  // extra positions consumed by prior values' expansion
-      for (size_t i = 0; i < values.size(); i++) {
-        int64_t base = (int64_t) valuePositions[i] + carry;
-        int64_t relPos = -1;  // position within this value, relative to base
-        tc.setValue(values[i]);
-        tc.reset();
-        while (tail.incrementToken()) {
-          relPos += (int64_t) tok.positionIncrement;
-          emit(base + relPos);
-        }
-        relPos += (int64_t) tc.end();
-        // A single-token value spans relPos 0 (no overflow); a value spanning
-        // relPos slots pushes the rest by relPos, including trailing holes.
-        // An empty value (relPos < 0) leaves following positions untouched.
-        if (relPos > 0) {
-          carry += relPos;
-        }
-      }
-    }
+    analyzePhraseWords(target, values, valuePositions, terms, positions);
 
     return buildPhrase(target,
                        std::span<std::string_view>(terms.data(), terms.size()),
@@ -1498,44 +1582,25 @@ public:
           "match_phrase_prefix max_expansions must not be negative (got {})", maxExpansions));
     }
     if (maxExpansions == 0) maxExpansions = PhrasePrefixQuery::DEFAULT_MAX_EXPANSIONS;
+    auto values = std::span<const std::string_view>(&text, 1);
+    if (hasValueMarks(text)) {
+      auto marked = analyzeMarkedPhrase(target, values, {}, slop, PhraseInput::PREFIX);
+      if (marked.marksOnly || marked.terms.empty()) {
+        if (reader) reader->requireValueEnds(target.physicalName);
+        if (!marked.marksOnly) return matchNoDocs();
+        return buildPhrase(target, {}, {}, slop, 1.0f, marked.anchors, marked.endColumn);
+      }
+      return buildPhrasePrefix(target, marked.terms, marked.positions, slop, maxExpansions,
+                               marked.anchors, marked.endColumn);
+    }
     if (!textFieldType(target).hasPositions()) {
       throw std::runtime_error(std::format(
           "match_phrase_prefix requires indexed positions on field: {}", target.physicalName));
     }
-    TokenChain& tc = textChain(target);
-    Token& tok = tc.getToken();
-    TokenStream& tail = *tc.tail;
-
     std::vector<std::string_view> tokens;
-    std::vector<int64_t> tokenPositions;
-    int64_t pos = -1;  // first token's positionIncrement (>= 1) lands it at >= 0
-    tc.setValue(text);
-    tc.reset();
-    while (tail.incrementToken()) {
-      pos += (int64_t) tok.positionIncrement;
-      tokens.push_back(poolCopy(tok.text));
-      tokenPositions.push_back(pos);
-    }
-    if (tokens.empty()) return matchNoDocs();
-    if (maxExpansions > PhrasePrefixQuery::DEFAULT_MAX_EXPANSIONS) {
-      checkLiteralPrefix("match_phrase_prefix", target.physicalName, tokens.back(), tokens.back().size());
-    }
-
-    auto terms = pool.make_span<std::string_view>(tokens.size() - 1);
-    auto positions = pool.make_span<int32_t>(tokens.size());
-    for (size_t i = 0; i < tokens.size(); i++) {
-      int64_t normalized = tokenPositions[i] - tokenPositions[0];
-      if (normalized > std::numeric_limits<int32_t>::max()) {
-        throw std::runtime_error(
-            "match_phrase_prefix normalized positions must be in [0, INT_MAX]");
-      }
-      positions[i] = (int32_t) normalized;
-      if (i + 1 < tokens.size()) terms[i] = fitTerm(target, tokens[i]);
-    }
-    // The prefix stays unfitted: a fitted (hashed or truncated) form would
-    // not be a prefix of the terms it should reach.
-    return pool.make<PhrasePrefixQuery>(poolCopy(target.physicalName), terms, positions,
-                                        tokens.back(), slop, maxExpansions);
+    std::vector<int64_t> positions;
+    analyzePhraseWords<false>(target, values, {}, tokens, positions);
+    return buildPhrasePrefix(target, tokens, positions, slop, maxExpansions);
   }
 
   // Build a phrase query from already-analyzed terms; the terms are used

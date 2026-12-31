@@ -23,6 +23,7 @@
 #include "luxir/util/encoding.h"
 #include "luxir/util/NumericUtils.h"
 #include "luxir/util/luxir_util.h"
+#include "luxir/util/random.h"
 
 namespace luxir {
 
@@ -291,6 +292,7 @@ struct NumColumnFormat {
   // global columns) stay FOR, and field value columns opt in.
   struct BlockCodecs {
     bool enabled = false;
+    bool linear = true;
     ValueDomain domain = ValueDomain::INT;
   };
 
@@ -321,8 +323,8 @@ struct NumColumnFormat {
   // leafZones == false skips the per-leaf extrema pass for writers that never
   // persist zones (monotonic sidecars), whose finish() drops them anyway.
   template<class Values>
-  static BlockPlan planBlock(const Values& values, std::vector<uint64_t>& quotients,
-                            bool useGcd = true, bool leafZones = true) {
+  static LUXIR_INLINE BlockPlan planBlock(const Values& values, std::vector<uint64_t>& quotients,
+                            bool useGcd = true, bool leafZones = true, bool fitLinear = true) {
     assert(!values.empty() && values.size() <= BLOCK_SIZE);
 
     auto extrema = [](auto first, auto last) {
@@ -385,7 +387,7 @@ struct NumColumnFormat {
     plan.fit = {0, 0, bits};
     std::span<const uint64_t> q(quotients);
     auto edge = std::max(q.front(), q.back()) - std::min(q.front(), q.back());
-    if (bits >= MIN_LINEAR_BITS_SAVED && edge != 0
+    if (fitLinear && bits >= MIN_LINEAR_BITS_SAVED && edge != 0
         && range < (uint64_t(1) << (bits - MIN_LINEAR_BITS_SAVED)) + edge + 1) {
       if (auto linear = LinearFit::planLinearFit(q, SLOPE_SHIFT);
           linear && bits >= linear->bits + MIN_LINEAR_BITS_SAVED) {
@@ -441,13 +443,20 @@ struct NumColumnFormat {
   // increasing from 0 (the minimum) to numValues - 1 (the maximum). A field
   // sort reads it to estimate where its k-th best key falls (ValueSketch),
   // which sits in a tail of the distribution whenever k is small next to
-  // the domain, so the tails are exact: every rank within SKETCH_DENSE of
-  // either end, then ranks spaced at most 1/32 of their distance from that
-  // end, through SKETCH_TAIL. Past the tails a systematic sample - the
-  // values at every stride-th position in column order, the stride doubling
-  // to keep between SKETCH_SAMPLES and 2 * SKETCH_SAMPLES - 1 of them - places
-  // a point per sampled value at its expected rank. A 5M-value column keeps
-  // about 2,700 points (43 KB). The tails cost the writer amortized O(1) per
+  // the domain, so the tails are read exactly: every rank within SKETCH_DENSE
+  // of either end, then ranks spaced at most 1/32 of their distance from that
+  // end, through SKETCH_TAIL. Past the tails a stratified sample - the value at
+  // a pseudorandom position in each stretch of `stride` in column order, so no
+  // period of the column biases it, the stride doubling to keep about
+  // SKETCH_SAMPLES to 2 * SKETCH_SAMPLES of them - places a point per sampled
+  // value at its expected rank. The same values always give the same sketch.
+  // thinSketch then drops the
+  // points the line through the others already gives within 1/32 of their
+  // distance from the nearer end, except the two ends of a run of equal
+  // values, so what is kept follows the shape of the distribution: usually 10
+  // to 200 points (about 3 KB) at any column size, and up to about 1,200 for a
+  // column spread over some 500 to 2,000 distinct values.
+  // The tails cost the writer amortized O(1) per
   // value (candidate buffers trimmed by selection) and 512 KB while writing,
   // so only the columns field-sort planning reads persist one
   // (NumColumnWriter); the rest write an empty sketch.
@@ -487,7 +496,7 @@ struct NumColumnFormat {
     int64_t threshold = 0;
     bool trimmed = false;
 
-    void trim() {
+    LUXIR_NOINLINE void trim() {
       std::nth_element(candidates.begin(),
                        candidates.begin() + (ptrdiff_t)(depth - 1),
                        candidates.end(), Before());
@@ -499,7 +508,7 @@ struct NumColumnFormat {
   public:
     explicit TailBuffer(int64_t depth) : depth(depth) {}
 
-    void add(int64_t value) {
+    LUXIR_INLINE void add(int64_t value) {
       if (trimmed && Before()(threshold, value)) return;
       candidates.push_back(value);
       if ((int64_t)candidates.size() == 2 * depth) {
@@ -516,38 +525,114 @@ struct NumColumnFormat {
     }
   };
 
+  // The points that keep the rank read at every dropped point's value within
+  // 1/SKETCH_TOLERANCE of that point's distance from its nearer end (less than
+  // one rank within SKETCH_TOLERANCE of it): a greedy spline corridor, one
+  // pass. The first and last points stay, and so do both ends of every run of
+  // equal values: a range's count is the difference of two rank reads, so a
+  // run dropped within tolerance would count as empty. `points` are ordered by
+  // rank, with nondecreasing values.
+  static constexpr int64_t SKETCH_TOLERANCE = 32;
+  static void thinSketch(std::vector<SketchPoint>& points) {
+    if (points.empty()) return;
+    const int64_t lastRank = points.back().rank;
+    constexpr double ANY = std::numeric_limits<double>::infinity();
+    SketchPoint base = points[0];
+    SketchPoint previous = base;
+    // Slopes, in ranks per value from `base`, of the lines that pass within
+    // tolerance of every point since.
+    double lower = 0;
+    double upper = ANY;
+    size_t kept = 1;
+    auto keep = [&](SketchPoint p) {
+      // A run of ties is a vertical step: its two ends describe it.
+      bool step = kept >= 2 && points[kept - 2].value == p.value;
+      points[step ? kept - 1 : kept++] = p;
+      base = p;
+      lower = 0;
+      upper = ANY;
+    };
+    for (size_t i = 1; i < points.size(); i++) {
+      const SketchPoint p = points[i];
+      auto slope = [&](double rank) {
+        return (rank - (double)base.rank)
+            / (double)((uint64_t)p.value - (uint64_t)base.value);
+      };
+      double rank = (double)p.rank;
+      if (p.value != base.value
+          && (p.value == previous.value || slope(rank) < lower || slope(rank) > upper)) {
+        keep(previous);
+      }
+      if (p.value == base.value) {
+        keep(p);
+      } else {
+        double tolerance = (double)std::min(p.rank, lastRank - p.rank)
+            / (double)SKETCH_TOLERANCE;
+        lower = std::max(lower, slope(rank - tolerance));
+        upper = std::min(upper, slope(rank + tolerance));
+      }
+      previous = p;
+    }
+    if (base.rank != previous.rank) keep(previous);
+    points.resize(kept);
+  }
+
   class ValueSketcher {
     TailBuffer<std::less<int64_t>> low{SKETCH_TAIL};
     TailBuffer<std::greater<int64_t>> high{SKETCH_TAIL};
     std::vector<int64_t> sample;
     int64_t stride = 1;
-    // Offset of the next sampled position from the start of the next add().
+    // Offsets from the start of the next add(): the next sampled position, and
+    // the end of the stretch of `stride` positions it was drawn from.
     int64_t next = 0;
+    int64_t stretchEnd = 1;
     int64_t count = 0;
+    SplitMix64 random{0};
 
-    void addSample(std::span<const int64_t> values) {
-      int64_t i = next;
-      for (; i < (int64_t)values.size(); i += stride) {
-        sample.push_back(values[(size_t)i]);
+    LUXIR_INLINE void addSample(std::span<const int64_t> values) {
+      while (next < (int64_t)values.size()) {
+        sample.push_back(values[(size_t)next]);
         if ((int64_t)sample.size() == 2 * SKETCH_SAMPLES) {
-          // Keep the even entries: the positions that are multiples of the
-          // doubled stride. The next sampled position, (2 * SKETCH_SAMPLES)
-          // * stride, is one of them, so it is reached with the old stride.
+          // Keep one of each two neighbors, at random: a uniform pick from the
+          // stretch of the doubled stride that the two cover.
           for (int64_t j = 0; j < SKETCH_SAMPLES; j++) {
-            sample[(size_t)j] = sample[(size_t)(2 * j)];
+            sample[(size_t)j] = sample[(size_t)(2 * j + (int64_t)(random() & 1))];
           }
           sample.resize((size_t)SKETCH_SAMPLES);
-          i += stride;
           stride *= 2;
-          i -= stride;
         }
+        next = stretchEnd;
+        if (stride > 1) next += (int64_t)(random() & (uint64_t)(stride - 1));
+        stretchEnd += stride;
       }
-      next = i - (int64_t)values.size();
+      next -= (int64_t)values.size();
+      stretchEnd -= (int64_t)values.size();
     }
 
   public:
+    static size_t workspaceBytes(int64_t count) {
+      if (count == 0) return 0;
+      size_t tail = std::bit_ceil((size_t)std::min(count, 2 * SKETCH_TAIL));
+      size_t sample = std::bit_ceil((size_t)std::min(count, 2 * SKETCH_SAMPLES));
+      size_t depth = (size_t)std::min(count, SKETCH_TAIL);
+      size_t tailRanks = std::bit_ceil(std::min(depth, (size_t)SKETCH_DENSE
+          + 32 * (std::max(std::bit_width(depth), 6) - 6) + 1));
+      size_t retained = (2 * tail + sample) * sizeof(int64_t);
+      size_t collect = std::max(tail, sample) / 2 * sizeof(int64_t);
+      // Finalization still holds the two tail candidate buffers and the
+      // sample. The merged ranks and points grow separately from the tails.
+      size_t ranks = 2 * tailRanks * sizeof(int64_t);
+      size_t points = 2 * tailRanks * sizeof(SketchPoint);
+      size_t finish = std::max(ranks + ranks / 2, ranks + points + points / 2);
+      if (count > 2 * SKETCH_TAIL) {
+        size_t bulk = sample * sizeof(SketchPoint);
+        finish = std::max(finish, ranks + points + bulk + points + std::max(points, bulk));
+      }
+      return retained + std::max(collect, finish);
+    }
+
     // Continues the value stream with `values`.
-    void add(std::span<const int64_t> values) {
+    LUXIR_INLINE void add(std::span<const int64_t> values) {
       for (int64_t value : values) {
         low.add(value);
         high.add(value);
@@ -598,6 +683,7 @@ struct NumColumnFormat {
             [](const SketchPoint& p, int64_t rank) { return p.rank < rank; });
         points.insert(at, bulk.begin(), bulk.end());
       }
+      thinSketch(points);
       return points;
     }
   };

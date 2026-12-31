@@ -734,7 +734,7 @@ protected:
     auto bytes = std::make_shared<std::vector<std::byte>>();
     ASSERT_TRUE(api::encode(manifest, *bytes));
     snapshot = CommitSnapshot::fromBytes(bytes, snapshot->schema);
-    root = std::make_shared<IndexReader>(directory, *snapshot, root.get(), cache);
+    root = std::make_shared<IndexReader>(directory, *snapshot, root.get(), ReaderCaches{cache});
     cache->onReaderPublished(*root);
   }
 
@@ -922,7 +922,7 @@ TEST_F(ScopedRowSpaceTest, heldViewSurvivesNewSnapshotWithoutCycles) {
   auto bytes = std::make_shared<std::vector<std::byte>>();
   ASSERT_TRUE(api::encode(manifest, *bytes));
   auto newer = CommitSnapshot::fromBytes(bytes, snapshot->schema);
-  root = std::make_shared<IndexReader>(directory, *newer, root.get(), cache);
+  root = std::make_shared<IndexReader>(directory, *newer, root.get(), ReaderCaches{cache});
   cache->onReaderPublished(*root);
   EXPECT_EQ(4, root->view(Fixture::CHILD)->maxDoc());
   EXPECT_EQ(8, child->maxDoc());
@@ -967,7 +967,7 @@ TEST_F(ScopedRowSpaceTest, openingViewsUsesCountsWithoutScanningChildRows) {
   auto bytes = std::make_shared<std::vector<std::byte>>();
   ASSERT_TRUE(api::encode(manifest, *bytes));
   auto next = CommitSnapshot::fromBytes(bytes, snapshot->schema);
-  auto reopened = std::make_shared<IndexReader>(directory, *next, root.get(), cache);
+  auto reopened = std::make_shared<IndexReader>(directory, *next, root.get(), ReaderCaches{cache});
   auto child = reopened->view(Fixture::CHILD);
   EXPECT_EQ(count + 8, child->maxDoc());
   EXPECT_EQ(count + 8, child->field("items.body").stats().maxDoc);

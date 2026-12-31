@@ -104,6 +104,9 @@ public:
       reader.rejectUnknown();
       if (!decorator || decorator->columnName().empty() || !columns.insert(decorator->columnName()).second)
         throw std::logic_error("decorators must produce unique nonempty columns");
+      if (decorator->columnName() == "_pinned_") {
+        throw RequestError("Decorator column '_pinned_' conflicts with a reserved output name");
+      }
       result.push_back({found->first, std::move(decorator), {}});
     }
     return result;

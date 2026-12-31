@@ -59,16 +59,6 @@ public:
   }
 };
 
-// Polls for a condition the server reaches asynchronously.
-template <class Pred>
-bool eventually(Pred pred) {
-  for (int i = 0; i < 1000; i++) {
-    if (pred()) return true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  return pred();
-}
-
 grpc::Status unaryUpdate(grpc::Channel* channel, std::string_view collection, std::string_view id) {
   CollectionHelper::UpdateBuilder b;
   b.collection(collection).add(flatdoc("id", std::string(id), "t_w", std::string("admitted")));
@@ -255,8 +245,9 @@ TEST_F(UpdateAdmissionHttpTest, bufferedUpdateOverLimitIs429) {
 
   held.release();
   EXPECT_EQ(200, first.get().result_int());
+  EXPECT_TRUE(eventually([&] { return node.getUpdateAdmission().snapshot().updates == 0; }));
   EXPECT_EQ(400, post("http_other", "{not json").result_int());
-  EXPECT_EQ(0, node.getUpdateAdmission().snapshot().updates);
+  EXPECT_TRUE(eventually([&] { return node.getUpdateAdmission().snapshot().updates == 0; }));
   EXPECT_EQ(200, post("http_other", R"({"docs":[{"id":"a"}]})").result_int());
 }
 

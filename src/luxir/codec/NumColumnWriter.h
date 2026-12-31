@@ -49,9 +49,10 @@ private:
   bool sketchEnabled = false;
   bool sumsEnabled = false;
 
-  void addBlock(std::span<const int64_t> block) LUXIR_NOINLINE {
+  // Share the encoding and sketch loops across all the append paths.
+  LUXIR_NOINLINE void addBlock(std::span<const int64_t> block) {
     NumColumnFormat::BlockPlan plan =
-        NumColumnFormat::planBlock(block, quotients, useGcd, zonesEnabled);
+        NumColumnFormat::planBlock(block, quotients, useGcd, zonesEnabled, codecs.linear);
     if (codecs.enabled) {
       NumBlockPlanner::plan(block, plan, codecs.domain, payload);
     }
@@ -90,10 +91,23 @@ public:
     int64_t descriptors = blockCapacity * sizeof(NumBlockInfo);
     int64_t bounds = leafCapacity * sizeof(NumBlockZone);
     int64_t totals = sums ? leafCapacity * (int64_t)sizeof(NumColumnFormat::LeafSum) : 0;
-    int64_t retained = descriptors + blockCapacity * sizeof(NumBlockZone) + bounds + totals;
-    int64_t previousBuffer = std::max({descriptors, bounds, totals}) / 2;
+    int64_t blockBounds = zones ? blockCapacity * sizeof(NumBlockZone) : 0;
+    int64_t retained = descriptors + blockBounds + bounds + totals;
+    int64_t previousBuffer = std::max({descriptors, blockBounds, bounds, totals}) / 2;
     int64_t visitOrder = leaves * sizeof(uint32_t);
     return retained + std::max(previousBuffer, visitOrder);
+  }
+
+  static size_t workspaceBytes(int64_t count, bool zones, bool sketch, bool sums,
+                               NumColumnFormat::BlockCodecs codecs = {}) {
+    size_t scratch = 2 * NumColumnFormat::BLOCK_SIZE * sizeof(int64_t)
+        + sizeof(NumColumnWriter) + sizeof(NumColumnFormat::BlockPlan);
+    if (codecs.enabled) {
+      scratch += NumBlockPlanner::workspaceBytes((size_t)std::min<int64_t>(count, NumColumnFormat::BLOCK_SIZE),
+                                                  codecs.domain);
+    }
+    if (sketch) scratch += NumColumnFormat::ValueSketcher::workspaceBytes(count);
+    return scratch + (size_t)indexBufferBytes(count, zones, sums);
   }
 
   // useGcd == false is the monotonic contract: gcd stays 1 so readers can drop
@@ -139,7 +153,7 @@ public:
   }
 
   template<class Read>
-  LUXIR_NOINLINE void append(int64_t first, size_t count, Read read) {
+  LUXIR_INLINE void append(int64_t first, size_t count, Read read) {
     assert(!finished);
     nAdded += (int64_t)count;
     while (count != 0) {
@@ -158,7 +172,7 @@ public:
   // The caller has proved that the complete aligned input block survives in order.
   // Only offsets and the output-wide sketch depend on the destination.
   template<class Column>
-  void copyBlock(const Column& column, int64_t block) {
+  LUXIR_NOINLINE void copyBlock(const Column& column, int64_t block) {
     assert(buffered == 0 && zonesEnabled && !finished);
     assert(column.valuesInBlock(block) == NumColumnFormat::BLOCK_SIZE);
     auto info = column.blockInfo(block);

@@ -12,6 +12,7 @@
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
 #include "test/TestUtils.h"
+#include "test/TextValueEndsTest.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -73,6 +74,54 @@ protected:
 };
 
 }  // namespace
+
+TEST_F(FieldTypePluginTest, valueEndsRecoverFromFilterExceptions) {
+  for (bool multi : {false, true}) {
+    SCOPED_TRACE(multi);
+    CollectionHelper helper(*LuxirTest::luxirNode, multi ? "ends_multi" : "ends_single");
+    std::pmr::monotonic_buffer_resource arena;
+    auto schema = Schema::fromProto(parse(std::format(R"({{"fields":{{"title":{{"type":"text","multi":{},
+      "analyzer":{{"tokenizer":"whitespace","filters":["example_reject_bad"]}}}}}}}})", multi), arena));
+    enableValueEnds(*schema, "title");
+    helper.collection().setSchema(schema);
+    auto result = add(helper, {R"({"id":"first","title":"one two"})",
+        multi ? R"({"id":"failed","title":["ok","bad"]})" : R"({"id":"failed","title":"ok bad"})",
+        multi ? R"({"id":"last","title":["one two three","four"]})" : R"({"id":"last","title":"one two three"})"});
+    ASSERT_EQ(1, result.total_errors);
+    ASSERT_EQ(1u, result.errors.size());
+    EXPECT_TRUE(result.errors.front().error_message.starts_with("internal error"));
+    auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+    ASSERT_EQ(1u, reader->segments().size());
+    EXPECT_EQ(2, reader->liveDocs());
+    auto& segment = reader->segments().front();
+    ASSERT_NE(nullptr, segment.liveDocs());
+    EXPECT_FALSE(segment.liveDocs()->bitset().get(1));
+    auto& postings = segment.postingsReader();
+    auto* title = postings.fieldInfo("title");
+    ASSERT_TRUE(title && title->valueEnds());
+    const std::vector<std::vector<int64_t>> expected = multi
+        ? std::vector<std::vector<int64_t>>{{2}, {1}, {3, 104}}
+        : std::vector<std::vector<int64_t>>{{2}, {0}, {3}};
+    ASSERT_EQ(expected, readValueEnds(postings, *title));
+    NormsReader norms(postings, *title);
+    EXPECT_EQ(2, norms.value(0));
+    EXPECT_EQ(1, norms.value(1));
+    EXPECT_EQ(multi ? 4 : 3, norms.value(2));
+  }
+}
+
+TEST_F(FieldTypePluginTest, valueEndsExcludePluginTokenOutputs) {
+  CollectionHelper helper(*LuxirTest::luxirNode, "ends_plugin_output");
+  std::pmr::monotonic_buffer_resource arena;
+  auto schema = Schema::fromProto(parse(PAIR, arena));
+  enableValueEnds(*schema, "p__words");
+  helper.collection().setSchema(schema);
+  ASSERT_TRUE(add(helper, {R"({"id":"1","p":{"a":1,"b":2,"key":"red-fox"}})"}).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto* field = reader->segments().front().postingsReader().fieldInfo("p__words");
+  ASSERT_TRUE(field && field->terms());
+  EXPECT_FALSE(field->valueEnds());
+}
 
 TEST_F(FieldTypePluginTest, registration) {
   EXPECT_TRUE(FieldTypeRegistry::global().frozen());

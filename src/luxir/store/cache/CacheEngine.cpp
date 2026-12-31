@@ -847,13 +847,14 @@ void Engine::setSummaryLocked(FileImpl& file, uint32_t group) noexcept {
 }
 
 // LOADING -> RESIDENT for [first, end). Under the file's loadMu.
-void Engine::publish(FileImpl& file, uint32_t first, uint32_t end) noexcept {
+void Engine::publish(FileImpl& file, uint32_t first, uint32_t end, bool onePass) noexcept {
+  uint8_t age = onePass ? (uint8_t)(kOnePass | 1) : 1;
   for (uint32_t c = first; c < end;) {
     uint32_t group = c >> 6;
     uint32_t groupEnd = (uint32_t)std::min<uint64_t>(end, ((uint64_t)group + 1) << 6);
     SpinGuard lock(stripe(file, group));
     for (uint32_t i = c; i < groupEnd; ++i) {
-      std::atomic_ref<uint8_t>(file.pin.ages[i]).store(1, std::memory_order_relaxed);
+      std::atomic_ref<uint8_t>(file.pin.ages[i]).store(age, std::memory_order_relaxed);
       moveOwnedState(file.pin.states, i, LOADING, RESIDENT);
     }
     setSummaryLocked(file, group);
@@ -1654,6 +1655,7 @@ CacheStats Engine::stats() const {
   s.admissionWaits = get(counters.admissionWaits);
   s.admissionFailures = get(counters.admissionFailures);
   s.rescues = get(counters.rescues);
+  s.finishedEvictions = get(finishedEvictions);
   s.passes = get(counters.passes);
   s.passNs = get(counters.passNs);
   s.scanNs = get(counters.scanNs);
@@ -1814,6 +1816,11 @@ void RangeCache::release(Ledger& ledger) noexcept { engine->release(static_cast<
 
 CacheStats RangeCache::stats() const { return engine->stats(); }
 uint64_t RangeCache::reclaim(uint64_t targetBytes, bool force) { return engine->reclaimNow(targetBytes, force); }
+void RangeCache::finishedReading(FileState& file, ReadExtent extent) noexcept {
+  auto& impl = static_cast<FileImpl&>(file);
+  if (!extent.length()) return;
+  engine->finishedReading(impl, (uint32_t)(extent.offset() >> impl.pin.shift), (uint32_t)((extent.end() - 1) >> impl.pin.shift));
+}
 void RangeCache::settle() { engine->settleClosed(); }
 size_t RangeCache::accountBucket(const PinAccount* account) noexcept { return Engine::bucketIndex(account); }
 size_t RangeCache::ledgerNodes(const Ledger& ledger) const {

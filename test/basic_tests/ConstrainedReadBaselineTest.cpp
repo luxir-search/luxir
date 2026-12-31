@@ -45,7 +45,7 @@ protected:
     auto direct = std::make_shared<IndexReader>(*source, snapshot);
     auto counts = counters();
     StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
-    auto cached = std::make_shared<IndexReader>(directory, snapshot, nullptr, filters);
+    auto cached = std::make_shared<IndexReader>(directory, snapshot, nullptr, ReaderCaches{filters});
     if (filters) {
       EXPECT_TRUE(filters->onReaderPublished(*cached));
     }

@@ -235,6 +235,7 @@ public:
   }
   void adopt(cache::Ledger& parent, cache::Ledger& round) noexcept override { inner->adopt(parent, round); }
   void release(cache::Ledger& ledger) noexcept override { inner->release(ledger); }
+  void finishedReading(cache::FileState& file, ReadExtent extent) noexcept override { inner->finishedReading(file, extent); }
 };
 
 class CopyDirectory final : public DelegatingDirectory {

@@ -28,6 +28,9 @@ namespace luxir {
 
 namespace api { struct SchemaDef; }
 class ControlExecutor;
+class TermHeadsCache;
+class WordRowsCache;
+class ColumnCodesCache;
 
 // Owns a node's collections: storage, the name -> collection map, and every
 // transition of it (startup discovery, creation, activation of a new
@@ -36,8 +39,9 @@ class ControlExecutor;
 // Creation, removal and activation own their name for their whole duration
 // and announce their result before releasing it: a second transition of the
 // same name fails fast instead of waiting. Lifecycle mutations serialize per
-// tenant through catalog publication and announcement; lookup locks never cover
-// I/O. Concurrent auto-creators wait on the map's creation slot instead.
+// tenant through catalog publication and announcement, except that an attach
+// opens its collection outside that lock; lookup locks never cover I/O.
+// Concurrent auto-creators wait on the map's creation slot instead.
 // Staged candidates hold leases on their incarnation directories, and
 // retirement removes only directories nothing selects, leases or retains.
 // Publications within an incarnation are not transitions; they reach the
@@ -132,6 +136,9 @@ private:
   void refreshTenant(const std::string& tenant, Bindings& bindings, bool startup, size_t width);
   std::shared_ptr<SchemaCache> schemas = std::make_shared<SchemaCache>();
   std::shared_ptr<Metrics> metrics;
+  const std::shared_ptr<TermHeadsCache> termHeads;
+  const std::shared_ptr<WordRowsCache> wordRows;
+  const std::shared_ptr<ColumnCodesCache> columnCodes;
   const LuxirConfig& config;
   const std::string lifetime;
   CollectionEvents& events;
@@ -221,7 +228,9 @@ private:
 public:
   std::optional<api::ObjectMergeStageStats> objectMergeStageStats() const;
   Collections(const LuxirConfig& config, std::string lifetime, CollectionEvents& events, IndexRamBudget& indexRamBudget,
-              oneapi::tbb::task_arena& arena, std::shared_ptr<Metrics> metrics = Metrics::detached(),
+              oneapi::tbb::task_arena& arena, std::shared_ptr<TermHeadsCache> termHeads, std::shared_ptr<WordRowsCache> wordRows,
+              std::shared_ptr<ColumnCodesCache> columnCodes,
+              std::shared_ptr<Metrics> metrics = Metrics::detached(),
               CommitSnapshotRegistry::Now now = CommitSnapshotRegistry::Clock::now);
   ~Collections();
   void startRefresh(ControlExecutor& control, bool background);

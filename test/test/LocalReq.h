@@ -143,7 +143,7 @@ class LocalReq : private LocalReqViewHolder, public SearchRequest {
 
 public:
   luxir::ArenaResource mr;                  // pmr view over the base arena for build helpers
-  std::vector<SearchResponse*> responses;   // retained (arenas kept alive until done())
+  std::vector<SearchResponse*> responses;   // retained (arenas kept alive until done()), added under mutex
 
   static LocalReq* create(SearchEngine& engine, google::protobuf::Arena* arena = nullptr) {
     arena = arena ? arena : createArena();
@@ -155,9 +155,11 @@ public:
   }
 
   ReplyStatus reply(SearchResponse& response) override {
-    responses.push_back(&response);  // retain; the response's arena stays alive until done()
     // took_us differs on every execution; tests compare whole responses.
     response.proto.took_us = 0;
+    // Several streaming ops of one request can reply at the same time.
+    std::lock_guard lock(mutex);
+    responses.push_back(&response);  // retain; the response's arena stays alive until done()
     return ReplyStatus::OK;
   }
   void replyCallback(SearchResponse& response) override { unused(response); }

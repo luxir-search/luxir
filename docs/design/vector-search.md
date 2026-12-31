@@ -718,7 +718,10 @@ state. Filters covering every live row of a segment supply its canonical live
 domain, so kNN uses unfiltered pricing and either no selector (without deletes)
 or the rank-liveness bitmap (with deletes). Eligible document counts are exact. With deletes, an
 unfiltered segment counts the intersection of live docs and docs with a value.
-For a single-valued column this also counts live vectors. For a multi-valued
+For a single-valued column this also counts live vectors. A segment of a field
+declared multi in which no document holds several vectors is single-valued
+here and below: value ranks equal doc ranks, so a dense one borrows the filter's
+bitmap instead of folding it per query. For a multi-valued
 column, planning uses the stored vector count as an upper bound on live
 vectors. IVF slots use exact live-vector counts during execution.
 Filtered multi-valued counts sum value ranges for array domains or when the

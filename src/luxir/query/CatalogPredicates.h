@@ -6,8 +6,8 @@
 // predicate shape. EMPTY is a proof; UNKNOWN is the fallback. Term proofs
 // compare the bytes execution seeks (analyzed and fitted, as the query holds
 // them) with the dictionary bounds, which cover the fitted bytes the
-// dictionary stores; there are no membership structures, so a term inside
-// the bounds is never proven absent.
+// dictionary stores. A term inside the bounds is proven absent only by a term
+// membership overlay or by exact dictionary facts.
 
 #include <climits>
 #include <optional>
@@ -92,6 +92,9 @@ inline MatchState termMatch(const CatalogSummaryView& view, std::string_view fie
     view.prove("term outside term bounds");
     return MatchState::EMPTY;
   }
+  // A membership overlay reads only its own bytes, so it is asked before the
+  // exact dictionary facts, and in the catalog walk.
+  if (view.membershipExcludes(field, term)) return MatchState::EMPTY;
   if (view.excludesExactTerm(field, term)) {
     view.prove("term absent from dictionary");
     return MatchState::EMPTY;

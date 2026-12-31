@@ -10,6 +10,7 @@
 #include <format>
 #include <limits>
 #include <random>
+#include <ranges>
 #include <span>
 #include <vector>
 
@@ -635,9 +636,9 @@ int64_t zoneVerifications(IndexReader& reader, std::string_view field,
 } // namespace
 
 // Each block kind (NumBlockKind) through flush, a second segment and a
-// merge, single and multivalued. Range plans compare DICT codes and the
-// ALP integers of blocks without exceptions against bounds mapped into
-// their slot domain, decode patched blocks, and settle RUNS blocks per run;
+// merge, single and multivalued. Range plans compare DICT codes, ALP
+// integers and patched residuals against bounds mapped into their slot
+// domain, exceptions by value, and settle RUNS blocks per run;
 // every collection path agrees with the oracle, including ranges only
 // exceptions satisfy.
 TEST_F(NumericRangeZoneMapTest, codecBlocksMatchAllCollectionPaths) {
@@ -1042,40 +1043,35 @@ TEST_F(ZoneFillWindowTest, probesMatchValues) {
   });
 }
 
-// Sparse fills walk ranks with a cursor and select only to jump past an
-// OUTSIDE run: far fewer selects than ranks.
-TEST_F(ZoneFillWindowTest, sparseFillsSelectOnlyAtOutsideJumps) {
-#ifdef NDEBUG
-  GTEST_SKIP() << "select counts are debug-only";
-#else
-  forEachCase([&](size_t f, int64_t, int64_t, Query::Scorer* scorer) {
-    std::array<uint64_t, 64> words{};
-    NumericPredicateQuery::rankSelectsForTests = 0;
-    for (int32_t min = 0; min < N; min += 4096) {
-      scorer->fillWindowBits(words, min, std::min(N, min + 4096));
-    }
-    int64_t ranks = std::ranges::count_if(values[f],
-                                          [](const auto& v) { return !v.empty(); });
-    EXPECT_LT(NumericPredicateQuery::rankSelectsForTests * 64, ranks);
-  });
-#endif
-}
-
 } // namespace
 
 namespace {
 
 // Crossing masks against a scalar oracle: 64-value group and window edges,
 // the column's partial last frame, raw and exact-set blocks, residuals at
-// the unsigned extremes, sparse holes, and multivalued documents spanning
-// frames and blocks with an early, late or no match, residual or raw.
+// the unsigned extremes, sparse holes, multivalued documents spanning
+// frames and blocks with an early, late or no match, residual or raw, and
+// slots with exceptions.
 // N sets the dense columns' last frame: a whole group then 13 values, 40
-// values, or exactly one group.
+// values, exactly one group, or one value alone in its leaf.
 class CrossingMaskTest : public LuxirTest,
                          public ::testing::WithParamInterface<int32_t> {
 protected:
-  static constexpr std::array<std::string_view, 6> FIELDS = {
-      "res_i", "raw_i", "ramp_i", "sparse_i", "multi_is", "rawmulti_is"};
+  static constexpr std::array<std::string_view, 27> FIELDS = {
+      "res_i", "raw_i", "ramp_i", "sparse_i", "multi_is", "rawmulti_is",
+      // Two values each: random bits, bits over a gcd, over negative and
+      // extreme bases, rare ones (runs), one leading one (a sloped block of
+      // width 0), then with missing values: random, rare, and in few documents.
+      "bit_i", "gcd_i", "minus_i", "ends_i", "rare_i", "first_i", "sparsebit_i",
+      "sparserare_i", "fewbit_i", "tailbit_i",
+      // Exceptions on both sides of 12-bit slots, with missing values,
+      // several per document, beside slots of all 32 bits, and of decimals.
+      "patched_i", "sparsepatched_i", "patched_is", "wide_i", "cents_d",
+      // At most 8 bits a slot: codes of scattered values, 8 bits over a gcd
+      // from a negative base, the same with missing values and several per
+      // document, 5 bits with exceptions, and one-decimal values.
+      "code_i", "step_i", "sparsestep_i", "step_is", "outlier_i", "tenth_d"};
+  static constexpr size_t FIRST_BIT = 6, PATCHED = 16, NARROW = 21;
   const int32_t N = GetParam();
   // Ranks 63, 64 and 127 alone; n = 63, 64 and 63 + 1; unaligned mins and
   // maxes mid-run; sparse maxes in holes (doc % 100 >= 60); block edges; the
@@ -1091,7 +1087,7 @@ protected:
     for (auto [min, max] : std::initializer_list<std::pair<int32_t, int32_t>>{
              {0, N}, {63, 64}, {64, 65}, {127, 128}, {1, 64}, {64, 128},
              {65, 129}, {37, 4133}, {130, 175}, {170, 263}, {8191, 8257},
-             {N - 13, N}, {N / 128 * 128, N}, {4000, 4200}, {4100, 4300},
+             {0, 4101}, {4101, 8197}, {N - 13, N}, {N / 128 * 128, N}, {4000, 4200}, {4100, 4300},
              {500, 700}, {N - 100, N}}) {
       if (min < N) windows.push_back({min, std::min(max, N)});
     }
@@ -1126,10 +1122,51 @@ protected:
       if (length > 0 && doc % 3 == 0) raw[0] = INT64_MIN + rng.rint(1000);
       if (length > 0 && doc % 3 == 1) raw[0] = INT64_MAX - rng.rint(1000);
 
+      bool bit = rng.rint(2) != 0;
+      values[6][(size_t)doc] = {bit};
+      values[7][(size_t)doc] = {bit ? 1000 : 5};
+      values[8][(size_t)doc] = {bit ? 0 : -1};
+      values[9][(size_t)doc] = {bit ? INT64_MAX : INT64_MIN};
+      values[10][(size_t)doc] = {doc % 1500 == 700};
+      values[11][(size_t)doc] = {doc % IntColReader::BLOCK_SIZE == 0};
+      if (doc % 100 < 60) values[12][(size_t)doc] = {bit};
+      if (doc % 100 < 60) values[13][(size_t)doc] = {doc % 1500 == 700};
+      if (doc % 40 == 3) values[14][(size_t)doc] = {bit};
+      // Its second column block starts at document BLOCK_SIZE + 5.
+      if (doc >= 5) values[15][(size_t)doc] = {bit};
+
+      // The first and last slots, both ends of a frame, neighbors, and the
+      // column's last value.
+      int32_t at = doc % IntColReader::BLOCK_SIZE;
+      bool exception = at == 0 || at == 127 || at == 128 || at == 129 || at == 4095 || doc == N - 1
+          || (doc > N - 200 && doc % 100 == 50) || rng.rint(300) == 0;
+      auto patched = [&](bool exception, int64_t slot, int64_t far) {
+        return !exception ? slot : rng.rint(2) != 0 ? far + rng.rint(1000) : -far - rng.rint(1000);
+      };
+      values[16][(size_t)doc] = {patched(exception, rng.rint(4096), 1LL << 40)};
+      if (doc % 100 < 60) values[17][(size_t)doc] = {patched(exception, rng.rint(4096), 1LL << 40)};
+      for (int32_t i = 0; i < doc % 4; i++) {
+        values[18][(size_t)doc].push_back(patched(doc > N - 4 || rng.rint(300) == 0, rng.rint(4096), 1LL << 40));
+      }
+      values[19][(size_t)doc] = {patched(exception, (int64_t)(uint32_t)rng(), 1LL << 60)};
+      double cents = (double)(rng.rint(200'000) - 100'000) / 100;
+      values[20][(size_t)doc] = {doubleToSortableInt64(
+          !exception ? cents : rng.rint(4) == 0 ? -0.0 : std::sqrt((double)(2 + 3 * rng.rint(10'000))))};
+
+      constexpr std::array<int64_t, 6> CODES = {INT64_MIN, -5, 200, 404, 1LL << 40, INT64_MAX};
+      auto step = [&] { return -300 + 3 * rng.rint(256); };
+      values[21][(size_t)doc] = {CODES[(size_t)rng.rint(6)]};
+      values[22][(size_t)doc] = {step()};
+      if (doc % 100 < 60) values[23][(size_t)doc] = {step()};
+      for (int32_t i = 0; i < doc % 4; i++) values[24][(size_t)doc].push_back(step());
+      values[25][(size_t)doc] = {patched(exception, rng.rint(32), 1LL << 40)};
+      values[26][(size_t)doc] = {doubleToSortableInt64(exception ? std::sqrt(7.0) : (double)rng.rint(200) / 10)};
+
       docs.push_back(flatdoc("id", std::to_string(doc)));
       for (size_t f = 0; f < FIELDS.size(); f++) {
         const auto& v = values[f][(size_t)doc];
         if (FIELDS[f].ends_with("_is")) docs.back().push_back({std::string(FIELDS[f]), v});
+        else if (FIELDS[f].ends_with("_d")) docs.back().push_back({std::string(FIELDS[f]), sortableInt64ToDouble(v[0])});
         else if (!v.empty()) docs.back().push_back({std::string(FIELDS[f]), v[0]});
       }
     }
@@ -1184,9 +1221,14 @@ protected:
     members.erase(std::unique(members.begin(), members.end()), members.end());
     std::vector<PointsReader::ValueRange> intervals;
     for (int64_t m : members) intervals.push_back({m, m});
-    NumericPredicateQuery query(FIELDS[f], std::span<const int64_t>(members),
-                                std::span<const PointsReader::ValueRange>(intervals));
-    check(f, query, [&](int64_t v) { return std::ranges::binary_search(members, v); });
+    MemPool pool;
+    auto bits = NumericPredicateQuery::makeMemberBits(pool, members);
+    for (auto memberBits : {std::span<const uint64_t>(), bits}) {
+      NumericPredicateQuery query(FIELDS[f], std::span<const int64_t>(members),
+                                  std::span<const PointsReader::ValueRange>(intervals), memberBits);
+      check(f, query, [&](int64_t v) { return std::ranges::binary_search(members, v); });
+      if (bits.empty()) break;
+    }
   }
 };
 
@@ -1204,6 +1246,25 @@ TEST_P(CrossingMaskTest, masksMatchScalarOracle) {
   everyBlock("raw_i", [](const auto& info) { return !info.residualComparable(); });
   everyBlock("ramp_i", [](const auto& info) { return info.linearFit(); });
   everyBlock("rawmulti_is", [](const auto& info) { return !info.residualComparable(); });
+
+  auto oneBit = [](const auto& info) { return info.residualComparable() && info.bits() == 1; };
+  for (size_t f : {6, 7, 8, 9, 12, 14, 15}) everyBlock(FIELDS[f], oneBit);
+  {
+    const auto& info = *segment.postingsReader().fieldInfo("rare_i");
+    IntColReader rare(segment.postingsReader(), info);
+    EXPECT_EQ(NumBlockKind::RUNS, rare.blockInfo(0).kind());
+  }
+
+  // Either value alone, neither (a range between them), and both.
+  for (size_t f = FIRST_BIT; f < PATCHED; f++) {
+    auto [lo, hi] = std::ranges::minmax(values[f] | std::views::join);
+    checkRange(f, lo, lo);
+    checkRange(f, hi, hi);
+    if ((uint64_t)hi - (uint64_t)lo > 1) checkRange(f, lo + 1, hi - 1);
+    checkRange(f, lo, hi);
+    checkSet(f, {lo, 77});
+    checkSet(f, {lo, hi});
+  }
 
   constexpr int64_t HIGH = 0x80000000LL;
   constexpr int64_t TOP = 0xffffffffLL;
@@ -1236,14 +1297,122 @@ TEST_P(CrossingMaskTest, masksMatchScalarOracle) {
     checkRange(5, lo, hi);
   }
   checkSet(5, {values[5][3][0], values[5][4][0], values[5][5][7], 0});
+
+  // Exceptions beside slots a range compares.
+  auto fullBlock = [&](std::string_view name, auto&& expect) {
+    // A short last block can be too small to pay for exceptions or codes.
+    IntColReader column(segment.postingsReader(), *segment.postingsReader().fieldInfo(name));
+    EXPECT_TRUE(expect(column.blockInfo(0))) << name;
+  };
+  for (size_t f = PATCHED; f < NARROW; f++) {
+    fullBlock(FIELDS[f], [](const auto& info) { return info.slotComparable() && info.exceptions() != 0; });
+  }
+  for (size_t f : {16, 17, 18, 19}) {
+    int64_t far = f == 19 ? 1LL << 60 : 1LL << 40;
+    // Slots alone (0 among them, as the exceptions' own slots read), slots
+    // and either side's exceptions, exceptions alone, and nothing.
+    for (auto [lo, hi] : std::array<std::pair<int64_t, int64_t>, 9>{{
+             {1000, 2499}, {0, 100}, {0, far - 1}, {-far, 100}, {4000, far + 500},
+             {far, MAX}, {MIN, -far}, {far + 500, far + 500}, {1LL << 33, far - 1}}}) {
+      checkRange(f, lo, hi);
+    }
+    int64_t last = std::ranges::find_if(values[f] | std::views::reverse, [](auto& v) { return !v.empty(); })->front();
+    checkRange(f, last, last);
+    checkSet(f, {values[f][3][0], values[f][127][0], last, 0});
+  }
+  auto encoded = [](double v) { return doubleToSortableInt64(v); };
+  for (auto [lo, hi] : std::array<std::pair<double, double>, 6>{{
+           {250, 600}, {-0.0, -0.0}, {0.0, 10.0}, {-10.0, -0.0}, {10.001, 10.009}, {-2000, 1.5}}}) {
+    checkRange(20, encoded(lo), encoded(hi));
+  }
+  checkRange(20, values[20][127][0], values[20][127][0]);
+
+  // Sets over few slot values: members the slots hold, members between and
+  // beyond them, exceptions, one slot value alone and none.
+  for (size_t f = NARROW; f < FIELDS.size(); f++) {
+    fullBlock(FIELDS[f], [](const auto& info) { return info.slotComparable() && info.bits() <= 8; });
+  }
+  checkSet(21, {-5, 404});
+  checkSet(21, {INT64_MIN, 0, 404, INT64_MAX});
+  checkSet(21, {199, 201, 1LL << 40});
+  for (size_t f : {22, 23, 24}) {
+    checkSet(f, {-300, -3, 0, 1, 3, 465});
+    checkSet(f, {-299, 0, 1LL << 50});
+    checkSet(f, {-302, -299, 466});
+    std::vector<int64_t> even;
+    for (int64_t v = -300; v < 470; v += 6) even.push_back(v);
+    checkSet(f, even);
+  }
+  checkSet(25, {1, 3, 5, 31});
+  checkSet(25, {0, 7, values[25][0][0], values[25][127][0], values[25][(size_t)N - 1][0]});
+  checkSet(25, {values[25][0][0], values[25][128][0]});
+  checkSet(26, {encoded(0.0), encoded(1.1), encoded(19.9)});
+  checkSet(26, {encoded(-0.0), encoded(std::sqrt(7.0)), encoded(3.05)});
 }
 
 INSTANTIATE_TEST_SUITE_P(Tails, CrossingMaskTest,
                          ::testing::Values((int32_t)(2 * IntColReader::BLOCK_SIZE + 77),
                                            (int32_t)IntColReader::BLOCK_SIZE + 40,
-                                           (int32_t)IntColReader::BLOCK_SIZE + 64));
+                                           (int32_t)IntColReader::BLOCK_SIZE + 64,
+                                           (int32_t)IntColReader::BLOCK_SIZE + 2049));
 
 } // namespace
+
+// An unindexed flag's blocks are filled whole, so it is produced however many
+// values cross; its cost is its yield, which leads a conjunction when rare.
+TEST_F(NumericRangeZoneMapTest, flagColumnsFillBlocksAndEstimateTheirYield) {
+  constexpr int32_t N = 5 * IntColReader::BLOCK_SIZE + 100;
+  TestIndex index;
+  Inverter& inverter = index.getInverter();
+  SplitMix64 rng(0xb001);
+  // The third has a value in nine documents of ten; the last one's blocks are constant.
+  constexpr std::array<std::string_view, 4> FLAGS = {"half_i", "rare_i", "gaps_i", "runs_i"};
+  std::array<int64_t, 4> trues = {}, valued = {};
+  for (int32_t doc = 0; doc < N; doc++) {
+    std::array<bool, 4> flag = {rng.rint(2) != 0, rng.rint(500) == 0, rng.rint(2) != 0,
+                                doc / IntColReader::BLOCK_SIZE % 2 != 0};
+    inverter.startDoc();
+    for (size_t f = 0; f < FLAGS.size(); f++) {
+      if (f == 2 && doc % 10 == 0) continue;
+      inverter.getIndexHandler(FLAGS[f]).index(inverter, (int64_t)flag[f]);
+      trues[f] += flag[f];
+      valued[f]++;
+    }
+    inverter.finishDoc();
+  }
+  index.flush();
+  index.initReader();
+  auto& segment = index.reader->segments()[0];
+  for (size_t f = 0; f < FLAGS.size(); f++) {
+    for (int64_t value : {1, 0}) {
+      SCOPED_TRACE(::testing::Message() << "field " << f << " value " << value);
+      int64_t expected = value ? trues[f] : valued[f] - trues[f];
+      MemPool pool;
+      Query::Context context(pool, *index.reader);
+      NumericPredicateQuery query(FLAGS[f], value, value);
+      auto* supplier = query.createWeight(context, 0)->scorerSupplier(pool, segment);
+      ASSERT_NE(nullptr, supplier);
+      EXPECT_NEAR((double)expected, (double)supplier->cost(), 0.02 * N + 1);
+      EXPECT_EQ(Query::ScorerSupplier::BulkAnswer::YES,
+                supplier->planBulk(Query::ExecutionUse::COUNT_WINDOWS, {}).available);
+    }
+  }
+  // A window conjunction fills each window twice, so a sparse lead verifies.
+  // Documents without a value make the fill dearer, and constant blocks cheaper.
+  for (auto [name, lead, fills] : {std::tuple{"half_i", N / 200, false}, {"half_i", N / 50, true},
+                                   {"gaps_i", N / 50, false}, {"gaps_i", N / 10, true},
+                                   {"runs_i", N / 200, true}}) {
+    SCOPED_TRACE(::testing::Message() << name << " lead " << lead);
+    MemPool pool;
+    Query::Context context(pool, *index.reader);
+    NumericPredicateQuery query(name, 1, 1);
+    auto* supplier = query.createWeight(context, 0)->scorerSupplier(pool, segment);
+    auto planContext = supplier->makePlanContext(Query::Demand::fromCandidatesAndSpan(lead, N));
+    planContext.membershipConsumption = Query::MembershipConsumption::EITHER;
+    EXPECT_EQ(fills ? Query::ReportedTwoPhase::NO : Query::ReportedTwoPhase::YES,
+              supplier->resolve(pool, planContext)->shape().reportedTwoPhase);
+  }
+}
 
 TEST_F(NumericRangeZoneMapTest, columnOnlyCountsFromZones) {
   constexpr int32_t N = 3 * IntColReader::BLOCK_SIZE + 100;

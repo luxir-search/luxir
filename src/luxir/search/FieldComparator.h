@@ -83,6 +83,12 @@ public:
       return lo <= hi && zone.max >= lo && zone.min <= hi;
     }
 
+    // Whether every value of the leaf lies inside the envelope.
+    bool leafWithinValues(int64_t leaf) const {
+      NumBlockZone zone = leaves.leafZone(leaf);
+      return zone.min >= lo && zone.max <= hi;
+    }
+
     // The leaf at `rank` of bound order (boundOrderLeaf), without its bound.
     int64_t leafAt(int64_t rank) const {
       return descending ? leaves.leafByMaxDescending(rank)
@@ -142,6 +148,9 @@ public:
     // keys at or past it, so no leaf bounded before it can be proven out.
     int64_t keyFloor() const { return descending ? ~hi : lo; }
 
+    // The envelope's worst edge as a key.
+    int64_t keyCeiling() const { return descending ? ~lo : hi; }
+
     // Leaves holding no value inside the envelope, on its best side (their
     // every key is before keyFloor, so bound order visits them first) and on
     // its worst side: zones wholly below lo or wholly above hi. With no
@@ -178,6 +187,27 @@ public:
       out.best = descending ? above : below;
       out.worst = descending ? below : above;
       return out;
+    }
+
+    // The leaves bounded before keyFloor that still reach the envelope, in
+    // ascending order: leavesBoundedBefore(keyFloor()) - leavesOutside().best
+    // of them, which `out` is sized for. They are a prefix of the opposite
+    // edge's order and a prefix of bound order, both ending near the envelope's
+    // best edge, where keys that follow doc order have them; the shorter one is
+    // read from that end until all are found.
+    void leavesAcrossFloor(std::span<int64_t> out) const {
+      if (out.empty()) return;
+      int64_t before = leavesBoundedBefore(keyFloor());
+      int64_t reaching = leafCount() - (before - (int64_t)out.size());
+      bool byBound = before <= reaching;
+      size_t found = 0;
+      for (int64_t rank = byBound ? before : reaching; rank-- > 0 && found < out.size();) {
+        int64_t leaf = byBound ? leafAt(rank)
+            : descending ? leaves.leafByMinAscending(rank) : leaves.leafByMaxDescending(rank);
+        if (leafBestKey(leaf) < keyFloor() && leafIntersectsValues(leaf)) out[found++] = leaf;
+      }
+      assert(found == out.size());
+      std::sort(out.begin(), out.end());
     }
 
     // Expected number of the segment's values inside the envelope.
@@ -434,6 +464,26 @@ public:
     return std::nullopt;
   }
 
+  // Optional, beside competitiveBlocks: the leaf bounds of a column whose
+  // leaves cover value ranks rather than docs, for a collector that visits the
+  // best leaves' docs (leafDocs) before its sweep. The keys are those of the
+  // docs with a value; missingKey() is the key of the others. nullopt: no such
+  // bounds in the current segment.
+  virtual std::optional<SegmentKeys> rankedKeys(
+      std::optional<Query::ValueEnvelope> values) const {
+    unused(values);
+    return std::nullopt;
+  }
+  virtual int64_t missingKey() const { return std::numeric_limits<int64_t>::max(); }
+  // Whether competitiveBlocks splits a competitive block by its leaves. The
+  // collector prices it per segment (rankedKeysDescend).
+  virtual void splitByLeaves(bool split) { unused(split); }
+  // From a leaf's first doc with a value to its last one's end.
+  virtual DocRange leafDocs(int64_t leaf) const {
+    unused(leaf);
+    return {PostingsReader::END, PostingsReader::END};
+  }
+
   enum MissingValue {
     MISSING_FIRST,
     MISSING_LAST
@@ -456,8 +506,9 @@ public:
 // that can be compared across different segments.
 class SimpleNumericFieldComparator : public FieldComparator,
                                      public FieldComparator::KeyBatch {
-  // IntColBM break-even: decodeFrame wins at eight gathered values per frame.
-  static constexpr size_t FRAME_DECODE_MIN = 8;
+  // IntColBM measured the vector path's break-even at eight values per frame.
+  static constexpr size_t FRAME_DECODE_MIN =
+      NumColumn::BULK_SIZE / NumColumn::MAX_DOCS_PER_VALUE;
 
   std::optional<IntColReader> reader;
   std::optional<IntColReader::Iterator> iter;
@@ -478,6 +529,21 @@ class SimpleNumericFieldComparator : public FieldComparator,
   // Bound order and leaf bounds (no envelope), when keyBlockSize() offers
   // leaves.
   std::optional<SegmentKeys> leaves;
+  // A sparse single-valued column's leaves cover value ranks: the doc of a
+  // rank, and the first doc with a value at or after the last range asked for.
+  std::optional<screaming::BitSet::Selector> rankDocs;
+  std::vector<int32_t> rankDocsScratch;
+  std::optional<screaming::BitSet::Iterator> rangeDocs;
+  int32_t rangeFrom = 0;
+  bool leafRanges = true;
+  // Blocks the next range may span when it is not split by leaves: doubled while
+  // no block is skipped, so a sort the zones cannot help stops asking.
+  int64_t blockRun = 1;
+
+  int32_t docOfRank(int64_t rank) const {
+    return rank >= reader->docsWithField() ? PostingsReader::END
+                                           : rankDocs->select((int32_t)rank);
+  }
 
   const SegmentKeys& leafKeys() const {
     assert(leaves.has_value());
@@ -590,6 +656,10 @@ public:
     docsIter.reset();
     reader.reset();
     leaves.reset();
+    rankDocs.reset();
+    rangeDocs.reset();
+    rangeFrom = 0;
+    blockRun = 1;
     multiValued = false;
     decodedStart = -1;
     decodedEnd = -1;
@@ -605,6 +675,11 @@ public:
         multiValued = reader->multiValued();
         if (const auto* bits = reader->docsReader().bitset()) {
           docsIter.emplace(*bits);
+          if (!multiValued && reader->docsWithField() > 0) {
+            rankDocsScratch.resize((size_t)bits->nBuckets + 1);
+            rankDocs.emplace(*bits, rankDocsScratch);
+            rangeDocs.emplace(*bits);
+          }
         }
         if (keyBlockSize() != 0) {
           leaves.emplace(reader->leafMeta(), sortMultiplier < 0, std::nullopt);
@@ -619,6 +694,9 @@ public:
 
   void rewind() override {
     if (iter.has_value()) iter.emplace(*reader);
+    if (docsIter.has_value()) docsIter->reset();
+    landedDoc = -1;
+    landedRank = -1;
   }
 
   void growSlots(int32_t capacity) override {
@@ -628,8 +706,9 @@ public:
   }
 
   // Dense single-valued columns map doc == value rank, so the per-4096-value
-  // zone maps are exact per-doc-block key bounds. Sparse and multi-valued
-  // columns mix ranks and docs, so no bounds are offered there.
+  // zone maps are exact per-doc-block key bounds. A sparse single-valued
+  // column's cover value ranks: competitiveBlocks maps those to docs. A
+  // multi-valued column offers no bounds.
   int32_t keyBlockSize() const override {
     if (!reader.has_value() || !reader->leafBounded()) return 0;
     return (int32_t)NumColumnFormat::BLOCK_SIZE;
@@ -681,6 +760,100 @@ public:
       std::optional<Query::ValueEnvelope> values) const override {
     if (keyBlockSize() == 0) return std::nullopt;
     return SegmentKeys(reader->leafMeta(), sortMultiplier < 0, values);
+  }
+
+  std::optional<SegmentKeys> rankedKeys(
+      std::optional<Query::ValueEnvelope> values) const override {
+    if (!rankDocs.has_value()) return std::nullopt;
+    return SegmentKeys(reader->leafMeta(), sortMultiplier < 0, values);
+  }
+
+  int64_t missingKey() const override { return missingValueSubstitute; }
+  void splitByLeaves(bool split) override { leafRanges = split; }
+
+  DocRange leafDocs(int64_t leaf) const override {
+    int64_t first = leaf * NumColumnFormat::LEAF_ZONE_SIZE;
+    int64_t last = std::min<int64_t>(first + NumColumnFormat::LEAF_ZONE_SIZE,
+                                     reader->docsWithField()) - 1;
+    return {docOfRank(first), docOfRank(last) + 1};
+  }
+
+  // Sparse single-valued columns: the zones bound the docs with a value, and
+  // the docs without one all share missingValueSubstitute. While that key
+  // competes any doc may, so no range is skipped, and the range to the next
+  // consult doubles, as it may never lose; once it does, only the leaves' own
+  // keys matter.
+  std::optional<DocRange> competitiveBlocks(int32_t bottomSlot, segdoc bottomDoc,
+                                            int32_t segment, int32_t from,
+                                            bool soleSort) override {
+    if (!rankDocs.has_value()) return std::nullopt;
+    constexpr int64_t BLOCK = NumColumnFormat::BLOCK_SIZE;
+    constexpr int64_t LEAF = NumColumnFormat::LEAF_ZONE_SIZE;
+    DocRange next{from, (int32_t)std::min<int64_t>((int64_t)from + BLOCK,
+                                                   (int64_t)PostingsReader::END)};
+    if (bottomSlot < 0) return next;
+    int64_t bottom = values[(size_t)bottomSlot];
+    // A key tying the bottom loses only on the doc tie-break of a sole sort.
+    // `first` is the first doc not yet seen that may hold the key.
+    auto competes = [&](int64_t key, auto&& first) {
+      return key < bottom
+          || (key == bottom && !(soleSort && segdoc(segment, first()) >= bottomDoc));
+    };
+    if (competes(missingValueSubstitute, [&] { return from; })) {
+      next.end = (int32_t)std::min<int64_t>((int64_t)from + std::max<int64_t>(from, BLOCK),
+                                            (int64_t)PostingsReader::END);
+      return next;
+    }
+
+    if (from < rangeFrom) rangeDocs->reset();
+    rangeFrom = from;
+    int32_t doc = rangeDocs->val() < from ? rangeDocs->advance(from) : rangeDocs->val();
+    if (doc == PostingsReader::END) return DocRange{PostingsReader::END, PostingsReader::END};
+    int64_t rank = rangeDocs->rank();
+    int64_t numDocs = reader->docsWithField();
+    while (rank < numDocs) {
+      auto first = [&] { return doc >= 0 ? doc : doc = docOfRank(rank); };
+      int64_t blockEnd = std::min((rank / BLOCK + 1) * BLOCK, numDocs);
+      if (!competes(blockBestKey(rank / BLOCK), first)) {
+        skipCount(SkipStats::fieldSortBlocksSkipped);
+        blockRun = 1;
+        rank = blockEnd;
+        doc = -1;
+        continue;
+      }
+      if (!leafRanges) {
+        int64_t limit = std::min(blockEnd + (blockRun - 1) * BLOCK, numDocs);
+        while (blockEnd < limit
+               && competes(blockBestKey(blockEnd / BLOCK), [&] { return docOfRank(blockEnd); })) {
+          blockEnd = std::min(blockEnd + BLOCK, numDocs);
+        }
+        blockRun = std::min(2 * blockRun, reader->numBlocks());
+        skipCount(SkipStats::fieldSortCompetitiveRanges);
+        return DocRange{first(), docOfRank(blockEnd - 1) + 1};
+      }
+      while (rank < blockEnd) {
+        int64_t leaf = rank / LEAF;
+        if (competes(leafBestKeyOf(leaf), first)) {
+          int32_t begin = first();
+          int64_t end = std::min((leaf + 1) * LEAF, blockEnd);
+          while (end < blockEnd
+                 && competes(leafBestKeyOf(end / LEAF), [&] { return docOfRank(end); })) {
+            end = std::min(end + LEAF, blockEnd);
+          }
+          skipCount(SkipStats::fieldSortCompetitiveRanges);
+          return DocRange{begin, docOfRank(end - 1) + 1};
+        }
+        skipCount(SkipStats::fieldSortLeavesSkipped);
+        rank = std::min((leaf + 1) * LEAF, blockEnd);
+        doc = -1;
+      }
+    }
+    return DocRange{PostingsReader::END, PostingsReader::END};
+  }
+
+  int64_t leafBestKeyOf(int64_t leaf) const {
+    NumBlockZone zone = reader->leafMeta().leafZone(leaf);
+    return sortMultiplier < 0 ? ~zone.max : zone.min;
   }
 
   // Dense single-valued only: doc == value rank and no forward-only landing
@@ -846,9 +1019,9 @@ public:
 // the comparators' hot paths depend on it folding into their callers.
 LUXIR_INLINE inline int32_t selectedSortOrd(const OrdColReader& reader, int32_t docid,
                                             bool pickMax) {
-  if (!reader.multiValued()) return reader.ordAt(docid);
+  if (!reader.multiValued()) return reader.ordAt<false>(docid);
   if (reader.multiArray()) return reader.selectedArrayOrdAt(docid, pickMax);
-  if (!pickMax) return reader.firstOrdAt(docid);
+  if (!pickMax) return reader.ordAt<true>(docid);
   const DocsReader& docs = reader.docsReader();
   int32_t docRank = docid;
   if (!docs.allRows()) {

@@ -6,8 +6,12 @@
 #include "luxir/index/Inverter.h"
 #include "luxir/index/PostingsWriter.h"
 #include "luxir/reader/PostingsReader.h"
+#include "luxir/search/SearchOverrides.h"
+#include "luxir/server/JsonRequest.h"
+#include "luxir/server/JsonResponse.h"
 #include "luxir/reader/MonotonicPoints.h"
 #include "gtest/gtest.h"
+#include "test/CanonicalJson.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
@@ -60,11 +64,19 @@ static void expectLeafVisitOrders(const IntColReader& reader) {
   }
 }
 
+// How far a sketch may read from a rank `fromEnd` inside a tail: the points
+// are spaced by up to 1/32 of their distance from the end, and thinning moves
+// the rank read at the next one by up to 1/SKETCH_TOLERANCE of its own.
+static double sketchTailTolerance(double fromEnd) {
+  double next = fromEnd + fromEnd / 32;
+  return std::max(1.0, next + next / NumColumnFormat::SKETCH_TOLERANCE - fromEnd);
+}
+
 // The persisted value sketch against the sorted values: ranks strictly
 // increase from 0 to n - 1 and values never decrease; within SKETCH_TAIL of
-// either end every point holds its rank's exact value, every rank within
-// SKETCH_DENSE of an end is kept, and kept ranks are spaced at most 1/32 of
-// their distance from the end. Returns the sorted values.
+// either end every point holds its rank's exact value, and the sketch counts
+// the values below any value there within sketchTailTolerance. Returns the
+// sorted values.
 static std::vector<int64_t> expectValueSketch(
     const IntColReader& reader, std::span<const int64_t> values) {
   constexpr int64_t kTail = NumColumnFormat::SKETCH_TAIL;
@@ -85,16 +97,16 @@ static std::vector<int64_t> expectValueSketch(
       auto q = sketch.point(i - 1);
       EXPECT_LT(q.rank, p.rank) << "i=" << i;
       EXPECT_LE(q.value, p.value) << "i=" << i;
-      // Spacing within a tail (the bulk's sampled ranks are estimates).
-      int64_t fromEnd = std::min(q.rank, n - 1 - p.rank);
-      if (p.rank < kTail || q.rank >= n - kTail) {
-        EXPECT_LE(p.rank - q.rank, std::max<int64_t>(1, fromEnd / 32))
-            << "i=" << i;
-      }
     }
     if (p.rank < kTail || p.rank >= n - kTail) {
       EXPECT_EQ(sorted[(size_t)p.rank], p.value) << "rank=" << p.rank;
     }
+  }
+  for (int64_t rank = 0; rank < n; rank++) {
+    int64_t fromEnd = std::min(rank, n - 1 - rank);
+    if (fromEnd >= kTail || (rank > 0 && sorted[(size_t)rank] == sorted[(size_t)rank - 1])) continue;
+    EXPECT_NEAR((double)rank, sketch.countBelow(sorted[(size_t)rank]),
+                sketchTailTolerance((double)fromEnd)) << "rank=" << rank;
   }
   return sorted;
 }
@@ -378,6 +390,130 @@ TEST_F(IntColTest, linearRankBoundsProofs) {
         check(std::move(values));
       }
     }
+  }
+}
+
+// Use the same fit and encoder, with full sorting and no cost bounds on
+// the dictionary or on any split of the patched frame.
+TEST_F(IntColTest, numericPlannerMatchesUnprunedCandidates) {
+  using Format = NumColumnFormat;
+  using Planner = NumBlockPlanner;
+  RAMDir dir;
+  auto encode = [&](const char* name, auto plan, auto& payload, auto values, auto& quotients) {
+    auto file = dir.createFile(name);
+    OutputStream out(file.get());
+    NumBlockCodec::write(out, 0, values, plan, quotients, &payload);
+    out.close();
+    dir.finishFile(*file);
+    auto in = dir.openFile(name);
+    OperationReadScope reads;
+    auto bytes = reads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::CONTROL).whole());
+    return std::pair{plan.info, std::string(bytes.begin(), bytes.end())};
+  };
+  SplitMix64 rng(2824);
+  for (int trial = 0; trial < 240; ++trial) {
+    SCOPED_TRACE(trial);
+    int n = std::array{127, 128, 129, 255, 256, 257}[trial % 6];
+    int family = trial / 6 % 4;
+    int64_t gcd = std::array{1, 3, 64}[trial / 24 % 3];
+    int64_t edge = 1 + trial / 6 % 3;
+    std::vector<int64_t> values(n);
+    for (int i = 0; i < n; ++i) {
+      int64_t v;
+      switch (family) {
+      case 0: v = i + (int64_t)(rng() % (n / 2 + edge)); break;
+      case 1: v = std::array<int64_t, 4>{0, 1, 2, 14 + edge}[rng() % 4]; break;
+      default: v = 25 + (int64_t)(rng() % (13 + edge)); break;
+      }
+      values[i] = -101 + gcd * v;
+    }
+    if (family >= 2) {
+      values[n / 3] = -101;
+      values[n / 2] = -101 + gcd * (62 + edge);
+      if (family == 3) {
+        for (int i = 0; i < n / 8 + edge - 2; ++i) values[i] = -101;
+        std::shuffle(values.begin(), values.end(), std::mt19937(trial));
+      }
+    }
+    // These distributions rule out RUNS, and the integer domain rules out ALP.
+    ASSERT_GT(BlockRuns::countRuns(std::span<const int64_t>(values)) * Planner::RUNS_MIN_LENGTH, (uint32_t)n);
+    std::vector<uint64_t> q;
+    Planner::Payload actualPayload, referencePayload;
+    auto actual = Format::planBlock(values, q);
+    auto reference = actual;
+    std::span<const uint64_t> quotients(q);
+    auto fit = *LinearFit::evaluate(quotients, 0, 0, Format::SLOPE_SHIFT);
+    auto linear = LinearFit::planLinearFit(quotients, Format::SLOPE_SHIFT);
+    if (linear && linear->bits + Format::MIN_LINEAR_BITS_SAVED <= fit.bits) fit = *linear;
+    reference.fit = fit;
+    reference.bits = fit.bits;
+    reference.info.scaledSlope = fit.scaledSlope;
+    reference.info.baseBits = (uint64_t)reference.zone.min + reference.info.gcd * (uint64_t)fit.intercept;
+    EXPECT_EQ(reference.bits, actual.bits);
+    EXPECT_EQ(reference.info.scaledSlope, actual.info.scaledSlope);
+    EXPECT_EQ(reference.info.baseBits, actual.info.baseBits);
+
+    if (n >= (int)Planner::MIN_CODEC_BLOCK) {
+      auto sorted = values;
+      std::ranges::sort(sorted);
+      auto& dict = referencePayload.dict;
+      std::ranges::unique_copy(sorted, std::back_inserter(dict));
+      uint64_t forCost = (uint64_t)n * fit.bits;
+      uint64_t best = forCost;
+      auto wins = [&](uint64_t cost, uint64_t savings) {
+        return cost < best && cost + n * savings <= forCost;
+      };
+      int dictBits = std::bit_width(dict.size() - 1);
+      uint64_t dictCost = (uint64_t)n * dictBits + 64 * dict.size();
+      if (dict.size() >= 2 && dict.size() <= Planner::MAX_DICT_SIZE &&
+          wins(dictCost, Planner::DICT_MIN_SAVED_BITS)) {
+        best = dictCost;
+        reference.kind = NumBlockKind::DICT;
+        reference.bits = (uint8_t)dictBits;
+        reference.info = {0, 0, dict.size(), 0};
+      }
+      auto step = actual.info.gcd;
+      int64_t lo = 0, hi = 0;
+      for (int patches = 1; patches <= std::min(n / 8, (int)Planner::MAX_PATCHES); ++patches) {
+        for (int left = 0; left <= patches; ++left) {
+          int64_t a = sorted[left], b = sorted[n - 1 - patches + left];
+          int bits = std::bit_width(((uint64_t)b - (uint64_t)a) / step);
+          uint64_t cost = (uint64_t)n * bits + patches * Planner::EXCEPTION_BITS;
+          if (!wins(cost, Planner::PATCHED_MIN_SAVED_BITS)) continue;
+          best = cost;
+          lo = a;
+          hi = b;
+          reference.kind = NumBlockKind::FOR_PATCHED;
+          reference.bits = (uint8_t)bits;
+        }
+      }
+      for (int i = 0; i < n; ++i) {
+        auto v = values[i];
+        if (reference.kind == NumBlockKind::DICT) {
+          referencePayload.slots.push_back(std::ranges::lower_bound(dict, v) - dict.begin());
+        } else if (reference.kind == NumBlockKind::FOR_PATCHED) {
+          bool exception = v < lo || v > hi;
+          referencePayload.slots.push_back(exception ? 0 : ((uint64_t)v - (uint64_t)lo) / step);
+          if (exception) {
+            referencePayload.positions.push_back((uint16_t)i);
+            referencePayload.exceptions.push_back(v);
+          }
+        }
+      }
+      if (reference.kind == NumBlockKind::FOR_PATCHED) {
+        reference.info = {0, (uint64_t)lo, step, (int64_t)referencePayload.positions.size()};
+      }
+    }
+    Planner::plan(values, actual, Format::ValueDomain::INT, actualPayload);
+    auto [got, bytes] = encode("actual", actual, actualPayload, std::span(values), q);
+    auto [want, expected] = encode("reference", reference, referencePayload, std::span(values), q);
+    EXPECT_EQ(want.offsetAndBits, got.offsetAndBits);
+    EXPECT_EQ(want.baseBits, got.baseBits);
+    EXPECT_EQ(want.gcd, got.gcd);
+    EXPECT_EQ(want.scaledSlope, got.scaledSlope);
+    EXPECT_TRUE(bytes == expected);
+    dir.deleteFile("actual");
+    dir.deleteFile("reference");
   }
 }
 
@@ -901,7 +1037,7 @@ struct CodecColumn {
 };
 
 static NumColumnFormat::BlockCodecs codecsFor(NumColumnFormat::ValueDomain domain) {
-  return {true, domain};
+  return {.enabled = true, .domain = domain};
 }
 
 // Each block kind is chosen on the data shape it targets, only when it is
@@ -1465,64 +1601,69 @@ TEST_F(IntColTest, leafVisitOrdersAfterMerge) {
 }
 
 TEST_F(IntColTest, shiftedNumericMergeMatchesFreshColumnBytes) {
-  TestIndex source, fresh;
-  TestField dense(source, "dense_i"), sparse(source, "sparse_is");
-  TestField freshDense(fresh, "dense_i"), freshSparse(fresh, "sparse_is");
-  freshDense.startIndexing();
-  freshSparse.startIndexing();
+  CollectionHelper source("shifted_numeric"), fresh("fresh_numeric");
+  auto writer = source.getIndexWriter();
+  writer->setMergeFactor(1000);
+  CollectionHelper::UpdateBuilder survivors, deletions;
   SplitMix64 random(2147);
-  int32_t dest = 0;
   constexpr int block = IntColWriter::BLOCK_SIZE;
   for (int seg = 0; seg < 3; ++seg) {
-    dense.startIndexing();
-    sparse.startIndexing();
-    int32_t docs = (seg == 0 ? 2 : 1) * block + 77 + seg * 29;
-    for (int32_t doc = 0; doc < docs; ++doc) {
+    CollectionHelper::UpdateBuilder input;
+    int docs = (seg == 0 ? 2 : 1) * block + 77 + seg * 29;
+    for (int doc = 0; doc < docs; ++doc) {
       auto bits = random();
       int64_t value = seg == 0 ? (int64_t)(bits % 17) : seg == 1 ? doc / 31 : (int64_t)bits;
-      std::array<int64_t, 2> pair = {value, value / 2};
-      auto array = std::span<const int64_t>(pair.data(), seg == 0 ? 1 : 2);
-      bool missing = bits % 5 == 0;
-      dense.add(doc, value);
-      if (!missing) sparse.add(doc, array);
-      if (seg == 2 && bits % 11 == 0) {
-        source.deleteDoc(doc);
-        continue;
+      double price = (double)(value % 1048576) / 8;
+      auto id = fmt::format("{}-{}", seg, doc);
+      auto json = fmt::format(R"({{"id":"{}","dense_i":{},"items_nested":[{{"price_d":{}}},{{"price_d":{}}}])",
+                              id, value, price, -price);
+      if (bits % 5 != 0) {
+        if (seg == 0) json += fmt::format(R"(,"sparse_is":[{}])", value);
+        else json += fmt::format(R"(,"sparse_is":[{},{}])", value, value / 2);
       }
-      freshDense.add(dest, value);
-      if (!missing) freshSparse.add(dest, array);
-      ++dest;
+      json += '}';
+      auto add = [&](auto& out) { out.addRaw([&](auto& map, auto& arena) {
+        ASSERT_TRUE(api::read_json(map, json, arena));
+      }); };
+      add(input);
+      if (seg == 2 && (doc & 1) != 0) deletions.remove(id);
+      else add(survivors);
     }
-    source.flush();
+    ASSERT_TRUE(source.submit(input.commit()).success);
   }
-  fresh.flush();
-  source.iw->mergeSegments();
-  source.initReader();
-  fresh.initReader();
-  ASSERT_EQ(1u, source.reader->segments().size());
-  EXPECT_EQ(dest, source.reader->maxDoc());
-  auto& merged = source.reader->segments()[0].postingsReader();
-  auto& indexed = fresh.reader->segments()[0].postingsReader();
+  ASSERT_TRUE(fresh.submit(survivors.commit()).success);
+  ASSERT_TRUE(source.submit(deletions.commit(true, 1)).success);
+  auto merged = writer->snapshots.readers.getReader();
+  auto indexed = fresh.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, merged->segments().size());
   OperationReadScope reads;
   auto bytes = [&](PostingsReader& reader, field_parts::Slice part, PartKind kind) {
     if (!part) return std::string{};
     auto data = reads.scope.pin(reader.core().part(part, kind).whole());
     return std::string(data.data(), data.size());
   };
-  for (auto name : {"dense_i", "sparse_is"}) {
+  for (auto [path, name] : std::array{
+           std::pair{"", "dense_i"}, std::pair{"", "sparse_is"},
+           std::pair{"items_nested", "items_nested.price_d"}}) {
     SCOPED_TRACE(name);
-    const auto& a = *merged.fieldInfo(name);
-    const auto& b = *indexed.fieldInfo(name);
-    EXPECT_EQ(a.docsWithField, b.docsWithField);
-    EXPECT_EQ(a.numValues, b.numValues);
-    EXPECT_EQ(*a.scalarBounds(), *b.scalarBounds());
-    EXPECT_TRUE(bytes(merged, a.numberColumn()->blocks(), PartKind::COLUMN)
-             == bytes(indexed, b.numberColumn()->blocks(), PartKind::COLUMN));
-    EXPECT_TRUE(bytes(merged, a.numberColumn()->index(), PartKind::COLUMN_INDEX)
-             == bytes(indexed, b.numberColumn()->index(), PartKind::COLUMN_INDEX));
-    EXPECT_TRUE(bytes(merged, a.docsBitmap(), PartKind::DOCS_BITMAP)
-             == bytes(indexed, b.docsBitmap(), PartKind::DOCS_BITMAP));
-    EXPECT_TRUE(bytes(merged, a.endValueRanks(), PartKind::COLUMN) == bytes(indexed, b.endValueRanks(), PartKind::COLUMN));
+    auto& a = *merged->segments()[0].segmentCore().spaceReader(path);
+    auto& b = *indexed->segments()[0].segmentCore().spaceReader(path);
+    ASSERT_EQ(b.maxDoc(), a.maxDoc());
+    auto* actual = a.fieldInfo(name);
+    auto* expected = b.fieldInfo(name);
+    ASSERT_NE(nullptr, actual);
+    ASSERT_NE(nullptr, expected);
+    EXPECT_EQ(expected->docsWithField, actual->docsWithField);
+    EXPECT_EQ(expected->numValues, actual->numValues);
+    EXPECT_EQ(*expected->scalarBounds(), *actual->scalarBounds());
+    EXPECT_TRUE(bytes(a, actual->numberColumn()->blocks(), PartKind::COLUMN)
+             == bytes(b, expected->numberColumn()->blocks(), PartKind::COLUMN));
+    EXPECT_TRUE(bytes(a, actual->numberColumn()->index(), PartKind::COLUMN_INDEX)
+             == bytes(b, expected->numberColumn()->index(), PartKind::COLUMN_INDEX));
+    EXPECT_TRUE(bytes(a, actual->docsBitmap(), PartKind::DOCS_BITMAP)
+             == bytes(b, expected->docsBitmap(), PartKind::DOCS_BITMAP));
+    EXPECT_TRUE(bytes(a, actual->endValueRanks(), PartKind::COLUMN)
+             == bytes(b, expected->endValueRanks(), PartKind::COLUMN));
   }
 }
 
@@ -1558,7 +1699,7 @@ TEST_F(IntColTest, valueSketchEstimates) {
     };
     auto tolerance = [&](double rank) {
       double fromEnd = std::min(rank, (double)n - rank);
-      return fromEnd < (double)kTail ? std::max(1.0, fromEnd / 32) + 1
+      return fromEnd < (double)kTail ? sketchTailTolerance(fromEnd) + 1
                                      : (double)n / 25;
     };
     double previous = -1;
@@ -1582,7 +1723,7 @@ TEST_F(IntColTest, valueSketchEstimates) {
   // The tails cover every value: exact, ties at 7 and at the extremes.
   std::vector<int64_t> small = {9, 7, 3, 7, 7, -4, 12, 7, 3, 12};
   check(small, [&](auto& sketch, auto&) {
-    EXPECT_EQ(10, sketch.size());
+    EXPECT_EQ(8, sketch.size());
     EXPECT_EQ(3, sketch.countBelow(7));
     EXPECT_EQ(7, sketch.countBelow(8));
     EXPECT_EQ(-4, sketch.valueAt(0));
@@ -1614,10 +1755,151 @@ TEST_F(IntColTest, valueSketchEstimates) {
     EXPECT_EQ(500000, sketch.valueAt(trueBelow(500000) + mass / 2));
   });
 
+  // Short runs far apart: each is within tolerance of the line through the
+  // others, and keeps its count. The order of the values does not matter.
+  std::vector<int64_t> steps(16384);
+  for (int64_t i = 0; i < (int64_t)steps.size(); i++) steps[(size_t)i] = i / 256 * 1000;
+  for (bool shuffled : {false, true}) {
+    if (shuffled) std::shuffle(steps.begin(), steps.end(), std::mt19937_64(7));
+    check(steps, [&](auto& sketch, auto&) {
+      EXPECT_EQ(128, sketch.size());
+      for (int64_t v = 0; v < 64000; v += 1000) {
+        EXPECT_NEAR(256, sketch.countBelow(v + 1) - sketch.countBelow(v), 4) << "v=" << v;
+      }
+      EXPECT_EQ(256, sketch.countBelow(32001) - sketch.countBelow(32000));
+    });
+  }
+
+  // A jump between two sampled ranks: their spacing and the thinning compound.
+  std::vector<int64_t> jump(30000);
+  for (int64_t r = 0; r < (int64_t)jump.size(); r++) {
+    jump[(size_t)r] = 8193 <= r && r < 8712 ? 8711000 + (r - 8193) : 1000 * r;
+  }
+  check(jump, none);
+
   // Rising and falling streams fill the high or the low tail on every
   // value; the selection trims keep them exact.
   std::vector<int64_t> falling(ramp.rbegin(), ramp.rend());
   check(falling, none);
+}
+
+// thinSketch against the points it is given: the ends stay, every run of equal
+// values keeps both of its own, and the rank read at any point's value is within
+// 1/SKETCH_TOLERANCE of its distance from the nearer end, or under one.
+TEST_F(IntColTest, thinSketchKeepsRanksAndSteps) {
+  using Point = NumColumnFormat::SketchPoint;
+  auto thin = [](const std::vector<Point>& points) {
+    auto kept = points;
+    NumColumnFormat::thinSketch(kept);
+    EXPECT_EQ(points.front().rank, kept.front().rank);
+    EXPECT_EQ(points.back().rank, kept.back().rank);
+    int64_t last = points.back().rank;
+    NumColumnFormat::ValueSketch sketch((const char*)kept.data(), (int64_t)kept.size(), last + 1);
+    auto keeps = [&](const Point& p) {
+      auto at = std::ranges::lower_bound(kept, p.rank, {}, &Point::rank);
+      return at != kept.end() && at->rank == p.rank && at->value == p.value;
+    };
+    for (size_t i = 0, end; i < points.size(); i = end) {
+      for (end = i + 1; end < points.size() && points[end].value == points[i].value;) end++;
+      if (end - i > 1) {
+        EXPECT_TRUE(keeps(points[i]) && keeps(points[end - 1])) << "rank=" << points[i].rank;
+      }
+      double tolerance = (double)std::min(points[i].rank, last - points[i].rank) / NumColumnFormat::SKETCH_TOLERANCE;
+      EXPECT_NEAR((double)points[i].rank, sketch.countBelow(points[i].value), std::max(1.0, tolerance) + 1e-6)
+          << "rank=" << points[i].rank;
+    }
+    return kept.size();
+  };
+
+  std::vector<Point> ramp, constant, steps;
+  for (int64_t i = 0; i < 100000; i++) {
+    ramp.push_back({i, i * 7 - 50000});
+    constant.push_back({i, 42});
+    steps.push_back({i, i / 100 * 1000});
+  }
+  EXPECT_EQ(2u, thin(ramp));
+  EXPECT_EQ(2u, thin(constant));
+  EXPECT_EQ(2000u, thin(steps));
+  EXPECT_EQ(1u, thin({{0, 5}}));
+  EXPECT_EQ(2u, thin({{0, INT64_MIN}, {9, INT64_MAX}}));
+
+  // Random spacing, runs and jumps, up to the whole int64 range.
+  std::mt19937_64 random(7);
+  for (int round = 0; round < 500; round++) {
+    std::vector<Point> points;
+    Point p{0, round % 2 ? INT64_MIN : -1000};
+    for (int i = 0; i < 300; i++) {
+      points.push_back(p);
+      p.rank += 1 + (int64_t)(random() % (random() % 8 ? 4 : 500));
+      uint64_t gap = random() % 3 == 0 ? 0 : random() % 20 ? random() % 1000 : random() >> 10;
+      if ((uint64_t)INT64_MAX - (uint64_t)p.value > gap) p.value = (int64_t)((uint64_t)p.value + gap);
+    }
+    thin(points);
+  }
+}
+
+// The sample between the tails does not follow the order of the values: columns
+// that repeat in step with a power of two, sorted, reversed, shuffled and constant
+// ones read alike. The sketch depends on the values only, not on how they are added.
+TEST_F(IntColTest, valueSketchSamplesAnyOrder) {
+  using Point = NumColumnFormat::SketchPoint;
+  auto sketchOf = [](std::span<const int64_t> values, size_t chunk) {
+    NumColumnFormat::ValueSketcher sketcher;
+    for (size_t i = 0; i < values.size(); i += chunk) {
+      sketcher.add(values.subspan(i, std::min(chunk, values.size() - i)));
+    }
+    return sketcher.finish();
+  };
+  auto check = [&](const std::vector<int64_t>& values) {
+    auto points = sketchOf(values, values.size());
+    for (size_t chunk : {1, 128, 1000}) {
+      EXPECT_TRUE(std::ranges::equal(points, sketchOf(values, chunk), [](const Point& a, const Point& b) {
+        return a.rank == b.rank && a.value == b.value;
+      })) << "chunk=" << chunk;
+    }
+    auto sorted = values;
+    std::ranges::sort(sorted);
+    int64_t n = (int64_t)values.size();
+    EXPECT_EQ(sorted.front(), points.front().value);
+    EXPECT_EQ(sorted.back(), points.back().value);
+    NumColumnFormat::ValueSketch sketch((const char*)points.data(), (int64_t)points.size(), n);
+    double worst = 0;
+    for (int64_t i = 0; i < n; i++) {
+      if (i > 0 && sorted[(size_t)i] == sorted[(size_t)i - 1]) continue;
+      worst = std::max(worst, std::abs(sketch.countBelow(sorted[(size_t)i]) - (double)i));
+    }
+    EXPECT_LE(worst, (double)n / 25);
+    return points.size();
+  };
+
+  // 2,047 to 2,049 values: the first doubling of the stride.
+  for (int64_t n : {1, 2047, 2048, 2049, 65536, 300000}) {
+    SCOPED_TRACE(n);
+    for (int64_t period : {4, 64, 1024, 4096}) {
+      SCOPED_TRACE(period);
+      std::vector<int64_t> flags, cycle;
+      for (int64_t i = 0; i < n; i++) {
+        flags.push_back(i % period == 0);
+        cycle.push_back(i % period < period / 4 ? i : 1000000 + i % period);
+      }
+      check(flags);
+      check(cycle);
+    }
+    std::vector<int64_t> values;
+    for (int64_t i = 0; i < n; i++) values.push_back(i * i);
+    check(values);
+    std::ranges::reverse(values);
+    check(values);
+    std::ranges::shuffle(values, std::mt19937_64(7));
+    check(values);
+    EXPECT_EQ(std::min<size_t>((size_t)n, 2), check(std::vector<int64_t>((size_t)n, 42)));
+  }
+  // The ones start at rank 49152, the last a tail holds exactly.
+  std::vector<int64_t> quarter;
+  for (int64_t i = 0; i < 65536; i++) quarter.push_back(i % 4 == 0);
+  auto points = sketchOf(quarter, quarter.size());
+  NumColumnFormat::ValueSketch sketch((const char*)points.data(), (int64_t)points.size(), 65536);
+  EXPECT_NEAR(49152, sketch.countBelow(1), 65536.0 / 25);
 }
 
 // Only the columns field-sort planning reads persist a value sketch: a
@@ -2177,7 +2459,7 @@ TEST_F(IntColTest, denseAfterFlushAndMerge) {
         auto* fieldInfo = segment.postingsReader().fieldInfo(field);
         ASSERT_TRUE(fieldInfo != nullptr);
         IntColReader column(segment.postingsReader(), *fieldInfo);
-        EXPECT_EQ(field == "x_i", column.leafMeta().leafSum(0).has_value());
+        EXPECT_EQ(!fieldInfo->endValueRanks(), column.leafMeta().leafSum(0).has_value());
         EXPECT_EQ(dense[s], column.docsReader().allRows()) << field << " " << s;
         EXPECT_EQ(dense[s], column.docsWithField() == maxDoc) << field;
       }
@@ -2224,6 +2506,100 @@ TEST_F(IntColTest, denseAfterFlushAndMerge) {
                            UpdateMessage::COMMIT).success);
   ASSERT_TRUE(mergeAll());
   expectDense({true}, 18);
+}
+
+// A field declared multi-valued stores leaf sums where every doc holds one value.
+// Flush and merge agree on when, and an aggregate that reads the sums equals one
+// that decodes the values.
+TEST_F(IntColTest, leafSumsFollowTheValues) {
+  constexpr int32_t DOCS = 3 * IntColWriter::BLOCK_SIZE;
+  // Negative values, and sums past 64 bits in one leaf.
+  auto valueOf = [](int64_t i) { return i % 1000 < 700 ? INT64_MAX - i * 7919 : -i * i; };
+  for (bool deletes : {false, true}) {
+    for (int multiSegment : {-1, 0, 1}) {
+      SCOPED_TRACE(std::format("deletes={} multi={}", deletes, multiSegment));
+      CollectionHelper helper("leaf_sums");
+      helper.clear();
+      auto writer = helper.getIndexWriter();
+      writer->setMergeFactor(100);
+      std::map<int64_t, std::vector<int64_t>> expected;
+      for (int segment : {0, 1}) {
+        std::vector<Doc> docs;
+        for (int64_t i = segment * DOCS; i < (segment + 1) * DOCS; i++) {
+          std::vector<int64_t> values{valueOf(i)};
+          if (segment == multiSegment && i % 100 == 0) values.push_back(5);
+          std::vector<int64_t> small{i % 1000 - 300};
+          if (values.size() > 1) small.push_back(5000);
+          docs.push_back(flatdoc("id", std::to_string(i), "x_is", values, "y_is", small));
+          expected[i] = values;
+        }
+        ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+      }
+      if (deletes) {
+        std::vector<std::string> ids;
+        for (int64_t i = 50; i < 2 * DOCS; i += 5000) {
+          ids.push_back(std::to_string(i));
+          expected.erase(i);
+        }
+        ASSERT_TRUE(helper.deleteByIds(ids, UpdateMessage::COMMIT).success);
+      }
+      auto check = [&](std::vector<bool> sums) {
+        auto reader = writer->snapshots.readers.getReader();
+        ASSERT_EQ(sums.size(), reader->segments().size());
+        for (size_t s = 0; s < sums.size(); s++) {
+          auto& postings = reader->segments()[s].postingsReader();
+          IntColReader column(postings, *postings.fieldInfo("x_is"));
+          std::vector<int64_t> values((size_t)column.numValues());
+          IntColReader::SparseValues stored(column);
+          for (size_t i = 0; i < values.size(); i++) values[i] = stored.valueAt((int64_t)i);
+          const auto& leaves = column.leafMeta();
+          for (int64_t leaf = 0; leaf < leaves.numLeafZones(); leaf++) {
+            ASSERT_EQ(sums[s], leaves.leafSum(leaf).has_value()) << s;
+            if (!sums[s]) continue;
+            __int128 total = 0;
+            auto first = (size_t)(leaf * NumColumnFormat::LEAF_ZONE_SIZE);
+            for (size_t i = first; i < std::min(first + (size_t)NumColumnFormat::LEAF_ZONE_SIZE, values.size()); i++) total += values[i];
+            ASSERT_EQ(total, *leaves.leafSum(leaf)) << leaf;
+          }
+        }
+        int64_t total = 0, count = 0;
+        for (const auto& [id, values] : expected) {
+          total += id % 1000 - 300 + (values.size() > 1 ? 5000 : 0);
+          count += (int64_t)values.size();
+        }
+        std::array<std::string, 2> bodies;
+        for (bool walk : {false, true}) {
+          AggregateExecutionStats stats;
+          SearchOverridesGuard guard(aggregateExecutionStatsForTests, disableColumnSummaryAggregatesForTests);
+          aggregateExecutionStatsForTests = &stats;
+          disableColumnSummaryAggregatesForTests = walk;
+          auto req = localReq(helper.getSearchEngine());
+          parseQueryRequest(R"json({"ops":{"sum":"sum(sum(y_is))","avg":"sum(sum(y_is)) / sum(count(y_is))",
+              "big_sum":"sum(sum(x_is))","big_avg":"sum(sum(x_is)) / sum(count(x_is))"}})json", req->rawRequest(), req->mr);
+          req->collection("leaf_sums").execute(false);
+          ASSERT_OK(req);
+          const auto& ops = req->responses[0]->proto.ops;
+          EXPECT_EQ(total, std::get<int64_t>(ops.at("sum")->kind));
+          EXPECT_DOUBLE_EQ((double)total / (double)count, std::get<double>(ops.at("avg")->kind));
+          EXPECT_EQ(!walk && std::ranges::count(sums, true) > 0, stats.summaryLeaves.load() > 0);
+          bodies[walk] = canonicalJsonText(renderSearchResponseBody(req->responses[0]->proto));
+        }
+        EXPECT_EQ(bodies[1], bodies[0]);
+      };
+      bool single = multiSegment < 0;
+      check({multiSegment != 0, multiSegment != 1});
+      int64_t copied = 0;
+      Signal::listen("mergeNumericBlocksCopied", [&](void* blocks, void*, void*) -> void* {
+        copied += *(int64_t*)blocks;
+        return nullptr;
+      });
+      auto cleanup = scope_guard([] { Signal::unlisten("mergeNumericBlocksCopied"); });
+      CollectionHelper::UpdateBuilder merge;
+      ASSERT_TRUE(helper.submit(merge.commit(true, 1)).success);
+      check({single});
+      if (single && !deletes) { EXPECT_GT(copied, 0); }
+    }
+  }
 }
 
 TEST_F(IntColTest, exactLeafSumsFollowTheSketch) {

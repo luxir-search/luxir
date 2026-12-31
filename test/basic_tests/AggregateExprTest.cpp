@@ -1547,7 +1547,6 @@ TEST_F(AggregateExprTest, sketchRowsValidateArgumentsCapabilitiesAndEmptyResults
   expectParseError(memory, *schema, "cardinality(x_sc)", "indexed STRING or ID");
   expectParseError(memory, *schema, "cardinality(x_t)", "value expression is not supported on text field");
   expectParseError(memory, *schema, "cardinality(x_i, x_i)", "numeric constants");
-  expectParseError(memory, *schema, "percentile_rank(x_is, 1)", "one scalar per document");
   expectParseError(memory, *schema, "percentile_rank(x_s, 1)", "numeric expression");
   expectParseError(memory, *schema, "percentile_rank(x_i, 1, 2)", "arguments");
   auto* cardinality = parseAggregate(memory, *schema, "cardinality(x_i, 0)");
@@ -1842,7 +1841,6 @@ TEST_F(AggregateExprTest, percentileValidationNatureAndExactInputs) {
   for (std::string_view expr : {"percentile(x_i,50,19)", "percentile(x_i,50,1001)"}) {
     expectParseError(memory, *schema, expr, "in [20, 1000]");
   }
-  expectParseError(memory, *schema, "percentile(x_is,50)", "one scalar per document");
   expectParseError(memory, *schema, "percentile(x_s,50)", "numeric expression");
   expectParseError(memory, *schema, "percentile(x_i)", "arguments");
   expectParseError(memory, *schema, "percentile(x_i, x_i)", "numeric constants");
@@ -2733,7 +2731,7 @@ TEST_F(AggregateExprTest, runtimeWarningsAreThreadSafeAndDeduplicated) {
   std::array<std::thread, 8> writers;
   for (std::thread& writer : writers) {
     writer = std::thread([&] {
-      req->warnOnce("aggregate_eval_failed", message);
+      req->record->warnOnce("aggregate_eval_failed", message);
     });
   }
   for (std::thread& writer : writers) writer.join();
@@ -2987,7 +2985,8 @@ TEST_F(AggregateExprTest, denseInlineMergePropagatesAggregateFailure) {
   req->execute(true);
 
   ASSERT_TRUE(req->ok()) << req->errorMsg();
-  EXPECT_GT(stats.denseMerges.load(), 0u);
+  // One worker can take all the segments, and then there is nothing to merge.
+  EXPECT_EQ(stats.denseTables.load() > 1, stats.denseMerges.load() > 0);
   const auto* result = req->responses[0]->proto.ops.at("f")->facetResult();
   const auto& values =
       std::get<api::ArrVal>(result->ops.at("metric")->kind).v;
@@ -3700,6 +3699,100 @@ TEST_F(AggregateExprTest, wholeSegmentMetricsUseColumnSummaries) {
   EXPECT_EQ((4 + 3 + 2) * 6u + 4 * 2u, summarized.summaryLeaves);
 }
 
+// min(min(f)) and its kin over a multi-valued field answer from the bounds and
+// leaf zones of the column, whether or not documents hold several values.
+TEST_F(AggregateExprTest, multiValuedReducersUseColumnSummaries) {
+  constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+  struct Values { std::vector<int64_t> n; std::vector<double> x; };
+  auto one = [](int i) { return Values{{i * 37 % 1000 - 400}, {i % 5 == 0 ? -0.0 : i * 0.5 - 90}}; };
+  auto two = [&](int i) {
+    auto v = one(i);
+    if (i % 3 == 0) { v.n.push_back(2000 + i); v.x.push_back(3000.5 + i); }
+    return v;
+  };
+  auto withNaN = [&](int i) { auto v = two(i); if (i % 200 == 7) v.x = {nan}; if (i == 9) v.x = {nan, 1.0}; return v; };
+  auto zeros = [](int i) { return Values{{i % 2, 0}, i % 2 ? std::vector<double>{0.0, -0.0} : std::vector<double>{-0.0, 0.0}}; };
+  auto allNaN = [&](int) { return Values{{1}, {nan}}; };
+  const std::vector<std::string> direct{"min(min(F))", "max(max(F))"};
+  const std::vector<std::string> crossed{"max(min(F))", "min(max(F))", "min(sum(F))", "sum(sum(F))",
+                                         "sum(min(F))", "avg(max(F))"};
+  for (bool array : {false, true}) {
+    auto check = [&](std::string_view label, auto values, bool missing, bool deletes, std::string_view query,
+                     std::string_view field, const std::vector<std::string>& ops, bool summarizes) {
+      SCOPED_TRACE(std::format("{} array={} query={} field={}", label, array, query, field));
+      CollectionHelper helper;
+      helper.clear();
+      SchemaBuilder schema;
+      for (auto [name, type] : {std::pair{"n_is", api::FieldDef::FieldClass::INT},
+               {"x_ds", api::FieldDef::FieldClass::DOUBLE}, {"y_fs", api::FieldDef::FieldClass::FLOAT}}) {
+        auto& def = schema.field(name);
+        def.type = type;
+        def.multi = array ? api::FieldDef::MultiMode::ARRAY : api::FieldDef::MultiMode::SET;
+      }
+      schema.set(helper.collection());
+      std::vector<Doc> docs;
+      for (int i = 0; i < 1100; i++) {
+        Doc doc = flatdoc("id", std::to_string(i), "tag_s", i < 1024 ? "low" : "high");
+        if (!missing || i % 4 != 1) {
+          Values v = values(i);
+          doc.push_back({"n_is", v.n});
+          doc.push_back({"x_ds", v.x});
+          doc.push_back({"y_fs", v.x});
+        }
+        docs.push_back(doc);
+      }
+      ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+      if (deletes) {
+        ASSERT_TRUE(helper.deleteById("3", UpdateMessage::COMMIT).success);
+      }
+      auto run = [&](bool summaries, size_t& leaves) {
+        SearchOverridesGuard guard(aggregateExecutionStatsForTests, disableColumnSummaryAggregatesForTests);
+        AggregateExecutionStats stats;
+        aggregateExecutionStatsForTests = &stats;
+        disableColumnSummaryAggregatesForTests = !summaries;
+        std::string json = "{";
+        for (std::string op : ops) {
+          op.replace(op.find('F'), 1, field);
+          json += std::format("{}\"m{}\":\"{}\"", json.size() == 1 ? "" : ",", json.size(), op);
+        }
+        auto req = localReq(helper.getSearchEngine());
+        parseQueryRequest(api::build::arenaStr(req->mr, std::format(
+            R"({{"ops":{{"q":{{"top_docs":{{"query":{{"expr":"{}"}},"limit":0,"ops":{}}}}}}}}})", query, json + "}")),
+            req->rawRequest(), req->mr);
+        req->collection("main").execute(false);
+        EXPECT_TRUE(req->ok()) << req->errorMsg();
+        leaves = stats.summaryLeaves.load();
+        return req->ok() ? canonicalJsonText(renderSearchResponseBody(req->responses[0]->proto)) : std::string();
+      };
+      size_t walked = 0, summarized = 0;
+      auto expected = run(false, walked);
+      EXPECT_EQ(expected, run(true, summarized));
+      EXPECT_EQ(0u, walked);
+      EXPECT_EQ(summarizes, summarized > 0);
+    };
+    for (std::string_view field : {"n_is", "x_ds", "y_fs"}) {
+      bool floating = field != "n_is";
+      check("one", one, false, false, "*:*", field, direct, true);
+      check("one", one, false, false, "*:*", field, crossed, true);
+      check("one", one, false, true, "*:*", field, direct, true);
+      check("one", one, false, false, "tag_s:low", field, direct, true);
+      check("one", one, true, false, "*:*", field, direct, true);
+      check("one", one, true, false, "tag_s:low", field, direct, false);
+      check("two", two, false, false, "*:*", field, crossed, false);
+      check("two", two, false, true, "*:*", field, direct, false);
+      check("two", two, false, false, "tag_s:low", field, direct, false);
+      check("two", two, true, false, "*:*", field, crossed, false);
+      // std::min over an array keeps the first of 0.0 and -0.0, which bounds
+      // cannot tell, so a floating array column is walked.
+      check("two", two, false, false, "*:*", field, direct, !(array && floating));
+      check("two", two, true, false, "*:*", field, direct, !(array && floating));
+      check("zeros", zeros, false, false, "*:*", field, direct, !(array && floating));
+      check("nan", withNaN, false, false, "*:*", field, direct, !(array && floating));
+      check("all nan", allNaN, false, false, "*:*", field, direct, true);
+    }
+  }
+}
+
 TEST_F(AggregateExprTest, columnSummariesKeepFailureSemantics) {
   CollectionHelper helper;
   helper.getIndexWriter()->setMergeFactor(100);
@@ -3742,9 +3835,9 @@ TEST_F(AggregateExprTest, constantBoundsSumInInt128) {
   auto schema = Schema::createDefaultSchema();
   ArenaOwner memory;
   AggregateAccumulator accumulator(*parseAggregate(memory, *schema, "sum(x_i)"));
-  ASSERT_TRUE(accumulator.addColumnRange(0, {INT64_MIN, INT64_MIN}, 512, std::nullopt));
+  ASSERT_TRUE(accumulator.addColumnRange(0, FieldType::INT, {INT64_MIN, INT64_MIN}, 512, std::nullopt));
   EXPECT_EQ(AggregateFailure::INT64_OUTPUT_OVERFLOW, accumulator.finish().failure);
-  ASSERT_TRUE(accumulator.addColumnRange(0, {INT64_MAX, INT64_MAX}, 512, std::nullopt));
+  ASSERT_TRUE(accumulator.addColumnRange(0, FieldType::INT, {INT64_MAX, INT64_MAX}, 512, std::nullopt));
   auto result = accumulator.finish();
   ASSERT_TRUE(result.valid);
   EXPECT_EQ((__int128)-512, result.intValue);
@@ -3788,6 +3881,78 @@ TEST_F(AggregateExprTest, filteredColumnRangesFoldOnlyCoveredLeaves) {
   // Sparse array: one point, then all seven docs of the final leaf two blocks later.
   check("pick_i:1", 1);
   check("rank_i:[8193 TO 8198]", 0);
+}
+
+// Under a range filter on their own column, min and max come from the range's
+// first and last points: the values, the count and the segments without a match
+// are those of the walk over the filter's documents.
+TEST_F(AggregateExprTest, extremesOfTheFilteredRangeReadItsPoints) {
+  CollectionHelper helper;
+  helper.clear();
+  helper.getIndexWriter()->setMergeFactor(100);
+  SchemaBuilder schema;
+  for (std::string_view name : {"at_l", "at_ls", "other_l"}) {
+    auto& field = schema.field(name);
+    field.type = api::FieldDef::FieldClass::INT;
+    field.index = api::FieldDef::IndexMode::RANGE;
+    field.column = true;
+    field.multi = name == "at_ls" ? api::FieldDef::MultiMode::ARRAY : api::FieldDef::MultiMode::SINGLE;
+  }
+  schema.set(helper.collection());
+  constexpr int PER_SEGMENT = 3000;
+  for (int s = 0; s < 3; s++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < PER_SEGMENT; i++) {
+      int64_t value = s * 100'000 + (int64_t)i * 7919 % PER_SEGMENT * 10;
+      auto doc = flatdoc("id", std::to_string(s) + "_" + std::to_string(i), "other_l", -value);
+      if (i % 11) {
+        doc.emplace_back("at_l", value);
+        doc.emplace_back("at_ls", std::vector<int64_t>{value});
+      }
+      docs.push_back(std::move(doc));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  SearchOverridesGuard guard(disableColumnSummaryAggregatesForTests, SkipStats::enabled);
+  SkipStats::enabled = true;
+  // arms: segments read from their points; the bounds of the others miss the range.
+  auto check = [&](std::string_view range, std::string_view ops, int64_t arms, bool domains) {
+    std::string json = std::format(R"json({{"ops":{{"q":{{"top_docs":{{"limit":0,"query":"{}","ops":{}}}}}}}}})json", range, ops);
+    SCOPED_TRACE(json);
+    AggregateExecutionStats walkStats, stats;
+    disableColumnSummaryAggregatesForTests = true;
+    SkipStats::reset();
+    auto walked = runSharedSketchRequest(helper, json, walkStats);
+    EXPECT_EQ(0, SkipStats::rangeExtremePointsArms);
+    disableColumnSummaryAggregatesForTests = false;
+    SkipStats::reset();
+    auto read = runSharedSketchRequest(helper, json, stats);
+    EXPECT_EQ(walked.values, read.values);
+    EXPECT_EQ(arms, SkipStats::rangeExtremePointsArms);
+    EXPECT_EQ(domains, SkipStats::exactDomainDocSetCollections + SkipStats::exactDomainStreamFallbacks > 0);
+  };
+  for (std::string field : {"at_l", "at_ls"}) {
+    // A multi field is reduced per document first.
+    auto metric = [&](std::string_view name) {
+      return field == "at_l" ? std::format("{}({})", name, field) : std::format("{0}({0}({1}))", name, field);
+    };
+    std::string both = std::format(R"json({{"l":"{}","h":"{}"}})json", metric("min"), metric("max"));
+    std::string one = std::format(R"json({{"span":"{} - {}"}})json", metric("max"), metric("min"));
+    for (auto [range, arms] : {std::pair{"[15 TO 100015]", 2}, {"[105 TO 14995]", 1}, {"[* TO *]", 3},
+                               {"[200000 TO *]", 1}, {"[50000 TO 60000]", 0}, {"[11 TO 19]", 1}}) {
+      check(field + ":" + range, one, arms, false);
+      // Reducers do not fuse: each op reads the points for itself.
+      check(field + ":" + range, both, field == "at_l" ? arms : 2 * arms, false);
+    }
+    // Another metric or another column reads the documents.
+    check(field + ":[15 TO 100015]", std::format(R"json({{"s":"{} + {}"}})json", metric("sum"), metric("max")), 0, true);
+    check(field + ":[15 TO 100015]", R"json({"o":"min(other_l)"})json", 0, true);
+  }
+  // So does a segment with deletes, or with a document of several values.
+  ASSERT_TRUE(helper.deleteById("1_1", UpdateMessage::COMMIT).success);
+  check("at_l:[15 TO 100015]", R"json({"span":"max(at_l) - min(at_l)"})json", 1, true);
+  ASSERT_TRUE(helper.indexAll(std::array{flatdoc("id", "several", "at_ls", vec_i(20, 300))}, UpdateMessage::COMMIT).success);
+  check("at_ls:[15 TO 100015]", R"json({"span":"max(max(at_ls)) - min(min(at_ls))"})json", 1, true);
 }
 
 TEST_F(AggregateExprTest, columnBatchWalkMatchesDocWalk) {
