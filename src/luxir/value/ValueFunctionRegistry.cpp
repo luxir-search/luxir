@@ -2340,6 +2340,8 @@ bool BoundValueProgram::compileFused(uint32_t index, std::span<uint8_t> seen,
     step.scale = numberOf(program.nodes[node.children[2]]);
     step.offset = node.childCount > 3
         ? numberOf(program.nodes[node.children[3]]) : 0.0;
+    step.missing = node.childCount > 5
+        ? numberOf(program.nodes[node.children[5]]) : 1.0;
   };
   switch (node.kind) {
     case ValueNodeKind::CONSTANT:
@@ -2449,6 +2451,7 @@ bool BoundValueProgram::prepareFused(MemPool& pool, bool sequential) {
   fusedSteps = fusedSteps.first(count);
   fusedSequential = sequential;
   fusedProgramsForTests.fetch_add(1, std::memory_order_relaxed);
+  if (sequential) fusedSequentialForTests.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
@@ -2474,7 +2477,9 @@ bool BoundValueProgram::positionFused(uint32_t index, int32_t docid,
   if (found != docid) return false;
   start = bound.bulkIterator->rank();
   end = start + 1;
-  if (program.nodes[index].columnMultiValued && bound.column->multiValued()) {
+  // The column decides, not the schema: a field that is scalar now still
+  // reads segments written with value ranks.
+  if (bound.column->multiValued()) {
     auto range = bound.column->getStartEndValueRank(start);
     start = range.first;
     end = range.second;
@@ -2555,7 +2560,7 @@ bool BoundValueProgram::evalFused(int32_t docid, float score, double& out) {
         int64_t start;
         int64_t end;
         if (!positionFused(step.a, docid, start, end) || start == end) {
-          value = 1.0;
+          value = step.missing;
           break;
         }
         double closest = std::numeric_limits<double>::infinity();
@@ -2568,6 +2573,8 @@ bool BoundValueProgram::evalFused(int32_t docid, float score, double& out) {
         break;
       }
       case FusedValueStep::Kind::DECAY: {
+        // A NaN input scores as a missing value, which evalPoint decides.
+        if (!step.integerInput && std::isnan(registers[step.a])) return false;
         ValueResult input = step.integerInput
             ? ValueResult::integer(fusedRaw[step.a])
             : ValueResult::floating(registers[step.a]);

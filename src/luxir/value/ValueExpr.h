@@ -249,6 +249,7 @@ struct FusedValueStep {
   ValueResult decayOrigin;
   double scale = 1.0;
   double offset = 0.0;
+  double missing = 1.0;  // decays: the score of a document without a value
 };
 
 class BoundValueProgram {
@@ -307,6 +308,8 @@ public:
   static inline bool disableFusedForTests = false;
   // Programs prepareFused has fused, one per segment.
   static inline std::atomic<uint64_t> fusedProgramsForTests{0};
+  // Those of them that read with the bulk column decoder.
+  static inline std::atomic<uint64_t> fusedSequentialForTests{0};
   // Flattens a scalar numeric program into steps over double registers, with
   // the per-document dispatch and constant lookups gone. False when the
   // program has a node the steps do not cover. `sequential` selects the bulk

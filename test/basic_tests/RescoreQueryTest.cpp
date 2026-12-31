@@ -29,6 +29,7 @@
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
 #include "test/LuxirTest.h"
+#include "test/SchemaBuilder.h"
 #include "test/TestUtils.h"
 
 using namespace luxir;
@@ -1057,20 +1058,29 @@ TEST_F(RescoreQueryTest, fusedProgramMatchesInterpreterBitForBit) {
     }
     helper.commit();
   }
+  // A union that is counted while it is ranked cannot prune, so it reads by
+  // bulk frame. The other children may prune and read by value.
+  const std::string dense = "(body_w:alpha OR body_w:beta)";
   auto run = [&](const std::string& child, const std::string& expr, bool fused) {
     BoundValueProgram::disableFusedForTests = !fused;
     uint64_t before = BoundValueProgram::fusedProgramsForTests;
+    uint64_t sequentialBefore = BoundValueProgram::fusedSequentialForTests;
     auto req = localReq(helper.getSearchEngine());
-    req->collection("main").topDocs("q").exprQuery("rescore(" + child + ", " + expr + ")")
+    auto& top = req->collection("main").topDocs("q").exprQuery("rescore(" + child + ", " + expr + ")")
         .fields({"id_s"}).getScores().limit(-1);
+    if (child == dense) top.limit(2099).countLimit();
+    QueryPrep::disableWholeMembershipPlanForTests = child == dense;
     req->execute(false);
+    QueryPrep::disableWholeMembershipPlanForTests = false;
     BoundValueProgram::disableFusedForTests = false;
     EXPECT_TRUE(req->ok()) << expr << ": " << req->errorMsg();
     uint64_t programs = BoundValueProgram::fusedProgramsForTests - before;
+    uint64_t sequential = BoundValueProgram::fusedSequentialForTests - sequentialBefore;
+    EXPECT_EQ(child == dense ? programs : 0, sequential) << child << " " << expr;
     return std::tuple{resultIds(*req), resultScores(*req), programs > 0};
   };
-  // A sparse child reads columns by value, a dense one by bulk frame.
-  for (std::string child : {"*:*", "body_w:alpha"}) for (auto [expr, fuses] : std::vector<std::pair<std::string, bool>>{
+  for (std::string child : {std::string("*:*"), std::string("body_w:alpha"), dense})
+  for (auto [expr, fuses] : std::vector<std::pair<std::string, bool>>{
            {"mul(score, div(log(add(mul(1.2, def(num_i, 0)), 2)), 2.302585092994046))", true},
            {"add(def(val_d, 1.5), sqrt(abs(def(val_d, 2))))", true},
            {"exp(div(def(num_i, 3), 1000000))", false},
@@ -1081,11 +1091,20 @@ TEST_F(RescoreQueryTest, fusedProgramMatchesInterpreterBitForBit) {
            {"gauss_decay(def(num_i, 500), 1000, 400000, 10, 0.3)", false},
            {"exp_decay(def(val_d, 0.5), 1.25, 30, 0, 0.5)", true},
            {"exp_decay(num_i, 500000, 300000, 0, 0.5)", true},
+           // A decay origin other than 0 leaves a subtraction beside the distance.
+           {"gauss_decay(geo_distance(geo_p, 52.37, 4.89), 250000.5, 500000, 0, 0.1)", true},
+           {"linear_decay(geo_distance(geos_ps, -33.8, 151.2), 1500000.25, 9000000, 1000, 0.5)", true},
+           // The sixth argument scores a document without a value.
+           {"gauss_decay(geo_distance(geo_p, 52.37, 4.89), 0, 500000, 0, 0.1, 0)", true},
+           {"exp_decay(geo_distance(geos_ps, -33.8, 151.2), 0, 2000000, 1000, 0.5, 0.25)", true},
+           {"exp_decay(num_i, 500000, 300000, 0, 0.5, 0.75)", true},
            {"def(max(nums_is), 0)", false},
        }) {
     auto [fusedIds, fusedScores, usedFused] = run(child, expr, true);
     auto [plainIds, plainScores, usedPlain] = run(child, expr, false);
-    EXPECT_EQ(fuses, usedFused) << expr;
+    // The block scorer takes score * factor over the union, not this scorer.
+    bool blocks = child == dense && expr.starts_with("mul(score, ");
+    EXPECT_EQ(fuses && !blocks, usedFused) << child << " " << expr;
     EXPECT_FALSE(usedPlain) << expr;
     ASSERT_EQ(plainIds, fusedIds) << expr;
     ASSERT_EQ(plainScores.size(), fusedScores.size()) << expr;
@@ -1094,6 +1113,49 @@ TEST_F(RescoreQueryTest, fusedProgramMatchesInterpreterBitForBit) {
                 std::bit_cast<uint32_t>(fusedScores[i])) << expr << " rank " << i;
     }
   }
+}
+
+// A field that is scalar now still reads segments written as arrays, where a
+// document's values start at its value rank and not at its document rank.
+TEST_F(RescoreQueryTest, fusedBulkReadFollowsValueRanksOfAScalarField) {
+  CollectionHelper helper;
+  helper.getIndexWriter()->setMergeFactor(1000);
+  auto setSchema = [&](api::FieldDef::MultiMode multi) {
+    SchemaBuilder builder;
+    auto& field = builder.field("n");
+    field.type = api::FieldDef::FieldClass::INT;
+    field.column = true;
+    field.multi = multi;
+    builder.set(helper.collection());
+  };
+  setSchema(api::FieldDef::MultiMode::ARRAY);
+  std::vector<Doc> docs{flatdoc("id", "dead", "t_w", "x y", "n", std::vector<int64_t>{10, 11, 12})};
+  for (int i = 1; i < 8; i++) {
+    docs.push_back(flatdoc("id", std::string(1, (char)('a' + i)), "t_w", i % 2 ? "x" : "y",
+                           "n", std::vector<int64_t>{100 * i}));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT);
+  setSchema(api::FieldDef::MultiMode::SINGLE);
+  ASSERT_TRUE(helper.deleteById("dead", UpdateMessage::COMMIT).success);
+  auto run = [&](bool fused) {
+    BoundValueProgram::disableFusedForTests = !fused;
+    uint64_t before = BoundValueProgram::fusedSequentialForTests;
+    auto req = localReq(helper.getSearchEngine());
+    req->collection("main").topDocs("q").exprQuery("rescore((t_w:x OR t_w:y), sqrt(def(n, 0)))")
+        .fields({"id"}).getScores().limit(5).countLimit();
+    QueryPrep::disableWholeMembershipPlanForTests = true;
+    req->execute(false);
+    QueryPrep::disableWholeMembershipPlanForTests = false;
+    BoundValueProgram::disableFusedForTests = false;
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(fused, BoundValueProgram::fusedSequentialForTests != before);
+    return resultScores(*req);
+  };
+  auto fused = run(true);
+  EXPECT_EQ(run(false), fused);
+  ASSERT_EQ(5u, fused.size());
+  EXPECT_EQ((float)std::sqrt(700.0), fused.front());
+  EXPECT_EQ((float)std::sqrt(300.0), fused.back());
 }
 
 // A rescore matches whatever its child matched, so over *:* it inherits
