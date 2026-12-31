@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <limits>
 #include <utility>
 
 #include "Query.h"
@@ -131,6 +132,25 @@ inline Query::ScoreProfile scoreProfile(const Query& query) {
   }
   assert(false);
   std::unreachable();
+}
+
+// Of how many scores that of a document is the sum, at most. Those in a nested Boolean count
+// each, as it may be scored as one with the clauses around it.
+inline size_t scoresAdded(const Query& query) {
+  switch (query.getKind()) {
+    case QueryKind::BOOLEAN:
+      return static_cast<const BooleanQuery&>(query).shapeScoresAdded();
+    case QueryKind::BOOST:
+      return scoresAdded(*static_cast<const BoostQuery&>(query).getChild());
+    case QueryKind::RESCORE:
+      return scoresAdded(*static_cast<const RescoreQuery&>(query).getChild());
+    case QueryKind::FORCE_PREPARE:
+      return scoresAdded(*static_cast<const ForcePrepareQuery&>(query).getChild());
+    case QueryKind::PLUGIN:
+      return std::numeric_limits<int32_t>::max();  // it does not say
+    default:
+      return 1;
+  }
 }
 
 inline bool canOmitWeightForCacheFirstMembership(const Query& query) {

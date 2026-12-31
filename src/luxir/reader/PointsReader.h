@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -491,6 +492,32 @@ public:
     auto bounds = valueBounds(lo, value, std::numeric_limits<int64_t>::max(),
                               residualScratch, rawScratch);
     return leafOrdinalStart(lo) + bounds.lower;
+  }
+
+  // The least and the greatest value in an inclusive range, or nothing when it
+  // holds no point. Decodes at most the two leaves the range's ends cut.
+  std::optional<ValueRange> extremesIn(const ValueRange& range, std::span<uint32_t> residualScratch,
+                                       std::span<int64_t> rawScratch) const {
+    int64_t leaves = leavesCount;
+    int64_t first = screaming::gallopLowerBound((int64_t)0, leaves, range.lo,
+        [&](int64_t index) { return leafMax((uint32_t)index); });
+    if (first == leaves || leafMin((uint32_t)first) > range.hi) return std::nullopt;
+    // The last leaf that starts within the range; at least `first`.
+    int64_t last = range.hi == std::numeric_limits<int64_t>::max() ? leaves
+        : screaming::gallopLowerBound(first, leaves, range.hi + 1,
+            [&](int64_t index) { return leafMin((uint32_t)index); });
+    last--;
+    ValueRange found{leafMin((uint32_t)first), leafMax((uint32_t)last)};
+    if (found.lo < range.lo) {
+      uint16_t count = decodeLeafValuesInto((uint32_t)first, rawScratch, residualScratch);
+      found.lo = *std::lower_bound(rawScratch.begin(), rawScratch.begin() + count, range.lo);
+      if (found.lo > range.hi) return std::nullopt;
+    }
+    if (found.hi > range.hi) {
+      uint16_t count = decodeLeafValuesInto((uint32_t)last, rawScratch, residualScratch);
+      found.hi = *(std::upper_bound(rawScratch.begin(), rawScratch.begin() + count, range.hi) - 1);
+    }
+    return found;
   }
 
   // Ordinals of the points of an inclusive value range (null: every point)

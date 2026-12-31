@@ -583,6 +583,8 @@ public:
   static inline std::atomic<int64_t> flatRangeFloorSkipsForTests{0};
   // Flat scans of a deferred column that read vector by vector, not in windows.
   static inline std::atomic<int64_t> perVectorScansForTests{0};
+  // Chunks such scans pinned whole, and scans that the pin limit stopped from it.
+  static inline std::atomic<int64_t> scanBlocksForTests{0}, scanBlocksRefusedForTests{0};
   // Same for terminal rescore stages that published a candidate bucket.
   static inline std::atomic<int64_t> parallelRescoreStagesForTests{0};
 
@@ -1137,6 +1139,12 @@ public:
   Query::Weight* createWeight(Query::Context& context, int32_t flags,
                               float multiplier = 1.0f) override;
 
+  static void refuseRawMembership(Query::SupplierExecutionMode mode) {
+    if (mode == Query::SupplierExecutionMode::RAW_MEMBERSHIP) {
+      throw std::logic_error("raw membership cannot consume a selection among live documents");
+    }
+  }
+
   class Weight final : public Query::Weight {
     KnnQuery& query;
     float boost;
@@ -1219,7 +1227,7 @@ public:
       Query::ScorerSupplier* scorerSupplierImpl(
           MemPool& target, IndexReader::Segment& segment,
           Query::SupplierExecutionMode executionMode) override {
-        unused(executionMode);
+        refuseRawMembership(executionMode);
         if ((size_t)segment.ord >= perSegHits.size()) return nullptr;
         auto& hits = perSegHits[(size_t)segment.ord];
         if (hits.empty()) return nullptr;
@@ -2296,7 +2304,8 @@ public:
     Query::ScorerSupplier* scorerSupplierImpl(
         MemPool& target, IndexReader::Segment& segment,
         Query::SupplierExecutionMode executionMode) override {
-      unused(target, segment, executionMode);
+      unused(target, segment);
+      refuseRawMembership(executionMode);
       return nullptr;
     }
 
@@ -2883,9 +2892,10 @@ public:
       // scoring. These are one-pass reads: under pressure the cache takes the
       // windows the scan is done with before other data. Ranks may move
       // anywhere; an ascending scan loads each window once. A sparser walk reads
-      // vector by vector, and RowReadAhead advises the vectors of each batch
+      // the vectors it wants, and RowReadAhead advises those of each batch
       // ahead, so it fills only what it reads rather than windows it mostly
-      // skips.
+      // skips. The cache fills whole chunks, so it pins every vector of the
+      // chunks it needs at once.
       class ScanWindows {
         VectorReader& vr;
         int64_t stride;
@@ -2894,6 +2904,11 @@ public:
         int64_t aheadWindows;
         bool perVector;
         int64_t aheadRank;
+        // A block: the vectors pinned with one (VectorReader::rowsPinnedWith).
+        static constexpr int32_t SCOPE_BLOCKS = 8;
+        bool pinBlocks;  // perVector, until the request's pin limit refuses a block
+        int32_t scopeBlocks = 0;  // pinned in pins
+        std::unique_ptr<ShortReadScope> olderPins;  // the SCOPE_BLOCKS blocks before
         int64_t begin = 0, end = 0, advised = -1;
         const char* base = nullptr;
         std::unique_ptr<ShortReadScope> pins;  // the loaded window
@@ -2906,6 +2921,28 @@ public:
 
         static void finished(const std::optional<ReadRange>& range) noexcept {
           if (range) range->file().finishedReading(range->extent());
+        }
+
+        LUXIR_NOINLINE bool loadBlock(int64_t rank) {
+          auto [from, to] = vr.rowsPinnedWith(rank);
+          try {
+            if (!pins || scopeBlocks == SCOPE_BLOCKS) {
+              olderPins = std::move(pins);
+              pins = std::make_unique<ShortReadScope>();
+              scopeBlocks = 0;
+            }
+            base = pins->scope().pin(vr.rowRange(from, to)).data();
+          } catch (const ResourceExhaustedError& e) {
+            if (e.code != "request_pin_limit_exceeded") throw;
+            begin = end = 0;
+            scanBlocksRefusedForTests.fetch_add(1, std::memory_order_relaxed);
+            return pinBlocks = false;
+          }
+          scopeBlocks++;
+          scanBlocksForTests.fetch_add(1, std::memory_order_relaxed);
+          begin = from;
+          end = to;
+          return true;
         }
 
         LUXIR_NOINLINE void load(int64_t rank) {
@@ -2957,6 +2994,7 @@ public:
             aheadWindows(std::max<int64_t>(1, tuning.scanAheadBytes / (rows * stride))),
             perVector(vr.deferred() && expectedVectors * 2 < (rankEnd < 0 ? numVals : std::min(rankEnd, numVals)) - rankBegin) {
           if (perVector) perVectorScansForTests.fetch_add(1, std::memory_order_relaxed);
+          pinBlocks = perVector;
           aheadRank = (rankEnd < 0 ? numVals : std::min(rankEnd, numVals)) - 1;
           if (!vr.deferred()) {
             rows = numVals;
@@ -2980,10 +3018,33 @@ public:
           if (vr.deferred() && !perVector) ahead.disable();
         }
 
-        // The view is valid until the next call (a deferred reader's rule).
+        LUXIR_INLINE bool holds(int64_t rank) const { return (uint64_t)(rank - begin) < (uint64_t)(end - begin); }
+
+        // How many keep() calls a kept row outlives: each pins one block at most.
+        static constexpr size_t KEPT_ROWS = 8;
+        static_assert(KEPT_ROWS <= (size_t)SCOPE_BLOCKS);
+
+        // rank's bytes, valid through the next KEPT_ROWS calls of keep(), or
+        // null when reading them would let go of rows kept before: use those,
+        // then read this one with at().
+        LUXIR_INLINE const char* keep(int64_t rank) {
+          if (!holds(rank)) [[unlikely]] {
+            if (!pinBlocks || !loadBlock(rank)) return nullptr;
+          }
+          return base + (size_t)(rank - begin) * (size_t)stride;
+        }
+
+        // The view is valid until the next call (a deferred reader's rule),
+        // which also ends the rows kept before.
         LUXIR_INLINE std::string_view at(int64_t rank) {
-          if (perVector) return vr.rowAtRank(rank);
-          if ((uint64_t)(rank - begin) >= (uint64_t)(end - begin)) [[unlikely]] load(rank);
+          if (!holds(rank)) [[unlikely]] {
+            if (!perVector) load(rank);
+            else if (!pinBlocks || !loadBlock(rank)) {
+              pins.reset();
+              olderPins.reset();
+              return vr.rowAtRank(rank);
+            }
+          }
           return std::string_view(base + (size_t)(rank - begin) * (size_t)stride, (size_t)stride);
         }
       };
@@ -3112,6 +3173,29 @@ public:
         };
         int64_t first = probeRank(1), second = probeRank(3);
         ahead.probe({first, second});
+        // Members jump between ranks, out of the hardware prefetcher's reach,
+        // so single vectors wait here while the CPU loads them.
+        struct Waiting { int32_t doc; int64_t rank; const char* row; };
+        std::array<Waiting, ScanWindows::KEPT_ROWS> waiting;
+        size_t queued = 0, taken = 0;
+        auto scoreWaiting = [&]() LUXIR_INLINE {
+          const auto& next = waiting[taken++ % waiting.size()];
+          emit(next.doc, [&]() LUXIR_INLINE {
+            vectorsScored++;
+            return VectorEngineHit{scorer.score({next.row, (size_t)vr.valueBytes()}, 0.0f), segOrd, next.rank};
+          });
+        };
+        auto scoreSoon = [&](int32_t doc, int64_t rank) LUXIR_INLINE {
+          if (queued - taken == waiting.size()) scoreWaiting();
+          const char* row = vectors.keep(rank);
+          if (row == nullptr) [[unlikely]] {
+            while (taken < queued) scoreWaiting();
+            scoreRun<false>(vectors, scorer, emit, vectorsScored, doc, rank, rank + 1);
+            return;
+          }
+          for (int32_t i = 0; i < std::min(vr.valueBytes(), RESCORE_PREFETCH_BYTES); i += 64) __builtin_prefetch(row + i);
+          waiting[queued++ % waiting.size()] = {doc, rank, row};
+        };
         int64_t pos = 0;
         visitMembers([&](int32_t doc) LUXIR_INLINE {
           if constexpr (Sparse) sparseMaps++;
@@ -3152,8 +3236,11 @@ public:
           if (rank < 0) return;
           if constexpr (Multi) multiMaps++;
           auto [begin, end] = valueRange(rank);
-          if (!pooledInRun(elig, begin, end)) scoreRun<Multi>(vectors, scorer, emit, vectorsScored, doc, begin, end);
+          if (pooledInRun(elig, begin, end)) return;
+          if constexpr (Multi) scoreRun<true>(vectors, scorer, emit, vectorsScored, doc, begin, end);
+          else scoreSoon(doc, begin);
         });
+        while (taken < queued) scoreWaiting();
         VectorSearchWork work;
         work.domainDocs = count; work.exactVectors = vectorsScored;
         work.sparseMaps = sparseMaps; work.multiMaps = multiMaps;

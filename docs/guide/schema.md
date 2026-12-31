@@ -422,6 +422,56 @@ POST /collections/catalog/_search
 An explicit definition overrides a template for that field. You can also
 define every field individually if the field names are known in advance.
 
+## Synonym sets
+
+Store named sets in the collection schema to reuse them in
+[instant searches](typo-tolerance.md#synonyms). A set does nothing until a
+search names it. Each set holds the same entries you can write inline.
+
+```http
+POST /collections/furniture/_schema?mode=set
+
+{
+  "synonyms": {
+    "products": [
+      ["couch","sofa"],
+      {"from":"ceiling lamp","to":"ceiling light","weight":0.7}
+    ]
+  }
+}
+```
+
+If you indexed the furniture in the [synonyms example](typo-tolerance.md#synonyms),
+try the stored set alongside an inline entry.
+
+```http
+POST /collections/furniture/_search
+
+{
+  "query": {"instant_query": {
+    "q":"couch",
+    "fields":["title_t"],
+    "synonyms":["products",["desk","writing table"]]
+  }},
+  "fields":["id"]
+}
+```
+
+The search uses the set from its schema snapshot. Use `"synonyms":"products"`
+when the search needs just one set. Unknown names are errors. Write the entries
+of a set directly in its array. A set cannot name another set.
+
+`mode=set` replaces each named set in the body and keeps the others. An empty
+array keeps the name with no entries. To remove a name, fetch the authored
+schema, omit the name, and write it back with `mode=replace_all`. The authored
+and resolved views both show the entries.
+
+Use `expected_generation` on a schema write to protect against concurrent
+changes. Get the `generation` from the last schema write or from
+`GET /collections/furniture/_schema?view=resolved`. If it is `42`, pass
+`?expected_generation=42`. A write against a different generation returns
+HTTP 409. In gRPC, both GetSchema and SetSchema return `generation`.
+
 ## Define fields
 
 Use `POST` to define fields. The default, `mode=set`, sets each named
@@ -956,6 +1006,11 @@ A tokenizer is followed by the configured token filters:
 | `kstem` | Filter: KStem English stemming; optional `possessive` parameter. |
 | `stop` | Filter: remove tokens in the required non-empty `params.words` list. |
 
+`unicode_word` writes U+2018 and U+2019 as ASCII apostrophes (U+0027) in
+the words that retain them under UAX#29. Word boundaries, offsets, and positions
+follow the original text. Bare query literals, such as prefixes, get the same
+character mapping without word segmentation.
+
 A field's analyzer runs at both index and query time. A query can analyze its
 text with a [named analyzer](#named-analyzers) instead through the
 [query-time analyzer](query-reference.md#query-time-analyzer) option.
@@ -1125,7 +1180,7 @@ A larger `k1` lets repeated terms keep adding score; `0` scores presence only.
 where there are no length norms (`norms: false` or `index_options: "docs"`).
 
 ```json
-{"fields": {"title": {"type": "text", "k1": 0.9, "b": 0.3}}}
+{"fields": {"body": {"type": "text", "k1": 0.9, "b": 0.4}}}
 ```
 
 Both are inherited like other properties and are read at query time, so a
@@ -1628,6 +1683,12 @@ GET /collections/authors/_schema?view=resolved
           "type": "string"
         },
         "self": {
+          "analysis_coverage": {
+            "other": {"segments": 0, "documents": 0},
+            "same": {"segments": 1, "documents": 2},
+            "status": "same",
+            "unknown": {"segments": 0, "documents": 0}
+          },
           "analyzer": {
             "filters": ["nfkc_cf", "fold"],
             "tokenizer": "unicode_word"
@@ -1669,11 +1730,21 @@ field.) The resolved view is diagnostic, not a schema write body. It contains:
 | `introduced_generation` | Start of this representation's current continuous availability. Redefining a representation or removing and re-adding its label starts a new introduction. |
 | `oldest_generation` | Minimum schema generation across all committed live segments, even those lacking this field; `null` for an empty index. |
 | `coverage_complete` | True for an empty index or when that minimum reaches the introduction generation. |
+| `analysis_coverage` (indexed TEXT) | Compares each segment's analysis fingerprint with the current representation. Each of `same`, `other`, and `unknown` gives a count of contributing `segments` and live `documents` with the field. `status` is the nonempty bucket's name, `mixed` when more than one bucket is populated, or `empty` when none is populated. |
 
 Coverage is derived from segment schema generations, not from counting
 documents that contain the field. Merges keep the minimum input generation and cannot establish
 backfill. Deleting some documents from an old segment does not refine its
 generation.
+
+Analysis coverage includes the effective analyzer, component versions, and
+`long_terms`. It ignores segments with no live documents for this indexed
+representation. A different fingerprint goes in `other`. A merge of different
+fingerprints or an analyzer component without a version goes in `unknown`.
+The documents counted for a merged unknown segment share that classification
+because the segment has one fingerprint for the entire field. Reindexing
+re-establishes analysis coverage. For nested fields, the document counts are
+live rows in the field's nested space.
 
 ### Changes to a live collection
 

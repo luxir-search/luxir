@@ -41,6 +41,7 @@
 #include "luxir/query/TermRangeQuery.h"
 #include "luxir/search/TermHeadsCache.h"
 #include "luxir/search/WordRows.h"
+#include "luxir/search/ColumnCodes.h"
 
 namespace luxir {
 
@@ -61,6 +62,12 @@ WordRowsSearch& Query::PlanningContext::wordRows() {
   auto& rows = requestWordRows ? *requestWordRows : ownWordRows;
   if (!rows) rows = std::make_shared<WordRowsSearch>();
   return *rows;
+}
+
+ColumnCodesSearch& Query::PlanningContext::columnCodes() {
+  auto& codes = requestColumnCodes ? *requestColumnCodes : ownColumnCodes;
+  if (!codes) codes = std::make_shared<ColumnCodesSearch>();
+  return *codes;
 }
 
 AllQuery::Weight* AllQuery::createWeight(Context& context, int32_t flags,
@@ -515,7 +522,8 @@ Query* PhrasePrefixQuery::mergeOpenWords(MemPool& pool, std::span<Query*> leaves
     if (word == seen.end()) {
       words[groups++] = {.form = leaf.prefix, .group = group, .unfinished = true};
     }
-    fields[i] = {.name = leaf.field, .weight = weights[i], .group = group};
+    fields[i] = {.name = leaf.field, .weight = weights[i], .group = group,
+                 .prefixLengthWeight = leaf.prefixLengthWeight.value_or(TypedWords::Field::DEFAULT_PREFIX_LENGTH_WEIGHT)};
     exact[i] = weights[i] == 1.0f ? leaf.limitFallback : pool.make<BoostQuery>(leaf.limitFallback, weights[i]);
   }
   TypedWords typed{pool.make_span<TypedWords::Place>(1), fields, words.first(groups)};
@@ -559,7 +567,8 @@ const PhrasePrefixQuery::Rewrite& PhrasePrefixQuery::logicalRewrite(Context& con
     if (terms.empty()) {
       auto fields = context.pool.make_span<TypedWords::Field>(1);
       auto words = context.pool.make_span<TypedWords::Word>(1);
-      fields.front().name = field;
+      fields.front() = {.name = field,
+                        .prefixLengthWeight = prefixLengthWeight.value_or(TypedWords::Field::DEFAULT_PREFIX_LENGTH_WEIGHT)};
       words.front() = {.form = prefix, .unfinished = true};
       TypedWords typed{context.pool.make_span<TypedWords::Place>(1), fields, words};
       typed.rules.loosest = Reading::TYPED;

@@ -6,6 +6,7 @@
 #include "luxir/api/build.h"
 #include "luxir/api/luxir_index.hpp"
 #include "luxir/api/padded_input.h"
+#include "luxir/query/Synonyms.h"
 #include "luxir/util/log.h"
 #include <algorithm>
 
@@ -98,14 +99,36 @@ void Schema::inheritIntroductions(const Schema* previous) {
     }
     introducedGen.emplace(name, gen);
   }
-  // A field without its type has no outputs to sign; keep what they had.
-  if (previous) {
-    for (const auto& [name, gen] : previous->introducedGen) {
-      auto split = name.rfind("__");
-      if (split == std::string::npos || introducedGen.contains(name)) continue;
-      auto root = findRoot(std::string_view(name).substr(0, split));
-      if (root.owner && root.owner->plugin && !root.owner->plugin->registered) introducedGen.emplace(name, gen);
+  if (!previous) return;
+  auto definition = [](const Schema& schema, const FieldSignatures& signatures, std::string_view name) {
+    auto it = signatures.find(name);
+    auto* type = it == signatures.end() ? schema.getFieldTypePtr(name) : nullptr;
+    if (type) it = signatures.find(type->name());
+    return it == signatures.end() ? nullptr : &it->second;
+  };
+  auto inherit = [&](const std::string& name) {
+    if (introducedGen.contains(name)) return;
+    const auto* now = definition(*this, current, name);
+    if (!now) {
+      // It stays known, as it can get one again, from a template that may be older.
+      introducedGen.emplace(name, previous->introductionVersion(name));
+      return;
     }
+    // A field that is no longer declared can have the definition of a template from here on,
+    // which may be older than the field's last one.
+    const auto* old = definition(*previous, before, name);
+    auto root = findRoot(std::string_view(name).substr(0, name.rfind("__")));
+    bool same = old && (old->properties == now->properties
+                        || readsPluginData(root.owner ? root.owner->plugin.get() : nullptr, *old, *now));
+    auto version = same ? previous->introductionVersion(name) : binding.version;
+    if (version != introductionVersion(name)) introducedGen.emplace(name, version);
+  };
+  for (const auto& [name, _] : previous->introducedGen) {
+    if (introducedGen.contains(name)) continue;
+    inherit(name);
+    // The template can have variants that the field did not have.
+    auto owner = findRoot(name).owner;
+    if (owner) for (const auto& [label, _] : owner->variants) inherit(name + "__" + label);
   }
 }
 
@@ -211,6 +234,10 @@ size_t Schema::estimatedBytes() const {
       + binding.scope.capacity() + binding.name.capacity();
   bytes += fieldTypeMap.bucket_count() * sizeof(map_type::value_type);
   bytes += logicalFields.bucket_count() * sizeof(logical_map::value_type);
+  // The objects shared by these maps charge their own storage once.
+  for (const auto& [name, set] : synonymSets) {
+    bytes += sizeof(decltype(synonymSets)::value_type) + 3 * sizeof(void*) + name.capacity();
+  }
   for (const auto& [name, version] : introducedGen)
     bytes += sizeof(decltype(introducedGen)::value_type) + 3 * sizeof(void*) + name.capacity();
   std::set<const FieldType*> types;

@@ -145,9 +145,10 @@ public:
     warnIfFittedTermsReachable(context, field, *fittedPolicy, [] { return true; });
   }
 
-  // Expansions are unknown without the dictionary; field absence proves it.
+  // Expansions are unknown without the dictionary, but all start with the
+  // exact prefix.
   MatchState mayMatch(const CatalogSummaryView& view) const override {
-    return proof::termsMatch(view, field);
+    return proof::prefixMatch(view, field, term.substr(0, fuzzy_units::prefixBytes(term, prefixLength)));
   }
 
   // Scoring-only choices (the top-terms flavors) stay out of the key; what

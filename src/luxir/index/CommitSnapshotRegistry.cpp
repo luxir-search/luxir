@@ -139,7 +139,8 @@ std::vector<std::string> CommitSnapshotRegistry::openLocalSnapshot(bool verify) 
     {
       FileVerification verification;
       try {
-        observed = CorruptionMarker::read(dir, manifest.listingOf(dir));
+        observed = manifest.avoidListing(dir) ? CorruptionMarker::read(dir)
+                                              : CorruptionMarker::read(dir, manifest.listingOf(dir));
         verification.open(dir, snapshot->files, verify, observed.suspects);
       } catch (...) {
         if (!changed()) throw;
@@ -237,9 +238,26 @@ void CommitSnapshotRegistry::sweepOrphans(Manifest& manifest, uint64_t writerEpo
               manifest.generation, manifest.highestGeneration);
     return;
   }
-  // The open's listing supplies best-effort cleanup candidates. Late files
-  // from older epochs stay for a later sweep.
-  auto listing = manifest.listingOf(dir);
+  sweepOrphans(manifest.listingOf(dir), writerEpoch);
+}
+
+void CommitSnapshotRegistry::sweepOrphans(const CommitSnapshot& opened, uint64_t writerEpoch) {
+  std::vector<Directory::FileInfo> listing;
+  dir.listFiles(listing);
+  // A merge can still read, and its output reference, files of the opened
+  // commit that a later commit dropped. The writer retires those itself.
+  boost::unordered_flat_set<std::string_view> owned;
+  for (const auto& file : opened.files) owned.insert(file.name);
+  auto root = opened.manifestName();
+  owned.insert(root);
+  std::erase_if(listing, [&](const auto& file) { return owned.contains(file.name); });
+  sweepOrphans(std::move(listing), writerEpoch);
+}
+
+void CommitSnapshotRegistry::sweepOrphans(std::vector<Directory::FileInfo> listing, uint64_t writerEpoch) {
+  // The listing supplies best-effort cleanup candidates. Late files from
+  // older epochs stay for a later sweep. The writer's own files are never
+  // candidates: it may have committed since the open.
   std::erase_if(listing, [&](const auto& file) {
     auto epoch = Manifest::fileEpoch(file.name);
     return !epoch || epoch >= writerEpoch;

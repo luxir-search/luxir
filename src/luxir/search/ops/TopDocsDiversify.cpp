@@ -28,16 +28,6 @@ MergeableCollector* MergeableCollector::mergeDiversified(MergeableCollector* a, 
   return a;
 }
 
-void TopDocsReq::CalcBase::configureDiversify() {
-  auto& op = thisOp();
-  collectorMerger.creator = [&op]() {
-    auto* collector = new MergeableCollector(op.topCount, op.sortPlan, op.view.get(),
-                                            op.requestNeedsScores, *op.diversify);
-    if (collector->useFieldSort) collector->diverseFieldCollector->primaryValues = op.sortValues;
-    return collector;
-  };
-}
-
 SearchOp::Calculator* TopDocsReq::createDiversifyCalculator(
     Calculator* parent, int64_t slot, int64_t numSlots, const StructuralConstraint* scope) {
   if (scope && domainVariants.hasResetVariants()) {
@@ -47,7 +37,7 @@ SearchOp::Calculator* TopDocsReq::createDiversifyCalculator(
 }
 
 void TopDocsReq::fillDiversifyResponse(CalcBase& calc, MergeableCollector& data) {
-  auto extra = rowColumns();
+  auto extra = extraColumns();
   auto emit = [&](auto& collector) {
     auto docs = pageRows(collector.sort(), pageEnd);
     auto target = [&](SearchResponse* response) -> api::DocList& {
@@ -64,8 +54,8 @@ void TopDocsReq::fillDiversifyResponse(CalcBase& calc, MergeableCollector& data)
         calc.onlyInFinalResponse() ? DocEmission::FINAL_RESPONSE : DocEmission::STREAM,
         {}, false, false, extra, decorators, &sortPlan);
   };
-  if (data.useFieldSort) calc.withPage(data, *data.diverseFieldCollector, emit);
-  else calc.withPage(data, *data.diverseScoreCollector, emit);
+  if (data.useFieldSort) calc.withRankedRows(data, *data.diverseFieldCollector, emit);
+  else calc.withRankedRows(data, *data.diverseScoreCollector, emit);
 }
 
 } // namespace luxir

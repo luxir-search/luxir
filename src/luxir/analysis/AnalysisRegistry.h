@@ -41,6 +41,7 @@ private:
   std::map<std::string, std::unique_ptr<Preset>, std::less<>> analyzers;
   bool isFrozen = false;
 
+  static std::string unicodeAnalysisVersion(std::string_view version);
   void registerBuiltins();
   void registerBuiltinCharFilters();
 

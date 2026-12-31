@@ -29,6 +29,7 @@ struct TermHeadsPolicy {
   using BuildInfo = TermHeads::Counter;
   static constexpr double twoEdits = 10;
   static constexpr MetricStage stage = MetricStage::FUZZY_TABLE_BUILD;
+  static constexpr std::string_view limitOption = "search.fuzzy-tables-max-bytes";
 
   // The original fuzzy break-even in units of dictionary work. A full
   // two-edit lookup costs about ten single-edit lookups.
@@ -38,7 +39,6 @@ struct TermHeadsPolicy {
   // Fuzzy demand applies to the field across all of its dictionaries.
   static double admissionWork(double, double fieldWork) { return fieldWork; }
   static bool paysFor(double lost, double saving) { return lost <= saving / 2; }
-  static SegmentTableSize estimatedBytes(const DecodedFieldRecord& field, int32_t);
   static auto build(SegmentTableCache<TermHeadsPolicy>::BuildContext&, PostingsReader&,
                     const DecodedFieldRecord&, int64_t width)
       -> SegmentTableCache<TermHeadsPolicy>::BuildContext::Result;

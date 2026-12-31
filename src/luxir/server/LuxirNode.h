@@ -140,7 +140,8 @@ public:
     bool created;
   };
   // Publishes the change, using it as the initial schema on an auto-created collection.
-  SchemaPublication updateSchema(const CollectionId& id, const api::SchemaDef& def, api::SchemaRequest_::Mode mode);
+  SchemaPublication updateSchema(const CollectionId& id, const api::SchemaDef& def, api::SchemaRequest_::Mode mode,
+                                 std::optional<uint64_t> expectedGeneration = {});
 
   std::shared_ptr<Collection> createCollection(const CollectionId& id, const api::SchemaDef* schema = nullptr);
   std::shared_ptr<Collection> createCollection(std::string_view name, const api::SchemaDef* schema = nullptr) {
@@ -215,6 +216,7 @@ public:
 
   TermHeadsCache& getTermHeads() { return *termHeads; }
   WordRowsCache& getWordRows() { return *wordRows; }
+  ColumnCodesCache& getColumnCodes() { return *columnCodes; }
 
   // Every transport admits updates through this before submitting them.
   UpdateAdmission& getUpdateAdmission() { return updateAdmission; }
@@ -245,7 +247,8 @@ private:
   // Query work.  Workers: server.workers (resolveWorkers(); at least
   // one, since an arena of only reserved slots never serves enqueued tasks).
   // Plus a reserved slot per thread that enters from outside (each configured
-  // HTTP shard and the embedding thread; gRPC threads only enqueue), so an
+  // HTTP shard, the embedding thread and the search scheduler's light threads;
+  // gRPC threads only enqueue), so an
   // execute() from a transport thread always finds a free slot instead of handing its
   // functor to the arena and blocking behind arena backlog.  Reserved slots
   // are seats, not threads: they add no workers.  Workers that run out of
@@ -257,7 +260,7 @@ private:
   int controlThreads;
   int pluginControlThreads;
   int reservedSlots;
-  std::atomic<int> arenaEntrants{1};  // the embedding thread; see ArenaEntrants
+  std::atomic<int> arenaEntrants;  // the embedding thread and the light ones; see ArenaEntrants
   oneapi::tbb::task_arena taskArena;
 
   // Labels arena worker threads for ps/top/gdb. Masters (transport threads
@@ -299,6 +302,7 @@ private:
   IndexRamBudget indexRamBudget;
   const std::shared_ptr<TermHeadsCache> termHeads = std::make_shared<TermHeadsCache>(indexArena, metrics);
   const std::shared_ptr<WordRowsCache> wordRows;
+  const std::shared_ptr<ColumnCodesCache> columnCodes;
   // Limits set from the resolved config in the constructor.  Declared ahead
   // of the collections: tickets of messages a closing writer drains release
   // into it.

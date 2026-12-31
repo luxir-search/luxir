@@ -462,8 +462,9 @@ public:
   static inline std::atomic<bool> throwOnNodeStateCreation{false};
 
   static void registerFilter(Registries& r, std::string name,
-                             std::unique_ptr<TokenStream> (*make)(std::unique_ptr<TokenStream>)) {
-    r.analysis.addFilter(name, [name, make](const api::AnalyzerComponent& def) {
+                             std::unique_ptr<TokenStream> (*make)(std::unique_ptr<TokenStream>),
+                             std::string_view version = {}) {
+    r.analysis.addFilter(name, [name, make, version = std::string(version)](const api::AnalyzerComponent& def) {
       noParams(def);
       struct Factory : TokenFilterFactory {
         std::unique_ptr<TokenStream> (*make)(std::unique_ptr<TokenStream>);
@@ -473,6 +474,7 @@ public:
       };
       auto factory = std::make_unique<Factory>();
       factory->name = name;
+      factory->version = version;
       factory->make = make;
       return std::unique_ptr<TokenFilterFactory>(std::move(factory));
     });
@@ -483,7 +485,7 @@ public:
   void registerComponents(Registries& r) override {
     registerFilter(r, "example_stack_x", [](std::unique_ptr<TokenStream> source) -> std::unique_ptr<TokenStream> {
       return std::make_unique<StackXFilter>(std::move(source));
-    });
+    }, "1");
     r.analysis.addFilter("example_reverse", [](const api::AnalyzerComponent& def) {
       noParams(def);
       struct Factory : TokenFilterFactory {

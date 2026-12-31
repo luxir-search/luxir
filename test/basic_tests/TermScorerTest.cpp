@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -34,6 +35,7 @@
 #include "luxir/query/ForcePrepareQuery.h"
 #include "luxir/search/Collector.h"
 #include "luxir/reader/PosEnum.h"
+#include "luxir/util/thread.h"
 
 
 using namespace luxir;
@@ -65,6 +67,20 @@ static_assert(HasAdvanceDocOnly<DocsFreqEnum>);
 static_assert(HasIntoBitSet<DocsFreqEnum>);
 
 constexpr int32_t kMaxScoreDisjunctionSegDocs = 3 * Postings::DOCS_BLOCK_SIZE + 40;
+
+std::vector<TopDocsCollector::ScoreDoc> sortedCollectorDocs(TopDocsCollector& collector) {
+  auto docs = collector.sort();
+  std::vector<TopDocsCollector::ScoreDoc> out(docs.begin(), docs.end());
+  std::sort(out.begin(), out.end(), TopDocsCollector::scoreAndDocComp);
+  return out;
+}
+
+void appendRepeatedTerm(std::string& body, std::string_view term, int32_t count) {
+  for (int32_t i = 0; i < count; i++) {
+    if (!body.empty()) body.push_back(' ');
+    body.append(term);
+  }
+}
 
 class TermScorerTest : public LuxirTest {
 protected:
@@ -112,6 +128,7 @@ protected:
   static constexpr int32_t capacity = DocsEnumMeta::L1_DOCS;
   static constexpr int32_t latePosting = 2 * capacity;
   static constexpr int32_t split = 8501;
+  static constexpr int32_t sparseStep = 101;  // few enough docs to lead a common term
   static constexpr float noFloor = std::numeric_limits<float>::lowest();
   CollectionHelper helper{"term_scored_domain"};
 
@@ -207,7 +224,7 @@ protected:
       id.index(inverter, std::to_string(doc));
       if (doc == 0) edge.index(inverter, "early");
       if (doc == latePosting) edge.index(inverter, "late");
-      if (doc % 77 == 0) {
+      if (doc % sparseStep == 0) {
         title.index(inverter, doc % 4 == 0 ? "sparse dense" : "sparse");
       } else if (doc % 4 == 0) {
         title.index(inverter, "dense");
@@ -246,8 +263,8 @@ TEST_F(TermScorerDomainTest, NestedRankingMatchesPull) {
     if (mask) child.matchFilter("tag_w", "mask");
     req->execute(false);
     EXPECT_TRUE(req->ok()) << req->errorMsg();
-    bool array = !pull && parentTerm == "sparse";
-    expectRoute(array, !pull && !array);
+    bool arrayLeads = !pull && parentTerm == "sparse" && term == "hot";
+    expectRoute(arrayLeads, !pull && !arrayLeads);
     const auto* parentDocs = req->docList("parent");
     const auto* docs = parentDocs == nullptr ? nullptr : parentDocs->ops.at("ranked")->docList();
     EXPECT_TRUE(docs && docs->found && !docs->found_gte && !docs->found_estimated);
@@ -266,7 +283,7 @@ TEST_F(TermScorerDomainTest, NestedRankingMatchesPull) {
   for (auto parent : {"sparse", "dense"}) {
     for (bool mask : {false, true}) {
       SCOPED_TRACE(::testing::Message() << parent << " mask=" << mask);
-      int32_t mod = std::string_view(parent) == "sparse" ? 77 : 4;
+      int32_t mod = std::string_view(parent) == "sparse" ? sparseStep : 4;
       int64_t expected = 0;
       for (int32_t doc = 0; doc < maxDoc; doc += mod) {
         expected += doc != deleted && doc % 5 != 0 && (!mask || doc % 3 != 0);
@@ -312,15 +329,14 @@ TEST_F(TermScorerDomainTest, CompetitiveFilteredFillMatchesScalar) {
   EXPECT_GT(filtered->skippedBlocks(), 0);
 }
 
-TEST_F(TermScorerDomainTest, ArrayWindowsResumeAcrossFullBatchAndBoundedRanges) {
+TEST_F(TermScorerDomainTest, NonLeadingArrayWindowsStayBoundedWhenTheFloorRises) {
   Scorers scorers(helper);
   ASSERT_EQ(1u, scorers.reader->segments().size());
   ASSERT_EQ(maxDoc, scorers.segment().maxDoc());
   std::vector<int32_t> candidates;
-  for (int32_t doc = 0; doc < maxDoc; doc += 2) {
-    if (doc != deleted) candidates.push_back(doc);
+  for (int32_t doc = 0; doc < maxDoc; doc++) {
+    if (doc != deleted && doc % 4 != 1) candidates.push_back(doc);
   }
-  int32_t fullBatchEnd = candidates[capacity - 1] + 1;
   ArrDocSet array(std::move(candidates));
   float floor = scorers.competitiveFloor();
   for (Mask mode : {Mask::NONE, Mask::FILL, Mask::PROBE}) {
@@ -332,20 +348,67 @@ TEST_F(TermScorerDomainTest, ArrayWindowsResumeAcrossFullBatchAndBoundedRanges) 
     int32_t next = bulk.scoreNextWindow(first, &array, 0, split, noFloor);
     ASSERT_GT(next, 0);
     ASSERT_LT(next, split);
-    EXPECT_EQ(mode == Mask::FILL ? array.docs().front() + capacity : fullBatchEnd, next);
+    EXPECT_LE(first.max - first.min, capacity);
     ScoredDocs actual;
     appendWindow(actual, first);
-    collectWindows(actual, bulk, array, next, split, noFloor, mode == Mask::FILL);
-    collectWindows(actual, bulk, array, split, maxDoc, floor, mode == Mask::FILL);
+    collectWindows(actual, bulk, array, next, split, noFloor, true);
+    collectWindows(actual, bulk, array, split, maxDoc, floor, true);
     EXPECT_EQ(scorers.pullScores(array, mode, split, floor), actual);
-    expectRoute(true, false);
+    expectRoute(false, true);
+  }
+}
+
+TEST_F(TermScorerDomainTest, CallerAndBorrowedArraysLeadUpToTheSameSize) {
+  Scorers scorers(helper);
+  constexpr int32_t most = (maxDoc - 1) / TermQuery::kArrayLeadDensityInverse;
+  ASSERT_FALSE(filterDensityBelow(most, maxDoc, kMaskFilterDensityInverse));
+  ASSERT_LE(most * TermQuery::kArrayLeadPostingsRatio, scorers.makeTerm()->docsEnum.numDocs());
+  std::vector<int32_t> parentDocs;
+  for (int32_t doc = 0; doc < maxDoc; doc++) {
+    if (doc % 7 != 0) parentDocs.push_back(doc);
+  }
+  ArrDocSet parent(std::move(parentDocs));
+  for (int32_t card : {most, most + 1}) {
+    std::vector<int32_t> docs, restricted;
+    for (int32_t i = 0; i < card; i++) {
+      int32_t doc = i * (maxDoc / card) + 1;
+      docs.push_back(doc);
+      if (doc % 7 != 0) restricted.push_back(doc);
+    }
+    ArrDocSet exact(std::move(docs)), both(std::move(restricted));
+    for (bool borrowed : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "card=" << card << " borrowed=" << borrowed);
+      auto expected = scorers.pullScores(borrowed ? both : exact, Mask::NONE, maxDoc, noFloor);
+      ASSERT_FALSE(expected.empty());
+      SkipStatsScope stats;
+      TermQuery::TermBulkScorer bulk(scorers.pool, scorers.makeTerm(), maxDoc);
+      if (borrowed) {
+        ASSERT_TRUE(bulk.attachWindowFilter(scorers.pool.make<WindowFilter>(scorers.pool, exact)));
+      }
+      ScoredDocs actual;
+      bool leads = card == most;
+      collectWindows(actual, bulk, borrowed ? parent : exact, 0, maxDoc, noFloor, !leads);
+      EXPECT_EQ(expected, actual);
+      expectRoute(leads, !leads);
+
+      // A term with few postings leads an array of either size.
+      TermQuery sparse("title_w", "sparse");
+      auto* rare = (TermQuery::Scorer*) sparse.createWeight(scorers.context, Query::NEED_SCORES)
+          ->createScorer(scorers.pool, scorers.segment());
+      ASSERT_LT(rare->docsEnum.numDocs(), card * TermQuery::kArrayLeadPostingsRatio);
+      SkipStatsScope rareStats;
+      TermQuery::TermBulkScorer rareBulk(scorers.pool, rare, maxDoc);
+      ScoredDocs unused;
+      collectWindows(unused, rareBulk, exact, 0, maxDoc, noFloor, true);
+      expectRoute(false, true);
+    }
   }
 }
 
 TEST_F(TermScorerDomainTest, ArrayBatchesSkipToKnownPostingOrEnd) {
   Scorers scorers(helper);
-  std::vector<int32_t> candidates(latePosting + 16);
-  std::iota(candidates.begin(), candidates.end(), 0);
+  std::vector<int32_t> candidates;
+  for (int32_t doc = 0; doc <= latePosting; doc += 512) candidates.push_back(doc);
   ArrDocSet array(std::move(candidates));
   for (auto [token, maxWindows] : {std::pair{"early", 1}, std::pair{"late", 2}}) {
     SCOPED_TRACE(token);
@@ -366,6 +429,195 @@ TEST_F(TermScorerDomainTest, ArrayBatchesSkipToKnownPostingOrEnd) {
     collectWindows(actual, bulk, array, capacity + 1, maxDoc, noFloor, false);
     EXPECT_EQ(expected, actual);
     EXPECT_LE(SkipStats::termArrayLeadWindows, maxWindows);
+    expectRoute(true, false);
+  }
+}
+
+TEST_F(TermScorerDomainTest, CachedBitmapProbeAndArrayRestrictRareTerm) {
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto& segment = reader->segments()[0];
+  FilterCache cache(FilterCacheConfig{.maxBytes = 1 << 20, .minSegmentDocs = 0, .admissionThreshold = 1});
+  cache.onReaderPublished(*reader);
+  MemPool pool;
+  auto uses = std::make_shared<FilterCache::UseRegistry>(cache, *reader);
+  Query::Context context(pool, *reader, {}, nullptr, {}, uses);
+  TermQuery hot("body_w", "hot"), rare("body_w", "rare");
+  auto* use = context.getFilterUse(hot);
+  ASSERT_NE(nullptr, use);
+  auto build = use->probe(0, FilterCache::Work::nanoseconds(1000000));
+  ASSERT_EQ(FilterCache::Probe::Kind::BUILD, build.kind());
+  auto* filterWeight = hot.createWeight(context, 0);
+  use->publishRaw(0, build, QueryPrep::materialize(*filterWeight, nullptr, segment, nullptr), 1000);
+  auto* cached = use->rawDocSet(0);
+  ASSERT_NE(nullptr, cached);
+  ASSERT_EQ(DocSet::BITSET, cached->type);
+
+  std::vector<int32_t> docs(maxDoc / 50);
+  int32_t start = maxDoc - (int32_t) docs.size();
+  std::iota(docs.begin(), docs.end(), start);
+  ArrDocSet array(std::move(docs));
+  auto* weight = rare.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING);
+  auto* pull = weight->createScorer(pool, segment);
+  ScoredDocs expected;
+  for (int32_t doc = pull->next(); doc != end; doc = pull->next()) {
+    if (array.get(doc) && cached->get(doc)) expected.emplace_back(doc, std::bit_cast<uint32_t>(pull->score()));
+  }
+  ASSERT_FALSE(expected.empty());
+  for (bool probe : {false, true}) {
+    auto* term = (TermQuery::Scorer*) weight->createScorer(pool, segment);
+    DocSet& arraySet = array;
+    WindowFilter mask(pool, probe ? *cached : arraySet, probe);
+    TermQuery::TermBulkScorer bulk(pool, term, maxDoc);
+    ASSERT_TRUE(bulk.attachWindowFilter(&mask));
+    DocSet& parent = probe ? arraySet : *cached;
+    ScoreWindow first;
+    int32_t next = bulk.scoreNextWindow(first, &parent, 0, maxDoc, noFloor);
+    EXPECT_GE(next, start);  // also after an empty first window
+    ScoredDocs actual;
+    appendWindow(actual, first);
+    collectWindows(actual, bulk, parent, next, maxDoc, noFloor, true);
+    EXPECT_EQ(expected, actual);
+  }
+}
+
+TEST_F(TermScorerTest, masksMatchPullAcrossFilterSources) {
+  constexpr int32_t segDocs = 2 * DocsEnumMeta::L1_DOCS + 79;
+  constexpr std::array rates{1, 5, 15, 60, 300, 600};  // per thousand
+  TestIndex testIndex;
+  TestField field(testIndex, "body_w");
+  std::mt19937 random(0x256);
+  for (int32_t seg = 0; seg < 3; seg++) {
+    field.startIndexing();
+    std::vector<int32_t> ranks(segDocs);
+    std::iota(ranks.begin(), ranks.end(), 0);
+    std::shuffle(ranks.begin(), ranks.end(), random);
+    for (int32_t doc = 0; doc < segDocs; doc++) {
+      std::string body = "pad";
+      if (random() % 5 != 0) appendRepeatedTerm(body, "hot", 1 + (int32_t) (random() % 5));
+      for (int32_t rate : rates) {
+        if (ranks[(size_t) doc] < segDocs * rate / 1000) body += " keep" + std::to_string(rate);
+      }
+      if (random() % 5 != 0) body += " gate";
+      field.add(doc, body);
+      if ((doc + seg) % 13 == 0) testIndex.deleteDoc(doc);
+    }
+    testIndex.flush();
+  }
+  field.startReading();
+  auto& reader = *testIndex.reader;
+  ASSERT_EQ(3u, reader.segments().size());
+
+  std::array<std::string, rates.size()> tokens;
+  std::vector<TermQuery> keepQueries;
+  keepQueries.reserve(rates.size());
+  for (size_t i = 0; i < rates.size(); i++) {
+    tokens[i] = "keep" + std::to_string(rates[i]);
+    keepQueries.emplace_back("body_w", tokens[i]);
+  }
+  FilterCache cache(FilterCacheConfig{.maxBytes = 1 << 20, .minSegmentDocs = 0, .admissionThreshold = 1});
+  cache.onReaderPublished(reader);
+  MemPool seedPool;
+  auto registry = std::make_shared<FilterCache::UseRegistry>(cache, reader);
+  Query::Context seedContext(seedPool, reader, {}, nullptr, {}, registry);
+  auto seed = [&](TermQuery& term) {
+    auto* use = seedContext.getFilterUse(term);
+    ASSERT_NE(nullptr, use);
+    auto* weight = term.createWeight(seedContext, 0);
+    for (auto& segment : reader.segments()) {
+      size_t ord = (size_t) segment.ord;
+      auto probe = use->probe(ord, FilterCache::Work::nanoseconds(1000000));
+      ASSERT_EQ(FilterCache::Probe::Kind::BUILD, probe.kind());
+      use->publishRaw(ord, probe, QueryPrep::materialize(*weight, nullptr, segment, nullptr), 1000);
+    }
+  };
+  TermQuery hot("body_w", "hot"), gate("body_w", "gate");
+  BoostQuery boosted(&hot, 2.5f);
+  // Rare enough to test the densest filter last.
+  TermQuery rare("body_w", "keep60");
+  std::array<Query*, 2> pair{&hot, &rare};
+  BooleanQuery conjunction(pair, {}, {}, {});
+  ASSERT_NO_FATAL_FAILURE(seed(gate));
+  auto* cachedGate = seedContext.getFilterUse(gate);
+  for (size_t i = 0; i < rates.size(); i++) {
+    int32_t rate = rates[i];
+    SCOPED_TRACE(rate);
+    auto& keep = keepQueries[i];
+    ASSERT_NO_FATAL_FAILURE(seed(keep));
+    auto* cachedKeep = seedContext.getFilterUse(keep);
+    for (bool twoFilters : {false, true}) {
+      std::array<Query*, 2> clauses{&keep, &gate};
+      auto filters = std::span<Query*>(clauses).first(twoFilters ? 2 : 1);
+      std::vector<std::unique_ptr<ArrDocSet>> arrays;
+      std::vector<std::unique_ptr<RAMBitDocSet>> bitmaps;
+      for (auto& segment : reader.segments()) {
+        size_t ord = (size_t) segment.ord;
+        auto bits = std::make_unique<RAMBitDocSet>(segment.maxDoc());
+        std::vector<int32_t> accepted;
+        auto* live = segment.liveDocSet();
+        auto* gateDocs = cachedGate->rawDocSet(ord);
+        auto* keepDocs = cachedKeep->rawDocSet(ord);
+        ASSERT_NE(nullptr, live);
+        ASSERT_NE(nullptr, gateDocs);
+        ASSERT_NE(nullptr, keepDocs);
+        keepDocs->forEach([&](int32_t doc) {
+          if (!live->get(doc) || (twoFilters && !gateDocs->get(doc))) return;
+          bits->mutableBits().set(doc);
+          accepted.push_back(doc);
+        });
+        arrays.push_back(std::make_unique<ArrDocSet>(std::move(accepted)));
+        bitmaps.push_back(std::move(bits));
+      }
+
+      for (Query* body : std::array<Query*, 3>{&hot, &boosted, &conjunction}) {
+        BooleanQuery folded({&body, 1}, {}, {}, filters);
+        for (int32_t topK : {10, 100}) {
+          SCOPED_TRACE(::testing::Message() << "k=" << topK << " boosted=" << (body == &boosted)
+                                           << " conjunction=" << (body == &conjunction)
+                                           << " twoFilters=" << twoFilters);
+          enum class Route { PULL, ARRAY, BITMAP, COLD, CACHED };
+          auto run = [&](Route route) {
+            bool fold = route == Route::COLD || route == Route::CACHED;
+            auto priorHits = cache.counters().hits;
+            MemPool pool;
+            auto uses = std::make_shared<FilterCache::UseRegistry>(route == Route::CACHED ? &cache : nullptr, reader);
+            Query::Context context(pool, reader, {}, nullptr, {}, uses);
+            Query* query = fold ? &folded : body;
+            auto* weight = query->createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING);
+            TopDocsCollector hits(topK);
+            for (auto& segment : reader.segments()) {
+              size_t ord = (size_t) segment.ord;
+              DocSet* domain = fold ? segment.liveDocSet() : route == Route::BITMAP
+                  ? (DocSet*) bitmaps[ord].get() : arrays[ord].get();
+              auto* supplier = weight->scorerSupplier(pool, segment);
+              BulkScorer* bulk = nullptr;
+              if (route != Route::PULL) {
+                auto plan = supplier->planBulk(Query::ExecutionUse::SCORED_WINDOWS, {});
+                if (plan.available == Query::ScorerSupplier::BulkAnswer::YES) bulk = supplier->buildBulk(pool, plan);
+                if (body != &conjunction) {
+                  EXPECT_EQ(!fold || rate != 1, dynamic_cast<TermQuery::TermBulkScorer*>(bulk) != nullptr);
+                }
+              }
+              if (bulk != nullptr) collectTopKWindowed(segment.ord, bulk, domain, hits, nullptr, segment.maxDoc());
+              else collectTopK(segment.ord, weight->createScorer(pool, segment), domain, nullptr, hits, false);
+            }
+            if (route == Route::CACHED && rate != 1) {
+              EXPECT_GT(cache.counters().hits, priorHits);
+            }
+            return sortedCollectorDocs(hits);
+          };
+          auto expected = run(Route::PULL);
+          for (Route route : {Route::ARRAY, Route::BITMAP, Route::COLD, Route::CACHED}) {
+            SCOPED_TRACE((int) route);
+            auto actual = run(route);
+            ASSERT_EQ(expected.size(), actual.size());
+            for (size_t rank = 0; rank < expected.size(); rank++) {
+              EXPECT_EQ(expected[rank].doc, actual[rank].doc);
+              EXPECT_EQ(std::bit_cast<uint32_t>(expected[rank].score), std::bit_cast<uint32_t>(actual[rank].score));
+            }
+          }
+        }
+      }
+    }
   }
 }
 
@@ -468,6 +720,23 @@ TEST_F(TermScorerDomainTest, ArrayCursorFindsAnyRange) {
   }
 }
 
+TEST_F(TermScorerDomainTest, ArrayWindowsFillRunsAndSingleDocs) {
+  std::mt19937 rng(1);
+  for (int round = 0; round < 500; round++) {
+    std::vector<int32_t> docs;
+    for (int32_t doc = (int32_t) (rng() % 90); doc < 1200; doc += 1 + (int32_t) (rng() % 90)) {
+      for (int32_t n = rng() % 2 == 0 ? 1 : 1 + (int32_t) (rng() % 200); n > 0; n--) docs.push_back(doc++);
+    }
+    int32_t start = (int32_t) (rng() % 300), stop = start + 1 + (int32_t) (rng() % 640);
+    std::array<uint64_t, 10> words{}, expected{};
+    auto from = std::ranges::lower_bound(docs, start), to = std::ranges::lower_bound(docs, stop);
+    for (auto doc = from; doc != to; ++doc) expected[(size_t) (*doc - start) / 64] |= 1ULL << ((*doc - start) % 64);
+    const int32_t* limit = docs.data() + docs.size();
+    ASSERT_EQ(std::to_address(to), orArrayWindow(words, start, stop, std::to_address(from), limit));
+    ASSERT_EQ(expected, words);
+  }
+}
+
 TEST_F(TermScorerDomainTest, ReusedBulkCrossesArrayAndBitsetBounds) {
   Scorers scorers(helper);
   ArrDocSet first(std::vector<int32_t>{2, 5});
@@ -567,7 +836,7 @@ TEST_F(TermScorerDomainTest, SmallFilteredFillsPreserveSparseNormMatches) {
   TermQuery sparse("title_w", "sparse");
   auto* weight = sparse.createWeight(scorers.context, Query::NEED_SCORES);
   RAMBitDocSet bits(maxDoc);
-  std::vector<int32_t> matches{77, 77 * 92, 77 * 93};
+  std::vector<int32_t> matches{sparseStep, sparseStep * 92, sparseStep * 93};
   for (int32_t doc : matches) bits.mutableBits().set(doc);
   ArrDocSet array{std::vector<int32_t>(matches)};
   for (DocSet* domain : {(DocSet*) &bits, (DocSet*) &array}) {
@@ -896,13 +1165,6 @@ struct CandidateLeapfrogGuard {
   }
 };
 
-std::vector<TopDocsCollector::ScoreDoc> sortedCollectorDocs(TopDocsCollector& collector) {
-  auto docs = collector.sort();
-  std::vector<TopDocsCollector::ScoreDoc> out(docs.begin(), docs.end());
-  std::sort(out.begin(), out.end(), TopDocsCollector::scoreAndDocComp);
-  return out;
-}
-
 void addPhraseDeferralDocs(CollectionHelper& helper, int32_t nDocs, int32_t filterStep) {
   std::vector<Doc> docs;
   docs.reserve((size_t) nDocs);
@@ -975,13 +1237,6 @@ void assertSameTopKExact(const PhraseFilterTopKRun& expected,
     EXPECT_EQ(expected.topDocs[i].doc, actual.topDocs[i].doc);
     EXPECT_EQ(std::bit_cast<uint32_t>(expected.topDocs[i].score),
               std::bit_cast<uint32_t>(actual.topDocs[i].score));
-  }
-}
-
-void appendRepeatedTerm(std::string& body, std::string_view term, int32_t count) {
-  for (int32_t i = 0; i < count; i++) {
-    if (!body.empty()) body.push_back(' ');
-    body.append(term);
   }
 }
 
@@ -1418,7 +1673,8 @@ DisjunctionTopKRun runDenseFilteredPullTopK(IndexReader& reader, int32_t numTerm
 }
 
 DisjunctionTopKRun runDenseFilteredBulkTopK(IndexReader& reader, int32_t numTerms, int32_t topK,
-                                            int32_t filterStep = 2, bool arrayDocSet = false) {
+                                            int32_t filterStep = 2, bool arrayDocSet = false,
+                                            bool exactTies = false) {
   MemPool pool;
   Query::Context qContext(pool, reader);
   std::vector<std::string> terms;
@@ -1445,8 +1701,9 @@ DisjunctionTopKRun runDenseFilteredBulkTopK(IndexReader& reader, int32_t numTerm
     }
     int64_t beforeBs1Windows = maxScoreBulk->bs1WindowCount();
     int64_t beforeDomainDriveWindows = maxScoreBulk->domainDriveWindowCount();
+    BulkScorer* exact = exactTies ? weight->scorerSupplier(pool, segments[segnum])->bulkScorer(pool) : nullptr;
     collectTopKWindowed(segnum, bulk, filter.get(), collector, nullptr,
-                        segments[segnum].maxDoc());
+                        segments[segnum].maxDoc(), true, exact);
     result.bs1Windows += maxScoreBulk->bs1WindowCount() - beforeBs1Windows;
     result.domainDriveWindows += maxScoreBulk->domainDriveWindowCount() - beforeDomainDriveWindows;
   }
@@ -7902,7 +8159,7 @@ TEST_F(TermScorerTest, queryPrepDirectTermMaterializationMatchesWindows) {
 // member is the segment's final document: the eligibility cursor must stop
 // at the segment end instead of probing the bitset past its size.
 TEST_F(TermScorerTest, queryPrepDomainDrivenBitsetReachesSegmentEnd) {
-  const int32_t N = 300;
+  const int32_t N = 301;
   TestIndex testIndex;
   TestField f(testIndex, "body_w");
   f.startIndexing();
@@ -7915,7 +8172,7 @@ TEST_F(TermScorerTest, queryPrepDomainDrivenBitsetReachesSegmentEnd) {
   auto poolFree = testIndex.pool.rewindScopeGuard();
   Query::Context qContext(testIndex.pool, *testIndex.reader);
   auto& segment = qContext.topReader.segments()[0];
-  auto domain = makeEveryNthDocSet(segment.maxDoc(), 1, false);
+  auto domain = makeEveryNthDocSet(segment.maxDoc(), 2, false);
 
   TermQuery query("body_w", "filler");
   auto* weight = query.createWeight(qContext, 0);
@@ -7923,7 +8180,7 @@ TEST_F(TermScorerTest, queryPrepDomainDrivenBitsetReachesSegmentEnd) {
       *weight, nullptr, segment, domain.get(),
       Query::SupplierExecutionMode::ORDINARY,
       QueryPrep::MaterializeMode::DOMAIN_DRIVEN);
-  EXPECT_EQ((int64_t)segment.maxDoc(), matches->card());
+  expectDocSetEqual(matches.get(), domain.get(), segment.maxDoc());
 }
 
 // "+a b" without scores: the optional clause is a pure score add under a
@@ -8024,16 +8281,12 @@ TEST_F(TermScorerTest, WindowFilterIntersectsDirectTermsAcrossWindowJumps) {
       pool, *supplierB, std::numeric_limits<int64_t>::max());
   WindowFilter filter(pool, scorers);
 
-  EXPECT_EQ(filter.prepare(1, 6), 0);
+  EXPECT_FALSE(filter.prepare(1, 6));
   for (int32_t doc = 1; doc < 6; doc++) {
     EXPECT_FALSE(filter.accepts(doc));
   }
 
-  int32_t expectedCard = 0;
-  for (int32_t doc = 211; doc < 389; doc++) {
-    expectedCard += (doc % 6) == 0;
-  }
-  EXPECT_EQ(filter.prepare(211, 389), expectedCard);
+  EXPECT_TRUE(filter.prepare(211, 389));
   for (int32_t doc = 211; doc < 389; doc++) {
     EXPECT_EQ(filter.accepts(doc), (doc % 6) == 0) << "doc=" << doc;
   }
@@ -8042,11 +8295,7 @@ TEST_F(TermScorerTest, WindowFilterIntersectsDirectTermsAcrossWindowJumps) {
   EXPECT_FALSE(filter.acceptsProbe(391));
   EXPECT_TRUE(filter.acceptsProbe(396));
 
-  expectedCard = 0;
-  for (int32_t doc = 397; doc < 449; doc++) {
-    expectedCard += (doc % 6) == 0;
-  }
-  EXPECT_EQ(filter.prepare(397, 449), expectedCard);
+  EXPECT_TRUE(filter.prepare(397, 449));
   for (int32_t doc = 397; doc < 449; doc++) {
     EXPECT_EQ(filter.accepts(doc), (doc % 6) == 0) << "doc=" << doc;
   }
@@ -8087,9 +8336,9 @@ TEST_F(TermScorerTest, WindowFilterStopsAtAnEmptyIntersectionAndResumes) {
   SkipStatsGuard stats;
   auto match = [&](int32_t doc) { return doc % 2 == 0 && inB(doc) && doc % 5 == 0; };
   auto expectWindow = [&](int32_t start, int32_t end) {
-    int32_t expectedCard = 0;
-    for (int32_t doc = start; doc < end; doc++) expectedCard += match(doc);
-    EXPECT_EQ(filter.prepare(start, end), expectedCard) << start;
+    bool any = false;
+    for (int32_t doc = start; doc < end; doc++) any |= match(doc);
+    EXPECT_EQ(any, filter.prepare(start, end)) << start;
     for (int32_t doc = start; doc < end; doc++) {
       EXPECT_EQ(filter.accepts(doc), match(doc)) << "doc=" << doc;
     }
@@ -8637,12 +8886,12 @@ TEST_F(TermScorerTest, ScoredDirectTermFiltersRouteToAttachedBulks) {
   // scalar-fill knee. A direct term mandatory retains bulk; a compound
   // mandatory using Scorer's scalar fill falls back to pull. Dense filters
   // still keep the compound bulk route.
-  EXPECT_FALSE(BooleanQuery::filterDensityBelow(1, 15, 16));
-  EXPECT_FALSE(BooleanQuery::filterDensityBelow(1, 16, 16));
-  EXPECT_TRUE(BooleanQuery::filterDensityBelow(1, 17, 16));
-  ASSERT_FALSE(BooleanQuery::filterDensityBelow(
+  EXPECT_FALSE(filterDensityBelow(1, 15, 16));
+  EXPECT_FALSE(filterDensityBelow(1, 16, 16));
+  EXPECT_TRUE(filterDensityBelow(1, 17, 16));
+  ASSERT_FALSE(filterDensityBelow(
       32, 1024, BooleanQuery::kMaskFilterDensityInverse));
-  ASSERT_TRUE(BooleanQuery::filterDensityBelow(
+  ASSERT_TRUE(filterDensityBelow(
       32, 1024, BooleanQuery::kMandOptScalarFillDensityInverse));
   auto expectedMidTerm = runQueryTopK(
       *reader, midMandOptQuery, topK, false);
@@ -10120,26 +10369,23 @@ void checkMaxScoreBulkScorerBs1OnlyForAllEssentialWindows(
   }
 }
 
-void checkMaxScoreBulkScorerSelectiveDomainDriveMatchesStream(
+void checkMaxScoreBulkScorerDomainDriveRespectsDensity(
     IndexReader& reader, int32_t numTerms) {
   const int32_t topK = 50;
-  const int32_t filterStep = 512;
 
-  for (bool arrayDocSet : {false, true}) {
-    auto pull = runDenseFilteredPullTopK(
-        reader, numTerms, topK, filterStep, arrayDocSet);
-    DisjunctionTopKRun stream;
-    {
-      BulkDomainDriveGuard guard(true);
-      stream = runDenseFilteredBulkTopK(
+  for (int32_t filterStep : {128, 512}) {
+    for (bool arrayDocSet : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "step=" << filterStep << " array=" << arrayDocSet);
+      auto pull = runDenseFilteredPullTopK(
           reader, numTerms, topK, filterStep, arrayDocSet);
+      // Only a ranking that scores near ties again takes windows of sums in any order.
+      for (bool exactTies : {false, true}) {
+        auto bulk = runDenseFilteredBulkTopK(
+            reader, numTerms, topK, filterStep, arrayDocSet, exactTies);
+        EXPECT_EQ(filterStep == 512 || !exactTies, bulk.domainDriveWindows > 0);
+        assertSameTopKDocs(pull, bulk, topK);
+      }
     }
-    auto drive = runDenseFilteredBulkTopK(
-        reader, numTerms, topK, filterStep, arrayDocSet);
-
-    ASSERT_GT(drive.domainDriveWindows, 1) << "arrayDocSet=" << arrayDocSet;
-    assertSameTopKDocs(stream, drive, topK);
-    assertSameTopKDocs(pull, drive, topK);
   }
 }
 
@@ -10170,8 +10416,8 @@ TEST_F(TermScorerTest, MaxScoreBulkScorerDenseCorpusChecks) {
         *testIndex.reader, numTerms);
   }
   {
-    SCOPED_TRACE("SelectiveDomainDriveMatchesStream");
-    checkMaxScoreBulkScorerSelectiveDomainDriveMatchesStream(
+    SCOPED_TRACE("DomainDriveRespectsDensity");
+    checkMaxScoreBulkScorerDomainDriveRespectsDensity(
         *testIndex.reader, numTerms);
   }
 }
@@ -10195,6 +10441,174 @@ TEST_F(TermScorerTest, MaxScoreBulkScorerFilteredDeletedTopKMatchesPull) {
   BulkDomainDriveGuard guard(true);
   auto bulk = runDenseFilteredBulkTopK(*testIndex.reader, numTerms, topK, 3, false);
   assertSameTopKDocs(pull, bulk, topK);
+}
+
+// With addends of both signs a sum in another order can be far off, so that no
+// margin brings the document back that ranks first.
+TEST_F(TermScorerTest, unionOfBothSignsKeepsItsOrderInSmallDomain) {
+  CollectionHelper h;
+  CollectionHelper::UpdateBuilder update;
+  for (int32_t doc = 0; doc < 100000; doc++) {
+    update.add(flatdoc("body_w", doc == 0 ? "e" : doc == 5000 ? "a b c d" : doc <= 10000 ? "a b c"
+        : doc <= 80000 ? "a b" : "pad"));
+  }
+  ASSERT_TRUE(h.submit(update.commit()).success);
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  constexpr float u = 0x1p-23f;
+  TermQuery a("body_w", "a"), b("body_w", "b"), c("body_w", "c"), d("body_w", "d"), e("body_w", "e");
+  ConstantScoreQuery ca(&a, 1.0f), cb(&b, -1.0f), cc(&c, 1.5f * u), cd(&d, u), ce(&e, 2.5f * u);
+  Query* clauses[] = {&ca, &cb, &cc, &cd, &ce};
+  BooleanQuery query({}, clauses, {}, {});
+  std::vector<int32_t> docs(500);
+  std::iota(docs.begin() + 1, docs.end(), 5000);
+  ArrDocSet domain(std::move(docs));
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  auto* weight = query.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING);
+  auto& segment = reader->segments().front();
+  auto* bulk = dynamic_cast<BooleanQuery::MaxScoreBulkScorer*>(weight->scorerSupplier(pool, segment)->bulkScorer(pool));
+  ASSERT_NE(nullptr, bulk);
+  TopDocsCollector collector(1);
+  collectTopKWindowed(0, bulk, &domain, collector, nullptr, segment.maxDoc(), true,
+                      weight->scorerSupplier(pool, segment)->bulkScorer(pool));
+  EXPECT_GT(bulk->domainDriveWindowCount(), 0);
+  auto hits = sortedCollectorDocs(collector);
+  ASSERT_EQ(1u, hits.size());
+  auto* pull = weight->createScorer(pool, segment);
+  ASSERT_EQ(5000, pull->advance(5000));
+  EXPECT_EQ(3 * u, pull->score());
+  EXPECT_EQ(5000, hits[0].doc.docId());
+}
+
+TEST_F(TermScorerTest, booleanScoredDomainsAgreeAcrossParallelRanges) {
+  constexpr int32_t windowSize = DocsEnumMeta::L1_DOCS;
+  constexpr int32_t nDocs = 6 * windowSize;
+  TestIndex testIndex;
+  TestField field(testIndex, "body_w");
+  field.startIndexing();
+  std::mt19937 random(0x256);
+  for (int32_t doc = 0; doc < nDocs; doc++) {
+    std::string body = "pad";
+    if (random() % 6 != 0) appendRepeatedTerm(body, "maskalpha", 1 + (int32_t) (random() % 4));
+    if (random() % 5 != 0) appendRepeatedTerm(body, "maskbeta", 1 + (int32_t) (random() % 4));
+    field.add(doc, body);
+    if (doc % 11 == 0) testIndex.deleteDoc(doc);
+  }
+  testIndex.flush();
+  field.startReading();
+
+  MemPool pool;
+  Query::Context context(pool, *testIndex.reader);
+  ASSERT_EQ(1u, context.topReader.segments().size());
+  auto& segment = context.topReader.segments()[0];
+  ASSERT_EQ(nDocs, segment.maxDoc());
+  auto* live = segment.liveDocSet();
+  ASSERT_NE(nullptr, live);
+  std::vector<int32_t> eligible;
+  for (int32_t doc = 0; doc < nDocs; doc++) {
+    // Leave a gap wider than a production window, with unaligned edges.
+    if ((doc < windowSize + 7 || doc >= 3 * windowSize + 17) && live->get(doc)) {
+      eligible.push_back(doc);
+    }
+  }
+  std::shuffle(eligible.begin(), eligible.end(), random);
+
+  TermQuery alpha("body_w", "maskalpha"), beta("body_w", "maskbeta");
+  std::array<Query*, 2> clauses{&alpha, &beta};
+  BooleanQuery unionQuery({}, clauses, {}, {}), conjunction(clauses, {}, {}, {});
+  for (BooleanQuery* query : {&unionQuery, &conjunction}) {
+    SCOPED_TRACE(query == &conjunction ? "conjunction" : "union");
+    auto* weight = query->createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING);
+    auto* sample = weight->createScorer(pool, segment);
+    ASSERT_NE(nullptr, sample);
+    ASSERT_NE(PostingsReader::END, sample->next());
+    float floor = sample->score();
+    for (int32_t divisor : {29, 35, 240, 256, 273, 2000}) {
+      SCOPED_TRACE(divisor);
+      std::vector<int32_t> docs(eligible.begin(), eligible.begin() + nDocs / divisor);
+      if (divisor == 35) {
+        docs.clear();
+        for (int32_t doc = nDocs - nDocs / divisor; doc < nDocs; doc++) {
+          if (live->get(doc)) docs.push_back(doc);
+        }
+      }
+      std::ranges::sort(docs);
+      RAMBitDocSet bitmap(nDocs);
+      for (int32_t doc : docs) bitmap.mutableBits().set(doc);
+      ArrDocSet array(std::move(docs));
+      for (int32_t topK : {10, 100}) {
+        for (bool pruning : {false, true}) {
+          SCOPED_TRACE(::testing::Message() << "k=" << topK << " pruning=" << pruning);
+          float minimum = pruning ? floor : std::numeric_limits<float>::lowest();
+          auto drain = [&](Query::Weight& rangeWeight, MemPool& scratch, DocSet& filter,
+                           TopDocsCollector& hits, int32_t from, int32_t to) {
+            auto* supplier = rangeWeight.scorerSupplier(scratch, segment);
+            auto plan = supplier->planBulk(Query::ExecutionUse::SCORED_WINDOWS, {});
+            ASSERT_EQ(Query::ScorerSupplier::BulkAnswer::YES, plan.available);
+            auto* bulk = supplier->buildBulk(scratch, plan);
+            ASSERT_NE(nullptr, bulk);
+            if (query == &unionQuery) {
+              ASSERT_NE(nullptr, dynamic_cast<BooleanQuery::MaxScoreBulkScorer*>(bulk));
+            } else {
+              ASSERT_NE(nullptr, dynamic_cast<BooleanQuery::ConjunctionBulkScorer*>(bulk));
+            }
+            bulk->setTopKDepth(topK, pruning);
+            bulk->allowAnySumOrder();  // two scores add up the same either way
+            for (int32_t at = from; at < to;) {
+              ScoreWindow window;
+              float theta = pruning ? std::max(minimum, hits.minCompetitiveVal) : minimum;
+              int32_t next = bulk->scoreNextWindow(window, &filter, at, to, theta);
+              ASSERT_GT(next, at);
+              if (query == &unionQuery && to <= array.docs().front()) {
+                EXPECT_EQ(PostingsReader::END, next);
+              }
+              for (int32_t i = 0; i < window.size; i++) {
+                EXPECT_GE(window.docs[i], at);
+                EXPECT_LT(window.docs[i], std::min(next, to));
+                EXPECT_TRUE(filter.get(window.docs[i]));
+                if (window.scores[i] >= minimum) hits.collect(0, window.docs[i], window.scores[i]);
+              }
+              at = next;
+            }
+          };
+          constexpr std::array edges{13, 3 * windowSize + 19, nDocs - 37};
+          std::array fromArray{TopDocsCollector(topK), TopDocsCollector(topK)};
+          std::array fromBitmap{TopDocsCollector(topK), TopDocsCollector(topK)};
+          FanoutScope scope(nullptr, FanoutPolicy::EVERY);
+          EXPECT_EQ(1u, task_group_fanout(&scope, edges.size() - 1, [&](size_t i) {
+            return [&, i] {
+              MemPool scratch;
+              Query::Context rangeContext(scratch, context.topReader);
+              auto* rangeWeight = query->createWeight(rangeContext, Query::NEED_SCORES | Query::ALLOW_PRUNING);
+              drain(*rangeWeight, scratch, array, fromArray[i], edges[i], edges[i + 1]);
+              drain(*rangeWeight, scratch, bitmap, fromBitmap[i], edges[i], edges[i + 1]);
+            };
+          }));
+          scope.join();
+          fromArray[0].merge(fromArray[1]);
+          fromBitmap[0].merge(fromBitmap[1]);
+
+          auto scratch = pool.rewindScopeGuard();
+          TopDocsCollector expected(topK);
+          auto* pull = weight->createScorer(pool, segment);
+          for (int32_t doc = pull->advance(edges.front()); doc < edges.back(); doc = pull->next()) {
+            if (!bitmap.get(doc)) continue;
+            float score = pull->score();
+            if (score >= minimum) expected.collect(0, doc, score);
+          }
+          auto arrayHits = sortedCollectorDocs(fromArray[0]);
+          auto bitmapHits = sortedCollectorDocs(fromBitmap[0]);
+          assertTopKEquivalent(sortedCollectorDocs(expected), arrayHits);
+          ASSERT_EQ(arrayHits.size(), bitmapHits.size());
+          for (size_t i = 0; i < arrayHits.size(); i++) {
+            EXPECT_EQ(arrayHits[i].doc, bitmapHits[i].doc);
+            EXPECT_EQ(std::bit_cast<uint32_t>(arrayHits[i].score), std::bit_cast<uint32_t>(bitmapHits[i].score));
+          }
+        }
+      }
+    }
+  }
 }
 
 TEST_F(TermScorerTest, MaxScoreBulkScorerTiesMatchExhaustive) {

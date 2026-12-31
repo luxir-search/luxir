@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/query/ReadDeclarer.h"
+#include "luxir/query/TypoQuery.h"
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -213,8 +214,10 @@ class LuxirTestListener : public testing::EmptyTestEventListener {
   }
 
   void OnTestEnd(const testing::TestInfo &test_info) override {
-    unused(test_info);
-    // std::cout << "ENDING TEST " << test_info.name() << std::endl;
+    if (test_info.result()->Failed()) {
+      std::cout << std::format("To repeat: --gtest_filter={}.{} --gtest_random_seed={} --effort={}\n", test_info.test_suite_name(),
+                               test_info.name(), LuxirTest::global_random_seed, LuxirTest::effort);
+    }
     assert(MemPool::sanityCheck());
     if (retainedCollections) {
       // Removal drains writers before their idle work can reach a later test's hooks.
@@ -341,6 +344,9 @@ int main(int argc, char **argv) {
 
   config.normalize();
   config.apply();
+
+  // Whatever typed text drops before it is priced must be below its floor, in any test.
+  luxir::TypoQuery::checkDropsForTests = !bench;
 
   LOG_INFO("Logging: compile-time={}, runtime={}, effort={}",
            spdlog::level::to_string_view((spdlog::level::level_enum)SPDLOG_ACTIVE_LEVEL),

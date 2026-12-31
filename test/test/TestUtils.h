@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <latch>
 #include <map>
 #include <ranges>
 #include <string>
+#include <thread>
 #include <tuple>
 #include "LuxirTest.h"
 #include "luxir/index/IndexWriter.h"
@@ -380,6 +382,18 @@ inline std::string docsToString(const std::vector<Doc>& docs) {
     result += "  " + docToString(d) + "\n";
   }
   return result;
+}
+
+// Polls until `done` holds, for what comes about behind a reply. A missed event fails the test
+// instead of hanging it.
+template <class Done>
+bool eventually(Done done) {
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!done()) {
+    if (std::chrono::steady_clock::now() > deadline) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return true;
 }
 
 // Waits for a latch, for a test that then reads what was written before the

@@ -42,6 +42,7 @@ class ReadRound;
 class Schema;
 class TermHeadsFields;
 class WordRowsFields;
+class ColumnCodesFields;
 struct CommitSnapshot;
 
 // The caches that a snapshot's readers use. Without one of them the work it
@@ -50,6 +51,7 @@ struct ReaderCaches {
   std::shared_ptr<FilterCache> filters = {};
   std::shared_ptr<TermHeadsFields> termHeads = {};
   std::shared_ptr<WordRowsFields> wordRows = {};
+  std::shared_ptr<ColumnCodesFields> columnCodes = {};
 };
 
 /// LiveDocs holds the live document bitmap for a segment
@@ -294,6 +296,7 @@ public:
       uint64_t seg_id;          // Unique identifier for the segment
       uint64_t live_gen;        // What deletes version to use for the segment (0 if no deletes)
       uint64_t source_gen = 0;  // Generation of the segment's source map (0 if its docs keep no source)
+      api::SchemaVersion schema{};  // The oldest one its documents were indexed with
       uint64_t min_version;     // Minimum update version in this segment
       uint64_t max_version;     // Maximum update version in this segment
       uint64_t commit_time;     // first time this segment was committed as part of the index
@@ -882,6 +885,7 @@ public:
 
   TermHeadsFields* termHeads() const noexcept { return snapshot->caches.termHeads.get(); }
   WordRowsFields* wordRows() const noexcept { return snapshot->caches.wordRows.get(); }
+  ColumnCodesFields* columnCodes() const noexcept { return snapshot->caches.columnCodes.get(); }
 
   // Fields some segment of this reader can project into a
   // DocList: column-backed fields (COLUMN_STORED, any non-BIN type) and the

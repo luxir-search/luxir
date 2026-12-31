@@ -18,6 +18,13 @@ swap and delete, schema writes, `_stats`, `/metrics`, `_snapshot` and
 listener answers them with 404 `wrong_listener`. See
 [Network ports and security](operations.md#network-ports-and-security).
 
+The optional search-only HTTP listener (`--server.search.http.port`) accepts just
+`GET` and `POST /collections/{collection}/_search`, including streamed results,
+and `GET /health` and `GET /ready`. Its readiness response gives only the
+status. Other paths and methods receive 404 `wrong_listener`. Put this listener
+behind a proxy or gateway when callers need access restrictions: a caller who
+can reach it can run any search on any collection. See [Security](security.md).
+
 | Method and path | Purpose |
 |---|---|
 | `GET /` | Binary version, full source commit hash, and CPU target. |
@@ -241,14 +248,17 @@ POST /collections/authors/_search?explain=resolved
 
 Replay the `request` member. Its field spellings stay as authored;
 `resolved_fields` contains contextual mappings to physical names where they
-differ, with repeated identical notes removed. These strings are diagnostics,
+differ, with repeated identical notes removed. If a list is sorted by more than was
+written, or by less since a [match key](searching.md#match-keys) is the same for all
+results, it says so too. These strings are diagnostics,
 not a serialized execution plan.
 
 Resolved explain runs ordinary search preparation: it acquires readers,
 respects freshness, validates semantics, and may do dictionary, weight, and
 cache work. It requires a usable collection but does not execute result
 collection, calculators, or document emission, so it does not validate
-retrieval fully.
+retrieval fully. Use `explain_pins` on a search list to include
+[pin results](searching.md#pinned-results) in its search response.
 
 ## Errors
 
@@ -277,7 +287,7 @@ when supplied in the body or as a URL parameter.
 | `invalid_request` | 400 (405 for `method_not_allowed`, 408 for `request_timeout`) | The request as written cannot be served. |
 | `not_found` | 404 | The route or the collection does not exist. |
 | `already_exists` | 409 | Creating a collection that already exists. |
-| `failed_precondition` | 403 (409 for `commit_incarnation_mismatch`, and for `not_writer` and `epoch_stale` from a storage plugin, see [Plugins](../dev/plugins.md#the-update-gate)) | The node's state forbids the operation, such as `--read-only`. |
+| `failed_precondition` | 403 (409 for `commit_incarnation_mismatch`, `schema_generation_conflict`, and the storage plugin codes `not_writer` and `epoch_stale`) | The node's state forbids the operation, such as `--read-only`. See [Plugins](../dev/plugins.md#the-update-gate) for storage plugin errors. |
 | `resource_exhausted` | 429 (413 for `request_too_large`) | A size or memory ceiling was exceeded. `memory_pressure` and `node_request_memory_exceeded` are transient and carry `Retry-After`. |
 | `unavailable` | 503 | The collection exists but cannot serve: it is being deleted or failed to load, or the node is buffering too many request bodies (`buffered_body_limit`, with `Retry-After`). |
 | `internal` | 500 | A server-side failure the request did not cause. |
@@ -337,8 +347,8 @@ warnings declared before a failure ride along with the error.
 
 HTTP/1.1 keep-alive and request streaming are supported, over plain HTTP or
 HTTPS (`--tls.cert` and `--tls.key`; see [Security](security.md)). Listeners
-bind `127.0.0.1` unless `--server.host` and `--server.admin.host` say
-otherwise. The server has no authentication, authorization, CORS policy, or
+bind `127.0.0.1` unless `--server.host`, `--server.admin.host` or
+`--server.search.host` say otherwise. The server has no authentication, authorization, CORS policy, or
 tenant permission layer. Do not expose it directly to an untrusted network.
 See [Operating Luxir](operations.md#network-ports-and-security).
 

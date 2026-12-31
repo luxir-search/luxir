@@ -30,6 +30,11 @@ void setWordRowsSchema(CollectionHelper& helper) {
   helper.collection().updateSchema(def, api::SchemaRequest_::Mode::SET);
 }
 
+SegmentTableSize measured(const Segment& segment, const DecodedFieldRecord& field) {
+  TestReadScope reads;
+  return *WordRowsPolicy::measure(segment.postingsReader(), field, [] { return false; });
+}
+
 } // namespace
 
 TEST(WordRowsTest, configuredBudget) {
@@ -38,6 +43,27 @@ TEST(WordRowsTest, configuredBudget) {
   config.search.word_rows_max_bytes = 17 * 1024 * 1024;
   LuxirNode node(config);
   EXPECT_EQ((uint64_t)config.search.word_rows_max_bytes, node.getWordRows().limit());
+}
+
+TEST(WordRowsTest, defaultBudgetsFollowTheMemoryOfTheNode) {
+  struct { int64_t node, rows, cache; } cases[] = {{256, 128, 64}, {512, 256, 64}, {4096, 512, 128}, {16384, 2048, 256}, {0, 256, 256}};
+  for (auto [node, rows, cache] : cases) {
+    LuxirConfig config;
+    config.max_ram_mb = node;
+    config.resolveRamBudgets();
+    EXPECT_EQ(rows << 20, config.search.word_rows_max_bytes) << node;
+    EXPECT_EQ(cache << 20, config.queryCacheBytes) << node;
+  }
+  LuxirConfig tiny, none;
+  tiny.max_ram_mb = 1;
+  tiny.resolveRamBudgets();
+  EXPECT_EQ(512 << 10, tiny.search.word_rows_max_bytes);
+  EXPECT_EQ(64 << 20, tiny.queryCacheBytes);
+  none.max_ram_mb = 4096;
+  none.search.word_rows_max_bytes = none.queryCacheBytes = 0;
+  none.resolveRamBudgets();
+  EXPECT_EQ(0, none.search.word_rows_max_bytes);
+  EXPECT_EQ(0, none.queryCacheBytes);
 }
 
 TEST(WordRowsTest, primingAndPinnedBudget) {
@@ -137,7 +163,7 @@ TEST(WordRowsTest, pinnedTinyTableYieldsToLargerSegment) {
   auto& large = reader->segments().back();
   const auto& smallField = *tiny.postingsReader().fieldInfo("title");
   const auto& bigField = *large.postingsReader().fieldInfo("title");
-  auto big = WordRowsPolicy::estimatedBytes(bigField, large.maxDoc());
+  auto big = measured(large, bigField);
   auto request = [&](const Segment& segment, const DecodedFieldRecord& field, double work) {
     WordRowsSearch search;
     bool hit = search.find(*reader, segment, field, work) != nullptr;
@@ -176,6 +202,143 @@ TEST(WordRowsTest, pinnedTinyTableYieldsToLargerSegment) {
   EXPECT_FALSE(request(large, bigField, 0));
   EXPECT_TRUE(request(large, bigField, 0));
   EXPECT_LE(cache.stats().bytes, cache.limit());
+}
+
+TEST(WordRowsTest, fewLongTextsNeedLittleRoom) {
+  CollectionHelper helper("word_rows_few_long");
+  setWordRowsSchema(helper);
+  auto& cache = LuxirTest::luxirNode->getWordRows();
+  auto reset = scope_guard([&, limit = cache.limit()] { cache.setMaxBytes(limit); });
+  std::vector<Doc> batch;
+  for (int i = 0; i < 2000; ++i) {
+    std::string text;
+    for (int n = i % 1000 ? 100 : 2000; n--;) text += std::format("w{} ", (i + n) % 3000);
+    batch.push_back(flatdoc("id", std::to_string(i), "title", text, "scalar", text));
+  }
+  ASSERT_TRUE(helper.indexAll(batch, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto& segment = reader->segments().front();
+  auto& field = *segment.postingsReader().fieldInfo("title");
+  auto words = (uint64_t)field.indexedTotals().sumTotalTermFreq;
+  auto size = measured(segment, field);
+  // A build that holds every word as it is read takes 8 bytes for each. It does so without value
+  // ends, as a norm tells the length of short texts only.
+  EXPECT_LT(size.peak, 3 * words);
+  EXPECT_GT(measured(segment, *segment.postingsReader().fieldInfo("scalar")).peak, 8 * words);
+  cache.setMaxBytes(0);
+  cache.setMaxBytes(size.peak);
+  {
+    WordRowsSearch miss;
+    EXPECT_EQ(nullptr, miss.find(*reader, segment, field, 2 * (double)words));
+  }
+  cache.waitIdle();
+  WordRowsSearch ready;
+  EXPECT_NE(nullptr, ready.find(*reader, segment, field, 0));
+  EXPECT_LE(cache.stats().bytes, size.ready);
+}
+
+// Rows of an array are held word by word, but few have so many words that they need an entry for their length.
+TEST(WordRowsTest, shortArraysNeedLittleRoom) {
+  CollectionHelper helper("word_rows_short_arrays");
+  setWordRowsSchema(helper);
+  auto& cache = LuxirTest::luxirNode->getWordRows();
+  auto reset = scope_guard([&, limit = cache.limit()] { cache.setMaxBytes(limit); });
+  std::vector<Doc> batch;
+  for (int i = 0; i < 4000; ++i) {
+    batch.push_back(flatdoc("id", std::to_string(i), "plain", std::vector<std::string>{std::format("w{}", i % 500), "end"}));
+  }
+  ASSERT_TRUE(helper.indexAll(batch, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto& segment = reader->segments().front();
+  auto& field = *segment.postingsReader().fieldInfo("plain");
+  auto size = measured(segment, field);
+  EXPECT_LT(size.ready, 10 * batch.size());
+  cache.setMaxBytes(0);
+  cache.setMaxBytes(size.peak);
+  {
+    WordRowsSearch miss;
+    EXPECT_EQ(nullptr, miss.find(*reader, segment, field, 2 * WordRowsPolicy::buildCost(field)));
+  }
+  cache.waitIdle();
+  WordRowsSearch ready;
+  EXPECT_NE(nullptr, ready.find(*reader, segment, field, 0));
+  EXPECT_LE(cache.stats().bytes, size.ready);
+}
+
+// Words that stand at the same position are not in the lengths, so a build finds out on the way how much it needs.
+TEST(WordRowsTest, asksAgainForWhatWasMissing) {
+  CollectionHelper helper("word_rows_again");
+  setWordRowsSchema(helper);
+  auto& cache = LuxirTest::luxirNode->getWordRows();
+  auto reset = scope_guard([&, limit = cache.limit()] { cache.setMaxBytes(limit); });
+  auto writer = helper.getIndexWriter();
+  writer->setAutomaticMerges(false);
+  for (int segment = 0; segment < 2; ++segment) {
+    std::vector<Doc> batch;
+    for (int i = 0; i < 1000; ++i) {
+      std::string words;
+      for (int n = 0; n < 200; ++n) words += std::format("w{} ", (i * 200 + n) % 30000);
+      batch.push_back(flatdoc("id", std::format("{}-{}", segment, i), "title", "x x x x x x x x", "plain", std::vector<std::string>{words}));
+    }
+    ASSERT_TRUE(helper.indexAll(batch, UpdateMessage::COMMIT).success);
+  }
+  ASSERT_TRUE(helper.index(flatdoc("id", "tiny", "title", "word"), UpdateMessage::COMMIT).success);
+  auto reader = writer->snapshots.readers.getReader();
+  ASSERT_EQ(3u, reader->segments().size());
+  auto ask = [&](WordRowsSearch& search, size_t segment, std::string_view name) {
+    auto& in = reader->segments()[segment];
+    auto& field = *in.postingsReader().fieldInfo(name);
+    auto* table = search.find(*reader, in, field, 2 * WordRowsPolicy::buildCost(field));
+    cache.waitIdle();
+    return table != nullptr;
+  };
+  auto build = [&](size_t segment, std::string_view name) {
+    WordRowsSearch search;
+    ask(search, segment, name);
+  };
+  auto evict = [&](uint64_t keep, uint64_t limit) {
+    cache.setMaxBytes(keep);
+    cache.setMaxBytes(limit);
+    EXPECT_EQ(keep, cache.stats().bytes);
+  };
+  evict(0, 64 << 20);
+  WordRowsSearch keepsTiny;
+  build(2, "title");
+  ASSERT_TRUE(ask(keepsTiny, 2, "title"));
+  const auto tiny = cache.stats().bytes;
+  const auto estimate = measured(reader->segments()[0], *reader->segments()[0].postingsReader().fieldInfo("title")).peak;
+
+  // After a build the peak is known. Nothing is read if that does not fit.
+  build(0, "title");
+  {
+    WordRowsSearch ready;
+    ASSERT_TRUE(ask(ready, 0, "title"));
+  }
+  evict(tiny, tiny + estimate);
+  std::atomic<int> scans = 0;
+  Signal::listen("wordRowsBuild", [&](void*, void*, void*) -> void* { ++scans; return nullptr; });
+  auto unlisten = scope_guard([&] { Signal::unlisten("wordRowsBuild"); });
+  build(0, "title");
+  EXPECT_EQ(0, scans.load());
+
+  // The estimate fits beside another table, but what the build needs does not.
+  cache.setMaxBytes(64 << 20);
+  uint64_t limit;
+  {
+    WordRowsSearch keepsOther;
+    build(1, "plain");
+    ASSERT_TRUE(ask(keepsOther, 1, "plain"));
+    limit = cache.stats().bytes + estimate;
+    cache.setMaxBytes(limit);
+    auto before = cache.stats();
+    build(1, "title");
+    EXPECT_EQ(before.refused + 1, cache.stats().refused);
+    EXPECT_EQ(before.built, cache.stats().built);
+  }
+  evict(tiny, limit);
+  build(1, "title");
+  WordRowsSearch ready;
+  EXPECT_TRUE(ask(ready, 1, "title"));
 }
 
 TEST(WordRowsTest, positionAndNormEdges) {
@@ -278,40 +441,30 @@ TEST(WordRowsTest, positionsAgreeWithPostings) {
         }
       }
 
-      std::vector<int32_t> mask;
+      std::vector<int32_t> asked;
       auto* live = segment.liveDocSet();
       for (int32_t doc = 0; doc < segment.maxDoc(); ++doc) {
-        if ((!live || live->get(doc)) && random() % 3 != 0) mask.push_back(doc);
+        if ((!live || live->get(doc)) && random() % 3 != 0) asked.push_back(doc);
       }
-      PositionalUnion direct(admitted.view(), segment.maxDoc(), mask, PositionalUnion::Route::CURSORS);
-      PositionalUnion masked(admitted.view(), segment.maxDoc(), mask, PositionalUnion::Route::MASKED);
-      PositionalUnion range(admitted.view(), segment.maxDoc(), 2, segment.maxDoc() - 1, std::pmr::get_default_resource());
-      // Small allowance forces a rewalk, including individual rows that
-      // cannot be staged in even one bucket.
-      PositionalUnion striped(admitted.view(), segment.maxDoc(), mask, PositionalUnion::Route::MASKED, 600);
+      PositionalUnion direct(admitted.view(), segment.maxDoc(), PositionalUnion::Route::CURSORS);
+      PositionalUnion windows(admitted.view(), segment.maxDoc(), PositionalUnion::Route::WINDOWS);
+      // A small allowance makes the windows narrow. Some rows exceed it alone.
+      PositionalUnion narrow(admitted.view(), segment.maxDoc(), PositionalUnion::Route::WINDOWS, 600);
       std::vector<WordOccurrence> decoded, matching;
       for (int32_t doc = 0; doc < segment.maxDoc(); ++doc) {
         auto& wanted = expected[(size_t)doc];
         std::ranges::sort(wanted);
         decoded.resize(table->capacity(doc));
         EXPECT_TRUE(std::ranges::equal(wanted, table->read(doc, decoded))) << doc;
+        if (!std::ranges::binary_search(asked, doc)) continue;
         matching.clear();
-        if (std::ranges::binary_search(mask, doc)) {
-          for (auto occurrence : wanted) if (selected[occurrence.ordinal]) matching.push_back(occurrence);
-        }
+        for (auto occurrence : wanted) if (selected[occurrence.ordinal]) matching.push_back(occurrence);
         EXPECT_TRUE(std::ranges::equal(matching, direct.read(doc))) << doc;
-        EXPECT_TRUE(std::ranges::equal(matching, masked.read(doc))) << doc;
-        if (doc < 96) {
-          EXPECT_TRUE(std::ranges::equal(matching, striped.read(doc))) << doc;
-        }
-        matching.clear();
-        if (doc >= 2 && doc < segment.maxDoc() - 1) {
-          for (auto occurrence : wanted) if (selected[occurrence.ordinal]) matching.push_back(occurrence);
-        }
-        EXPECT_TRUE(std::ranges::equal(matching, range.read(doc))) << doc;
+        EXPECT_TRUE(std::ranges::equal(matching, windows.read(doc))) << doc;
+        EXPECT_TRUE(std::ranges::equal(matching, narrow.read(doc))) << doc;
       }
-      EXPECT_EQ(1u, masked.stats().walks);
-      EXPECT_GT(striped.stats().walks, 1u);
+      EXPECT_LE(windows.stats().walks, 2u);
+      EXPECT_GT(narrow.stats().walks, windows.stats().walks);
     }
   };
 
@@ -325,40 +478,6 @@ TEST(WordRowsTest, positionsAgreeWithPostings) {
   CollectionHelper::UpdateBuilder merge;
   ASSERT_TRUE(helper.submit(merge.commit(true, 1)).success);
   check(1);
-}
-
-TEST(WordRowsTest, maskedStripeRecoversAfterAnOversizeRow) {
-  CollectionHelper helper("word_rows_stripe");
-  setWordRowsSchema(helper);
-  std::string huge;
-  for (int i = 0; i < 1500; ++i) huge += "one ";
-  std::vector<Doc> docs{flatdoc("id", "0", "plain", std::vector<std::string>{huge})};
-  std::vector<int32_t> mask{0};
-  for (int32_t doc = 1; doc <= 512; ++doc) {
-    docs.push_back(flatdoc("id", std::to_string(doc), "plain", std::vector<std::string>{"one two"}));
-    mask.push_back(doc);
-  }
-  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
-  TestReadScope reads;
-  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
-  ASSERT_EQ(1u, reader->segments().size());
-  auto& postings = reader->segments().front().postingsReader();
-  MemPool pool;
-  TermsEnum dictionary(pool, postings, *postings.fieldInfo("plain"));
-  ChunkedArray<TermsEnum::PostingsState> states(pool, 2);
-  while (dictionary.nextTerm()) states.push_back(dictionary.postingsState());
-
-  constexpr auto route = PositionalUnion::Route::MASKED;
-  PositionalUnion afterHuge(states.view(), (int32_t)docs.size(), mask, route, 1400);
-  PositionalUnion fresh(states.view(), (int32_t)docs.size(), std::span(mask).subspan(1), route, 1400);
-  ASSERT_EQ(1500u, afterHuge.read(0).size());
-  for (int32_t doc : std::span(mask).subspan(1)) {
-    auto expected = fresh.read(doc);
-    ASSERT_EQ(2u, expected.size());
-    EXPECT_TRUE(std::ranges::equal(expected, afterHuge.read(doc)));
-  }
-  EXPECT_LT(fresh.stats().walks, 64u);
-  EXPECT_LE(afterHuge.stats().walks, fresh.stats().walks + 6);
 }
 
 } // namespace luxir::test

@@ -19,9 +19,19 @@ private:
   Band local;
   Band segment;
 
+  int32_t total() const { return (int32_t)std::clamp<int64_t>(state.totalTermFreq, 1, INT32_MAX); }
+
 public:
   JointTerm(const TermsEnum::PostingsState& state, const NormsReader& norms, int32_t maxDoc)
       : DocsEnumMeta(state), state(state), norms(norms), maxDoc(maxDoc) {}
+
+  // Calls put(tf, norm) for the segment: no document of that norm or a smaller one has the
+  // term more often than the last tf before the next norm. Both ascend.
+  template <class Put>
+  void visitSegment(Put&& put) const {
+    if (state.docsStart == state.docsEnd) put(total(), norms.value(state.pulsedDoc));
+    else if (visitTermImpactFrontier(put) == 0) put(total(), 0);
+  }
 
   const Band& at(bool whole, int32_t doc) {
     auto& band = whole ? segment : local;
@@ -33,20 +43,17 @@ public:
       filled = norm;
       most = std::max(most, tf);
     };
-    int32_t total = (int32_t)std::clamp<int64_t>(state.totalTermFreq, 1, INT32_MAX);
     band.from = 0;
     band.past = maxDoc;
-    if (state.docsStart == state.docsEnd) {
+    if (whole) {
+      visitSegment(put);
+    } else if (state.docsStart == state.docsEnd) {
       auto pulse = state.pulsedDoc;
-      if (!whole) {
-        band.from = doc < pulse ? 0 : doc;
-        band.past = doc < pulse ? pulse : doc == pulse ? pulse + 1 : maxDoc;
-      }
-      if (whole || doc == pulse) put(total, norms.value(pulse));
-    } else if (whole) {
-      if (visitTermImpactFrontier(put) == 0) put(total, 0);
+      band.from = doc < pulse ? 0 : doc;
+      band.past = doc < pulse ? pulse : doc == pulse ? pulse + 1 : maxDoc;
+      if (doc == pulse) put(total(), norms.value(pulse));
     } else if (numImpactGroups() == 0) {
-      put(total, 0);
+      put(total(), 0);
     } else if (!hasGroupTable()) {
       int32_t last = groupLastDoc(0);
       band.from = doc <= last ? 0 : last + 1;

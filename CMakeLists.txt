@@ -506,6 +506,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   set_source_files_properties(src/luxir/query/RaBitQScorer.cpp PROPERTIES
     COMPILE_OPTIONS "-ffp-contract=off" SKIP_PRECOMPILE_HEADERS ON)
 endif()
+# GCC 16 can give the 64-byte locals of this kernel misaligned places in the fake
+# frames that detect uses after return, and its aligned stores then fault.
+if(_luxir_sanitizer STREQUAL "address" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  set_source_files_properties(src/luxir/query/TextCeilingsKernel.cpp PROPERTIES
+    COMPILE_OPTIONS "--param=asan-use-after-return=0" SKIP_PRECOMPILE_HEADERS ON)
+endif()
 # Declare the executable's baseline, without marking optional dependency kernels
 # as unconditional requirements. The loader can reject an unsupported CPU early.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_SYSTEM_NAME STREQUAL "Linux"

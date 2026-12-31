@@ -98,6 +98,13 @@ public:
     return FilterKeyScope::SEGMENT_STABLE;
   }
 
+  // The literal every match starts with, or the only term that matches.
+  MatchState mayMatch(const CatalogSummaryView& view) const override {
+    if (classification == automaton::ByteDfaKind::SINGLE) return proof::termMatch(view, field, exactOrPrefix);
+    return proof::prefixMatch(view, field,
+                              classification == automaton::ByteDfaKind::NORMAL ? scanPlan.prefix : exactOrPrefix);
+  }
+
   static constexpr float CASE_ALTERNATE_WEIGHT = 0.9f;
 
   Query::Weight* createWeight(Context& context, int32_t flags,

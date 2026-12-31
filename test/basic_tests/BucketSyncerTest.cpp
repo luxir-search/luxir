@@ -1617,7 +1617,13 @@ TEST_F(BucketCatalogTest, SmallCollectionsPublishWhileMultipartFileLanesAreStall
   writer = std::make_unique<LuxirNode>(local, Mode::PULL);
   {
     CollectionHelper bulk(*writer, "bulk");
-    std::string payload(9 << 20, ' ');
+    SchemaBuilder schema;
+    auto& field = schema.field("payload");
+    field.type = luxir::api::FieldDef::FieldClass::TEXT;
+    field.index = luxir::api::FieldDef::IndexMode::NONE;
+    field.stored = true;
+    schema.set(bulk.collection());
+    std::string payload(11 << 20, ' ');  // over 8 MiB when compressed
     uint32_t state = 314159;
     for (auto& c : payload) {
       state ^= state << 13;
@@ -1626,7 +1632,7 @@ TEST_F(BucketCatalogTest, SmallCollectionsPublishWhileMultipartFileLanesAreStall
       c = (char)(' ' + state % 95);
     }
     for (int i = 0; i < 8; ++i) {
-      ASSERT_TRUE(bulk.index(flatdoc("id", std::to_string(i), "body_t", payload), UpdateMessage::COMMIT).success);
+      ASSERT_TRUE(bulk.index(flatdoc("id", std::to_string(i), "payload", payload), UpdateMessage::COMMIT).success);
     }
   }
   ASSERT_GE(std::ranges::count_if(snapshot("bulk")->files, [](const auto& f) { return f.size > (8 << 20); }), 8);

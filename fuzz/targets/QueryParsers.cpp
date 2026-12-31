@@ -133,7 +133,11 @@ LUXIR_FUZZ_TARGET(simple_query) {
     } else {
       auto& typed = query.kind.emplace<api::InstantQuery>();
       fill(typed, byOrder);
-      if (kind == 4) typed.relax.emplace().below = 1;
+      if (kind == 4) {
+        auto& relax = typed.relax.emplace();
+        relax.typos_below.emplace().kind = int64_t{1};
+        relax.missing_below.emplace().kind = int64_t{1};
+      }
     }
     engine.search(query);
   }

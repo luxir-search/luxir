@@ -487,6 +487,10 @@ TEST(TermPartitionMergeTest, RoundTripSeeksAndCascade) {
   Segment& partitionedSegment = partitioned.reader->segments()[0];
   const auto& serialInfo = readBodyInfo(serialSegment);
   const auto& partitionedInfo = readBodyInfo(partitionedSegment);
+  auto analysis = static_cast<const TextFieldType&>(*schema->getFieldTypePtr("body")).analysisFingerprint();
+  ASSERT_NE(0u, analysis);
+  EXPECT_EQ(analysis, serialInfo.analysisFingerprint());
+  EXPECT_EQ(analysis, partitionedInfo.analysisFingerprint());
   ASSERT_EQ(1u, serialInfo.terms()->runs.size());
   auto runs = partitionedInfo.terms()->runs;
   ASSERT_EQ(4u, runs.size());

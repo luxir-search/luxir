@@ -212,6 +212,38 @@ TEST_F(PointsIndexTest, ordinalOfFirstAtLeast) {
   });
 }
 
+// The least and greatest value of a range, whose ends fall on values, between
+// them, between leaves and past either end.
+TEST_F(PointsIndexTest, extremesInRange) {
+  constexpr int64_t min = std::numeric_limits<int64_t>::min(), max = std::numeric_limits<int64_t>::max();
+  std::vector<Point> points;
+  for (int i = 0; i < 40; i++) points.push_back({i / 3 * 10, i});
+  points.push_back({max, 40});
+  withPoints(points, 4, [&](const PointsReader& reader, const PointsWriter::Data&, const InputStream&) {
+    std::vector<uint32_t> residuals(reader.maxPointsPerLeaf());
+    std::vector<int64_t> raw(reader.maxPointsPerLeaf());
+    auto check = [&](int64_t lo, int64_t hi) {
+      std::optional<std::pair<int64_t, int64_t>> expected;
+      for (const Point& p : points) {
+        if (p.value < lo || p.value > hi) continue;
+        if (!expected) expected.emplace(p.value, p.value);
+        expected->second = p.value;
+      }
+      auto found = reader.extremesIn({lo, hi}, residuals, raw);
+      ASSERT_EQ(expected.has_value(), found.has_value()) << lo << " " << hi;
+      if (!found) return;
+      EXPECT_EQ(*expected, (std::pair{found->lo, found->hi})) << lo << " " << hi;
+    };
+    for (int64_t lo = -12; lo < 145; lo++) {
+      for (int64_t hi = lo; hi < 145; hi++) check(lo, hi);
+      check(lo, max);
+      check(min, lo);
+    }
+    check(min, max);
+    check(max, max);
+  });
+}
+
 // A cursor over ascending edges, several to a leaf or skipping leaves, counts
 // the points of a value range that lie before each edge.
 TEST_F(PointsIndexTest, ordinalCursorClipsAscendingEdges) {
