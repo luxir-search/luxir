@@ -254,22 +254,11 @@ TEST_F(ScalarFieldTypesTest, booleanPersistenceAndTypeChanges) {
   IndexReader reopened(writer->dir);
   EXPECT_EQ(FieldType::BOOLEAN, reopened.field("flag").at(0)->type);
   EXPECT_EQ(FieldType::BOOLEAN, reopened.schema()->getFieldTypeEx("flag")->type());
-  writer->setMergeFactor(100);
   SchemaBuilder removed;
   removed.replaceAll(helper.collection());
   SchemaBuilder changed;
   changed.field("flag").type = FieldClass::INT;
-  changed.set(helper.collection());
-  IndexReader mismatch(writer->dir);
-  EXPECT_THROW(mismatch.field("flag"), RequestError);
-  ASSERT_TRUE(helper.index(flatdoc("id", "new", "flag", 1), UpdateMessage::COMMIT).success);
-  ExpectLog quiet("Incompatible persisted types for field 'flag'");
-  CollectionHelper::UpdateBuilder merge;
-  merge.commit(true, 1);
-  auto result = helper.submit(merge);
-  EXPECT_FALSE(result.success);
-  EXPECT_NE(std::string::npos, result.error_message.find("type 'boolean'"));
-  EXPECT_NE(std::string::npos, result.error_message.find("type 'int'"));
+  EXPECT_THROW(changed.set(helper.collection()), SchemaError);
 }
 
 TEST(DecimalCoercionTest, rounding) {
@@ -655,17 +644,7 @@ TEST_F(DecimalFieldTypesTest, scalePersistenceAndSchemaValidation) {
   auto& changedField = changed.field("price");
   changedField.type = FieldClass::DECIMAL;
   changedField.scale = 3;
-  changed.set(helper.collection());
-  IndexReader mismatch(writer->dir);
-  EXPECT_THROW(mismatch.field("price"), RequestError);
-  ASSERT_TRUE(helper.index(flatdoc("id", "new", "price", 1), UpdateMessage::COMMIT).success);
-  ExpectLog quiet("Incompatible persisted types for field 'price'");
-  CollectionHelper::UpdateBuilder merge;
-  merge.commit(true, 1);
-  auto result = helper.submit(merge);
-  EXPECT_FALSE(result.success);
-  EXPECT_NE(std::string::npos, result.error_message.find("scale 2"));
-  EXPECT_NE(std::string::npos, result.error_message.find("scale 3"));
+  EXPECT_THROW(changed.set(helper.collection()), SchemaError);
 }
 
 TEST_F(DecimalFieldTypesTest, typedMembershipAndIndexes) {
@@ -700,26 +679,6 @@ TEST_F(DecimalFieldTypesTest, typedMembershipAndIndexes) {
   helper.getIndexWriter()->mergeSegments();
   EXPECT_EQ(vecs("typed"), hits(R"({"match":{"r":1.005}})"));
   EXPECT_EQ(vecs("typed"), hits(R"({"range":{"field":"m","gte":1.004,"lt":1.014}})"));
-}
-
-TEST_F(DecimalFieldTypesTest, typeChangeRefusesReadAndMerge) {
-  auto writer = helper.getIndexWriter();
-  writer->setMergeFactor(100);
-  SchemaBuilder removed;
-  removed.replaceAll(helper.collection());
-  SchemaBuilder changed;
-  changed.field("price").type = FieldClass::INT;
-  changed.set(helper.collection());
-  IndexReader reader(writer->dir);
-  EXPECT_THROW(reader.field("price"), RequestError);
-  ASSERT_TRUE(helper.index(flatdoc("id", "new", "price", 1), UpdateMessage::COMMIT).success);
-  CollectionHelper::UpdateBuilder merge;
-  merge.commit(true, 1);
-  ExpectLog quiet("Incompatible persisted types for field 'price'");
-  auto result = helper.submit(merge);
-  EXPECT_FALSE(result.success);
-  EXPECT_NE(std::string::npos, result.error_message.find("type 'decimal' scale 2"));
-  EXPECT_NE(std::string::npos, result.error_message.find("type 'int'"));
 }
 
 TEST_F(DecimalFieldTypesTest, wideMetricRanksStayRawUntilRendering) {
@@ -913,16 +872,7 @@ TEST_F(IpFieldTypesTest, persistenceMergeAndTypeCheck) {
   removed.replaceAll(helper.collection());
   SchemaBuilder changed;
   changed.field("addr").type = FieldClass::STRING;
-  changed.set(helper.collection());
-  IndexReader mismatch(writer->dir);
-  EXPECT_THROW(mismatch.field("addr"), RequestError);
-  ASSERT_TRUE(helper.index(flatdoc("id", "new", "addr", "hello"), UpdateMessage::COMMIT).success);
-  CollectionHelper::UpdateBuilder merge;
-  merge.commit(true, 1);
-  ExpectLog quiet("Incompatible persisted types for field 'addr'");
-  auto result = helper.submit(merge);
-  EXPECT_FALSE(result.success);
-  EXPECT_NE(std::string::npos, result.error_message.find("type 'ip'"));
+  EXPECT_THROW(changed.set(helper.collection()), SchemaError);
 }
 
 TEST_F(IpFieldTypesTest, storedStringSourceAndIpVariant) {

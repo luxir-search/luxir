@@ -472,6 +472,8 @@ public:
   using Iterator = DocIterator;
 
   /// Get string values for a sorted range of docids (single-valued fields).
+  /// A column with value ranks, written while the field was multi-valued, gives
+  /// each doc's first value.
   /// Calls callback(size_t input_index, int32_t docid, std::string_view value) for each docid that has a value.
   /// On a cached image a plain column pins only the returned rows
   /// (readFound()); the view is valid during the callback.
@@ -493,7 +495,7 @@ public:
         foundid = iter.advance(docid);
       }
       if (foundid == docid) {
-        callback(idx, docid, iter.value());
+        callback(idx, docid, strColReader.valueAt(iter.valueRange().first));
       } else if (foundid == StrColReader::Iterator::ENDDOC) {
         break;
       }

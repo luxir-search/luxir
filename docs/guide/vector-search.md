@@ -340,8 +340,10 @@ and scan a quarter of the bytes of 1024.
 - `truncate_dims: 0` turns off truncation inherited from a parent.
 - Approximate indexes are built over the truncated vector, so a positive
   `ann.pq.m` must divide `truncate_dims`.
-- Changing `truncate_dims` changes the stored dimension, so existing
-  segments must be reindexed, as for a `dims` change.
+- Changing `truncate_dims` changes the stored dimension. Like a `dims`
+  change, it is [refused](schema.md#changes-to-a-live-collection) while
+  committed segments hold vectors of another stored dimension; use a new field
+  or variant and reindex.
 
 To compare several sizes from one indexing pass, declare truncated
 [variants](schema.md#field-variants) beside the full vector before indexing.
