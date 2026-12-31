@@ -60,6 +60,13 @@ using RoutingParts = std::array<SegmentCore::TypedSlice, 2>;
 
 enum class RoutingPin { HIT, MISS, FAILED };
 
+struct ReadMaskMemory {
+  std::pmr::memory_resource& resource;
+  template<class T> std::span<T> make_span(size_t n) const {
+    return {(T*)resource.allocate(n * sizeof(T), alignof(T)), n};
+  }
+};
+
 struct Target {
   std::string_view key;
   CachedTermInfo* info;
@@ -1796,6 +1803,13 @@ public:
   Driver(Probe& probe, ReadScope& scope, Checkpoint checkpoint, RequestMemTracker* tracker, bool speculative)
       : probe(probe), scope(scope), checkpoint(checkpoint), speculative(speculative), tracker(tracker) {}
 
+  BindResult bind(std::span<const Seed> input, const TermReadBatch* batch) {
+    seeds = input;
+    start();
+    for (const auto& seed : seeds) if (!seed.norms.none()) probe.norms(seed);
+    return finish(batch);
+  }
+
   void drive(std::span<const Seed> input, const TermReadBatch::Demand* initiating) {
     seeds = input;
     start();
@@ -1854,8 +1868,8 @@ public:
     }
     std::pmr::vector<std::pmr::vector<Target>> targets(memory());
     std::pmr::vector<Seed> input(memory());
-    for (auto* cache : caches) {
-      for (auto& [key, field] : cache->fieldInfoMap) {
+    auto collect = [&](TermFactsCache* cache, auto& fields) {
+      for (auto& [key, field] : fields) {
         auto* state = field.cold;
         if (!state || (field.termInfos.empty() && (!state->requested || state->requestedReady)
                        && !guardedFields.contains(&field))) continue;
@@ -1881,7 +1895,8 @@ public:
         std::ranges::sort(group, {}, &Target::key);
         input.push_back({cache, &field, group, norms, {}, dictionary, parts});
       }
-    }
+    };
+    for (auto* cache : caches) collect(cache, cache->fieldInfoMap);
     std::pmr::vector<Guard> activeGuards(memory());
     if (!guardedFields.empty()) {
       struct Binding {
@@ -2106,6 +2121,60 @@ TermReadResolver::BindResult TermReadResolver::bindTerm(ReadScope& scope, TermFa
   return result;
 }
 
+TermReadResolver::BindResult TermReadResolver::bindTerm(ReadScope& scope, TermFactsCache& cache,
+                                                       std::span<const StreamUse> products) {
+  std::optional<RequestMemResource> charge;
+  if (cache.memoryTracker) charge.emplace(*cache.memoryTracker, "stream batch", "term reads");
+  std::pmr::monotonic_buffer_resource scratch(charge ? &*charge : std::pmr::get_default_resource());
+  ReadMaskMemory masks{scratch};
+  std::pmr::vector<const StreamUse*> sorted(&scratch);
+  sorted.reserve(products.size());
+  for (const auto& product : products) sorted.push_back(&product);
+  std::ranges::sort(sorted, [](auto* a, auto* b) {
+    if (a->field != b->field) return std::less<CachedFieldInfo*>()(a->field, b->field);
+    if (!a->term || !b->term) return a->term == nullptr && b->term != nullptr;
+    return a->key < b->key;
+  });
+  std::pmr::vector<Seed> seeds(&scratch);
+  std::pmr::vector<Target> targets(&scratch);
+  size_t fields = 0;
+  size_t terms = 0;
+  const StreamUse* prior = nullptr;
+  for (auto* product : sorted) {
+    bool newField = !prior || prior->field != product->field;
+    fields += newField;
+    terms += product->term && (newField || prior->term != product->term);
+    prior = product;
+  }
+  seeds.reserve(fields);
+  targets.reserve(terms);
+  for (size_t first = 0; first < sorted.size();) {
+    auto* field = sorted[first]->field;
+    auto offset = targets.size();
+    SegmentSet norms = SegmentSet::empty();
+    for (; first < sorted.size() && sorted[first]->field == field; ++first) {
+      if (!(first % 256)) cache.checkpoint();
+      const auto& product = *sorted[first];
+      auto segments = product.membership ? product.membership->consumers(cache.pool).intersect(masks, product.segments)
+                                         : product.segments;
+      if (!product.term) norms = norms.unite(masks, segments);
+      else {
+        if (targets.size() == offset || targets.back().info != product.term)
+          targets.push_back({product.key, product.term, {}});
+        targets.back().demand.add(masks, product.wanted, segments);
+      }
+    }
+    seeds.push_back({&cache, field, std::span(targets).subspan(offset), norms});
+  }
+  Probe::DriverSlot driver;
+  Probe probe(scope, driver, &cache);
+  driver.emplace(probe, scope, cache.checkpoint, cache.memoryTracker, false);
+  auto result = driver->bind(seeds, cache.batch);
+  if (result == BindResult::Done && std::ranges::any_of(targets, [](const auto& term) { return term.info->unresolved; }))
+    throw std::logic_error("term batch finished with unresolved segments");
+  return result;
+}
+
 void TermReadResolver::bindWindows(ReadScope& scope, TermFactsCache& cache, std::span<const StreamUse> products,
                                    const Query& owner, const CachedTermInfo* lead) {
   if (disableWindowsForTests || products.empty()) return;
@@ -2121,6 +2190,7 @@ void TermReadResolver::bindWindows(ReadScope& scope, TermFactsCache& cache, std:
   const Target* leadTarget = nullptr;
   bool leadNorms = false;
   for (const auto& product : products) {
+    if (!product.segments.all()) return; // Windows need all terms on the same membership mask.
     uint8_t wanted = product.wanted & ~TERM_STATS;
     leadNorms |= (wanted & FIELD_NORMS) != 0;
     if (!product.term) {
@@ -2181,7 +2251,7 @@ size_t TermReadResolver::tryProducts(ReadScope& scope, TermFactsCache& cache, Te
   try {
     for (const auto& product : root.products) {
       if (product.wanted) {
-        auto segments = product.membership->consumers(cache.pool);
+        auto segments = product.consumers(cache.pool);
         Seed seed{&cache, product.field, {}, segments};
         if (!product.term) {
           if (!probe.norms<true>(seed) || driver) return index;

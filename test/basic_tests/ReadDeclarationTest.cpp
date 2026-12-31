@@ -18,6 +18,7 @@
 #include "luxir/query/MinScoreQuery.h"
 #include "luxir/query/NumericPredicateQuery.h"
 #include "luxir/query/ParseContext.h"
+#include "luxir/query/PhrasePrefixQuery.h"
 #include "luxir/query/PhraseQuery.h"
 #include "luxir/query/QueryPruning.h"
 #include "luxir/query/RescoreQuery.h"
@@ -543,6 +544,106 @@ TEST_F(ReadDeclarationTest, ProductAndMaskChecksArePerRootEvenAfterAnotherRootBi
   }
   EXPECT_NO_THROW(context.createRootWeight(selected, 0));
   EXPECT_NO_THROW(context.createRootWeight(alpha, 0));
+}
+
+TEST_F(ReadDeclarationTest, CachedPairReadsCheckTheirDeclarationAndFinalMask) {
+  LuxirConfig config;
+  config.store.backend = "ram";
+  config.store.layers = {"cache"};
+  config.store.options = {{"cache", {{"bytes", "32MiB"}}}};
+  LuxirNode node(config);
+  CollectionHelper helper(node);
+  SchemaBuilder schema;
+  auto& body = schema.field("body_w");
+  body.parent = "_w";
+  body.common_grams = 1500;
+  schema.set(helper.collection());
+  helper.getIndexWriter()->setAutomaticMerges(false);
+  for (auto text : {"a b x", "a b c"})
+    ASSERT_TRUE(helper.index(flatdoc("id", text, "body_w", text, "other_w", text), UpdateMessage::COMMIT).success);
+  auto view = helper.getIndexWriter()->snapshots.readers.getReader();
+  for (int mode : {0, 1, 2, 3, 4}) {
+    SCOPED_TRACE(mode);
+    OperationReadScope scope;
+    MemPool pool;
+    Query::Context context(pool, *view);
+    auto& planning = context.planningContext();
+    std::string_view words[] = {"a", "b", "c"};
+    int32_t positions[] = {0, 1, 2};
+    PhraseQuery phrase("body_w", words, positions);
+    PhrasePrefixQuery generated("body_w", std::span(words).first(2), positions, "c", 0, 1);
+    TermQuery live("body_w", "a");
+    Query* optional[] = {mode >= 3 ? static_cast<Query*>(&generated) : &phrase, &live};
+    BooleanQuery root({}, optional, {}, {}, 1);
+    root.validateLogical(planning);
+    ReadVerification reads(false);
+    if (mode == 1) reads.suppressPairsForTests();
+    if (mode == 2 || mode == 4) reads.widenFirstOptionalPositionsForTests();
+    reads.root(root, planning, Query::NEED_SCORES);
+    if (mode == 0 || mode == 3) EXPECT_NO_THROW(context.createRootWeight(root, Query::NEED_SCORES));
+    else EXPECT_THROW(context.createRootWeight(root, Query::NEED_SCORES), std::logic_error);
+  }
+  for (int mode : {0, 1, 2}) {
+    SCOPED_TRACE(mode);
+    OperationReadScope scope;
+    MemPool pool;
+    MultiTermBudget budget({.maxPostings = 1});
+    Query::Context context(pool, *view, &budget);
+    std::string_view words[] = {"a", "b"}, fallbackWords[] = {"x", "a"};
+    int32_t positions[] = {0, 1, 2};
+    PhraseQuery fallback("body_w", fallbackWords, std::span(positions).first(2));
+    PhrasePrefixQuery quote("body_w", words, positions, mode == 1 ? "b" : "c", 0, 1, {}, {},
+                            mode == 2 ? nullptr : &fallback);
+    auto& planning = context.planningContext();
+    quote.validateLogical(planning);
+    ReadVerification reads(false);
+    reads.root(quote, planning, Query::NEED_SCORES);
+    auto* weight = context.createRootWeight(quote, Query::NEED_SCORES);
+    EXPECT_EQ(mode == 1 ? 0 : 1, weight->countShortcut(view->segments()[1], nullptr).maxMatches);
+  }
+  {
+    OperationReadScope scope;
+    MemPool pool;
+    Query::Context context(pool, *view);
+    auto& planning = context.planningContext();
+    int32_t positions[] = {0};
+    TermQuery body("body_w", "c"), other("other_w", "c");
+    PhrasePrefixQuery first("body_w", {}, positions, "c", 0, 1, {}, {}, &body);
+    PhrasePrefixQuery second("other_w", {}, positions, "c", 0, 1, {}, {}, &other);
+    Query* leaves[] = {&first, &second};
+    float boosts[] = {1, 1};
+    auto* merged = PhrasePrefixQuery::mergeOpenWords(pool, leaves, boosts, 0);
+    ASSERT_NE(nullptr, merged);
+    merged->validateLogical(planning);
+    ReadVerification reads(false);
+    reads.root(*merged, planning, Query::NEED_SCORES);
+    EXPECT_NO_THROW(context.createRootWeight(*merged, Query::NEED_SCORES));
+  }
+  for (bool pairs : {false, true}) {
+    SCOPED_TRACE(pairs);
+    OperationReadScope scope;
+    MemPool pool;
+    std::optional<TermFactsCache> facts;
+    Query::PlanningContext planning(pool, *view);
+    planning.sharedTermFacts = &facts;
+    planning.commonGrams = pairs;
+    std::string_view words[] = {"a", "b"};
+    int32_t positions[] = {0, 1, 2};
+    PhraseQuery fallback("body_w", words, std::span(positions).first(2));
+    PhrasePrefixQuery quote("body_w", words, positions, "zz", 0, 1, {}, {}, &fallback);
+    MinScoreQuery scored(&quote, 0.1f);
+    scored.validateLogical(planning);
+    ReadDeclarer projection(std::pmr::new_delete_resource());
+    projection.root(scored, planning, 0);
+    auto* field = facts->getCachedFieldInfo("body_w");
+    ASSERT_NE(nullptr, field);
+    EXPECT_FALSE(field->cold->requested && (field->cold->requested->products & TERM_DICTIONARY));
+    EXPECT_TRUE(std::ranges::any_of(projection.guardedReads(), [](const auto& consumer) {
+      return std::ranges::any_of(consumer.products, [](const auto& use) {
+        return !use.term && use.wanted == (TERM_DICTIONARY | FIELD_NORMS);
+      });
+    }));
+  }
 }
 
 TEST_F(ReadDeclarationTest, NestedAllRootAndChangedPlanningRestoreTheOuterDeclarationMask) {

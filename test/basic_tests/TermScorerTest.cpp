@@ -6126,16 +6126,15 @@ TEST_F(TermScorerTest, phraseScoreUsesFullOverlappingFrequency) {
 
   auto runFreqs = [&](std::span<std::string_view> terms, std::span<const int32_t> positions) {
     PhraseQuery phrase("body_w", terms, positions);
-    auto* weight = phrase.createWeight(qContext, Query::NEED_SCORES);
-    auto* scorer = weight->createScorer(testIndex.pool, segment);
+    auto* weight = phrase.createPositionalWeight(qContext, Query::NEED_SCORES);
+    auto* scorer = weight->createWordScorer(testIndex.pool, segment);
     std::vector<std::pair<int32_t, float>> hits;  // doc -> score
     std::vector<int32_t> freqs;
     if (scorer != nullptr) {
-      auto* phraseScorer = (PhraseQuery::Scorer*) scorer;
       for (int32_t doc = scorer->next(); doc != PostingsReader::END; doc = scorer->next()) {
         float s = scorer->score();
         hits.push_back({doc, s});
-        freqs.push_back(phraseScorer->numMatches());
+        freqs.push_back(scorer->numMatches());
       }
     }
     return std::pair(hits, freqs);

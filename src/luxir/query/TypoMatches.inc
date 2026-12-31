@@ -6,7 +6,7 @@ struct SpellingDocs {
   using Bits = WindowBits;
 
   const TermsEnum::PostingsState* state;
-  Query::Weight* phrase;
+  PhraseQuery::Weight* phrase;
   DocSet* counted;  // of the phrase
   DocsOnlyEnum* docs = nullptr;
   PhraseQuery::AnyScorer* pairs = nullptr;
@@ -67,8 +67,11 @@ private:
                                       const Query::Demand& demand, Query::SupplierExecutionMode mode, Bits& bits,
                                       int32_t base, int32_t from, int32_t to, const Bits* possible, size_t leads) {
     if (expansion) return expansion->read(pool, weight, segment, demand, mode, bits, base, from, to, possible, leads);
-    if (pairs == nullptr && counted == nullptr) pairs = (PhraseQuery::AnyScorer*)phrase->createScorer(pool, segment);
-    if (counted == nullptr && possible == nullptr) return pairs->membershipScan(from, to, bits.data(), base);
+    if (counted == nullptr) {
+      if (!pairs) pairs = phrase->createWordScorer(pool, segment);
+      if (!pairs) return END;
+      if (!possible) return pairs->membershipScan(from, to, bits.data(), base);
+    }
     if (counted != nullptr && known == nullptr) known = pool.make<QueryPrep::DocSetScorer>(counted, segment.maxDoc());
     // A document has to be in all of these. Positions are read last.
     for (int32_t doc = from;; doc++) {

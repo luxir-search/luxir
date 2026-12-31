@@ -19,6 +19,7 @@ enum RequestFlagBit {
   INT64_STR_BIT = 2; // request-only: quote JSON integers outside the safe range
   ESTIMATE_COUNT_BIT = 3; // lists with an unset or positive count_limit may estimate found
   DECIMAL_SCALED_BIT = 4; // decimal literals and results use raw scaled integers
+  DISABLE_COMMON_GRAMS_BIT = 5; // request-only: evaluate phrases from individual word positions
 }
 
 // Top-level search request that can contain multiple search operations.
@@ -83,7 +84,9 @@ message SearchRequest {
   // Override mask. Set both date-mode bits (3), or neither. Request-only
   // int64_str (bit 2) quotes JSON int64/uint64 values outside the safe integer
   // range, +/- (2^53 - 1). Unknown bits are rejected in either word.
-  // Binary gRPC responses retain their integer types.
+  // Binary gRPC responses retain their integer types. The request-only
+  // disable_common_grams (bit 5) flag evaluates phrases from individual word
+  // positions. It is useful for comparing both execution paths on one index.
   uint64 flags_set = 12;
 }
 

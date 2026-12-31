@@ -192,7 +192,7 @@ class PairCount {
   };
 
   MemPool* pool;
-  Query::Weight* phrase = nullptr;
+  PhraseQuery::Weight* phrase = nullptr;
   std::vector<Half> halves;
   struct Block {
     int64_t place;
@@ -274,10 +274,10 @@ class PairCount {
                                    RequestMemTracker& tracker) {
     if (phrase) {
       DocSetBuilder docs(half.segment->maxDoc());
-      if (auto* scorer = phrase->createScorer(*pool, *half.segment)) {
-        for (auto [from, to] : ranges) {
-          for (int32_t doc = from; (doc = scorer->advanceWindow(doc, to)) < to; doc++) docs.add(doc);
-        }
+      auto* scorer = phrase->createWordScorer(*pool, *half.segment);
+      if (!scorer) return docs.build();
+      for (auto [from, to] : ranges) {
+        for (int32_t doc = from; (doc = scorer->advanceWindow(doc, to)) < to; doc++) docs.add(doc);
       }
       return docs.build();
     }
@@ -440,7 +440,7 @@ public:
       words[i] = context.getCachedTerminfo(info, row.term(i), TERM_STATS | TERM_DOCS);
       if (!words[i]) return;  // an overlay of every segment rules it out
     }
-    phrase = &split.phrase(context, field);
+    phrase = split.query(context, field).createPositionalWeight(context, 0);
     if (words.size() == 2) {
       const auto& first = words[0]->termStats;
       const auto& second = words[1]->termStats;
@@ -1935,7 +1935,7 @@ class Chooser {
     auto& query = s.query(context, field);
     // A few are found faster than they are looked up.
     auto* use = most > splitParts() * PairCount::BLOCK ? found.use(query) : nullptr;
-    Query::Weight* phrase = nullptr;
+    PhraseQuery::Weight* phrase = nullptr;
     std::vector<int32_t> both;
     for (auto& segment : context.topReader.segments()) {
       if (row.upper[(size_t)segment.ord] == 0) {
@@ -1945,7 +1945,7 @@ class Chooser {
       pollReadRequest();
       const double price = (double)candidates(segment.ord) * KeptDocs::NANOS_PER_DOC;
       found.find(segment, use, price, 0, true, [&]() -> std::unique_ptr<DocSet> {
-        if (!phrase) phrase = query.createWeight(context, 0);
+        if (!phrase) phrase = query.createPositionalWeight(context, 0);
         auto* known = row.docs(segment.ord);
         if (!known) return QueryPrep::materializeRawFilter(*phrase, nullptr, segment);
         both.clear();
@@ -1964,11 +1964,12 @@ class Chooser {
         both.erase(std::ranges::unique(both).begin(), both.end());
         DocSetBuilder beside(segment.maxDoc());
         if (!both.empty()) {
-          auto& pairs = *(PhraseQuery::AnyScorer*)phrase->createScorer(scratch, segment);
-          for (int32_t doc : both) {
-            int32_t at = pairs.approximationDocId();
-            if (at < doc) at = pairs.approximationAdvance(doc);
-            if (at == doc && pairs.matches()) beside.add(doc);
+          if (auto* pairs = phrase->createWordScorer(scratch, segment)) {
+            for (int32_t doc : both) {
+              int32_t at = pairs->approximationDocId();
+              if (at < doc) at = pairs->approximationAdvance(doc);
+              if (at == doc && pairs->matches()) beside.add(doc);
+            }
           }
         }
         return beside.build();
@@ -2653,7 +2654,7 @@ Spelling::Slots Spelling::slots(MemPool& pool) const {
   return {words, positions};
 }
 
-Query& Spelling::query(Query::Context& context, std::string_view field) const {
+PhraseQuery& Spelling::query(Query::Context& context, std::string_view field) const {
   auto& pool = context.pool;
   auto [words, positions] = slots(pool);
   PhraseQuery* made;
@@ -2668,10 +2669,6 @@ Query& Spelling::query(Query::Context& context, std::string_view field) const {
   if (context.logicalValidationActive()) phrase.validateLogical(context.planningContext());
 #endif
   return phrase;
-}
-
-Query::Weight& Spelling::phrase(Query::Context& context, std::string_view field) const {
-  return *query(context, field).createWeight(context, 0);
 }
 
 bool SpellingChoice::isFor(const TypedWords& words) const {

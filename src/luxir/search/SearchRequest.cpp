@@ -4,6 +4,7 @@
 #include "SearchRequest.h"
 #include "luxir/query/QueryPruning.h"
 #include "luxir/query/ReadDeclarer.h"
+#include "luxir/api/RequestFlags.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/store/ReadScopeBinding.h"
 
@@ -72,6 +73,7 @@ Query::PlanningContext* SearchRequest::createPlanningContext(IndexReader& view) 
       FilterKeyContext{.schemaGen = schema->gen_, .timeZone = proto.time_zone,
                        .limitedScans = searchConfig.multiterm_max_terms_examined > 0},
       scoped ? scoped->uses : filterUses, &memoryTracker, proto.profile ? record : nullptr);
+  planning->commonGrams = !(flags & RequestFlags::DISABLE_COMMON_GRAMS);
   planning->pruning = pruning;
   planning->requestTermHeads = &similarTerms;
   planning->requestWordRows = &wordRows;
