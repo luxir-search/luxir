@@ -111,8 +111,10 @@ One request contains:
   siblings (default 1000 us); `-1` disables publication in that tier.
 
 Cancelling a call, letting its deadline pass or stopping the server stops the
-call's searches and ends their waits for cold storage reads. Another search that
-shares such a read still gets its bytes.
+call's searches at their next check, or in the queue, and ends their waits for cold
+storage reads. Another search that shares such a read still gets its bytes.
+`SearchRequest.timeout_ms` (or `--search.default-timeout-ms`) adds a
+server-side limit; the earlier of it and the call deadline wins.
 
 Unlike HTTP, gRPC does not have the root `top_docs` shorthand. Populate the
 `ops` map explicitly. It also does not use HTTP's document-line

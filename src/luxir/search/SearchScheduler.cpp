@@ -9,7 +9,9 @@
 #include <cstdlib>
 #include <deque>
 #include <list>
+#include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -108,9 +110,30 @@ uint64_t threadHeldNanos() {
 }
 
 struct SearchScheduler::State {
+  struct Waiter;
   struct Lane {
     std::string collection;
-    std::deque<Task> tasks;
+    std::list<Waiter> waiters;
+  };
+  using Deadlines = std::multimap<Clock::time_point, Waiter*>;
+  struct Cancel {
+    std::shared_ptr<State> state;
+    Waiter* waiter;
+    // The call may destroy this object, so it passes the state on by value.
+    void operator()() const noexcept { cancel(state, *waiter); }
+  };
+  // Whoever takes one out of its lane, under the mutex, runs or ends it.
+  struct Waiter {
+    Task task, ended;
+    // The mutex guards these up to `cancellation`.
+    bool queued = false;
+    bool stopped = false;
+    std::list<Lane>::iterator lane;
+    std::list<Waiter>::iterator self;
+    std::optional<Deadlines::iterator> deadline;
+    // Destroying it waits for a call on another thread, which takes the mutex:
+    // never destroy a waiter while holding that.
+    std::optional<std::stop_callback<Cancel>> cancellation;
   };
 
   oneapi::tbb::task_arena& arena;
@@ -122,6 +145,8 @@ struct SearchScheduler::State {
   // Collections with waiting searches, the next one to have its turn first.
   std::list<Lane> turns;
   std::unordered_map<std::string, std::list<Lane>::iterator> lanes;
+  Deadlines deadlines;  // Of the waiting searches that have one.
+  size_t ending = 0;    // Searches taken out of the queue whose `ended` has not returned.
   size_t queueWaiting = 0;
   size_t queueRunning = 0;  // Holds a place for a task on its way to a worker, too.
   uint64_t queued = 0;
@@ -144,19 +169,66 @@ struct SearchScheduler::State {
     task = nullptr;
   }
 
-  // The caller holds the mutex.
-  Task next() {
-    auto lane = turns.begin();
-    Task task = std::move(lane->tasks.front());
-    lane->tasks.pop_front();
+  // Moves it from its lane to the end of `to`. The caller holds the mutex.
+  void take(Waiter& waiter, std::list<Waiter>& to) noexcept {
+    auto lane = waiter.lane;
+    to.splice(to.end(), lane->waiters, waiter.self);
+    waiter.queued = false;
+    if (waiter.deadline) deadlines.erase(*waiter.deadline);
     queueWaiting--;
-    if (lane->tasks.empty()) {
+    if (lane->waiters.empty()) {
       lanes.erase(lane->collection);
       turns.erase(lane);
-    } else {
-      turns.splice(turns.end(), turns, lane);
     }
-    return task;
+  }
+
+  // The caller holds the mutex.
+  std::list<Waiter> next() noexcept {
+    std::list<Waiter> taken;
+    auto lane = turns.begin();
+    // Its next turn comes after the others.
+    turns.splice(turns.end(), turns, lane);
+    take(lane->waiters.front(), taken);
+    return taken;
+  }
+
+  // Ends searches that were taken out of the queue and counted in `ending`.
+  void end(std::list<Waiter>& taken) noexcept {
+    size_t count = taken.size();
+    while (!taken.empty()) {
+      run(taken.front().ended);
+      taken.pop_front();
+    }
+    std::lock_guard lock(mutex);
+    ending -= count;
+    if (ending == 0) queueIdle.notify_all();
+  }
+
+  static void cancel(std::shared_ptr<State> state, Waiter& waiter) noexcept {
+    std::list<Waiter> taken;
+    {
+      std::lock_guard lock(state->mutex);
+      // Of no effect if a thread has just taken it to run or end it.
+      waiter.stopped = true;
+      if (!waiter.queued) return;
+      state->take(waiter, taken);
+      state->ending++;
+    }
+    state->end(taken);
+  }
+
+  void expire(DeadlineScheduler::Slot& timer) noexcept {
+    std::list<Waiter> taken;
+    {
+      std::lock_guard lock(mutex);
+      auto now = Clock::now();
+      while (!deadlines.empty() && deadlines.begin()->first <= now) {
+        take(*deadlines.begin()->second, taken);
+        ending++;
+      }
+      if (!deadlines.empty()) DeadlineScheduler::global().arm(timer, deadlines.begin()->first);
+    }
+    if (!taken.empty()) end(taken);
   }
 
   // Runs the search whose turn it is, on a place taken in queueRunning, and
@@ -164,16 +236,19 @@ struct SearchScheduler::State {
   // also has its turn.
   static void work(const std::shared_ptr<State>& state) noexcept {
     for (;;) {
-      Task task;
+      std::list<Waiter> taken;
       {
         std::lock_guard lock(state->mutex);
         if (state->turns.empty()) {
           if (--state->queueRunning == 0) state->queueIdle.notify_all();
           return;
         }
-        task = state->next();
+        taken = state->next();
       }
-      run(task);
+      // The search polls its stop token itself from here on.
+      taken.front().cancellation.reset();
+      run(taken.front().task);
+      taken.clear();
       {
         std::lock_guard lock(state->mutex);
         if (state->turns.empty()) {
@@ -218,7 +293,8 @@ struct SearchScheduler::State {
 };
 
 SearchScheduler::SearchScheduler(oneapi::tbb::task_arena& arena, int workers, uint64_t cheapMicros)
-    : state(std::make_shared<State>(arena, (size_t)std::max(1, workers))), cheapMicros(cheapMicros) {}
+    : state(std::make_shared<State>(arena, (size_t)std::max(1, workers))), cheapMicros(cheapMicros),
+      timer([this] { state->expire(timer); }) {}
 
 void SearchScheduler::countReceiver() { state->receiver.fetch_add(1, std::memory_order_relaxed); }
 
@@ -240,20 +316,41 @@ void SearchScheduler::runLight(Task task) {
   s.lightReady.notify_one();
 }
 
-void SearchScheduler::enqueue(const std::string& collection, Task task) {
+void SearchScheduler::enqueue(const std::string& collection, Task task, std::stop_token stop,
+                              Clock::time_point deadline, Task ended) {
   auto& s = *state;
+  // Built outside the queue, so that a failure leaves nothing in it.
+  std::list<State::Waiter> added;
+  auto& waiter = added.emplace_back();
+  waiter.task = std::move(task);
+  waiter.ended = std::move(ended);
+  waiter.self = added.begin();
+  State::Deadlines due;
+  if (deadline != Clock::time_point::max()) waiter.deadline = due.emplace(deadline, &waiter);
+  // Before it is in the queue: a worker could take it and be done with it at
+  // once. A stop until then only leaves a mark.
+  if (stop.stop_possible()) waiter.cancellation.emplace(std::move(stop), State::Cancel{state, &waiter});
   {
-    std::lock_guard lock(s.mutex);
+    std::unique_lock lock(s.mutex);
     if (s.stopped) throw std::runtime_error("the search scheduler has stopped");
+    if (waiter.stopped) {
+      lock.unlock();
+      State::run(waiter.ended);
+      return;
+    }
     if (auto found = s.lanes.find(collection); found != s.lanes.end()) {
-      found->second->tasks.push_back(std::move(task));
+      waiter.lane = found->second;
     } else {
       std::list<State::Lane> lane;
       lane.push_back({collection, {}});
-      lane.front().tasks.push_back(std::move(task));
       s.lanes.emplace(collection, lane.begin());
+      waiter.lane = lane.begin();
       s.turns.splice(s.turns.end(), lane);
     }
+    waiter.lane->waiters.splice(waiter.lane->waiters.end(), added);
+    waiter.queued = true;
+    s.deadlines.merge(due);
+    if (waiter.deadline && *waiter.deadline == s.deadlines.begin()) DeadlineScheduler::global().arm(timer, deadline);
     s.queueWaiting++;
     s.queued++;
     if (s.queueRunning == s.workers) return;
@@ -269,9 +366,10 @@ void SearchScheduler::stop() {
   {
     std::unique_lock lock(s.mutex);
     s.stopped = true;
-    s.queueIdle.wait(lock, [&] { return s.queueRunning == 0; });
+    s.queueIdle.wait(lock, [&] { return s.queueRunning == 0 && s.ending == 0; });
     threads.swap(s.lightThreads);
   }
+  DeadlineScheduler::global().detach(timer);
   s.lightReady.notify_all();
   for (auto& thread : threads) thread.join();
 }

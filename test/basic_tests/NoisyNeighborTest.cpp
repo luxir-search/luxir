@@ -127,8 +127,43 @@ TEST_F(NoisyNeighborTest, failedSearchTeachesNothing) {
   EXPECT_EQ(3u, stats().queued);
 }
 
+// A search that waits for a worker answers at its time limit, although every
+// worker stays taken: on its own, and after a wait for a commit.
+TEST_F(NoisyNeighborTest, timeoutEndsAWaitingSearch) {
+  std::promise<void> release;
+  auto released = release.get_future().share();
+  std::latch entered(2);
+  std::atomic<int> executed{0};
+  Signal::listen("searchPrepare", [&](void* request, void*, void*) -> void* {
+    if (((SearchRequest*)request)->proto.collection == "quiet") executed++;
+    else entered.count_down(), released.wait_for(60s);
+    return nullptr;
+  });
+  std::vector<std::future<http::response<http::string_body>>> noisy;
+  for (int i = 0; i < 2; i++) {
+    noisy.push_back(std::async(std::launch::async, [&] { return post("noisy", "_search", all(0)); }));
+  }
+  waitForLatch(entered);
+  auto future = node.getCollection("quiet")->getShard()->getIndexWriter()->snapshots.snapshot()->id;
+  future.index_gen++;
+  for (const auto& query : {std::string(), "&min_commit=" + future.token()}) {
+    try {
+      auto late = post("quiet", "_search?timeout_ms=100" + query, all(1), 30s);
+      EXPECT_EQ(503, late.result_int());
+      EXPECT_NE(std::string::npos, late.body().find("deadline_exceeded")) << late.body();
+    } catch (const boost::system::system_error& e) {
+      ADD_FAILURE() << "no answer while the workers were taken: " << e.what();
+    }
+  }
+  EXPECT_EQ(0u, stats().queueWaiting);
+  release.set_value();
+  for (auto& search : noisy) EXPECT_EQ(200, search.get().result_int());
+  EXPECT_EQ(0, executed);
+  Signal::unlisten("searchPrepare");
+}
+
 // A search that still waits for a worker when its client resets the connection
-// does not run.
+// leaves the queue and does not run.
 TEST_F(NoisyNeighborTest, resetEndsAWaitingSearch) {
   std::promise<void> release;
   auto released = release.get_future().share();
@@ -157,6 +192,7 @@ TEST_F(NoisyNeighborTest, resetEndsAWaitingSearch) {
   }
   // The shard sees the reset before it answers a later connection.
   EXPECT_EQ(200, httpRequest(server.getPort(), http::verb::get, "/health").result_int());
+  EXPECT_TRUE(waitUntil([&] { return stats().queueWaiting == 0; }));
   release.set_value();
   for (auto& search : noisy) EXPECT_EQ(200, search.get().result_int());
   ASSERT_TRUE(waitUntil([&] { return stats().queueWaiting == 0 && stats().queueRunning == 0; }));

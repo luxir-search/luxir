@@ -125,7 +125,8 @@ response paths keep connection handling separate from long-running engine work.
   received it, or on a light thread, which are operating system threads apart
   from the workers. All others, and shapes not seen before, wait for a worker of
   the task arena, where collections take turns and at most one search per worker
-  runs. The cost is the time a search held its thread: running or blocked, for
+  runs. One that is stopped or reaches its deadline there leaves the queue and is
+  answered at once, on the thread that stopped it or the timer's. The cost is the time a search held its thread: running or blocked, for
   example on a cold read, but not ready and waiting for a CPU. That last part
   measures the load of the host, and with it cheap searches would look
   expensive just when it matters. Cheap and expensive searches of one shape,

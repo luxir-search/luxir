@@ -35,6 +35,7 @@
 #include <boost/unordered/unordered_flat_set.hpp>
 
 #include "Query.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "KnnIntervalCollector.h"
 #include "KnnPlanner.h"
 #include "RaBitQScorer.h"
@@ -2667,6 +2668,7 @@ public:
           }
         };
         for (size_t list = 0; list < listIds.size(); list++) {
+          pollReadWindow();
           auto id = listIds[list];
           if (id < 0) continue;
           // An empty list scores nothing; a cached image did not read it.
@@ -3197,7 +3199,9 @@ public:
           waiting[queued++ % waiting.size()] = {doc, rank, row};
         };
         int64_t pos = 0;
+        ReadRequestPoll poll(READ_POLL_DOCS);
         visitMembers([&](int32_t doc) LUXIR_INLINE {
+          poll();
           if constexpr (Sparse) sparseMaps++;
           ahead.sparseAt(pos, count, [&](int64_t p) {
             int32_t aheadDoc;
@@ -3292,7 +3296,9 @@ public:
             while (rank < numVectors && (int32_t)owners.value() == previous) { rank++; owners.next(); }
           }
           rankBegin = rank;
+          ReadRequestPoll poll(READ_POLL_DOCS);
           while (rank < rankEnd) {
+            poll();
             int32_t doc = (int32_t)owners.value();
             int64_t end = rank;
             do {
@@ -3308,7 +3314,9 @@ public:
         } else {
           // Single-valued ranks are one-vector runs. Exclude pooled ranks
           // before paying for the sparse rank-to-doc select.
+          ReadRequestPoll poll(READ_POLL_DOCS);
           for (int64_t rank = rankBegin; rank < rankEnd; rank++) {
+            poll();
             readAhead(rank);
             if (pooledInRun(elig, rank, rank + 1)) continue;
             if constexpr (Sparse) sparseMaps++;
@@ -3338,7 +3346,9 @@ public:
           ScanWindows vectors(vr, expected);
           vectors.readAhead(ahead);
           int64_t scored = 0, visits = 0;
+          ReadRequestPoll poll(READ_POLL_DOCS);
           auto visit = [&](int32_t unit) {
+            poll();
             visits++;
             auto family = families.seek(unit);
             auto [begin, end] = values.range(family.first, family.end);

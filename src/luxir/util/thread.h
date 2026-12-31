@@ -191,10 +191,13 @@ auto makeFanoutTask(ReadFrame frame, MakeTask& makeTask, size_t i) {
   return withReadFrame(frame, [&] { return makeTask(i); });
 }
 
+// Every child starts at a checkpoint: a stopped request runs no further segment.
+// It checks the request only. A cancelled group of the scope itself is for
+// join() to report, and one around the scope need not be the scope's own.
 template<class MakeTask>
 void runFanoutTask(ReadFrame frame, MakeTask& makeTask, size_t i) {
   auto task = makeFanoutTask(frame, makeTask, i);
-  withReadFrame(frame, task);
+  withReadFrame(frame, [&] { checkReadRequest(); task(); });
 }
 
 // Construct owned children on the caller before handing the share to TBB.
@@ -209,6 +212,7 @@ void publishFanoutShare(FanoutScope* tg, size_t begin, size_t end,
       FanoutShareTiming timing(publishedNs, publisher, estimatedNs);
       LoadScope load(LoadKind::SHARE);
       FanoutCreditScope credit;
+      checkReadRequest();
       task();
     });
   };
@@ -222,7 +226,7 @@ void publishFanoutShare(FanoutScope* tg, size_t begin, size_t end,
       auto frame = currentReadFrame;
       for (size_t i = tasks.size(); i-- > 0;) {
         if (tg->canceled()) break;
-        withReadFrame(frame, tasks[i]);
+        withReadFrame(frame, [&] { if (i + 1 < tasks.size()) checkReadRequest(); tasks[i](); });
       }
     });
   }

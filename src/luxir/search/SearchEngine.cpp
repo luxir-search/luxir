@@ -240,11 +240,35 @@ void SearchEngine::enqueueSubmit(SearchRequest& req, int32_t maxParallel) {
       scheduler.runLight(run);
     } else {
       req.placement = MetricStage::SEARCH_FAIR_WAIT;
-      scheduler.enqueue(LuxirNode::target(req.tenant, req.proto.collection).label(), run);
+      scheduler.enqueue(LuxirNode::target(req.tenant, req.proto.collection).label(), run,
+                        req.control.stopToken(), req.control.stopDeadline(), [this, &req] {
+                          countWait(req);
+                          endUnstarted(req);
+                        });
     }
   } catch (...) {
     failUnstarted(req);
   }
+}
+
+void SearchEngine::countWait(SearchRequest& req) {
+  if (!req.counting) return;
+  node.metrics->complete(metricActivity(MetricStage::SEARCH_QUEUE_WAIT), MetricOutcome::OK, nanosSince(req.ready));
+  if (req.placement && *req.placement != MetricStage::SEARCH_RECEIVER_HELD) {
+    node.metrics->complete(metricActivity(*req.placement), MetricOutcome::OK, nanosSince(req.ready));
+  }
+}
+
+void SearchEngine::endUnstarted(SearchRequest& req) noexcept {
+  [[maybe_unused]] auto reason = req.control.observe();
+  assert(reason != RequestControl::StopReason::NONE);
+  try {
+    req.setFailure(ErrorKind::INTERNAL);
+  } catch (...) {
+    req.failDelivery();
+    return;
+  }
+  req.bodyDone();
 }
 
 void SearchEngine::enqueueRounds(SearchRequest& req) {
@@ -252,6 +276,8 @@ void SearchEngine::enqueueRounds(SearchRequest& req) {
 }
 
 void SearchEngine::dispatch(SearchRequest& req, int32_t maxParallel, Receiver receiver) {
+  // Armed on receipt: queueing and a min_commit wait count against the timeout.
+  req.armTimeout();
   bool runOnReceiver;
   try {
     req.counting = true;
@@ -278,12 +304,18 @@ void SearchEngine::dispatch(SearchRequest& req, int32_t maxParallel, Receiver re
         auto collection = LuxirNode::target(req.tenant, req.proto.collection);
         auto& waits = node.getCommitWaits();
         waits.awaitCommit(std::move(collection), std::move(floor),
-            waits.deadlineAfter(req.proto.min_commit_timeout_ms.value_or(30000)), req.control.stopToken(),
+            std::min(waits.deadlineAfter(req.proto.min_commit_timeout_ms.value_or(30000)), req.control.stopDeadline()),
+            req.control.stopToken(),
             [this, &req, maxParallel](CommitWaits::CommitResult result) {
               if (!result.error) {
                 req.floorCollection = result.collection;
                 req.ready = std::chrono::steady_clock::now();
                 enqueueSubmit(req, maxParallel);
+                return;
+              }
+              // Not a failure of the floor, and not one to wait for a worker with.
+              if (req.control.observe() != RequestControl::StopReason::NONE) {
+                endUnstarted(req);
                 return;
               }
               // CommitWaits swallows a throw from here, which would strand the
@@ -328,14 +360,9 @@ void SearchEngine::dispatch(SearchRequest& req, int32_t maxParallel, Receiver re
 }
 
 void SearchEngine::submit(SearchRequest& req, int32_t maxParallel) {
-  // Ideas: we could keep track of executing requests here, and provide ways to list / cancel them?
+  req.armTimeout();  // Embedders may submit without dispatch.
   req.maxParallel = maxParallel;
-  if (req.counting) {
-    node.metrics->complete(metricActivity(MetricStage::SEARCH_QUEUE_WAIT), MetricOutcome::OK, nanosSince(req.ready));
-    if (req.placement && *req.placement != MetricStage::SEARCH_RECEIVER_HELD) {
-      node.metrics->complete(metricActivity(*req.placement), MetricOutcome::OK, nanosSince(req.ready));
-    }
-  }
+  countWait(req);
   req.inflight.phase(InflightPhase::RUNNING);
   // Before any read: the sources of this request's cold reads see its deadline and stop token.
   req.readContext->stop = req.control.stopToken();

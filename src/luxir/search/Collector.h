@@ -716,7 +716,9 @@ void collectTopK(int32_t segnum, Query::Scorer* scorer, DocSet* filter,
     assert(builder != nullptr);
     DocSetProbe rawEligibility(rawDomain);
     DocSetProbe accepted(filter);
+    ReadRequestPoll poll(READ_POLL_DOCS);
     for (;;) {
+      poll();
       int32_t doc = scorer->next();
       if (doc == PostingsReader::END) break;
       if (!rawEligibility.get(doc)) continue;
@@ -794,6 +796,7 @@ void collectTopK(int32_t segnum, Query::Scorer* scorer, DocSet* filter,
 
       int32_t candidate = -1;
       int32_t cursor = 0;
+      ReadRequestPoll poll(READ_POLL_DOCS);
       for (;;) {
         auto range = nextRange(collector, cursor);
         if (range.begin == PostingsReader::END) return;
@@ -805,6 +808,7 @@ void collectTopK(int32_t segnum, Query::Scorer* scorer, DocSet* filter,
         }
 
         while (candidate < range.end) {
+          poll();
           skipCount(SkipStats::fieldSortExternalApproxCandidates);
           bool inDomain = true;
           if (domainBits != nullptr) {
@@ -849,7 +853,9 @@ void collectTopK(int32_t segnum, Query::Scorer* scorer, DocSet* filter,
   if (filter == nullptr || filter->type == DocSet::BITSET) {
     BitDocSet* bitDocs = (BitDocSet*)filter;
     auto* domainBits = bitDocs ? &bitDocs->bits() : nullptr;
+    ReadRequestPoll poll(READ_POLL_DOCS);
     for (;;) {
+      poll();
       auto doc = scorer->next();
       if (doc == PostingsReader::END) {
         break;
@@ -879,7 +885,9 @@ void collectTopK(int32_t segnum, Query::Scorer* scorer, DocSet* filter,
     std::span<const int32_t> arr = arrDocs->docs();
     const int32_t* cur = arr.data();
     const int32_t* arrEnd = cur + arr.size();
+    ReadRequestPoll poll(READ_POLL_DOCS);
     while (cur != arrEnd) {
+      poll();
       int32_t doc = *cur;
       if constexpr (hasSortRanges) {
         if (sortPrune && doc >= competitiveEnd) {
@@ -925,6 +933,7 @@ inline int64_t collectFirstKConstant(int32_t segnum, Query::Scorer* scorer,
           && segdoc(segnum, doc) >= collector.pq.top().doc;
     } else { unused(doc); return collected >= topCount && !held.holding; }
   };
+  ReadRequestPoll poll(READ_POLL_DOCS);
   auto collectOne = [&](int32_t doc) {
     if (collected < topCount || std::remove_cvref_t<decltype(collector)>::isCollapsed) {
       collector.collect(segnum, doc, scorer->score());
@@ -940,6 +949,7 @@ inline int64_t collectFirstKConstant(int32_t segnum, Query::Scorer* scorer,
     BitDocSet* bitDocs = (BitDocSet*) filter;
     auto* domainBits = bitDocs == nullptr ? nullptr : &bitDocs->bits();
     while (!complete(0)) {
+      poll();
       int32_t doc = scorer->next();
       if (doc == PostingsReader::END) {
         break;
@@ -952,6 +962,7 @@ inline int64_t collectFirstKConstant(int32_t segnum, Query::Scorer* scorer,
     }
   } else {
     for (int32_t doc : ((ArrDocSet*) filter)->docs()) {
+      poll();
       if (scorer->docId() < doc) {
         scorer->advance(doc);
       }
@@ -981,6 +992,7 @@ inline void collectConstantTopKAndDomain(
   assert(collector.topCount > 0);
   skipCount(SkipStats::constantPullDomainCollections);
   int64_t collected = 0;
+  ReadRequestPoll poll(READ_POLL_DOCS);
   auto collectOne = [&](int32_t doc) {
     builder.add(doc);
     if (collected < collector.topCount) {
@@ -995,6 +1007,7 @@ inline void collectConstantTopKAndDomain(
     BitDocSet* bitDocs = (BitDocSet*) filter;
     auto* domainBits = bitDocs == nullptr ? nullptr : &bitDocs->bits();
     for (;;) {
+      poll();
       int32_t doc = scorer->next();
       if (doc == PostingsReader::END) {
         break;
@@ -1007,6 +1020,7 @@ inline void collectConstantTopKAndDomain(
   } else {
     assert(filter->type == DocSet::ARRAY);
     for (int32_t doc : ((ArrDocSet*) filter)->docs()) {
+      poll();
       if (scorer->docId() < doc) {
         scorer->advance(doc);
       }
@@ -1026,6 +1040,7 @@ inline int64_t countMatchesWindowed(BulkScorer* bulk, DocSet* filter,
   int64_t count = 0;
   int32_t cursor = 0;
   while (cursor != PostingsReader::END && cursor < maxDoc) {
+    pollReadWindow();
     int32_t next = bulk->countNextWindow(count, builder, filter, cursor, maxDoc);
     if (next == PostingsReader::END) {
       break;
@@ -1045,6 +1060,7 @@ inline int64_t countMatchesInRange(BulkScorer* bulk, DocSet* filter,
   int64_t count = 0;
   int32_t cursor = min;
   while (cursor != PostingsReader::END && cursor < max) {
+    pollReadWindow();
     int32_t next = bulk->countNextWindow(count, nullptr, filter, cursor, max);
     if (next == PostingsReader::END) break;
     assert(next > cursor);
@@ -1067,7 +1083,9 @@ void visitMatchesInRange(Query::Scorer* scorer, DocSet* filter,
       return scorer->docId() < target ? scorer->advance(target) : scorer->docId();
     } else return scorer->advanceWindow(target, max);
   };
+  ReadRequestPoll poll(READ_POLL_DOCS);
   for (int32_t doc = advance(min); doc < max; doc = advance(doc + 1)) {
+    poll();
     if (accepted.get(doc) && !visitor(doc)) break;
   }
 }
@@ -1119,6 +1137,7 @@ inline void collectFirstKConstantWindowed(
   ScoreWindow window;
   while (cursor != PostingsReader::END && cursor < maxDoc
          && collected < collector.topCount) {
+    pollReadWindow();
     int32_t next = bulk->scoreNextWindow(window, filter, cursor, maxDoc,
                                          std::numeric_limits<float>::lowest());
     if (builder != nullptr) {
@@ -1166,6 +1185,7 @@ inline void collectFirstKConstantWindowed(
   }
   int64_t count = 0;
   while (cursor != PostingsReader::END && cursor < maxDoc) {
+    pollReadWindow();
     int64_t before = count;
     int32_t next = bulk->countNextWindow(count, builder, filter, cursor, maxDoc);
     if (held.holding) {
@@ -1201,6 +1221,7 @@ int64_t feedMatchWindows(int32_t segnum, BulkScorer* bulk, DocSet* filter,
   int32_t cursor = begin;
   int64_t emitted = 0;
   while (cursor < end) {
+    pollReadWindow();
     int32_t next = bulk->matchNextWindow(window, filter, cursor, end);
     emitted += window.size;
     if (builder != nullptr) {
@@ -1914,6 +1935,7 @@ public:
       }
       budget -= hi - cursor;
       while (cursor < hi) {
+        pollReadWindow();
         const int32_t* batchEnd =
             cursor + std::min((size_t)(hi - cursor), outKeys.size());
         feed(cursor, batchEnd);
@@ -2019,6 +2041,7 @@ int64_t walkInDocOrder(int32_t segnum, Collector& collector,
   for (leaf = domain.nextLeaf(leaf); leaf < plan.leafCount;
        leaf = domain.nextLeaf(leaf + 1)) {
     if (leafVisited(visited, leaf)) continue;
+    pollReadWindow();
     if (collector.hitCount - start >= budget) return leaf;
     if (collector.heapFull()) {
       int32_t firstUnseen = (int32_t)(leaf * (int64_t)plan.leafSize);
@@ -2149,6 +2172,7 @@ std::optional<ExactDomainSortPhase> collectTopKBoundOrder(
       }
     }
     if (settled(leaf)) continue;
+    pollReadWindow();
     settle(leaf);
     skipCount(SkipStats::fieldSortBestFirstLeaves);
     domain.gatherLeaf(leaf);
@@ -2523,11 +2547,13 @@ void collectTopKSeedWindows(int32_t segnum, Query::Scorer* scorer, DocSet* filte
     skipCount(SkipStats::fieldSortSeedWindowActivations);
     skipCount(SkipStats::fieldSortSeedWindowPullActivations);
     DocSetProbe accepted(filter);
+    ReadRequestPoll poll(READ_POLL_DOCS);
     for (int32_t round = 0;;) {
       for (const DocIdRun& window : windows) {
         int32_t doc = scorer->docId();
         if (doc < window.begin) doc = scorer->advance(window.begin);
         for (; doc < window.end; doc = scorer->next()) {
+          poll();
           if (accepted.get(doc)) collector.collect(segnum, doc, 0.0f);
         }
         skipCount(SkipStats::fieldSortSeedWindows);
@@ -2617,6 +2643,7 @@ void collectTopKWindowed(int32_t segnum, BulkScorer* bulk, DocSet* filter,
       theta = belowMargin(theta);
     }
     window.canonicalScores = false;
+    pollReadWindow();
     int32_t next = bulk->scoreNextWindow(window, filter, cursor, maxDoc, theta);
     bool rescoreWindow = rescoring && !(trustCanonical && window.canonicalScores);
 

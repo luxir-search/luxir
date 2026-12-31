@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <cstddef>
+#include <atomic>
+#include <cstdint>
 #include <utility>
 
 namespace luxir {
@@ -26,15 +27,47 @@ inline thread_local ReadFrame currentReadFrame;
 
 inline ReadScope* currentReadScope() noexcept { return currentReadFrame.scope; }
 
-// CPU walks that do not enter the storage read facade still check the caller.
+// Throws once the caller's request is stopped or past its deadline. Shared
+// builds and background work have no caller, and pass.
+//
+// A listener on "requestCheckpoint" sees every check of a request that can be
+// stopped (argument: its RequestControl), so a test can stop one at its Nth.
+void checkReadRequest();
+
+// For CPU walks that do not enter the storage read facade: checkReadRequest(),
+// and throws in a cancelled task group too.
 void pollReadRequest();
 
+// The strided polls below then check at every call.
+inline std::atomic<bool> pollEveryCallForTests{false};
+inline uint32_t readPollStride(uint32_t every) noexcept {
+  return pollEveryCallForTests.load(std::memory_order_relaxed) ? 1 : every;
+}
+
+inline constexpr uint32_t READ_POLL_WINDOWS = 16;  // Match windows, blocks, chunks or leaves.
+inline constexpr uint32_t READ_POLL_DOCS = 4096;   // Documents, rows or vectors.
+
+// For window loops. The countdown is the thread's, so loops that are entered
+// once per small range still reach a check.
+inline thread_local uint32_t readWindowsLeft = READ_POLL_WINDOWS;
+inline void pollReadWindow() {
+  if (--readWindowsLeft != 0) [[likely]] return;
+  readWindowsLeft = readPollStride(READ_POLL_WINDOWS);
+  pollReadRequest();
+}
+
+// For loops over items: one check per `every` calls.
 class ReadRequestPoll {
-  size_t visited = 0;
+  uint32_t every;
+  uint32_t left;
 
 public:
+  explicit ReadRequestPoll(uint32_t every = 256) noexcept
+      : every(readPollStride(every)), left(this->every) {}
   void operator()() {
-    if ((++visited & 255) == 0) pollReadRequest();
+    if (--left != 0) [[likely]] return;
+    left = every;
+    pollReadRequest();
   }
 };
 

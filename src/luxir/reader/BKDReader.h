@@ -20,6 +20,7 @@
 #include "PostingsReader.h"
 #include "luxir/codec/Codec.h"
 #include "luxir/index/BKDWriter.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/util/MemPool.h"
 #include "luxir/util/geo.h"
 
@@ -803,10 +804,12 @@ private:
                  EmitDoc& emitDoc, EmitRun& emitRun, EmitWord& emitWord) const {
     if (!cells.crosses) {
       for (uint32_t leaf = cells.first; leaf < cells.end; leaf++) {
+        pollReadWindow();
         emitLeafDocids(leafInfo(leaf), scratch.docs, emitDoc, emitRun, emitWord);
       }
       return;
     }
+    pollReadWindow();
     LeafInfo info = leafInfo(cells.first);
     decodeDocids(info, scratch.docs);
     decodeCoordinates(info, scratch.dim0, scratch.dim1);
@@ -821,6 +824,7 @@ private:
 
   template <class Relation>
   uint64_t countLeaf(uint32_t leaf, const Relation& relation, const Scratch& scratch) const {
+    pollReadWindow();
     LeafInfo info = leafInfo(leaf);
     decodeCoordinates(info, scratch.dim0, scratch.dim1);
     // Counted in a local, which the compiler can keep in vector registers.

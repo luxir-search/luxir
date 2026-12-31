@@ -59,6 +59,8 @@ public:
 
   // Decode loops only sample the token.
   bool stopRequested() const noexcept { return external.stop_requested(); }
+  // False while nothing can stop the request: check() is then a single load.
+  bool bound() const noexcept { return stop.load(std::memory_order_relaxed) != 0; }
 
   StopReason observe() noexcept {
     auto seen = stop.load(std::memory_order_acquire);

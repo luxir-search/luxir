@@ -587,10 +587,9 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
   DocSetBuilder builder(segment.maxDoc());
   auto drain = [&](BulkScorer& bulk) {
     int64_t count = 0;
-    ReadRequestPoll poll;
     for (int32_t cursor = 0;
          cursor != PostingsReader::END && cursor < segment.maxDoc(); ) {
-      poll();
+      pollReadWindow();
       int32_t next = bulk.countNextWindow(
           count, &builder, domain, cursor, segment.maxDoc());
       if (next == PostingsReader::END) break;
@@ -638,8 +637,11 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
         && (domain == nullptr || domain->type == DocSet::Type::BITSET)) {
       return drain(*scratch.make<WindowFillBulkScorer>(scratch, scorer, segment.maxDoc(), 0.0f));
     }
+    // A throw from a check drops the builder: nothing partial is returned.
+    ReadRequestPoll poll(READ_POLL_DOCS);
     if (domain == nullptr) {
       for (;;) {
+        poll();
         auto doc = scorer->next();
         if (doc == PostingsReader::END) break;
         builder.add(doc);
@@ -647,6 +649,7 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
     } else if (!domainLeads && domain->type == DocSet::Type::BITSET) {
       const FixedBitSet& bits = ((BitDocSet*) domain)->bits();
       for (;;) {
+        poll();
         auto doc = scorer->next();
         if (doc == PostingsReader::END) break;
         if (bits.get(doc)) {
@@ -657,9 +660,9 @@ inline std::unique_ptr<DocSet> materialize(Query::ScorerSupplier* supplier,
       // Domain-driven materialization makes the selective eligibility set the
       // lead for either representation. The ordinary ARRAY path is already
       // filter-driven and shares this implementation.
-      ReadRequestPoll poll;
+      ReadRequestPoll seek;  // Each document costs an advance.
       auto consume = [&](int32_t target) {
-        poll();
+        seek();
         if (scorer->docId() < target && scorer->advance(target) == PostingsReader::END) {
           return false;
         }

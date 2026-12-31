@@ -30,6 +30,10 @@ class SearchEngine {
   bool runRounds(SearchRequest& req);
   // Continues the request after its last stream, on an arena worker.
   void enqueueRounds(SearchRequest& req);
+  // Records how long the search waited to start.
+  void countWait(SearchRequest& req);
+  // Answers a request that was stopped or reached its deadline before it ran.
+  void endUnstarted(SearchRequest& req) noexcept;
   friend class SearchRequest;
   // Runs submit() on another thread, isolating its waits: where the scheduler
   // places a search with a shape, else on an arena worker.

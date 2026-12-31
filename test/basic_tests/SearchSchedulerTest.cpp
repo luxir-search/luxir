@@ -4,8 +4,11 @@
 #include <chrono>
 #include <future>
 #include <latch>
+#include <random>
+#include <stop_token>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "test/LuxirTest.h"
 #include "luxir/api/luxir_types_json.hpp"
@@ -80,10 +83,14 @@ protected:
   SearchScheduler scheduler{arena, 1, 1000};
   std::promise<void> release;
 
+  void enqueue(const std::string& collection, SearchScheduler::Task task) {
+    scheduler.enqueue(collection, std::move(task), {}, SearchScheduler::Clock::time_point::max(), {});
+  }
+
   // Occupies the only worker until `release`.
   void hold() {
     std::latch running(1);
-    scheduler.enqueue("a", [&running, released = release.get_future().share()] {
+    enqueue("a", [&running, released = release.get_future().share()] {
       running.count_down();
       released.wait_for(60s);
     });
@@ -94,16 +101,64 @@ protected:
 TEST_F(SearchSchedulerTest, collectionsTakeTurns) {
   hold();
   std::string order;
-  for (int i = 0; i < 3; i++) scheduler.enqueue("a", [&] { order += 'a'; });
-  scheduler.enqueue("b", [&] { order += 'b'; });
-  scheduler.enqueue("c", [&] { order += 'c'; });
+  for (int i = 0; i < 3; i++) enqueue("a", [&] { order += 'a'; });
+  enqueue("b", [&] { order += 'b'; });
+  enqueue("c", [&] { order += 'c'; });
   EXPECT_EQ(5u, scheduler.stats().queueWaiting);
   release.set_value();
   // Stopping finishes what waits, and then takes nothing more.
   scheduler.stop();
   EXPECT_EQ("abcaa", order);
-  EXPECT_ANY_THROW(scheduler.enqueue("a", [] {}));
+  EXPECT_ANY_THROW(enqueue("a", [] {}));
   EXPECT_ANY_THROW(scheduler.runLight([] {}));
+}
+
+TEST_F(SearchSchedulerTest, stopAndDeadlineEndAWait) {
+  hold();
+  std::string order;
+  std::stop_source before, during;
+  before.request_stop();
+  auto never = SearchScheduler::Clock::time_point::max();
+  auto add = [&](std::stop_token stop, SearchScheduler::Clock::time_point deadline, char name) {
+    scheduler.enqueue("a", [&] { order += "ran"; }, stop, deadline, [&order, name] { order += name; });
+  };
+  add(before.get_token(), never, 'b');
+  add(during.get_token(), never, 'd');
+  EXPECT_EQ("b", order);
+  during.request_stop();
+  EXPECT_EQ("bd", order);
+  std::promise<void> late;
+  scheduler.enqueue("a", [&] { order += "ran"; }, {}, SearchScheduler::Clock::now() + 5ms, [&] { late.set_value(); });
+  EXPECT_EQ(std::future_status::ready, late.get_future().wait_for(60s));
+  EXPECT_EQ(0u, scheduler.stats().queueWaiting);
+  // The collection's turns go on.
+  enqueue("a", [&] { order += 'a'; });
+  release.set_value();
+  scheduler.stop();
+  EXPECT_EQ("bda", order);
+}
+
+// Turns, stops and deadlines that meet: each search either runs or ends, once.
+TEST_F(SearchSchedulerTest, everyWaitRunsOrEndsOnce) {
+  constexpr int COUNT = 2000;
+  std::vector<std::atomic<int>> ran(COUNT), ended(COUNT);
+  std::vector<std::stop_source> stops(COUNT);
+  std::mt19937 random(7);
+  std::jthread stopper([&] {
+    for (auto& stop : stops) {
+      stop.request_stop();
+      std::this_thread::sleep_for(5us);
+    }
+  });
+  for (int i = 0; i < COUNT; i++) {
+    auto deadline = random() % 3 ? SearchScheduler::Clock::time_point::max()
+                                 : SearchScheduler::Clock::now() + std::chrono::microseconds(random() % 2000);
+    scheduler.enqueue("c" + std::to_string(i % 5), [&, i] { ran[i]++; }, stops[i].get_token(), deadline,
+                      [&, i] { ended[i]++; });
+  }
+  scheduler.stop();
+  EXPECT_EQ(0u, scheduler.stats().queueWaiting);
+  for (int i = 0; i < COUNT; i++) ASSERT_EQ(1, ran[i] + ended[i]) << i;
 }
 
 TEST_F(SearchSchedulerTest, lightThreadsDoNotWaitForWorkers) {

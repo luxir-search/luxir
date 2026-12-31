@@ -16,9 +16,16 @@
 
 namespace luxir {
 
-void pollReadRequest() {
+void checkReadRequest() {
   auto* control = currentReadFrame.caller;
-  if (control) control->check();
+  if (!control) return;
+  if (control->bound()) Signal::emit("requestCheckpoint", control);
+  control->check();
+}
+
+void pollReadRequest() {
+  checkReadRequest();
+  auto* control = currentReadFrame.caller;
   if (oneapi::tbb::is_current_task_group_canceling()) {
     if (control) control->taskCancelled();
     throw RequestInterrupted(RequestControl::StopReason::SCHEDULER_CANCELLED);

@@ -881,6 +881,7 @@ public:
         size_t begin = std::max(rangeBegin[range], piece.begin);
         size_t end = std::min(rangeBegin[range + 1], piece.end);
         for (size_t bucket = begin; bucket < end; bucket++) {
+          pollReadWindow();
           DomainHandle domain = std::move(built[p][bucket - piece.begin]);
           for (size_t child = 0; child < children.size(); child++) {
             bindings[bucket * children.size() + child]->accept(nullptr, (int32_t)piece.segnum, domain);

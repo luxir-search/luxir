@@ -2312,6 +2312,12 @@ Search has its own limits:
   The codes of a column that searches no longer ask for stay until others need
   their room or a merge replaces the segment.
 - `search.max-op-depth` bounds how deeply operations may nest in one request.
+- `search.default-timeout-ms` limits a search that sets no `timeout_ms`, from
+  receipt through its last response. Past it the search fails with
+  `deadline_exceeded`, also if it still waits in the queue for a worker. Without
+  the queue (`--search.cheap-max-us=0`) a waiting search answers at its turn.
+  `0` (the default) sets no limit. See
+  [request-level controls](searching.md#request-level-controls).
 - Multi-term expansion limits are operator opt-ins, all off by default (`0`).
   With limits off, broad patterns on high-cardinality fields simply run. Operators
   exposing public endpoints can bound this work using the following options.

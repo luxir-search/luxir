@@ -8,9 +8,12 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <stop_token>
 #include <string>
 
 #include "oneapi/tbb/task_arena.h"
+
+#include "luxir/util/DeadlineScheduler.h"
 
 namespace luxir {
 
@@ -40,14 +43,17 @@ uint64_t threadHeldNanos();
 /// if others of its shape recently were.  Cheap ones run at once, on the
 /// receiving thread or on a light thread, which are apart from the workers of
 /// the task arena.  The rest, and those of an unknown shape, wait for a worker,
-/// where collections take turns.
+/// where collections take turns, but no longer than until its deadline or its
+/// stop.
 class SearchScheduler {
   struct State;
   const std::shared_ptr<State> state;  // Tasks hold it, as their last steps can outlast the scheduler.
   const uint64_t cheapMicros;
   SearchCosts costs;
+  DeadlineScheduler::Slot timer;  // Due with the earliest deadline in the queue, or before it.
 public:
   using Task = std::function<void()>;
+  using Clock = DeadlineScheduler::Clock;
 
   struct Stats {
     uint64_t receiver = 0, light = 0, queued = 0;  // Searches placed so far.
@@ -67,7 +73,11 @@ public:
 
   // Both throw without having taken the task, once stopped or out of memory.
   void runLight(Task task);
-  void enqueue(const std::string& collection, Task task);
+  // A search that is stopped or reaches its deadline before its turn leaves the
+  // queue, and `ended` is called instead of the task: on the thread that stops
+  // it, on the thread of the timer or, if already stopped, on this one.
+  void enqueue(const std::string& collection, Task task, std::stop_token stop, Clock::time_point deadline,
+               Task ended);
 
   // Runs what still waits, and returns when nothing runs any more.
   void stop();

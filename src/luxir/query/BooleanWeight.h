@@ -16,6 +16,7 @@
 #include "PhraseQuery.h"
 #include "ScoreCompact.h"
 #include "luxir/reader/SkipStats.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/screaming.h"
 #include "luxir/util/thread.h"
@@ -13090,6 +13091,7 @@ class BooleanQuery::Weight final : public Query::Weight {
         int64_t count = 0;
         for (int32_t cursor = 0;
              cursor != PostingsReader::END && cursor < maxDoc; ) {
+          pollReadWindow();
           int32_t next = bulks[i]->countNextWindow(
               count, &builder, nullptr, cursor, maxDoc);
           if (next == PostingsReader::END) {

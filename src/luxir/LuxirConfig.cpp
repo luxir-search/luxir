@@ -658,6 +658,11 @@ void LuxirConfig::addOptions(CLI::App& app) {
       ->transform(CLI::AsSizeValue(false))
       ->check(CLI::PositiveNumber)
       ->default_str("64MB");
+  app.add_option("--search.default-timeout-ms", search.default_timeout_ms,
+                 "Time limit for a search that sets no timeout_ms, from receipt through its "
+                 "last response; past it the search fails with deadline_exceeded (0 = none, default)")
+      ->default_val(search.default_timeout_ms)
+      ->check(CLI::NonNegativeNumber);
   app.add_option("--knn.list-round-bytes", knn.list_round_bytes,
                  "An IVF kNN round on cached storage reads the inverted lists it scans in rounds "
                  "of at most this many bytes")
