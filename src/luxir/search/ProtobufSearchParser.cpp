@@ -2952,6 +2952,16 @@ public:
     if (list) list->addsUp(scoresAdded(*query));
     const auto* quote = list && list->openQuote.words ? &list->openQuote : nullptr;
     auto* matchKeys = luxir::arenaCreate<MatchKeys>(req.arena, req, name, boxes);
+    auto hasCaretValue = [](const TypedBox& box) { return box.required && box.caretValue.has_value(); };
+    if (list && boxes.size() == 1 && hasCaretValue(boxes.front()) && list->step == 0
+        && !list->caretBeginning && view()->liveDocs() > 0) {
+      assert(!quote);
+      list->caretRetry = true;
+      if (!list->record) list->record = &req.openRecord(name);
+      matchKeys->note("an empty list can try the caret value as a beginning");
+    } else if (list && boxes.size() > 1 && std::ranges::any_of(boxes, hasCaretValue)) {
+      matchKeys->note("the caret value uses the index-wide reading: the list has more than one box");
+    }
     if (placement == TopDocsPlacement::ROW_OP) refuseMatchKeys(topDocsReq.fields, "row_ops lists");
     else if (placement != TopDocsPlacement::FUSION_SOURCE) matchKeys->useIn(topDocsReq.fields);
     Query* resultQuery = topDocsReq.query || selectedRows ? query : nullptr;
@@ -2993,6 +3003,8 @@ public:
         if (groupKeys) groupKeys->getNumber = true;
       }
     }
+    // One organic hit settles the reading even when no rows or count are requested.
+    if (list && list->caretRetry && topCount == 0 && countLimit == 0) topCount = 1;
 
     if (placement == TopDocsPlacement::FUSION_SOURCE) {
       if (!topDocsReq.row_ops.empty()) throw RequestError("row_ops on fusion sources are not supported yet");
@@ -3043,7 +3055,8 @@ public:
     parseContext.list = nullptr;
     auto filters = appendDerivedFilters(
         explicitFilters, prepareFacetSelections(ops, parseContext, parser,
-            pins || specifiedLimit != 0 || countLimit != 0, menuFilters));
+            pins || specifiedLimit != 0 || countLimit != 0
+                || (list && (list->caretRetry || list->caretBeginning)), menuFilters));
     ParsedDomains parsedDomains = parseChildDomains(ops, parseContext);
 
     DomainVariantPlan domainVariants;
@@ -3275,7 +3288,7 @@ public:
     req.addMaterializationStep(*qr);
     if (list && list->any()) {
       if (!tryQuote) qr->stepRun = list->record->addQueryProfile(name);
-      if (list->mayAdvance() && req.resolvedFields) {
+      if (ListStep::mayOpen(list->gates) && req.resolvedFields) {
         std::string when;
         for (const auto& gate : list->gates) {
           if (!gate.mayOpen()) continue;

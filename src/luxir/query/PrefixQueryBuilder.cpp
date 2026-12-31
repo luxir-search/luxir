@@ -185,7 +185,7 @@ std::optional<NumericPrefix> NumericPrefix::parse(std::string_view text) {
 NumericPrefix::Intervals NumericPrefix::intervals(const FieldType& type) const {
   assert(supports(type) && accepts(type));
   Intervals intervals;
-  if (whole.size() > 1 && whole.front() == '0') return intervals;
+  if (!canonical()) return intervals;
   if (type.type() == FieldType::FLOAT) floatingPrefix<float>(intervals, whole, fraction, dotted, negative);
   else if (type.type() == FieldType::DOUBLE) floatingPrefix<double>(intervals, whole, fraction, dotted, negative);
   else {

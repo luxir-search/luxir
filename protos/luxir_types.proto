@@ -1331,7 +1331,8 @@ message FieldProximity {
 // settings fail it. An empty q, or one without any word, matches every document.
 // Named string filters try exact values, other letter case, then beginnings.
 // Beginnings are inferred only at the caret. Closed quotes allow other letter
-// case. The first reading with a term anywhere in the index wins.
+// case. A root list with one required box can retry an empty list with a plain
+// string or numeric value at the caret as a beginning, before relaxing words.
 message InstantQuery {
   // The raw user input. A quote that is not closed yet is a phrase to the end,
   // and a '-' before a digit, before '.' and a digit, or before a plain word
@@ -1375,7 +1376,7 @@ message InstantQuery {
   // error to turn it on; with false on all others, one of several can have it.
   Relax relax = 9;
 
-  // Complete the word at the caret. Unset = true.
+  // Complete the word or filter value at the caret. Unset = true.
   InstantPrefix prefix = 10;
 
   // The caret in Unicode code points from the start of q. Unset or past the

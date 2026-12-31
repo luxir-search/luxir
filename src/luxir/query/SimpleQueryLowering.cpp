@@ -159,6 +159,7 @@ class SimpleQueryLowering {
   api::build::SpanBuilder<api::TypedValue> values;
   std::string_view inputText;
   std::optional<size_t> valueCaret;  // byte offset, also inside excluded values
+  std::optional<size_t> caretValue;
   size_t reportedByte = 0;
   int32_t reportedPoint = 0;
   Scope request;
@@ -250,7 +251,7 @@ public:
     if (captureLayout && resolver().explains()) noteLayout(root.q);
     // A menu only asks which documents match, and everything is easier to see bare.
     bool bare = !root.filter || facet;
-    return {bare ? root.q : withoutScore(root.q), root.silent, warnings.finish(), values.finish(), facet};
+    return {bare ? root.q : withoutScore(root.q), root.silent, warnings.finish(), values.finish(), caretValue, facet};
   }
 
 private:
@@ -2158,8 +2159,11 @@ private:
       return leaf;
     });
     auto exact = match(read).q;
+    size_t slot = report(binding, typed, ValueChange::AS_TYPED);
+    bool plainBeginning = typed.kind == Kind::WORD && !prefixes.empty();
+    if (plainBeginning && !opts.facetCaret) caretValue = slot;
     auto* readings = api::build::allocMessage<SimpleQueryReadings>(arena);
-    *readings = {exact.unit, otherCase, beginning, {}, report(binding, typed, ValueChange::AS_TYPED), limited};
+    *readings = {exact.unit, otherCase, beginning, {}, slot, limited, plainBeginning && opts.caretAsBeginning};
     std::ranges::copy(nearest, api::build::allocArray(readings->nearest, nearest.size(), arena));
     return {.readings = readings, .path = exact.path};
   }
@@ -2359,6 +2363,8 @@ private:
       read.year = calendarYear(typed.text);
     }
     auto numeric = complete ? NumericPrefix::parse(typed.text) : std::nullopt;
+    bool canRetry = typed.kind == Kind::WORD && numeric && numeric->canonical();
+    bool preferBeginning = canRetry && opts.caretAsBeginning;
     bool checkFinished = opts.searchBox && binding.filter && typed.source && !complete;
     auto domain = numericDomains(numeric || checkFinished ? binding.fields : std::span<const Field>());
     boost::container::small_vector<const ResolvedFieldHandle*, 4> beginnings;
@@ -2367,6 +2373,7 @@ private:
     bool readable = false;
     bool noExact = checkFinished;
     bool nonText = false;
+    bool hasNumericBeginning = false;
     for (const Field& f : binding.fields) {
       auto text = read.literal(f);
       bool accepts;
@@ -2376,7 +2383,10 @@ private:
         auto limits = exact && !exact->empty() ? domain(f) : std::nullopt;
         bool outside = exact && (exact->empty()
             || (limits && (exact->lo < limits->lo || exact->lo > limits->hi)));
-        if (mayBegin && (!exact || outside)) beginnings.push_back(f.target);
+        if (mayBegin) {
+          hasNumericBeginning = true;
+          if (preferBeginning || !exact || outside) beginnings.push_back(f.target);
+        }
         accepts = mayBegin || exact.has_value();
         noExact &= !accepts || outside;
       } else {
@@ -2409,7 +2419,10 @@ private:
     }
     if (noExact && readable) report(binding, typed, ValueChange::NOT_FOUND);
     read.silent = saysNothing(binding, typed.kind, typed.text, nonText);
-    if (!read.silent) read.predicate = stringReadings(read, typed);
+    if (!read.silent) {
+      if (canRetry && hasNumericBeginning && !opts.facetCaret) caretValue = report(binding, typed, ValueChange::AS_TYPED);
+      else read.predicate = stringReadings(read, typed);
+    }
     return read;
   }
 

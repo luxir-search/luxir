@@ -597,6 +597,23 @@ void TopDocsReq::handOnFirst(CalcBase& calc) {
 
 bool TopDocsReq::endStep(CalcBase& calc) {
   if (openQuote) stepRun = step->record->addQueryProfile(name);
+  auto recordStep = [&](std::string detail) {
+    if (!stepRun || stepRun->pieces.empty()) return;
+    auto& piece = stepRun->pieces.front();
+    piece.wire.kind = "step";
+    piece.details.push_back(std::move(detail));
+    piece.complete = true;
+  };
+  if (step->caretRetry && fewerThan(calc, 1)) {
+    using Reading = api::TypedValue::Reading;
+    auto reading = matchKeys->readingAtCaret();
+    if (reading == Reading::AS_TYPED || reading == Reading::OTHER_CASE) {
+      recordStep("step 0: no results with the whole caret value");
+      step->caretBeginning = true;
+      req.runAgain(*step);
+      return true;
+    }
+  }
   bool few = step->enough > 0 && fewerThan(calc, step->enough);
   std::string_view reason;
   bool empty = false;
@@ -647,14 +664,12 @@ bool TopDocsReq::endStep(CalcBase& calc) {
   }
   if (again && !counted && !empty) reason = "always";
   if (stepRun && !stepRun->pieces.empty()) {
-    auto& piece = stepRun->pieces.front();
-    piece.wire.kind = "step";
     std::string detail = std::format("step {}", step->step);
+    if (step->caretBeginning) detail += " with the caret value as a beginning";
     if (again) detail += reason.empty()
         ? std::format(": fewer than {} {}", step->enough, collapse ? "groups" : "documents")
         : std::format(": {}", reason);
-    piece.details.push_back(std::move(detail));
-    piece.complete = true;
+    recordStep(std::move(detail));
   }
   if (!again) return false;
   if (step->step == 0) {

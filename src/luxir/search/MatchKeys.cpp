@@ -95,6 +95,7 @@ void MatchKeys::bindTypedValues() {
   for (size_t i = 0; i < box->values.size(); ++i) {
     auto value = box->values[i];
     if (const auto* choice = box->choices[i]) choice->readReport(value, *planning, req.arena);
+    if (box->caretValue == i) caretReading = value.reading;
     if (value.reading != api::TypedValue::Reading::AS_TYPED) resolved[reported++] = value;
   }
   values = resolved.first(reported);

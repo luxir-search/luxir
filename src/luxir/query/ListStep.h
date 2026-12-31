@@ -65,6 +65,7 @@ struct ListStep {
   bool foundNone = false;  // step 0 had no results
   int64_t quoteDepth = OpenQuote::DEPTH;  // Zero once the tries are done.
   std::span<const QuoteCheck> quoteChecks = {};  // First try's checks, by document.
+  bool caretBeginning = false;  // use the reading from the retry in every later round
   // finishOpenQuote saves the page here. parseTopDocs plans its count round,
   // and fillQueryTopNResponse emits the saved rows.
   std::optional<std::span<QuoteRow>> confirmedQuoteRows = {};
@@ -78,6 +79,7 @@ struct ListStep {
   int64_t enough = 0;
   // How many queries asked for the step. Only one can have steps.
   int32_t takers = 0;
+  bool caretRetry = false;  // this round can run once more with the caret value as a beginning
   // The query whose words documents may lack some of in this step, or null if
   // they must have them all: the query with the steps, or a part of it that all
   // documents of the list match. Whoever builds the step sets it (see ListFront).
@@ -104,6 +106,7 @@ struct ListStep {
   void startParse() {
     setGates({});
     takers = 0;
+    caretRetry = false;
     words = nullptr;
     openQuote = {};
   }
@@ -117,9 +120,9 @@ struct ListStep {
   void addsUp(size_t scores) {
     if (scores > 2) for (auto& gate : gates) gate.behindFirst = false;
   }
-  bool mayAdvance() const { return mayOpen(gates); }
+  bool mayAdvance() const { return caretRetry || mayOpen(gates); }
   // False for the query that has only one form.
-  bool any() const { return step != 0 || mayAdvance(); }
+  bool any() const { return step != 0 || caretBeginning || mayAdvance(); }
 };
 
 // Where a query with steps finds those of its list. It is handed on to every

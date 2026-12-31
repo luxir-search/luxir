@@ -819,6 +819,7 @@ ProtobufQueryParser::InstantSettings ProtobufQueryParser::instantSettings(
 
 luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQuery& iq, StepSlot steps) {
   auto [options, relax] = instantSettings(iq);
+  options.caretAsBeginning = steps.list && steps.required && steps.list->caretBeginning;
   if (iq.relax && (relax.typosBelow != 0 || (relax.missingBelow != 0 && relax.maxMissing != 0)) && !steps.list) {
     throw RequestError(std::format("instant_query 'relax' cannot be on here: {}. Leave 'relax' out to allow every "
                                    "correction, or write 'relax': false to correct only words that are nowhere.",
@@ -857,6 +858,9 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
     bool scoresNothing = profile.kind != Query::ScoreProfile::Kind::VARIABLE && profile.value == 0.0f;
     return scoresNothing ? pool.make<luxir::ConstantScoreQuery>(typed, 1.0f) : typed;
   });
+  if (box.caretValue && (!steps.list || !steps.required || !context.boxes)) {
+    context.fields.note(std::format("op {}: the caret value uses the index-wide reading: {}", context.opName, steps.fixed));
+  }
   if (context.boxes) {
     box.relaxes = steps.list && steps.list->takers > takers;
     context.boxes->push_back(box);
@@ -900,7 +904,10 @@ luxir::Query* ProtobufQueryParser::parseTyped(std::string_view q, const SimpleQu
 
 Query* ProtobufQueryParser::parseTyped(const SimpleQueryResult& result, TypedBox* box, bool searchBox,
                                        StepSlot steps) {
-  if (box) box->values = result.values;
+  if (box) {
+    box->values = result.values;
+    box->caretValue = result.caretValue;
+  }
   for (const auto& w : result.warnings) context.warn(w.code, w.message);
   if (!result.root || (result.silent && searchBox)) return nullptr;
   int left = std::exchange(context.nestingBudget, SIMPLE_QUERY_UNIT_NESTING);
@@ -939,6 +946,7 @@ Query* ProtobufQueryParser::parseReadings(const SimpleQueryReadings& readings, c
   }
   if (readings.beginning) arms.push_back({parse(*readings.beginning), Kind::BEGINNING});
   if (readings.limitedBeginning) arms.push_back({nullptr, Kind::LIMITED});
+  if (readings.beginningFirst) std::rotate(arms.begin(), arms.end() - 1, arms.end());
   if (arms.size() == 1 && readings.nearest.empty()) return exact;
 
   auto nearest = pool.make_span<FirstFoundQuery::NearestField>(readings.nearest.size());

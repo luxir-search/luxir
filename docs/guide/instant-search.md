@@ -627,6 +627,11 @@ While the caret is just after `blade year:` or `blade year:>`, the query leaves
 the year out. On a numeric filter, `price:-` or `price:.` at the caret
 also leaves the value out. At the caret, `price:19` matches 19 exactly within
 the field's bounds. Outside the bounds it matches values that start with 19.
+If the first reading of a bare number or string gives an empty list, the
+list tries its beginning before relaxing words, even with `"relax": false`.
+For example, `gaming laptop price:19` can find gaming laptops at 190 even
+when an ordinary laptop costs 19. See [Filter values](query-reference.md#filter-values)
+for the rules on range ends, quoted values and where the list can try again.
 Type `price:19.5*` to ask for a prefix directly. The list's
 [`typed_values`](searching.md#match-keys) tells the page when a value was
 left out, read as a beginning, or found in another letter case. If a value

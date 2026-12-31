@@ -666,7 +666,7 @@ void TopDocsReq::materialize() {
       && !weight->needsPrepare() && !weight->isConstantScoring()) {
     topCount = rowsToKeep;
   }
-  if (step && step->any() && step->step == 0 && topCount > 0 && !collapse && !diversify) {
+  if (step && ListStep::mayOpen(step->gates) && step->step == 0 && topCount > 0 && !collapse && !diversify) {
     stepDocs = req.requestPool.make_span<segdoc>((size_t)std::min(step->enough, view->maxDoc()));
   }
 

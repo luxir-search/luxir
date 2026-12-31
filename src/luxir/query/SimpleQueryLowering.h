@@ -32,6 +32,7 @@ struct SimpleQueryOptions {
   std::span<const api::InstantField> instantFields;
   std::optional<size_t> caret;  // byte offset, for a search box with completion on
   std::optional<size_t> facetCaret;  // replace the named value here with truth
+  bool caretAsBeginning = false;  // give a plain filter value at the caret its beginning reading
   // Arm selection by FieldType.  The schema snapshot is immutable for the
   // request lifetime.
   Schema* schema = nullptr;
@@ -120,6 +121,7 @@ struct SimpleQueryReadings {
   std::span<const NearestField> nearest;
   size_t value;  // in the typed values of this box
   bool limitedBeginning;
+  bool beginningFirst;
 };
 
 // A quoted leaf whose text ends at the caret. Its fields retain the choice
@@ -166,6 +168,7 @@ struct SimpleQueryResult {
   bool silent = false;   // nothing in it says what to search for: "&" in a text field
   std::span<const api::Warning> warnings;  // arena-backed
   std::span<const api::TypedValue> values;
+  std::optional<size_t> caretValue = {};  // a plain value with a beginning available
   struct FacetSlot {
     std::string_view field;
     std::string_view prefix;

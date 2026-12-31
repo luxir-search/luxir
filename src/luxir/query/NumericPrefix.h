@@ -33,6 +33,7 @@ public:
 
   static std::optional<NumericPrefix> parse(std::string_view text);
   bool accepts(const FieldType& type) const { return !dotted || type.type() != FieldType::INT; }
+  bool canonical() const { return whole.size() <= 1 || whole.front() != '0'; }
   Intervals intervals(const FieldType& type) const;
 };
 

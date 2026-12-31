@@ -1736,8 +1736,9 @@ TEST_F(InstantQueryTest, stringReadingChangesAcrossCachedSegments) {
   EXPECT_EQ(after->coreGen(), readers.getReader()->coreGen());
   // The term is still in the dictionary. The live-doc mask removes its hit.
   auto deleted = search("brand:ni");
-  EXPECT_TRUE(ids(*deleted).empty());
-  EXPECT_TRUE(deleted->docList()->typed_values.empty());
+  EXPECT_EQ(std::vector<std::string>{"shoe"}, ids(*deleted));
+  ASSERT_EQ(1u, deleted->docList()->typed_values.size());
+  EXPECT_EQ(api::TypedValue::Reading::BEGINNING, deleted->docList()->typed_values.front().reading);
 }
 
 TEST_F(InstantQueryTest, stringFiltersTryExactCaseAndBeginningInOrder) {
@@ -1792,7 +1793,9 @@ TEST_F(InstantQueryTest, stringFiltersTryExactCaseAndBeginningInOrder) {
   check("-brand:ni", "Part9abcd", Reading::NOT_FOUND);
   check("part:Par", "Part9", Reading::BEGINNING);
   check("part:par", "", Reading::NOT_FOUND);
-  check("camera brand:nik", "");
+  check("camera brand:nik", "c", Reading::BEGINNING);
+  check("camera brand:nik", "", Reading::AS_TYPED, {}, R"(,"prefix":false)");
+  check("camera brand:\"nik\"", "");
   check("camera brand:ni", "c", Reading::BEGINNING);
 
   auto finishedField = run(R"({"instant_query":{"relax":false,"fields":[{"field":"brand_s","prefix":false}],
@@ -2285,7 +2288,7 @@ TEST_F(InstantQueryTest, numericFilterBeginnings) {
     check(field, "19", "b", Reading::BEGINNING);
     check(field, "19 ", "", Reading::NOT_FOUND);
     check(field, "19*", "b", Reading::AS_TYPED);
-    check(field, "160", "", Reading::AS_TYPED);
+    check(field, "160", "", Reading::BEGINNING);
     check(field, "10..19", "ab", Reading::BEGINNING);
     check(field, "<19", "ab", Reading::BEGINNING);
     check(field, "-", "abc", Reading::LEFT_OUT);
@@ -2300,7 +2303,7 @@ TEST_F(InstantQueryTest, numericFilterBeginnings) {
     check(field, ".54", "a", Reading::AS_TYPED);
   }
   check(R"("price_i","tag_s")", "1*", "abc", Reading::AS_TYPED);
-  check(R"("absent_d")", "19", "", Reading::AS_TYPED);
+  check(R"("absent_d")", "19", "", Reading::BEGINNING);
 }
 
 TEST_F(InstantQueryTest, typedFilterValuesReportWhatChanged) {
@@ -3288,6 +3291,12 @@ int32_t selectionStep(const LocalReq& req) {
   return step ? step->step : 0;
 }
 
+int requestRounds(const LocalReq& req) {
+  int count = 0;
+  for (auto* root = static_cast<RootOp::Calc*>(req.rootCalc.get()); root; root = static_cast<RootOp::Calc*>(root->earlier.get())) ++count;
+  return count;
+}
+
 LocalReqHandle suggest(CollectionHelper& helper, std::string_view q,
                        std::optional<int32_t> caret = {}, std::string_view querySettings = {},
                        std::string_view listSettings = {}, std::string_view menuSettings = {}) {
@@ -3320,6 +3329,248 @@ std::map<std::string, int64_t> choices(const api::FacetResult& menu) {
   auto labels = std::get<api::ColStr>(menu.bucket_ids->kind).v;
   for (size_t i = 0; i < labels.size(); i++) result.emplace(labels[i], menu.counts[i]);
   return result;
+}
+
+TEST_F(InstantQueryTest, emptyListRetriesTheNumberBeforeRelaxing) {
+  using Reading = api::TypedValue::Reading;
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "old", "year_i", 1990),
+                               flatdoc("id", "ordinary", "title_un", "laptop", "price_i", 19, "brand_s", "A"),
+                               flatdoc("id", "gaming", "title_un", "gaming laptop", "price_i", 190, "brand_s", "B")},
+                              UpdateMessage::COMMIT).success);
+  auto search = [&](std::string_view q, std::string_view relax = "false", std::string_view list = "") {
+    return runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{
+        "q":"{}","fields":["title_un"],"relax":{},"typos":false,
+        "qualifiers":{{"price":{{"fields":["price_i"]}},"year":{{"fields":["year_i"]}}}}}}}},
+        "fields":["id"],"count_limit":-1{}}})", q, relax, list));
+  };
+  auto check = [&](const LocalReq& req, int expectedRounds, int64_t found, Reading reading) {
+    ASSERT_TRUE(req.ok()) << req.toString();
+    ASSERT_NE(nullptr, req.docList());
+    EXPECT_EQ(expectedRounds, requestRounds(req));
+    EXPECT_EQ(found, req.getMatchCount());
+    const auto values = req.docList()->typed_values;
+    if (reading == Reading::AS_TYPED) EXPECT_TRUE(values.empty());
+    else {
+      ASSERT_EQ(1u, values.size());
+      EXPECT_EQ(reading, values.front().reading);
+    }
+  };
+  check(*search("price:19"), 1, 1, Reading::AS_TYPED);
+  check(*search("year:19"), 1, 1, Reading::BEGINNING);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "unknown", "year_i", 0)}, UpdateMessage::COMMIT).success);
+  check(*search("year:19", R"({"typos_below":0,"missing_below":0})"), 2, 1, Reading::BEGINNING);
+  auto gaming = search("gaming laptop price:19", R"({"typos_below":0,"missing_below":1})",
+                       R"(,"ops":{"brands":{"field_facet":{"field":"brand_s"}}})");
+  check(*gaming, 2, 1, Reading::BEGINNING);
+  ASSERT_EQ(1u, gaming->getAllDocs().size());
+  EXPECT_EQ("gaming", std::get<std::string>(*find(gaming->getAllDocs().front(), "id")));
+  auto* facet = (**gaming->docList()->ops.find("brands")).facetResult();
+  ASSERT_NE(nullptr, facet);
+  EXPECT_EQ((std::map<std::string, int64_t>{{"B", 1}}), choices(*facet));
+  EXPECT_EQ(0, selectionStep(*gaming));
+  check(*search("gaming laptop price:19."), 2, 1, Reading::BEGINNING);  // on the way to 19..
+  check(*search("gaming laptop price:<100"), 1, 0, Reading::AS_TYPED);
+  check(*search("gaming laptop price:19 "), 1, 0, Reading::AS_TYPED);
+  auto afterDrop = search("laptop imaginary price:19", R"({"typos_below":0,"missing_below":1,"drop":"last"})");
+  check(*afterDrop, 3, 2, Reading::BEGINNING);
+  EXPECT_EQ(1, selectionStep(*afterDrop));
+}
+
+TEST_F(InstantQueryTest, emptyListRetriesAfterFilteringAndSelecting) {
+  using Reading = api::TypedValue::Reading;
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "brand_s", "NI", "tag_s", "exact"),
+                               flatdoc("id", "b", "brand_s", "Nike", "tag_s", "prefix", "group_s", "same"),
+                               flatdoc("id", "c", "brand_s", "Nikon", "tag_s", "prefix", "group_s", "same")},
+                              UpdateMessage::COMMIT).success);
+  constexpr std::string_view box = R"({"instant_query":{"q":"brand:ni","fields":["title_un"],
+      "relax":false,"qualifiers":{"brand":{"fields":["brand_s"],"filter":true}}}})";
+  constexpr std::string_view filter = R"(,"filter":["tag_s:prefix"])";
+  constexpr std::string_view selection = R"(,"ops":{"tags":{"field_facet":{"field":"tag_s","selected":["prefix"]}}})";
+  constexpr std::string_view collapse = R"(,"sort":"id asc","collapse":{"field":"group_s","missing":"drop"})";
+  auto search = [&](std::string_view extra, int limit = -1, int count = -1) {
+    return runSelectionList(helper, std::format(R"({{"query":{},"limit":{},"count_limit":{},"fields":["id"],"batch_size":1{}}})",
+                                              box, limit, count, extra));
+  };
+  auto checkFacet = [](const LocalReq& req, std::string_view name, const std::map<std::string, int64_t>& expected) {
+    int batches = 0;
+    for (const auto* response : req.responses) {
+      auto* list = response->proto.ops.find("q");
+      if (!list) continue;
+      auto* op = (**list).docList()->ops.find(name);
+      if (!op) continue;
+      ++batches;
+      ASSERT_NE(nullptr, (**op).facetResult());
+      EXPECT_EQ(expected, choices(*(**op).facetResult()));
+    }
+    EXPECT_EQ(1, batches) << name;
+  };
+  auto exact = search("");
+  ASSERT_OK(exact);
+  EXPECT_EQ(1, requestRounds(*exact));
+  EXPECT_EQ(1, exact->getMatchCount());
+  ASSERT_EQ(1u, exact->docList()->typed_values.size());
+  EXPECT_EQ(Reading::OTHER_CASE, exact->docList()->typed_values.front().reading);
+
+  constexpr std::string_view latePage = R"(,"offset":100,"filter":["tag_s:prefix"])";
+  for (auto extra : {filter, selection, collapse, latePage}) {
+    SCOPED_TRACE(extra);
+    auto req = search(extra);
+    ASSERT_OK(req);
+    EXPECT_EQ(2, requestRounds(*req));
+    EXPECT_EQ(extra == collapse ? 1 : 2, req->getMatchCount());
+    ASSERT_EQ(1u, req->docList()->typed_values.size());
+    EXPECT_EQ(Reading::BEGINNING, req->docList()->typed_values.front().reading);
+    if (extra == selection) checkFacet(*req, "tags", {{"exact", 1}, {"prefix", 2}});
+  }
+  for (auto extra : {std::string_view(), filter, selection, collapse}) {
+    auto req = search(extra, 0, 0);
+    ASSERT_OK(req);
+    EXPECT_EQ(extra.empty() ? 1 : 2, requestRounds(*req));
+    EXPECT_EQ(0, req->docList()->row_count);
+    EXPECT_FALSE(req->docList()->found.has_value());
+    ASSERT_EQ(1u, req->docList()->typed_values.size());
+    EXPECT_EQ(extra.empty() ? Reading::OTHER_CASE : Reading::BEGINNING, req->docList()->typed_values.front().reading);
+  }
+  auto withMenu = search(R"(,"filter":["tag_s:prefix"],"ops":{"values":{"typed_facet":{}}})");
+  ASSERT_OK(withMenu);
+  EXPECT_EQ(2, requestRounds(*withMenu));
+  EXPECT_EQ(2, withMenu->getMatchCount());
+  checkFacet(*withMenu, "values", {{"Nike", 1}, {"Nikon", 1}});
+
+  auto pair = runSelectionList(helper, std::format(R"({{"ops":{{
+      "q":{{"top_docs":{{"query":{},"count_limit":-1}}}},
+      "filtered":{{"top_docs":{{"query":{},"count_limit":-1{}}}}}}}}})", box, box, filter));
+  ASSERT_OK(pair);
+  EXPECT_EQ(2, requestRounds(*pair));
+  for (auto [name, found, reading] : {std::tuple("q", 1, Reading::OTHER_CASE), {"filtered", 2, Reading::BEGINNING}}) {
+    ASSERT_NE(nullptr, pair->docList(name));
+    EXPECT_EQ(found, pair->getMatchCount(name));
+    ASSERT_EQ(1u, pair->docList(name)->typed_values.size());
+    EXPECT_EQ(reading, pair->docList(name)->typed_values.front().reading);
+  }
+}
+
+TEST_F(InstantQueryTest, emptyListRespectsTheBeginningBudget) {
+  using Reading = api::TypedValue::Reading;
+  LuxirConfig config;
+  config.search.multiterm_max_postings = 1;
+  LuxirNode node(config);
+  CollectionHelper limited(node);
+  auto search = [&](std::string_view extra = "", int count = -1) {
+    return runSelectionList(limited, std::format(R"({{"query":{{"instant_query":{{"q":"brand:ni",
+        "fields":["title_un"],"relax":false,"qualifiers":{{"brand":{{"fields":["brand_s"],"filter":true}}}}}}}},
+        "count_limit":{}{}}})", count, extra), 1);
+  };
+  auto empty = search();
+  ASSERT_OK(empty);
+  EXPECT_EQ(1, requestRounds(*empty));
+  ASSERT_TRUE(limited.indexAll({flatdoc("id", "a", "brand_s", "ni", "tag_s", "exact"),
+                                flatdoc("id", "b", "brand_s", "Nike", "tag_s", "prefix"),
+                                flatdoc("id", "c", "brand_s", "Nikon", "tag_s", "prefix")}, UpdateMessage::COMMIT).success);
+  auto exact = search();
+  ASSERT_OK(exact);
+  EXPECT_EQ(1, requestRounds(*exact));
+  EXPECT_EQ(1, exact->getMatchCount());
+  EXPECT_TRUE(exact->docList()->typed_values.empty());
+  for (auto* record : exact->records) EXPECT_EQ(0, record->budget.postingsCharged());
+  auto page = search(R"(,"limit":1)", 0);
+  ASSERT_OK(page);
+  EXPECT_EQ(1, requestRounds(*page));
+  auto* root = static_cast<RootOp::Calc*>(page->rootCalc.get());
+  const auto& op = static_cast<const TopDocsReq&>(*root->getOp().subOps.at("q"));
+  EXPECT_EQ(1, op.topCount);
+  EXPECT_EQ(0, op.requirements.countLimit);
+  auto refused = search(R"(,"filter":["tag_s:prefix"])");
+  ASSERT_OK(refused);
+  EXPECT_EQ(2, requestRounds(*refused));
+  EXPECT_EQ(0, refused->getMatchCount());
+  ASSERT_EQ(1u, refused->docList()->typed_values.size());
+  EXPECT_EQ(Reading::LIMITED, refused->docList()->typed_values.front().reading);
+}
+
+TEST_F(InstantQueryTest, caretBeginningNeedsOneRequiredBoxAtTheRoot) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "brand_s", "ni", "tag_s", "exact"),
+                               flatdoc("id", "b", "brand_s", "Nike", "tag_s", "prefix")}, UpdateMessage::COMMIT).success);
+  constexpr std::string_view box = R"({"instant_query":{"q":"brand:ni","fields":["title_un"],
+        "relax":false,"qualifiers":{"brand":{"fields":["brand_s"],"filter":true}}}})";
+  auto check = [&](std::string_view query) {
+    SCOPED_TRACE(query);
+    auto req = runSelectionList(helper, std::format(R"({{"query":{},"count_limit":-1,"filter":["tag_s:prefix"]}})", query));
+    ASSERT_OK(req);
+    EXPECT_EQ(1, requestRounds(*req));
+    EXPECT_EQ(0, req->getMatchCount());
+    auto notes = helper.getSearchEngine().explain(req->rawRequest(), {});
+    EXPECT_TRUE(std::ranges::any_of(notes, [](const auto& note) { return note.contains("caret value uses the index-wide reading"); }));
+  };
+  check(std::format(R"({{"boolean":{{"filter":[{}]}}}})", box));
+  check(std::format(R"({{"boolean":{{"optional":[{}],"min_match":1}}}})", box));
+  check(std::format(R"({{"boolean":{{"required":[{0},{0}]}}}})", box));
+
+  auto nested = runSelectionList(helper, std::format(R"({{"ops":{{"q":{{"top_docs":{{"ops":{{"child":{{"top_docs":{{
+      "query":{},"count_limit":-1,"filter":["tag_s:prefix"]}}}}}}}}}}}}}})", box));
+  ASSERT_OK(nested);
+  EXPECT_EQ(1, requestRounds(*nested));
+  ASSERT_NE(nullptr, nested->docList());
+  auto child = nested->docList()->ops.find("child");
+  ASSERT_NE(nullptr, child);
+  EXPECT_EQ(0, (**child).docList()->found);
+
+  auto fused = runSelectionList(helper, std::format(R"({{"ops":{{"f":{{"fusion":{{"rrf":{{}},"sources":{{
+      "s":{{"query":{},"filter":["tag_s:prefix"]}}}}}}}}}}}})", box));
+  ASSERT_OK(fused);
+  EXPECT_EQ(1, requestRounds(*fused));
+  EXPECT_EQ(0, fused->docList("f")->row_count);
+
+  auto simple = runSelectionList(helper, R"({"query":{"simple_query":{"q":"brand:ni","fields":["title_un"],
+      "qualifiers":{"brand":{"fields":["brand_s"],"filter":true}}}},"filter":["tag_s:prefix"],"count_limit":-1})");
+  ASSERT_OK(simple);
+  EXPECT_EQ(1, requestRounds(*simple));
+  EXPECT_EQ(0, simple->getMatchCount());
+  auto threshold = runSelectionList(helper, std::format(R"({{"query":{},"min_score":2,"count_limit":-1}})", box));
+  ASSERT_OK(threshold);
+  EXPECT_EQ(2, requestRounds(*threshold));
+  EXPECT_EQ(0, threshold->getMatchCount());
+  ASSERT_EQ(1u, threshold->docList()->typed_values.size());
+  EXPECT_EQ(api::TypedValue::Reading::BEGINNING, threshold->docList()->typed_values.front().reading);
+}
+
+TEST_F(InstantQueryTest, emptyCaretValueAlsoHasNoHitsWithAStar) {
+  helper.clear();
+  const char* titles[] = {"gaming laptop", "office laptop", "office desktop", "monitor"};
+  const char* brands[] = {"ni", "Nikon", "Nike", "Nokia", "Dell"};
+  int prices[] = {0, 19, 20, 150, 190, 199, 200};
+  std::vector<Doc> docs;
+  for (int i = 0; i < 24; ++i) {
+    docs.push_back(flatdoc("id", std::to_string(i), "title_un", titles[rng.rint(std::size(titles))],
+                           "brand_s", brands[rng.rint(std::size(brands))], "price_i", prices[rng.rint(std::size(prices))],
+                           "tag_s", i % 2 == 0 ? "stock" : "backorder"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  const char* text[] = {"", "gaming ", "office laptop ", "monitor gaming ", "laptop stand "};
+  const char* values[] = {"price:19", "price:20", "price:16", "brand:ni", "brand:no", "brand:de", "brand:xx"};
+  for (auto relax : {"false", R"({"typos_below":3,"missing_below":2})"}) {
+    for (int i = 0; i < 50; ++i) {
+      auto q = std::format("{}{}", text[rng.rint(std::size(text))], values[rng.rint(std::size(values))]);
+      bool inStock = rng.rint(2) == 1;
+      SCOPED_TRACE(q);
+      auto search = [&](std::string_view suffix) {
+        return runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{
+            "q":"{}{}","fields":["title_un"],"relax":{},"qualifiers":{{
+            "price":{{"fields":["price_i"]}},"brand":{{"fields":["brand_s"],"filter":true}}}}}}}},
+            "count_limit":-1{}}})", q, suffix, relax, inStock ? R"(,"filter":["tag_s:stock"])" : ""));
+      };
+      auto typed = search("");
+      ASSERT_OK(typed);
+      if (typed->getMatchCount() == 0) {
+        auto star = search("*");
+        ASSERT_OK(star);
+        EXPECT_EQ(0, star->getMatchCount());
+      }
+    }
+  }
 }
 
 // A list can take its matches from the cache and leave out its query. The menu beside it

@@ -1235,6 +1235,8 @@ always matches as a regular phrase.
 `U+201C`, `U+201D`, `U+201E`, `U+201F`, `U+00AB`, `U+00BB` and `U+FF02` can
 also open or close a phrase in any combination with each other or `"`.
 
+### Filter values
+
 Filter qualifiers take exact values, ranges and explicit beginnings as in
 `simple_query`. An implicit beginning is available only while the caret is in
 or directly after the value and uses the whole token. An explicit `*` works
@@ -1242,8 +1244,6 @@ anywhere. For a string filter, the query tries the exact value across the
 name's fields, then the same value in other letter case, then, where a
 beginning is available, any value starting with those letters in any case.
 The choice asks the whole index, including terms outside the request's filters.
-A term in a retained segment can still decide the reading after its last
-document is deleted.
 ID fields take the typed letters for both the exact and beginning readings.
 A closed quote can use other letter case, but allows neither an inferred
 beginning nor edits. An exclusion or `"prefix": false` also turns off inferred
@@ -1262,6 +1262,15 @@ A lone `-` or `.` at the caret leaves the value out.
 An unfinished upper end below the least value can extend to the highest
 point of the prefix within the bounds, keeping its comparison.
 `price:100..5` searches from 100 up while the upper end is below 100.
+
+If a root list has no matches with a plain string or numeric value at the
+caret, it tries once with the value as a beginning, before relaxing words.
+The list uses the new reading in any later rounds, even if that try is empty.
+Filters, selected facets, `min_score` and collapse count toward this decision.
+It works with `"relax": false`. Range ends, dates, booleans, quoted values and
+exclusions keep their usual readings. Filters, optional clauses, nested
+lists, fusion sources and lists with more than one box use the index-wide
+reading at the caret.
 
 `released:2012-04-1` covers April 10 through 19. An unfinished date in a range
 supplies the widest end of its window. `active:F` matches false. A closed

@@ -2019,7 +2019,7 @@ In JSON true or false, {"typos": true \| "whole" \| false} on the query, or {"le
 
 ### luxir.InstantQuery
 
-Input of a search box, with the syntax of SimpleQuery, for a page that shows results while someone types: every word is needed, in any field and also if it is spelled a little differently, and the best field of each word counts. What is typed never adds a warning, and it only fails the request where a prefix or a fuzzy word (r\*, roc~) exceeds the server's limits on expansions. Wrong settings fail it. An empty q, or one without any word, matches every document. Named string filters try exact values, other letter case, then beginnings. The first reading with a term anywhere in the index wins.
+Input of a search box, with the syntax of SimpleQuery, for a page that shows results while someone types: every word is needed, in any field and also if it is spelled a little differently, and the best field of each word counts. What is typed never adds a warning, and it only fails the request where a prefix or a fuzzy word (r\*, roc~) exceeds the server's limits on expansions. Wrong settings fail it. An empty q, or one without any word, matches every document. Named string filters try exact values, other letter case, then beginnings. Beginnings are inferred only at the caret. Closed quotes allow other letter case. A root list with one required box can retry an empty list with a plain string or numeric value at the caret as a beginning, before relaxing words.
 
 [Source](../../protos/luxir_types.proto)
 
@@ -2034,7 +2034,7 @@ Input of a search box, with the syntax of SimpleQuery, for a page that shows res
 | <a id="field-luxir.instantquery.tie"></a>[`tie`](#field-luxir.instantquery.tie) | 7 | `float` | optional | A word or phrase scores best + tie \* (sum - best) over the fields. Unset = 0. Must be in \[0, 1\]. |
 | <a id="field-luxir.instantquery.popularity"></a>[`popularity`](#field-luxir.instantquery.popularity) | 8 | [`Popularity`](#message-luxir.popularity) | repeated | Raises popular documents. Empty = no popularity boost. More than one is an error for now. |
 | <a id="field-luxir.instantquery.relax"></a>[`relax`](#field-luxir.instantquery.relax) | 9 | [`Relax`](#message-luxir.relax) | singular | How a list finds more when it has few results. Unset = on for the query of a list at the root of the request, or one that it requires. Anywhere else, as in a filter or a subquery, or if the list requires another one that could relax, every correction is allowed at once and no word may be missing. There it is an error to turn it on; with false on all others, one of several can have it. |
-| <a id="field-luxir.instantquery.prefix"></a>[`prefix`](#field-luxir.instantquery.prefix) | 10 | [`InstantPrefix`](#message-luxir.instantprefix) | singular | Complete the word at the caret. Unset = true. |
+| <a id="field-luxir.instantquery.prefix"></a>[`prefix`](#field-luxir.instantquery.prefix) | 10 | [`InstantPrefix`](#message-luxir.instantprefix) | singular | Complete the word or filter value at the caret. Unset = true. |
 | <a id="field-luxir.instantquery.caret"></a>[`caret`](#field-luxir.instantquery.caret) | 11 | `int32` | optional | The caret in Unicode code points from the start of q. Unset or past the end = the end. Must be non-negative. Inside or directly after a word, that whole word can complete. Has no effect when prefix is false. |
 | <a id="field-luxir.instantquery.proximity"></a>[`proximity`](#field-luxir.instantquery.proximity) | 12 | [`Proximity`](#message-luxir.proximity) | singular | Extra credit for nearby typed words. Unset = on. |
 | <a id="field-luxir.instantquery.recency"></a>[`recency`](#field-luxir.instantquery.recency) | 13 | [`Recency`](#message-luxir.recency) | repeated | Raises documents with dates close to now. Each entry multiplies the score. |
@@ -4809,7 +4809,7 @@ Where the resource's bytes live. INLINE (the default) keeps them in the segment'
 | <a id="value-luxir.typedvalue.reading.open_end"></a>[`OPEN_END`](#value-luxir.typedvalue.reading.open_end) | 4 |  |
 | <a id="value-luxir.typedvalue.reading.left_out"></a>[`LEFT_OUT`](#value-luxir.typedvalue.reading.left_out) | 5 |  |
 | <a id="value-luxir.typedvalue.reading.limited"></a>[`LIMITED`](#value-luxir.typedvalue.reading.limited) | 6 | A limit refused an inferred expansion. The value stays exact. |
-| <a id="value-luxir.typedvalue.reading.not_found"></a>[`NOT_FOUND`](#value-luxir.typedvalue.reading.not_found) | 7 | None of the readings found a term in the index. |
+| <a id="value-luxir.typedvalue.reading.not_found"></a>[`NOT_FOUND`](#value-luxir.typedvalue.reading.not_found) | 7 | The readings found no term, or a finished number is outside the bounds. |
 
 <a id="enum-luxir.updateresponse.status"></a>
 
