@@ -56,6 +56,7 @@ are:
 | `request_id` | Opaque correlation value echoed in the response. |
 | `docs` | Row-oriented JSON documents. |
 | `delete_ids` | IDs to delete; an absent ID is a successful no-op. |
+| `patches` | Partial updates of existing documents; see [Partial updates](#partial-updates). |
 | `all_or_none` | Roll back the whole request if one document fails. Default `false`. |
 | `return_ids` | Include successfully indexed IDs in request order, including generated ones (see [IDs](#ids-overwrites-and-deletes)). |
 | `commit` | Make changes visible, with optional commit controls. |
@@ -234,13 +235,13 @@ collection's writer stats (`collections[].shards[].index`):
 | `writer_epoch` | Epoch of the current writer. A writer that opens claims a new one. |
 | `accepted_update_version` | Highest update version the writer assigned. |
 | `durable_update_version` | Every update at or below this version that succeeded is in a published commit. Commits run in update order, so a commit covers all earlier updates. |
-| `pending_update_version` | `accepted_update_version - durable_update_version`; above zero while accepted updates wait for a commit. |
+| `pending_update_version` | How many versions this writer assigned above `durable_update_version`; above zero while accepted updates wait for a commit. |
 
 While `writer_epoch == e`, the update is durable once
 `durable_update_version >= v` and pending before; commit again to publish it.
-Once the epoch changed, compare nothing: a new writer restarts its versions
-from the durable state, so a later update can reuse the version of one that
-was dropped. The update is then durable if and only if its documents read back
+Once the epoch changed, compare nothing: a new writer starts its versions
+well past the durable one, so once it commits, `durable_update_version` also
+passes the versions of updates that were dropped. The update is then durable if and only if its documents read back
 (by id, or by a search after the reopen). Updates dropped by a writer failure
 or reopen are not reported.
 
@@ -253,7 +254,8 @@ Indexing a document whose `id` already exists replaces the old document.
 Replacement is whole-document replacement, not a field patch: a field omitted
 by the new version is absent from the new document. An ID is used as given;
 a numeric ID is stored and returned as its canonical string, so `123` and
-`"123"` are the same document.
+`"123"` are the same document. To change some
+fields of a document, see [partial updates](#partial-updates).
 
 What a document without an ID (absent, `null`, or `""`) does is the collection's
 [`id_mode`](schema.md#document-ids):
@@ -337,6 +339,127 @@ POST /collections/books/_update
 Over gRPC, `Searcher.Get` and `Indexer.Delete` take
 [`GetRequest`](../reference/protobuf.md#message-luxir.getrequest) and
 [`DeleteRequest`](../reference/protobuf.md#message-luxir.deleterequest).
+
+## Partial updates
+
+A collection that stores its source (`_source_`, see
+[keeping documents as submitted](documents.md#keeping-documents-as-submitted-_source)) can patch documents in place:
+the engine reads the newest version of the document, applies the
+operations to its source, and indexes the result instead, so indexed fields
+can change too. In a source kept as JSON, values the patch does not touch keep
+their submitted bytes; a source received as a protobuf `Map` is kept as JSON
+once patched.
+
+```http
+POST /collections/books/_update
+
+{"patches":[
+  {"id":"b1","ops":[
+    {"op":"set","path":"price","value":12},
+    {"op":"increment","path":"stock","value":-1},
+    {"op":"append_unique","path":"tags","value":["sale"]},
+    {"op":"unset","path":"promo"}]},
+  {"id":"b2","upsert":true,"ops":[{"op":"increment","path":"views","value":1}]}]}
+```
+
+```json
+{"update_version":7,"status":"ok","commit":"...","patch_results":[
+  {"id":"b1","status":"updated","version":7},
+  {"id":"b2","index":1,"status":"created","version":7}]}
+```
+
+Operations apply in order. A path names a value by dotted object keys
+(`meta.color`); it never descends into arrays, and it cannot name `id` or a
+reserved `_name_` field. A path splits at every dot and has no escape, so it
+cannot name a key that itself contains a dot: `set` of `meta.size` writes
+`{"meta":{"size":...}}` beside an existing `"meta.size"` key. Change such a
+key with `merge` (`{"op":"merge","value":{"meta.size":3}}`) or `replace`.
+
+| Op | Effect |
+| --- | --- |
+| `set` | Sets the value, creating missing objects on the way. `null` is refused: use `unset`. |
+| `unset` | Removes the field (every duplicate key). |
+| `merge` | RFC 7396 merge patch of the object at `path` (the document when `path` is empty); `null` removes a key. |
+| `replace` | Replaces the whole document with `value` (no `path`); the id stays. |
+| `increment` | Adds a number (negative to decrement). A missing field counts as 0. |
+| `multiply` | Multiplies by a number. A missing field counts as 0. |
+| `min`, `max` | Keeps the smaller or larger of the field and `value`; a missing field takes `value`. |
+| `append` | Adds `value`, or each element of a list `value`, to the field's list; a single value becomes a list. |
+| `append_unique` | `append`, skipping values already present. |
+| `remove_values` | Removes every element equal to `value` (or to an element of a list `value`). |
+
+Arithmetic works on single-valued integers and doubles; integers stay
+integers, and an overflow or an integer outside 64 bits fails the patch.
+
+Preconditions decide whether a patch applies:
+
+- `when`: conditions on the current document, `{"path", "op", "value"}` with
+  `op` one of `eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `exists`, `missing`. A
+  missing field fails every comparison except `ne`, unless the condition gives
+  a `missing` value to compare instead. A false condition makes the patch
+  `skipped`.
+- `exists`: `must` (a missing document is `not_found`) or `must_not` (an
+  existing document is a `conflict`; a missing one is created).
+- `if_version`: optimistic concurrency. The document's `_version_` must equal
+  it, or the patch is a `conflict`. Reopening a collection never reuses a
+  version, but promoting a follower or recovering from an older snapshot can:
+  the new primary may assign versions that the lost one had already assigned.
+  Read a document again before patching it with `if_version` after either.
+- `upsert: true` starts a missing document from `{"id": ...}`;
+  `upsert_doc` creates it as that body instead, without applying the ops.
+- `delete_doc: true` deletes the document when the preconditions hold.
+
+Each patch reports `updated`, `created`, `deleted`, `noop` (the result equals
+the current document, so nothing is written), `skipped`, `not_found`,
+`conflict`, `superseded` (a newer write of the id already replaced the
+document) or `error`. `version` is the document's `_version_` after the patch:
+the request's update version when it wrote, else the current document's (0
+when there is none, and for `deleted`, `superseded` and `error`). A later
+delete of the id can make a patch report `not_found` or `created` although
+the delete still wins.
+
+Some recipes:
+
+```json
+{"id":"p","when":[{"path":"stock","op":"eq","value":0,"missing":0}],
+ "ops":[{"op":"increment","path":"stock","value":1}]}
+```
+
+increments only from a known value (the `IncrementFrom` of some APIs), and
+
+```json
+{"id":"p","when":[{"path":"src_version","op":"lt","value":42,"missing":0}],
+ "ops":[{"op":"merge","value":{"price":10,"src_version":42}}]}
+```
+
+applies an external system's change only if it is newer than the one indexed.
+
+Ordering: patches take the update version of their request, like every other
+update, and apply once, in version order. A patch sees every earlier write of
+its id, a later overwrite or delete wins over it, and several patches of one
+id in one request apply in turn. A request with patches always commits
+before it responds, because a patch's outcome is known only once the commit
+that resolves it has applied every earlier update; batch many patches per
+request rather than sending one at a time.
+
+A request with patches cannot also index or delete the same id, and cannot
+use `all_or_none`, `field_map`, `drop_unmapped`, or request
+source includes/excludes. A document
+whose source was narrowed by includes/excludes or renamed by a `field_map`,
+that holds `bytes` values (possible over gRPC; JSON cannot carry them), or
+that was indexed before the store was enabled, cannot be patched (its
+patch is an `error`). An [append-only](schema.md) collection takes no patches. A patched document is indexed under the schema current
+when it is patched, and date math such as `now` in its source is evaluated
+again. So a document whose stored values no longer fit the schema (a field's
+type changed since it was indexed, say) cannot be patched until it is
+overwritten: each patch of it is an `error` naming the value, and the
+document stays as it was. Patches are not accepted in an NDJSON stream; send them in a JSON
+update. Like any update, if the commit that publishes the patched documents
+fails, the request reports an error but those documents may still be
+published by a later commit. Sending an overwrite again is harmless then, but
+an `increment`, `multiply` or `append` sent again can apply twice. To retry
+safely, give the patch an `if_version`, or a `when` condition that no longer
+holds once it applied.
 
 ## Field mapping
 
@@ -481,7 +604,7 @@ The relevant server controls are:
 
 ## Limits
 
-- Delete-by-query and field-level partial updates are not implemented.
+- Delete-by-query is not implemented.
 - Each admitted update message pins the schema in force at admission, and a
   schema change never rewrites or backfills existing documents; see
   [changes to a live collection](schema.md#changes-to-a-live-collection).

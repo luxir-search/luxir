@@ -6,9 +6,11 @@
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
 #include <memory_resource>
 
 #include "luxir/server/Stats.h"
+#include "luxir/util/Uuid.h"
 #include "test/CollectionHelper.h"
 #include "test/LuxirTest.h"
 #include "test/TestUtils.h"
@@ -46,4 +48,25 @@ TEST_F(UpdateDurabilityTest, responseTokenComparesAgainstWriterStats) {
   EXPECT_EQ(added.writerEpoch, durable.writer_epoch);
   EXPECT_GE(durable.durable_update_version, added.updateVersion);
   EXPECT_EQ(0u, durable.pending_update_version);
+}
+
+// A reopened writer skips versions; those are not pending updates.
+TEST_F(UpdateDurabilityTest, reopenedWriterHasNothingPending) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-durability-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  LuxirConfig config;
+  config.store.backend = "fs";
+  config.store.data_dir = path;
+  {
+    LuxirNode node(config);
+    CollectionHelper helper(node);
+    ASSERT_TRUE(helper.index(flatdoc("id", "a"), UpdateMessage::COMMIT).success);
+  }
+  LuxirNode node(config);
+  CollectionHelper helper(node);
+  helper.getIndexWriter();
+  std::pmr::monotonic_buffer_resource resource;
+  EXPECT_EQ(0u, indexStats(node, resource).pending_update_version);
+  ASSERT_TRUE(helper.index(flatdoc("id", "b")).success);
+  EXPECT_EQ(1u, indexStats(node, resource).pending_update_version);
 }

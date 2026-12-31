@@ -1475,7 +1475,7 @@ that every lower-versioned update is in it. On a writer it is the highest
 version accepted, also reported as `accepted_update_version`;
 `durable_update_version` the version through which commits published every
 update,
-`pending_update_version` the difference, and `writer_epoch` the epoch the
+`pending_update_version` how many the writer assigned above it, and `writer_epoch` the epoch the
 versions belong to (see
 [Reconciling an uncertain write](indexing.md#reconciling-an-uncertain-write)). The `commit_<index_gen>.<epoch>` manifest selected
 by `STATE` references an immutable `schema_0.0.<local>.<epoch>` file in the

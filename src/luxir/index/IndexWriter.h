@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+
+#include <set>
 #include "luxir/util/Metrics.h"
 
 #include <algorithm>
@@ -319,10 +321,11 @@ public:
     uint64_t completedUpdateVersion = 0;
     // updateVersion is the highest version accepted; every update at or below
     // durableUpdateVersion that succeeded is in a commit published through the
-    // directory. Both restart when a writer opens, which claims a new
-    // writerEpoch.
+    // directory. A writer that opens claims a new writerEpoch and skips
+    // updateVersion ahead (openingVersion).
     uint64_t writerEpoch = 0;
     uint64_t durableUpdateVersion = 0;
+    uint64_t openingVersion = 0;  // the writer assigned only versions above it
     uint64_t minInverterDocVersion = UINT64_MAX;
     uint64_t frontierHeldDeleteBytes = 0;
     uint64_t pendingRetirableDeleteBytes = 0, pendingHeldDeleteBytes = 0, mergeCarryDeleteBytes = 0;
@@ -456,6 +459,10 @@ public:
   // increment needs no lock.  Relaxed atomic solely so stats() can read it while
   // an update is in flight without a formal data race.
   std::atomic<uint64_t> updateNumber = 0;
+  // How far each open since the manifest advances the update versions past it
+  // (see the constructor and IncarnationState::Value::opens).
+  static constexpr uint64_t VERSION_CLAIM_GAP = (uint64_t)1 << 32;
+  uint64_t openingVersion = 0;  // updateNumber when the writer opened
 
   // Ids for documents indexed without one in an id_mode GENERATE collection.
   // Seeded from the writer epoch and the last commit's id_clock_ms.
@@ -520,6 +527,7 @@ public:
     std::vector<PublishedOverlay> overlays;
     boost::unordered_flat_set<std::string> retainedFiles;
     std::string tip;
+    bool versionsCovered = false;  // for IncarnationState::advance
     std::string reason;  // why its STATE swap is unresolved
   };
   // A candidate whose STATE swap gave up with the outcome unknown
@@ -566,6 +574,14 @@ public:
   // Smallest minDocVersion over busy, idle and flushing inverters: lowered at
   // release, recomputed when the inverter holding it leaves. indexMutex.
   uint64_t minInverterDocVersion = UINT64_MAX;
+  // Update versions of messages whose patches are not yet indexed and
+  // published. Each holds delete packets newer than it from retiring: its
+  // commit indexes the patched documents under its own version, and a newer
+  // overwrite or delete of that id must still reach them. indexMutex.
+  std::multiset<uint64_t> pinnedPatchVersions;
+  uint64_t patchPinFloorLocked() const {
+    return pinnedPatchVersions.empty() ? UINT64_MAX : *pinnedPatchVersions.begin();
+  }
   // Version of the newest commit to complete, published or not. Commits
   // complete in version order: startUpdateNode is serial and assigns versions
   // and ordinals together, and initiateCommit assigns commitNum in ordinal
@@ -603,6 +619,9 @@ public:
     MultiDeletesData selected;     // pending and carried packets
     MultiDeletesData pending;      // the selected batches from pendingDeletes
     uint64_t retireThrough = 0;
+    // An earlier application of the same commit: a packet it applied to one
+    // of its segments is not applied to that segment again.
+    const DeleteApplication* after = nullptr;
     bool pinned = false;
 
     explicit DeleteApplication(IndexWriter& owner) : writer(owner) {}
@@ -908,8 +927,12 @@ public:
                                                      bool request = false);
   std::shared_ptr<Schema> getSchema() const { return lastSnapshot.load()->schema; }
 
-  // Releases an inverter back to the pool.
-  void releaseInverter(Inverter& inverter, bool flush=false);
+  // Releases an inverter back to the pool. The caller must not touch it again,
+  // except with flushHere (flush must be true), where the caller flushes it
+  // with segmentFlushBody instead of the flush node. Returns false when the
+  // inverter is already destroyed: the writer failed, or its flush could not
+  // be queued.
+  bool releaseInverter(Inverter& inverter, bool flush=false, bool flushHere=false);
 
   // Asynchronous commit that calls the callback when the commit is finished.  This should be preferred over blocking.
   void commit(std::function <void()>&& callback, UpdateMessage::CommitType commitType=UpdateMessage::COMMIT);
@@ -928,13 +951,28 @@ private:
   void pressureShedIdleLocked();
   enum class IdleFlush { EXPLICIT, AUTOMATIC, PRESSURE };
   bool startIdleFlushLocked(Inverter& inverter, IdleFlush mode);
-  bool queueFlushLocked(Inverters& source, Inverter& inverter);
+  // submit false: the caller flushes the inverter itself.
+  bool queueFlushLocked(Inverters& source, Inverter& inverter, bool submit = true);
 
   class ForceMergeMessage final : public MergeMessage {
   public:
     void handle(IndexWriter& iw) override { unused(iw); }
     void done(IndexWriter& iw) override;
   };
+
+  void pinPatches(UpdateMessage& msg);
+  void unpinPatches(UpdateMessage& msg);
+  // Resolves msg's patches against the application's segments (after its
+  // deletes): fills msg.patchOutcomes and msg.patchedDocs.
+  void resolvePatches(UpdateMessage& msg, DeleteApplication& app);
+  void speculatePatchesOf(UpdateMessage& msg);  // speculatePatches without its catch
+  std::shared_ptr<IndexReader> patchReader();   // the reader it resolves against
+  std::mutex sharedPatchReaderMutex;
+  std::weak_ptr<IndexReader> sharedPatchReader;  // sharedPatchReaderMutex
+  // Indexes msg.patchedDocs under msg's update version into an inverter of
+  // their own and flushes it on the calling (commit) thread, registering its
+  // segment and overwrite deletes. Throws when indexing or the flush fails.
+  void flushPatchedDocs(UpdateMessage& msg);
 
   class MergeCommitMessage final : public UpdateMessage {
   public:
@@ -1010,6 +1048,8 @@ private:
     INDEX_DEBUG("processUpdateBody: msg={}", (void*)&msg);
     metrics->complete(metricActivity(MetricStage::UPDATE_WAIT), MetricOutcome::OK, nanosSince(msg.submitted));
     try {
+      // Before the message completes, so the delete frontier cannot pass it.
+      if (!msg.patches.empty()) pinPatches(msg);
       msg.handle(*this);
     } catch (std::exception& e) {
       // setException logs the failure at the level its classification deserves.
@@ -1214,7 +1254,13 @@ private:
   // latchFailureLocked for a writer another took over (wasSuperseded).
   void latchSupersededLocked(const std::shared_ptr<const std::string>& reason) noexcept;
   void failLocked(const std::shared_ptr<const std::string>& reason) noexcept;
-  void segmentFlushBody(Inverter& inverter, std::exception_ptr submissionFailure = {});
+  // Returns the failure of an aborted flush, null otherwise. inCommit: a
+  // commit is flushing documents of its own request, whose reply reports the
+  // failure, so an aborted flush loses nothing that was acknowledged.
+  std::exception_ptr segmentFlushBody(Inverter& inverter, std::exception_ptr submissionFailure = {},
+                                      bool inCommit = false);
+  // A new busy inverter at updateVersion. Caller holds indexMutex.
+  Inverter& newInverterLocked(uint64_t updateVersion, std::shared_ptr<Schema> schema);
   void collectSyncDependencies(std::span<SegInfo* const> segs, std::vector<std::string>& files);
   bool finishCommitBody(UpdateMessage& msg);
   void deletePassBody();
@@ -1349,6 +1395,11 @@ private:
 public:
   // Recovers the source dictionary trained before the writer opened.
   void recoverSourceDictionary();
+  // Resolves msg's patches against the published documents, on the thread
+  // that handles msg, into msg.patchSpeculations: the resolving commit then
+  // only checks that each id's base is still the same document. Never throws;
+  // an id it cannot resolve is left to the commit.
+  void speculatePatches(UpdateMessage& msg);
   /// THIS SECTION ONLY FOR TEST CODE!
 
 

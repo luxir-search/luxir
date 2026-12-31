@@ -20,6 +20,11 @@ struct IncarnationState {
     uint64_t epoch = 0;
     std::string owner;
     std::string tip;
+    // Writer opens since the tip's versions covered every version handed out
+    // before them (advance's versionsCovered). An open starts its versions
+    // that many gaps past the manifest's, so opens from one manifest, each
+    // lost before it committed, do not hand out the same ones.
+    uint64_t opens = 0;
   };
   Value value;
   Directory::PublicationVersion version;
@@ -46,8 +51,11 @@ struct IncarnationState {
   // Its request may still install the tip, so nothing this call sees
   // certifies that the swap cannot apply: it ends installed, fenced, failed
   // for good, or unknown again.
+  //
+  // versionsCovered: the tip's manifest is at or past the update version this
+  // open started from, so Value::opens counts from it.
   [[nodiscard]] Advance advance(Directory& dir, std::string_view tip, const std::function<void()>& lostOwner = {},
-      bool resumed = false);
+      bool resumed = false, bool versionsCovered = false);
 
   // Set when the last advance threw because its retry budget ran out while
   // the outcome was still unknown: no observation settled it, and no
