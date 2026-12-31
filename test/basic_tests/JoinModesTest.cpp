@@ -262,7 +262,7 @@ TEST_F(JoinModesTest, fromMatchReplaysAllMatchingChildrenOfABoundedOwner) {
   ASSERT_TRUE(api::read_json(req->rawRequest(),R"JSON({"ops":{"q":{"top_docs":{
     "query":{"name":"matches","to_parent":{"path":"items_nested","score":"sum","min_children":2,"max_children":2,
       "query":{"rescore":{"query":{"exists":{"field":"n_i"}},"expr":"col(\"n_i\")"}}}},
-    "fields":["id"],"row_ops":{"children":{"domain":{"from_match":"matches"},"top_docs":{"fields":["n_i"],"count_limit":-1,"get_scores":true}}}
+    "fields":["id"],"row_ops":{"children":{"domain":{"replay":"matches"},"top_docs":{"fields":["n_i"],"count_limit":-1,"get_scores":true}}}
   }}}})JSON",req->mr));
   req->execute(1); ASSERT_OK(req);
   glz::generic_i64 json; ASSERT_FALSE(glz::read_json(json,renderSearchResponseBody(req->responses.back()->proto)));

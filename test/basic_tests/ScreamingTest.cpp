@@ -3,6 +3,7 @@
 
 
 #include <gtest/gtest.h>
+#include <array>
 #include <iostream>
 #include <vector>
 #include <random>
@@ -405,6 +406,77 @@ TEST_F(ScreamingTest, fixedRangeOr) {
         }
       }
     }
+  }
+}
+
+TEST_F(ScreamingTest, fillWordsMatchesIteration) {
+  std::mt19937 random(0x3f11);
+  for (int trial = 0; trial < 4; trial++) {
+    SStreamBuilder set;
+    for (int bucket = 0; bucket < 5; bucket++) {
+      // Empty, sparse, and dense with a fifth or half of the docs.
+      uint32_t gap = std::array<uint32_t, 4>{0, 97, 5, 2}[(size_t)(bucket + trial) % 4];
+      for (int doc = bucket << 16; gap != 0 && doc < (bucket + 1) << 16; doc++) {
+        if (random() % gap == 0) set.add(doc);
+        // Sparse buckets hold runs too, some shorter than a word.
+        if (gap == 97 && random() % 2000 == 0) {
+          for (int n = (int)(random() % 200); n > 0 && doc + 1 < (bucket + 1) << 16; n--) set.add(++doc);
+        }
+      }
+    }
+    set.finishBuild();
+    int32_t limit = 5 * 65536 + 100;
+    for (int32_t longest : {70, 4096, 3 * 65536}) {
+      screaming::BitSet::Iterator actual(*set.bitset), expected(*set.bitset);
+      for (int32_t min = 0; min < limit;) {
+        // Before a window: skipped docs, or a cursor inside or behind it.
+        int32_t ahead = min + (int32_t)(random() % 100);
+        if (random() % 4 == 0 && expected.val() < ahead) {
+          ASSERT_EQ(expected.advance(ahead), actual.advance(ahead));
+        }
+        int32_t max = min + (random() % 2 ? longest : (int32_t)(random() % (uint32_t)longest));
+        std::vector<uint64_t> want((size_t)(max - min + 63) / 64, 1ULL << 40);
+        auto got = want;
+        if (min < max) {
+          int32_t doc = expected.val();
+          if (doc < min) doc = expected.advance(min);
+          for (; doc < max; doc = expected.next()) want[(size_t)(doc - min) >> 6] |= 1ULL << ((doc - min) & 63);
+        }
+        actual.fillWords(got, min, max);
+        ASSERT_EQ(want, got) << min << ':' << max;
+        ASSERT_EQ(expected.val(), actual.val()) << min << ':' << max;
+        if (actual.val() >= 0 && actual.val() != screaming::BitSet::END) {
+          ASSERT_EQ(expected.rank(), actual.rank());
+        }
+        min = max + (random() % 3 == 0 ? (int32_t)(random() % 9000) : 0);
+      }
+      // The last skip can pass the end of the set without a window there.
+      uint64_t past = 0;
+      actual.fillWords(std::span(&past, 1), limit + 9000, limit + 9064);
+      EXPECT_EQ(0u, past);
+      EXPECT_EQ(screaming::BitSet::END, actual.val());
+    }
+  }
+}
+
+TEST_F(ScreamingTest, nonzeroWords) {
+  std::mt19937_64 random(0x71);
+  for (int32_t trial = 0; trial < 2000; trial++) {
+    int32_t size = 1 + (int32_t) (random() % 40);
+    auto density = random() % 8;
+    // Exactly as long as the words, so that a read past them is seen.
+    auto words = std::make_unique<uint64_t[]>((size_t) size);
+    for (int32_t i = 0; i < size; i++) words[(size_t) i] = random() % 8 < density ? 1ULL << random() % 64 : 0;
+    int32_t from = (int32_t) (random() % (uint32_t) (size + 1));
+    int32_t to = from + (int32_t) (random() % (uint32_t) (size - from + 1));
+    int32_t first = from;
+    while (first < to && words[(size_t) first] == 0) first++;
+    EXPECT_EQ(first, screaming::nextNonzeroWord(words.get(), from, to));
+    int32_t count = std::min(8, to - from);
+    if (count == 0) continue;
+    uint32_t mask = 0;
+    for (int32_t i = 0; i < count; i++) mask |= (uint32_t) (words[(size_t) (from + i)] != 0) << i;
+    EXPECT_EQ(mask, screaming::nonzeroWords(words.get() + from, count));
   }
 }
 
@@ -900,6 +972,49 @@ TEST_F(ScreamingTest, select) {
   set.addSmallBucket((int)(screaming::BitSet::BUCKET_SPARSE_MAX + 1 + rng.rint(3))); // just-dense
   set.finishBuild();
   ASSERT_TRUE(set.verifyIteratorSkips());
+}
+
+TEST_F(ScreamingTest, rankCursorPlacesBitsOnMembers) {
+  // Sparse and dense buckets, with a gap, crossed in groups of any size.
+  OutputStreamBuilder set;
+  set.addSmallBucket(1 + rng.rint(3));
+  set.addMidBucket();
+  set.nextBucket(3);
+  set.addSmallBucket();
+  set.addMidBucket();
+  set.finishBuild();
+  const auto& bits = *set.bitset;
+  std::vector<int32_t> members;
+  screaming::BitSet::Iterator iter(bits);
+  while (iter.next() != screaming::BitSet::END) members.push_back(iter.val());
+
+  screaming::BitSet::RankCursor cursor(bits);  // seeks go backward too
+  for (int i = 0; i < 200; i++) {
+    size_t rank = (size_t)rng.rint((int)members.size());
+    size_t last = std::min(members.size() - 1, rank + (size_t)rng.rint(6000));
+    int32_t max = members[last] + rng.rint(2);
+    std::vector<int32_t> expected, got;
+    cursor.seek(members[rank]);
+    bool room = members[rank] < max;
+    while (room && rank < members.size()) {
+      uint32_t n = (uint32_t)std::min<size_t>(1 + (size_t)rng.rint(64), members.size() - rank);
+      int kind = rng.rint(4);
+      uint64_t group = kind == 0 ? ~0ULL : kind == 1 ? 0 : (uint64_t)rng.rlong();
+      if (kind == 1) n = (uint32_t)std::min<size_t>((size_t)n * 100, members.size() - rank);
+      bool fits = members[rank + n - 1] < max;
+      for (uint32_t j = 0; j < n; j++, rank++) {
+        if (members[rank] < max && kind != 1 && (group >> j & 1) != 0) expected.push_back(members[rank]);
+      }
+      auto collect = [&](int32_t start, uint64_t found) {
+        ASSERT_EQ(0, start % 64);
+        for (; found != 0; found &= found - 1) got.push_back(start + std::countr_zero(found));
+      };
+      room = group == 0 ? cursor.skip(n, max) : cursor.place(group, n, max, collect);
+      ASSERT_TRUE(room || !fits);
+      if (!fits) break;
+    }
+    ASSERT_EQ(expected, got);
+  }
 }
 
 TEST_F(ScreamingTest, selectSingleValue) {

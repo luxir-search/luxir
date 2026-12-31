@@ -41,6 +41,16 @@ public:
 void renderSortRanks(std::span<const luxir::api::ArrVal> ranks, const SortPlan& sort,
                      uint64_t flags, std::pmr::memory_resource& mr);
 
+// The values of the clauses of `sort` (the score alone when null or
+// clause-less) for docs[rows[k]] into out[k], where rows is one segment run
+// in ascending document order and scores is indexed like docs. Each clause
+// opens its reader or binds its program once for the run. Values are native:
+// renderSortRanks renders them for output.
+void sortValues(const SortPlan* sort, IndexReader& reader, std::span<const segdoc> docs,
+                std::span<const uint32_t> rows, std::span<const float> scores,
+                std::span<luxir::api::ArrVal> out, std::pmr::memory_resource& mr);
+
+// sortValues for one document.
 void emitCollapseRank(luxir::api::ArrVal& out, const SortPlan& sort,
                       IndexReader& reader, segdoc doc, float score,
                       std::pmr::memory_resource& mr);

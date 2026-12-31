@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <memory_resource>
 #include <string>
 #include <string_view>
@@ -12,8 +13,12 @@
 #include "luxir/api/build.h"
 #include "luxir/query/AllQuery.h"
 #include "luxir/query/BoostQuery.h"
+#include "luxir/query/BooleanWeight.h"
 #include "luxir/query/ExistsQuery.h"
+#include "luxir/query/QueryPrep.h"
+#include "luxir/query/TermQuery.h"
 #include "luxir/reader/PostingsReader.h"
+#include "luxir/reader/SkipStats.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/schema/Schema.h"
 #include "test/CollectionHelper.h"
@@ -61,7 +66,7 @@ void installExistsSchema(CollectionHelper& helper, SchemaBuilder& b) {
 
 std::vector<std::string> resultIds(const LocalReq& req) {
   std::vector<std::string> ids;
-  for (const Doc& doc : req.getDocs()) {
+  for (const Doc& doc : req.getAllDocs()) {
     const FieldVal* id = luxir::test::find(doc, "id");
     if (id != nullptr) ids.push_back(std::get<std::string>(*id));
   }
@@ -385,6 +390,106 @@ TEST_F(ExistsQueryTest,
   ASSERT_NE(nullptr, dynamic_cast<AllQuery::Scorer*>(scorer));
 }
 
+TEST_F(ExistsQueryTest, PartlyPresentFieldsServeWindows) {
+  constexpr int32_t SIZE = 20'000;
+  CollectionHelper windowed("exists_windows");
+  auto writer = windowed.getIndexWriter();
+  auto& inverter = writer->obtainInverter();
+  auto& id = inverter.getIndexHandler("id");
+  auto& body = inverter.getIndexHandler("body_w");
+  auto& some = inverter.getIndexHandler("some_i");
+  auto& few = inverter.getIndexHandler("few_i");
+  for (int32_t doc = 0; doc < SIZE; doc++) {
+    inverter.startDoc();
+    id.index(inverter, std::to_string(doc));
+    body.index(inverter, std::string_view(doc % 5 == 0 ? "all a" : doc % 7 == 0 ? "all b" : "all"));
+    if (doc % 3 != 0) some.index(inverter, (int64_t)doc);
+    if (doc % 50 < 2) few.index(inverter, (int64_t)doc);
+    inverter.finishDoc();
+  }
+  writer->releaseInverter(inverter, true);
+  windowed.commit();
+  IndexReader reader(writer->dir);
+  ASSERT_EQ(1u, reader.segments().size());
+  auto& segment = reader.segments()[0];
+  DocSetBuilder live(SIZE);
+  for (int32_t doc = 0; doc < SIZE; doc++) if (doc % 11 != 0) live.add(doc);
+  auto domain = live.build();
+
+  TermQuery a("body_w", "a"), b("body_w", "b");
+  std::array<Query*, 1> one{&a};
+  std::array<Query*, 2> either{&a, &b};
+  std::span<Query*> none;
+  for (bool dense : {false, true}) {
+    ExistsQuery exists(dense ? "some_i" : "few_i");
+    std::array<Query*, 1> tested{&exists};
+    for (int shape = 0; shape < 4; shape++) {
+      SCOPED_TRACE(::testing::Message() << "dense=" << dense << " shape=" << shape);
+      bool negated = shape & 1, disjunction = shape & 2;
+      BooleanQuery query(disjunction ? none : std::span<Query*>(one), disjunction ? std::span<Query*>(either) : none,
+                         negated ? std::span<Query*>(tested) : none, negated ? none : std::span<Query*>(tested),
+                         disjunction ? 1 : 0);
+      for (DocSet* restricted : {(DocSet*)nullptr, domain.get()}) {
+        MemPool pool;
+        Query::Context context(pool, reader);
+        auto* supplier = query.createWeight(context, 0)->scorerSupplier(pool, segment);
+        ASSERT_NE(nullptr, supplier);
+        // Without a direct window fill these are iterated doc by doc.
+        EXPECT_EQ(Query::ScorerSupplier::BulkAnswer::YES,
+                  supplier->planBulk(Query::ExecutionUse::COUNT_WINDOWS, {}).available);
+        auto matches = QueryPrep::materialize(supplier, pool, segment, restricted);
+        std::vector<int32_t> expected, actual;
+        DocSetProbe probe(matches.get());
+        for (int32_t doc = 0; doc < SIZE; doc++) {
+          bool present = dense ? doc % 3 != 0 : doc % 50 < 2;
+          bool lead = doc % 5 == 0 || (disjunction && doc % 7 == 0);
+          if (lead && present != negated && (restricted == nullptr || doc % 11 != 0)) expected.push_back(doc);
+          if (probe.get(doc)) actual.push_back(doc);
+        }
+        EXPECT_EQ(expected, actual);
+      }
+    }
+  }
+
+  // A field that every document has, as when a range covers all of its values.
+  for (DocSet* restricted : {(DocSet*)nullptr, domain.get()}) {
+    MemPool pool;
+    Query::Context context(pool, reader);
+    ExistsQuery exists("id");
+    SkipStatsScope stats;
+    auto matches = QueryPrep::materialize(exists.createWeight(context, 0)->scorerSupplier(pool, segment), pool, segment, restricted);
+    EXPECT_GT(SkipStats::bulkDomainWindowsFed, 0);
+    EXPECT_EQ(restricted ? domain->card() : SIZE, matches->card());
+    DocSetProbe probe(matches.get());
+    for (int32_t doc = 0; doc < SIZE; doc++) ASSERT_EQ(restricted == nullptr || doc % 11 != 0, probe.get(doc)) << doc;
+  }
+
+  std::vector<std::string> deleted;
+  for (int32_t doc = 0; doc < SIZE; doc += 11) deleted.push_back(std::to_string(doc));
+  ASSERT_TRUE(windowed.deleteByIds(deleted, UpdateMessage::COMMIT).success);
+  for (bool dense : {false, true}) {
+    for (bool negated : {false, true}) {
+      auto query = fmt::format("boolean(required=[body_w:a], {}=[{}:*])", negated ? "prohibited" : "filter",
+                               dense ? "some_i" : "few_i");
+      SCOPED_TRACE(query);
+      std::vector<std::string> expected;
+      for (int32_t doc = 0; doc < SIZE; doc += 5) {
+        bool present = dense ? doc % 3 != 0 : doc % 50 < 2;
+        if (doc % 11 != 0 && present != negated) expected.push_back(std::to_string(doc));
+      }
+      std::sort(expected.begin(), expected.end());
+      for (int64_t limit : {-1, 0}) {  // scored, and only counted
+        auto req = localReq(windowed.getSearchEngine());
+        req->collection("exists_windows").topDocs("q").exprQuery(query).countLimit().fields({"id"}).limit(limit);
+        req->execute();
+        ASSERT_TRUE(req->ok()) << req->errorMsg();
+        EXPECT_EQ((int64_t)expected.size(), req->getMatchCount());
+        if (limit != 0) { EXPECT_EQ(expected, resultIds(*req)); }
+      }
+    }
+  }
+}
+
 TEST_F(ExistsQueryTest, QueryabilityErrorsAndSimpleDegradation) {
   for (std::string_view field : {"unknown_field", "stored_only", "_stored_"}) {
     EXPECT_FALSE(exprError(std::string("exists(") + std::string(field) + ")").empty());
@@ -405,16 +510,12 @@ TEST_F(ExistsQueryTest, QueryabilityErrorsAndSimpleDegradation) {
   EXPECT_TRUE(stored->ok()) << stored->errorMsg();
   EXPECT_TRUE(stored->hasWarning("exists_field_unqueryable"));
 
-  auto narrowed = localReq(helper.getSearchEngine());
-  auto& narrowedCursor = narrowed->collection("main").topDocs("q");
-  narrowedCursor.simpleQuery("body_w:*", {"dense_w"}).fields({"id"}).limit(-1);
-  auto& sq = std::get<api::SimpleQuery>(narrowedCursor.rawQuery().kind);
-  std::string_view* allowed = api::build::allocArray(sq.allowed_fields, 1,
-                                                      narrowedCursor.mr());
-  allowed[0] = "dense_w";
-  narrowed->execute();
-  EXPECT_TRUE(narrowed->ok()) << narrowed->errorMsg();
-  EXPECT_TRUE(narrowed->hasWarning("field_narrowed"));
+  auto unlisted = localReq(helper.getSearchEngine());
+  unlisted->collection("main").topDocs("q").simpleQuery("body_w:*", {"dense_w"}, {"dense_w"}).fields({"id"}).limit(-1);
+  unlisted->execute();
+  EXPECT_TRUE(unlisted->ok()) << unlisted->errorMsg();
+  EXPECT_EQ(0u, unlisted->getDocs().size());
+  EXPECT_TRUE(unlisted->respWarnings().empty());
 }
 
 TEST_F(ExistsQueryTest, MissingFieldSegmentHasNoSupplier) {

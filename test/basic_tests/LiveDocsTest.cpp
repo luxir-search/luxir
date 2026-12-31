@@ -315,6 +315,7 @@ TEST_F(LiveDocsTest, deleteOnlyReopenAdvisesChangedGenerations) {
 }
 
 TEST_F(LiveDocsTest, matchAllAdvisesOnlyCachedLiveImages) {
+  if (LuxirTest::cachedStorage()) GTEST_SKIP() << "compares direct and cached images";
   CollectionHelper collection;
   ASSERT_NO_FATAL_FAILURE(indexWithDeletes(collection, 2));
   using Images = LiveReadDirectory::Images;

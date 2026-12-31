@@ -426,18 +426,20 @@ std::unique_ptr<const CharFilterFactory> mappingCharFilter(const api::AnalyzerCo
   auto factory = std::make_unique<Factory>();
   factory->name = def.name;
   factory->normalizing = true;
+  factory->version = "1";
   factory->trie = std::move(trie);
   return factory;
 }
 
 template <std::unique_ptr<CharFilter> (*Make)(), bool Normalizing>
-std::unique_ptr<const CharFilterFactory> plainCharFilter(const api::AnalyzerComponent& def) {
+std::unique_ptr<const CharFilterFactory> plainCharFilter(const api::AnalyzerComponent& def, std::string version) {
   if (!def.params.empty()) throw std::invalid_argument("char filter '" + std::string(def.name) + "' takes no parameters");
   struct Factory : CharFilterFactory {
     std::unique_ptr<CharFilter> create() const override { return Make(); }
   };
   auto factory = std::make_unique<Factory>();
   factory->name = def.name;
+  factory->version = std::move(version);
   factory->normalizing = Normalizing;
   return factory;
 }
@@ -446,8 +448,13 @@ std::unique_ptr<CharFilter> makeHtmlStripFilter() { return std::make_unique<Html
 } // namespace
 
 void AnalysisRegistry::registerBuiltinCharFilters() {
-  addCharFilter("nfkc_cf", plainCharFilter<makeNfkcCfCharFilter, true>);
+  addCharFilter("nfkc_cf", [](const auto& def) {
+    return plainCharFilter<makeNfkcCfCharFilter, true>(def, unicodeAnalysisVersion("1"));
+  });
   addCharFilter("mapping", mappingCharFilter);
-  addCharFilter("html_strip", plainCharFilter<makeHtmlStripFilter, false>);
+  addCharFilter("html_strip", [](const auto& def) {
+    // Includes the HTML entity table.
+    return plainCharFilter<makeHtmlStripFilter, false>(def, "1");
+  });
 }
 } // namespace luxir

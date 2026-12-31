@@ -49,6 +49,9 @@ public:
   static Query* make(MemPool& pool, std::span<Query*> disjuncts, float tie);
 
   std::span<Query*> getDisjuncts() const { return disjuncts; }
+  bool hasPositionalPrices() const noexcept override {
+    return std::ranges::any_of(disjuncts, [](const Query* child) { return child->hasPositionalPrices(); });
+  }
 
   // A document matches when some disjunct does.
   MatchState mayMatch(const CatalogSummaryView& view) const override {

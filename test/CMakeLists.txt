@@ -23,8 +23,9 @@ else()
 endif()
 option(LUXIR_TEST_BENCHMARKS "Compile the benchmarks (test/bench) into luxir_test"
        ${_luxir_bench_default})
-# The cache core's own test and benchmark are standalone programs (test/cache/standalone/build.sh).
-list(FILTER Test_SOURCES EXCLUDE REGEX "/cache/standalone/")
+# The cache core test and benchmark link only the cache object library.
+list(FILTER Test_SOURCES EXCLUDE REGEX "/test/cache/")
+add_subdirectory(cache)
 # blas_lapack_test.cpp is a standalone program with its own main (below).
 list(FILTER Test_SOURCES EXCLUDE REGEX "/blas_lapack_test\\.cpp$")
 if(NOT LUXIR_TEST_BENCHMARKS)
@@ -145,6 +146,29 @@ if(LUXIR_TEST_X86)
   target_compile_options(ascii_scan_sse2_test PRIVATE -mno-avx512f -mno-avx2)
 endif()
 
+
+# luxir_test runs its tests one at a time and they mostly wait, so ctest gets it
+# in parts, which -j runs at once. Tests that compare timings run alone.
+set(luxir_timing_tests "BackgroundGateBuildTest.*:SimpleQueryParserTest.timeGrowsWithTheInput:TypoToleranceTest.longText")
+foreach(shard RANGE 0 7)
+  add_test(NAME luxir_test_${shard} COMMAND luxir_test --gtest_brief=1 --gtest_print_time=0
+           "--gtest_filter=-${luxir_timing_tests}" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+  set_tests_properties(luxir_test_${shard} PROPERTIES
+    ENVIRONMENT "GTEST_TOTAL_SHARDS=8;GTEST_SHARD_INDEX=${shard}")
+endforeach()
+add_test(NAME luxir_test_timing COMMAND luxir_test --gtest_brief=1 --gtest_print_time=0
+         "--gtest_filter=${luxir_timing_tests}" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+set_tests_properties(luxir_test_timing PROPERTIES RUN_SERIAL TRUE)
+foreach(test_target IN ITEMS response_allocation_failure_test fips_mode_test
+        decoded_successor_no_avx512_test decoded_successor_scalar_test ascii_scan_sse2_test)
+  if(TARGET ${test_target})
+    add_test(NAME ${test_target} COMMAND ${test_target} --gtest_brief=1 --gtest_print_time=0
+             WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+  endif()
+endforeach()
+if(TARGET blas_lapack_test)
+  add_test(NAME blas_lapack_test COMMAND blas_lapack_test)
+endif()
 
 # (luxir_smoke removed: it was migration scaffolding to run SmokeTest while luxir_test was
 # still on the protobuf API. luxir_test now compiles SmokeTest.cpp on the concrete luxir::api,

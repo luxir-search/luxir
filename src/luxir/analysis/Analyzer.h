@@ -113,6 +113,7 @@ public:
   // Stream state, deliberately untouched by clear(). Stop filters reset this
   // per value and accumulate trailing holes when exhaustion reaches them.
   int finalPositionIncrement = 0;
+  int keepStopAt = -1; // tokenizer byte offset of a stop word to retain for a caret
   // Stream state set by Tokenizer::setValue: the start of the tokenizer input
   // for the current value (after char filters), which the offsets index. Valid
   // while the chain analyzes that value.
@@ -204,16 +205,16 @@ public:
   // For multiterm query input - prefix and fuzzy terms (and term-range
   // endpoints when those land) never go through tokenization, but must still
   // fold the way indexed terms were folded or a capitalized prefix silently
-  // matches nothing.  Default identity; rewriting filters (and tokenizers
-  // with a fused fold) override.  See TokenFilter::normalizeTerm for
+  // matches nothing. Default identity; tokenizers and filters that normalize
+  // term text override. See TokenFilter::normalizeTerm for
   // forwarding.  Cold path: per-call std::string allocation is fine.
   virtual void normalizeTerm(std::string& term) { unused(term); }
 };
 
 class Tokenizer : public TokenStream {
 protected:
-  // Private scan cursors. These move forward through the source as we carve out
-  // tokens; each token is published as a string_view into [tokStart, start_).
+  // Private scan cursors. These can move forward through the source as we carve
+  // out tokens. The source span may differ from a token's normalized text.
   const char *start_ = nullptr;
   const char *end_ = nullptr;
   // Start of the current value. start_ advances as we scan, so token offsets are
@@ -281,7 +282,8 @@ public:
   WhitespaceTokenizer() : Tokenizer() {
   }
 
-  virtual bool incrementToken() override {
+  // Inlined where the compiler guesses this tokenizer behind the virtual call.
+  LUXIR_INLINE bool incrementToken() override {
     // first reset the token state
     token.clear();
 
@@ -412,7 +414,16 @@ std::unique_ptr<Tokenizer> makeReferenceWordTokenizer();
 std::unique_ptr<TokenStream> makeAccentFoldFilter(std::unique_ptr<TokenStream> source);
 
 class AnalysisRegistry;
+enum class TermPolicy;
 namespace api { struct AnalyzerComponent; struct AnalyzerDef; }  // authored definitions (api/luxir_types.hpp)
+
+// Absolute positions include removed tokens and the gap between values.
+struct TextPosition {
+  static constexpr int GAP = 100;
+  int64_t current = -1;
+
+  int64_t step(int increment) { return current += increment; }
+};
 
 // Component factories, Lucene's TokenizerFactory / TokenFilterFactory split:
 // one factory per configured component, built ONCE per compiled definition
@@ -424,7 +435,14 @@ namespace api { struct AnalyzerComponent; struct AnalyzerDef; }  // authored def
 class TokenStreamFactory {
 public:
   std::string name;       // registry name, e.g. "unicode_word", "lowercase"
+  std::string version;  // Empty if the stage cannot vouch for reproducible analysis.
   bool stateful = false;  // the stage buffers state across tokens; a chain containing one must reset() per value
+  // Each position has at most one token. Spans are nonempty, ordered, disjoint
+  // and on character boundaries; a filter keeps or drops a token, never changes
+  // its span. Analyzing a value from its start or any token's start, up to any
+  // later token's start or the end, gives the tokens of the whole walk there.
+  // Only a slice that starts at a token may change that token's increment.
+  bool tokenLocal = false;
   virtual ~TokenStreamFactory() = default;
 };
 
@@ -475,9 +493,10 @@ private:
 public:
   std::unique_ptr<TokenStream> tail; // the top of the chain; pull from here
   bool stateful;                     // true iff any stage buffers state across tokens/values
+  const bool tokenLocal;             // all stages opt in and the chain has no char filters
 
   TokenChain(Tokenizer &head, std::unique_ptr<TokenStream> tail, bool stateful = false,
-             std::vector<CharStage> cleanups = {});
+             std::vector<CharStage> cleanups = {}, bool tokenLocal = false);
 
   TokenChain(const TokenChain&) = delete;
   TokenChain& operator=(const TokenChain&) = delete;
@@ -498,6 +517,23 @@ public:
     if (stateful) tail->reset();
   }
 
+  // Whether the tokenizer finds a word in a value, also one that a filter drops.
+  bool hasWord(std::string_view value) {
+    setValue(value);
+    reset();
+    return head.incrementToken();
+  }
+
+  // Retain a stop word at the caret while analyzing this value. The guard
+  // restores ordinary stop filtering when the caller finishes reading.
+  auto keepStopWord(std::string_view value, size_t caret) {
+    setValue(value);
+    int start = tokenStartBefore(caret);
+    setValue(value);
+    getToken().keepStopAt = start;
+    return scope_guard([this] { getToken().keepStopAt = -1; });
+  }
+
   // Read once after incrementToken() returns false, before the next value.
   // Chains without stop filters keep this at zero, with no per-token work.
   int end() { return head.getToken().finalPositionIncrement; }
@@ -514,7 +550,9 @@ public:
   bool hasCharFilters() const noexcept { return !charStages.empty(); }
   // Token ends exclude trailing deletions; this is not the source value's length.
   int sourceOffset(int offset, bool isEnd);
+
 private:
+  int tokenStartBefore(size_t offset);
   void normalizeCharFilters(std::string& term);
   void setFilteredValue(std::string_view value);
 };
@@ -552,6 +590,15 @@ public:
   // pass, and only non-ASCII tokens pay for Unicode lowercase.
   const bool fusedLowercase;
   const bool stateful;  // some stage buffers state across tokens: chains reset() per value
+  const bool tokenLocal;  // all stages opt in and the chain has no char filters
+
+private:
+  const uint64_t componentFingerprint;
+  const uint64_t localIdentity;  // distinct instance when a component has no version
+
+public:
+  uint64_t fingerprint(TermPolicy longTerms) const;
+  uint64_t unversionedIdentity() const { return localIdentity; }
 
   // An absent tokenizer means "whitespace".  Throws std::invalid_argument with a
   // teaching message for an unknown or unnamed component or a parameter it
@@ -567,7 +614,8 @@ public:
 
   // Conservative definition equality within one registry, not behavioral equivalence.
   bool sameDefinitionAs(const Analyzer& other) const {
-    return this == &other || canonical == other.canonical;
+    // The JSON of `canonical` loses the types of parameters, the fingerprint of versioned components keeps them.
+    return this == &other || (canonical == other.canonical && componentFingerprint == other.componentFingerprint);
   }
 
   std::unique_ptr<TokenChain> createChain() const;
@@ -576,7 +624,7 @@ private:
   Analyzer(std::unique_ptr<const TokenizerFactory> tok,
            std::vector<std::unique_ptr<const TokenFilterFactory>> fs,
            std::vector<std::unique_ptr<const CharFilterFactory>> cs, std::string canonical,
-           std::string presetName);
+           std::string presetName, const api::AnalyzerDef& def);
 };
 
 } // end namespace

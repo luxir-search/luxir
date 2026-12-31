@@ -105,6 +105,10 @@ is empty. With the default `unit: "docs"`, `k` still selects documents before
 list collapse, so repeated keys can leave fewer than `k` groups. `groups`
 without an enclosing collapse is a request error.
 
+In a nested child view, `collapse: {"owner": "/"}` makes each chunk's
+document its group, so `k` counts documents while the list returns their best
+chunks; see [chunks capped per document](nested.md#chunks-capped-per-document).
+
 `exact: true` finds the exact nearest groups and their best members. ANN
 uses group-aware admission while scanning and refining candidates, but
 both group recall and the choice of representative can be approximate.
@@ -204,9 +208,10 @@ Search scores the query, which stays float32, against the stored values:
 `exact: true`, the scan of segments without an overlay, and the rescore of
 approximate candidates are all exact over the stored vectors, not over the
 vectors you submitted, and a `similarity` threshold compares those scores.
-Cosine over `f16`, `bf16` and `sq8` divides by the norm of the stored vector,
-so scores remain cosines. Vectors read back in `fields` are the stored values
-decoded to float32.
+Cosine is the cosine of the stored vector: the score divides by its length
+where rounding changed that (`f16` and `bf16`) or `normalize_on_write` was
+`false`. Vectors read back in `fields` are the stored values decoded to
+float32.
 
 `encoding` applies to segments written after the change. A merge writes the
 field's current encoding: it copies the vectors of inputs already in it and
@@ -474,7 +479,8 @@ filtered vectors from the filter's size and an estimated cost of each. A
 selective filter is usually cheaper to score exactly, and then returns exact
 results for that segment. If a segment on its index ends up costing more than
 an exact scan would, for example because the filter excludes the vectors
-nearest the query, it switches to an exact scan partway through the query.
+nearest the query, or because a query far from the data leaves too many
+candidates to rescore, it switches to an exact scan partway through the query.
 
 Each boolean evaluates every `filter` and `prohibited` clause independently
 against its incoming domain. Documents that pass all filters and match no
@@ -725,8 +731,8 @@ request.
 ### Linear fusion
 
 `linear` combines the sources' scores instead of their ranks. Each source's
-scores are normalized over its ranked list, then summed with the source
-weights:
+scores are normalized over its ranked list, then, by default, summed with the
+source weights (see [Combinations](#combinations) for the alternatives):
 
 ```text
 fused(d) = sum over sources s of weight_s * normalized_s(d)
@@ -839,7 +845,8 @@ OpenSearch's `z_score` and Qdrant's distribution-based score fusion (DBSF).
 
 Edge cases common to every normalization:
 
-- A source that did not return a document contributes `0` to it.
+- A source that did not return a document contributes `0` to it, unless
+  `missing` says otherwise (see [Combinations](#combinations)).
 - A source with no documents contributes nothing.
 - List statistics (min, max, norms, mean, standard deviation) cover only
   finite scores; a `NaN` score contributes `0` and the document stays a
@@ -870,6 +877,84 @@ changing source limits. `min_max` is also sensitive to outliers: one extreme
 score compresses the rest of its list; `dbsf` or `z_score` soften that. For
 scores that stay stable across pool sizes and pages, use `fixed`, `sigmoid`,
 or `none` with a per-source `rescore`.
+
+#### Combinations
+
+`linear.combination` sets how a document's per-source values merge into its
+fused score. With `x_s` the normalized score from source `s` (or the missing
+value, below), `w_s` the source weight, and `v_s = w_s * x_s`:
+
+| Combination | Fused score |
+|---|---|
+| `sum` (default) | `sum of v_s` (CombSUM) |
+| `mnz` | `sum of v_s` times the number of sources that returned the document (CombMNZ) |
+| `anz` | `sum of v_s` divided by the number of sources that returned the document (CombANZ) |
+| `maximum` | the largest `v_s` (CombMAX) |
+| `minimum` | the smallest `v_s` (CombMIN) |
+| `median` | the median `v_s`; the mean of the middle two for an even count (CombMED) |
+| `arithmetic_mean` | `sum of v_s / sum of w_s` |
+| `geometric_mean` | `exp(sum of w_s * ln(x_s) / sum of w_s)`; `0` when any `x_s <= 0` |
+| `harmonic_mean` | `sum of w_s / sum of (w_s / x_s)`; `0` when any `x_s <= 0` |
+
+`linear.missing` sets what a source that did not return the document
+contributes before combination:
+
+- `zero` (default): `x_s = 0`, and the source counts in every sum, minimum,
+  median and mean.
+- `skip`: the source is left out of the document's combination, so the means,
+  the minimum and the median cover only the sources that returned it.
+- `value`: `x_s = missing_value`, which is then required (finite, within float
+  range); it is rejected with the other policies.
+
+```json
+"weights": {"lexical": 0.3, "semantic": 0.7},
+"linear": {"combination": "geometric_mean", "missing": "skip"}
+```
+
+Choosing one:
+
+- `sum` is the weighted convex combination above, and `mnz` its classic
+  stronger variant from Fox and Shaw (TREC-2): it multiplies the sum by the
+  number of sources that found the document, rewarding agreement.
+- `maximum` suits "either source is enough", such as an identifier lookup
+  next to semantic search: a perfect match in one source is not diluted by a
+  miss in the other.
+- `minimum` and the geometric and harmonic means reward documents that every
+  source scores well. Under `missing: zero` a document one source did not
+  return gets `0` from `minimum`, `geometric_mean` and `harmonic_mean`, so
+  they act as an intersection; under `skip` they combine whatever sources
+  found the document. A normalized score of exactly `0` (the worst document
+  of a `min_max` list) also zeroes the geometric and harmonic means; `fixed`
+  or `sigmoid` normalization, or `missing: value` with a small positive
+  value, avoids that.
+- `arithmetic_mean`, `geometric_mean` and `harmonic_mean` are OpenSearch's
+  normalization-processor combination techniques with the same weighted
+  formulas. They differ in how a missing or zero score is treated. OpenSearch
+  gives a source that did not return the document a score of `0`: its
+  arithmetic mean counts that `0` with the source's weight, which is
+  `missing: zero` here, while its geometric and harmonic means leave out every
+  score `<= 0`, which is `missing: skip` here. OpenSearch's `min_max` also
+  floors a returned document's normalized score at `0.001`, so its geometric
+  and harmonic means never see a `0` from a returned document; Luxir's
+  `min_max` gives the worst document of a list `0`, which zeroes both means.
+
+#### Per-source evidence
+
+`explain_sources: true` on the fusion adds a `_fusion_sources_` value to every
+returned row, keyed by source name. A source that did not return the
+document maps to `null`; otherwise to its raw `score` (`null` for a
+field-sorted source), its `normalized` score (under `rrf`, `1 / (k + rank)`
+before the weight), and its 1-based `rank` in that source's list:
+
+```json
+"_fusion_sources_": {
+  "lexical": {"score": 12.7, "normalized": 1.0, "rank": 1},
+  "semantic": null
+}
+```
+
+It is off by default. A `row_ops` entry named `_fusion_sources_` conflicts
+with it and rejects the request.
 
 ## Approximate search
 
@@ -902,19 +987,24 @@ carry it forward and delete-only commits keep it (deleted documents are
 filtered out at query time).
 
 Whether a segment gets an overlay is size based. An overlay is built only
-when the segment has enough vectors (8192 for RaBitQ, about 10,000 for PQ,
-which must train its codebooks) and enough scan cost to justify it; smaller
-segments stay on the exact column scan, which is faster than an index at that
-size and exact. A single query routinely uses
-the index for large segments and exact scan for small ones, with the same
-results contract either way. A merged segment gets fresh
+when the segment has enough vectors to train it (1024 for RaBitQ, about
+10,000 for PQ, which must train its codebooks); smaller segments stay on the
+exact column scan. A field with fewer than 8192 live vectors in total is
+always scanned exactly, so small collections keep exact results. In a larger
+collection the planner chooses per segment, and a single query routinely
+uses the index for some segments and exact scan for others, with the same
+results contract either way. At default effort a segment under 8192 vectors
+probes a minimum number of its lists, because its few coarse lists would
+otherwise lose recall. A merged segment gets fresh
 overlays for the fields being built, when it passes the same
 thresholds. If a merge-time build fails, the merged segment is published
 without the overlay and that field is served by exact scan until a later
 explicit build succeeds.
 
 Builds run as indexing tasks, so their parallelism is bounded by the indexing
-arena, sized by `--server.workers` (see [Threads and streaming backpressure](operations.md#threads-and-streaming-backpressure)).
+arena, sized by `--server.workers`. While searches are running a build narrows
+to `--indexing.background-threads` threads (default half the workers) and
+widens again once they stop (see [Threads and streaming backpressure](operations.md#threads-and-streaming-backpressure)).
 
 ### Index settings
 
@@ -957,19 +1047,23 @@ positive `m` requires dimensions pinned in the schema.
 
 **RaBitQ** (default) stores sign bits of randomly rotated residuals from IVF
 centroids, plus correction factors. A 768-dimension 1-bit vector uses 104 code
-bytes plus a 4-byte error amplitude (108 bytes, excluding its id). Multi-bit
-codes use `ceil(D/8) + 12 + (bits-1)*ceil(D/8) + 8` bytes (`ceil(D/8) + 12 + D
-+ 8` at 9 bits), plus one float32 amplitude (4 bytes), stored in list order;
-the sign bits of a list are stored apart from its extra bits, so the first
-pass reads only the former. Every overlay vector, for either codec, also
+bytes plus a 4-byte error amplitude (108 bytes). On x86-64 machines with AVX2
+but not the AVX-512 extensions the scan uses, 1-bit overlays also store their
+lists a second time in 32-row blocks for the SIMD scan, another `D/8 + 10`
+bytes per vector (106 at 768 dimensions). Other CPUs, ARM included, never read
+the blocks, so an overlay built there leaves them out. When the machines that
+serve an index are not the kind that builds it, set `--indexing.rabitq-blocks`
+to `always` or `never`: both layouts are readable everywhere and return the
+same results. Multi-bit codes use
+`ceil(D/8) + 12 + ceil(D*(bits-1)/8) + 8` bytes, plus one float32 amplitude
+(4 bytes), stored in list order. Every overlay vector, for either codec, also
 stores a 4-byte list id. Only the IVF centroids are trained.
 
 The default candidate selection uses empirical confidence intervals. It keeps
 values whose optimistic score can still beat the k-th distinct-unit witness,
 then reads exact seed witnesses and narrows the set before the remaining exact
 reads. Multi-bit scans first use a 1-bit interval to decide whether to evaluate
-the extra bits, which are scored against an 8-bit quantization of the query
-whatever `query_bits` is (unless it is `0`). Gate and selection confidence constants are both 1.9; these
+the extra bits. Gate and selection confidence constants are both 1.9; these
 are empirical choices, not recall guarantees. `query_bits: 4` is the default;
 query quantization also affects estimation error and should be checked on the
 intended corpus when changed.
@@ -977,7 +1071,7 @@ intended corpus when changed.
 **PQ** (explicit) splits each vector into `m` sub-vectors and stores one learned
 codebook entry per sub-vector. PQ's automatic `m` scales with stored
 dimensions above 256: for example, 768 dimensions selects `m=96`, or 96 code
-bytes at 8 bits, close to 1-bit RaBitQ's 108 including its amplitude. This improves high-dimensional recall
+bytes at 8 bits, close to 1-bit RaBitQ's 108 including its amplitude (before its block copy). This improves high-dimensional recall
 over `m=32` at the cost of larger codes and more scan work; see the
 [codec measurements](../design/vector-search.md#codec-measurements).
 For L2, the reader retains the `nlist * m * 2^bits`-float precomputed table
@@ -1135,6 +1229,13 @@ any enclosing `boost`. Trimmed documents are not matches: they leave `found`,
 facets, and metrics as well as the returned list, on exact and approximate
 segments and in parallel execution alike.
 
+On RaBitQ fields the threshold also prunes during the scan: candidates whose
+best possible score is below it are neither kept nor reread, and a scan round
+that finds nothing able to reach it stops widening, so lists further out are
+not searched for the rare value that would. Pruning uses the same confidence
+bounds as the rest of the RaBitQ scan, and a threshold near or above the
+`k`-th score makes the search much cheaper.
+
 Cosine fields normalize on write by default (`normalize_on_write: true`), so
 reading the vector column back returns the unit vector rather than the bytes
 you submitted. Vector fields are returned only when named in `fields`:
@@ -1157,9 +1258,13 @@ POST /collections/books/_search
 ```
 
 That is `[0.6, 0.3, 0.1]` at unit length. Set `normalize_on_write: false` to
-keep the raw vectors in the column; candidate rescoring then normalizes at
-query time. Zero and near-zero cosine vectors have no direction: they are
-skipped at index time, and a kNN query with one is rejected.
+keep the raw vectors in the column; scoring then normalizes at query time.
+Each segment records which kind of vectors it holds, so existing vectors keep
+scoring correctly when you change the setting or the metric. They also keep
+their length: only vectors indexed after the change are normalized, and merges
+do not normalize the others. Zero and near-zero cosine vectors have no
+direction: they are skipped at index time, and a kNN query with one is
+rejected.
 
 ### Measure recall
 
@@ -1192,8 +1297,13 @@ an `f16`, `bf16` or `sq8` encoding this measures the approximate index against t
 encoding; to measure the encoding itself, compare against the same vectors
 in an `f32` field.
 
-Results are deterministic. A query run with intra-request parallelism returns
-bit-identical results to a serial run of the same query.
+Exact results (`exact: true`) are deterministic: a parallel run returns the
+same ids and scores as a serial run. Approximate results with the default
+RaBitQ codec are not guaranteed to be. Its confidence pruning checks
+candidates against a bound that parallel scan tasks share, so which tasks have
+published results by the time a list is scanned changes the work done and can,
+rarely, change which near-tie candidates survive. A serial run
+(`max_parallel: 1`) scans in a fixed order and is repeatable.
 
 ## Limits
 

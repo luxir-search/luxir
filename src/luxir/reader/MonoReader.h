@@ -73,8 +73,11 @@ public:
 
     void check(int64_t block) {
       const auto& info = values.blockInfo(block);
-      if (info.payloadOffset() + encodedNumericBlockBytes(info, values.valuesInBlock(block)) >
-          values.payloadBytes()) [[unlikely]] {
+      // FOR only: valuesAt reads every block as a FOR frame.
+      if (!info.forPacked() && !info.raw()) [[unlikely]] context.invalid("invalid monotonic endpoint block encoding");
+      auto offset = info.payloadOffset();
+      auto limit = values.payloadBytes();
+      if (offset > limit || encodedNumericBlockBytes(info, values.valuesInBlock(block)) > limit - offset) [[unlikely]] {
         context.invalid("endpoint block exceeds its view");
       }
     }

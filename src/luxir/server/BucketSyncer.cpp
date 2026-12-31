@@ -26,9 +26,7 @@ namespace {
 using namespace std::chrono_literals;
 using Mode = Directory::PublishMode;
 using Condition = Directory::PublishCondition;
-using Outcome = ObjectStore::Outcome;
 constexpr auto root = StorageRoot::AUTHORITATIVE;
-constexpr std::string_view reservationName = "BUCKET_SYNC";
 constexpr std::string_view probePrefix = ".luxir-sync-probe-";
 
 struct Fenced : std::runtime_error { using std::runtime_error::runtime_error; };
@@ -83,34 +81,6 @@ void mergeStatus(BucketSyncer::Status& into, const BucketSyncer::Status& from) {
   into.remote = std::max(into.remote, from.remote);
   into.pending += from.pending;
   into.secondsBehind = std::max(into.secondsBehind, from.secondsBehind);
-}
-
-void proveConditions(ObjectStore& store, std::string_view prefix, std::stop_token stop) {
-  auto key = std::string(prefix) + std::string(probePrefix) + newUuid();
-  auto cleanup = scope_guard([&] {
-    try { store.remove(key, stop); } catch (...) {}
-  });
-  auto expect = [&](const ObjectStore::Mutation& result, Outcome wanted) {
-    if (result.outcome == Outcome::UNKNOWN) {
-      throw ObjectStoreError(ObjectStoreError::Kind::RETRY_EXHAUSTED, "bucket capability probe has an unknown outcome");
-    }
-    if (result.outcome != wanted) throw Fenced("bucket does not honor conditional publication");
-  };
-  auto create = ObjectStore::Condition::createOnly();
-  auto first = store.put(key, bytes("one"), create, stop);
-  expect(first, Outcome::APPLIED);
-  expect(store.put(key, bytes("two"), create, stop), Outcome::REFUSED);
-  auto second = store.put(key, bytes("two"), ObjectStore::Condition::match(first.version), stop);
-  expect(second, Outcome::APPLIED);
-  expect(store.put(key, bytes("three"), ObjectStore::Condition::match(first.version), stop), Outcome::REFUSED);
-  auto upload = store.beginUpload(key, stop);
-  auto abort = scope_guard([&] { try { store.abortUpload(upload); } catch (...) {} });
-  auto part = store.putPart(upload, 1, bytes("three"), stop);
-  expect(store.completeUpload(upload, std::span(&part, 1), {5, part.checksum}, stop), Outcome::REFUSED);
-  auto observed = store.getWhole(key, 32, stop);
-  if (!observed || observed->bytes != "two" || observed->version != second.version) {
-    throw Fenced("bucket capability probe changed the protected object");
-  }
 }
 
 struct Journal {
@@ -235,15 +205,14 @@ struct GuardedFile {
 struct BucketSyncer::Target {
   std::shared_ptr<ObjectStore> store;
   ObjectDirFactory bucket;
-  UploadBudget buffers;
   ControlExecutor uploads;
   std::string identity; // Bucket and prefix, independent of the endpoint.
   std::string journalName;
 
   Target(BucketSyncer& syncer, std::stop_token stop)
-      : store(syncer.client ? syncer.client : std::make_shared<S3ObjectStore>(syncer.options)),
+      : store(syncer.client ? syncer.client : std::make_shared<S3ObjectStore>(syncer.options, stop)),
         bucket(store, "s3", syncer.options.bucket, syncer.prefix, 64ULL << 20, ObjectAccess::PUBLISH, stop),
-        buffers(64ULL << 20, objectSinglePutBytes), uploads(8, 1), identity(syncer.options.bucket + '/' + syncer.prefix),
+        uploads(8, 1), identity(syncer.options.bucket + '/' + syncer.prefix),
         journalName(std::format("bucket-sync-{:016x}.json", XXH3_64bits(identity.data(), identity.size()))) {}
 
   ~Target() {
@@ -253,7 +222,6 @@ struct BucketSyncer::Target {
 
   void prepare(BucketSyncer& syncer, std::stop_token stop) {
     auto local = syncer.collections.storage().directory(root, "");
-    auto remote = bucket.directory(root, "");
     auto journal = local->readPublished(journalName);
     if (!journal) {
       auto existing = store->list(syncer.prefix, 0, {}, stop);
@@ -265,22 +233,11 @@ struct BucketSyncer::Target {
     }
     if (!journal || !isUuid(journal->bytes)) throw Fenced("invalid bucket prefix reservation");
     local->sync(std::span(&journalName, 1));
-    auto observed = remote->readPublished(reservationName);
-    if (observed && observed->bytes != journal->bytes) throw Fenced("bucket has a different reservation");
-    if (!observed) {
-      auto page = store->list(syncer.prefix, 0, {}, stop);
-      if (page.next || std::ranges::any_of(page.objects, [&](const auto& object) {
-            auto name = std::string_view(object.key).substr(syncer.prefix.size());
-            return name != "LAYOUT" && !name.starts_with(probePrefix);
-          })) throw Fenced("bucket reservation disappeared");
-    }
-    TenantCatalog::initialize(bucket, true);
-    proveConditions(*store, syncer.prefix, stop);
-    if (!observed) {
-      remote->publishFile(reservationName, bytes(journal->bytes), Mode::CREATE_ONLY);
-      observed = remote->readPublished(reservationName);
-    }
-    if (!observed || observed->bytes != journal->bytes) throw Fenced("bucket has a different reservation");
+    try { bucket.reservePrefix("sync:" + journal->bytes); }
+    catch (const ObjectReservationConflict& e) { throw Fenced(e.what()); }
+    TenantCatalog::initialize(bucket, true, ObjectDirFactory::writerReservation);
+    try { proveObjectConditions(*store, syncer.prefix + std::string(probePrefix) + newUuid(), stop); }
+    catch (const ObjectConditionsUnsupported& e) { throw Fenced(e.what()); }
     Signal::emit("bucketReserved", &syncer);
   }
 };
@@ -495,14 +452,14 @@ struct BucketSyncer::Replica {
           auto source = registry.openSource(snapshot.id, file->name);
           if (source->size() != file->size) throw std::runtime_error("local file size differs from manifest: " + file->name);
           Signal::emit("bucketFileUploading", &syncer, (void*)file, this);
-          uploadObject(*target.store, target.bucket.objectKey(path, file->name), *source, token,
-                       {&target.buffers, file->xxh3, [&](uint64_t count) {
-                         {
-                           std::lock_guard lock(syncer.mutex);
-                           progress.pending -= count;
-                         }
-                         if (!registry.touch(snapshot.id)) cancel.request_stop();
-                       }, priority});
+          uploadOrReuseObject(*target.store, target.bucket.objectKey(path, file->name), *source, token,
+              {file->xxh3, [&](uint64_t count) {
+                {
+                  std::lock_guard lock(syncer.mutex);
+                  progress.pending -= count;
+                }
+                if (!registry.touch(snapshot.id)) cancel.request_stop();
+              }, priority ? UploadLane::FOREGROUND : UploadLane::BULK});
           {
             std::lock_guard lock(mutex);
             remember(*file);
@@ -900,8 +857,8 @@ BucketSyncer::BucketSyncer(Collections& collections, const BucketSyncConfig& con
   DirectoryFactory::checkedPath(root, prefix);
   if (!prefix.empty()) prefix += '/';
   options = readS3Options(params);
-  if (options.bucket.empty() || interval.count() < 0 || interval.count() > INT32_MAX) {
-    throw std::invalid_argument("bucket sync needs a bucket and a nonnegative interval in milliseconds");
+  if (interval.count() < 0 || interval.count() > INT32_MAX) {
+    throw std::invalid_argument("bucket sync needs a nonnegative interval in milliseconds");
   }
 }
 
@@ -1051,6 +1008,16 @@ BucketSyncer::Status BucketSyncer::status() {
   return result;
 }
 
+std::optional<S3ObjectStore::Stats> BucketSyncer::s3Stats() {
+  std::shared_ptr<const S3ObjectStore> store;
+  {
+    std::lock_guard lock(mutex);
+    store = activeS3.lock();
+  }
+  if (store) return store->stats();
+  return std::nullopt;
+}
+
 void BucketSyncer::cleanupReady(std::string_view path) {
   path.remove_prefix(2); // t/
   auto slash = path.find('/');
@@ -1081,9 +1048,17 @@ void BucketSyncer::run(std::stop_token stop) {
       if (!wake.wait(lock, stop, [&] { return !tenants.empty(); })) return;
     }
     std::unique_ptr<Target> target;
+    auto clearS3 = scope_guard([this] {
+      std::lock_guard lock(mutex);
+      activeS3.reset();
+    });
     for (auto delay = 100ms; !stop.stop_requested(); delay = std::min(delay * 2, 60'000ms)) {
       try {
-        if (!target) target = std::make_unique<Target>(*this, stop);
+        if (!target) {
+          target = std::make_unique<Target>(*this, stop);
+          std::lock_guard lock(mutex);
+          activeS3 = std::dynamic_pointer_cast<const S3ObjectStore>(target->store);
+        }
         target->prepare(*this, stop);
         break;
       } catch (const Fenced&) { throw; }

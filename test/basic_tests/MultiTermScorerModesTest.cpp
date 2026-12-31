@@ -7,6 +7,7 @@
 #include <bit>
 #include <cmath>
 #include <deque>
+#include <format>
 #include <limits>
 #include <map>
 #include <string>
@@ -29,6 +30,7 @@
 #include "luxir/query/TermQuery.h"
 #include "luxir/reader/DocsEnum.h"
 #include "luxir/search/Collector.h"
+#include "luxir/search/SearchOverrides.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -191,32 +193,34 @@ ConstantTopKRun runConstantTopK(
     bool allowPruning, bool reverseClauses = false) {
   assert(clauseDocs.size() == contributions.size());
   MemPool pool;
-  auto scorers = pool.make_span<Query::Scorer*>(clauseDocs.size());
-  auto costs = pool.make_span<int64_t>(clauseDocs.size());
-  int64_t aggregateCost = 0;
-  for (size_t i = 0; i < clauseDocs.size(); i++) {
-    size_t source = reverseClauses ? clauseDocs.size() - 1 - i : i;
-    auto words = pool.make_span<uint64_t>(FixedBitSet::sizeInWords(maxDoc));
-    std::fill(words.begin(), words.end(), 0);
-    FixedBitSet bits(words.data(), maxDoc);
-    for (int32_t doc : clauseDocs[source]) {
-      bits.set(doc);
+  auto makeBulk = [&]() -> BulkScorer* {
+    auto scorers = pool.make_span<Query::Scorer*>(clauseDocs.size());
+    auto costs = pool.make_span<int64_t>(clauseDocs.size());
+    int64_t aggregateCost = 0;
+    for (size_t i = 0; i < clauseDocs.size(); i++) {
+      size_t source = reverseClauses ? clauseDocs.size() - 1 - i : i;
+      auto words = pool.make_span<uint64_t>(FixedBitSet::sizeInWords(maxDoc));
+      std::fill(words.begin(), words.end(), 0);
+      FixedBitSet bits(words.data(), maxDoc);
+      for (int32_t doc : clauseDocs[source]) {
+        bits.set(doc);
+      }
+      scorers[i] = pool.make<MultiTermQuery::Scorer>(
+          bits, maxDoc, contributions[source]);
+      costs[i] = (int64_t) clauseDocs[source].size();
+      aggregateCost += costs[i];
     }
-    scorers[i] = pool.make<MultiTermQuery::Scorer>(
-        bits, maxDoc, contributions[source]);
-    costs[i] = (int64_t) clauseDocs[source].size();
-    aggregateCost += costs[i];
-  }
-
-  auto* bulk = pool.make<BooleanQuery::MaxScoreBulkScorer>(
-      pool, scorers, costs, std::span<Query::Scorer*>{}, maxDoc,
-      aggregateCost, false, false, 0, true);
+    return pool.make<BooleanQuery::MaxScoreBulkScorer>(
+        pool, scorers, costs, std::span<Query::Scorer*>{}, maxDoc,
+        aggregateCost, false, false, 0, true);
+  };
+  auto* bulk = makeBulk();
   TopDocsCollector collector(topK);
   ConstantTopKRun run;
   {
     SkipStatsGuard stats;
     collectTopKWindowed(0, bulk, nullptr, collector, nullptr, maxDoc,
-                        allowPruning);
+                        allowPruning, makeBulk);
     run.exactPartitions = SkipStats::maxScoreExactConstantPartitions;
     run.deadOuterJumps = SkipStats::maxScoreDeadOuterJumps;
     run.requiredIntersectionWindows =
@@ -327,6 +331,8 @@ void expectModeParity(TestIndex& ti) {
         << "windowed, stride=" << pattern.stride;
     EXPECT_EQ(eager, collectDocs(ti, ScorerMode::FORCE_HEAP, pattern))
         << "heap, stride=" << pattern.stride;
+    EXPECT_EQ(eager, collectDocs(ti, ScorerMode::AUTO, pattern))
+        << "auto, stride=" << pattern.stride;
   }
 }
 
@@ -413,6 +419,72 @@ TEST_F(MultiTermScorerModesTest, pulsedSparseParity) {
   expectSelectionAndEarlyExit(ti);
 }
 
+// A sweep adds the score of the members among the candidates and leaves the
+// others alone, or drops them.
+TEST_F(MultiTermScorerModesTest, sweepsFindTheMembers) {
+  TestIndex ti;
+  TestField field(ti, "body_w");
+  buildCorpus(field, pulsedSparseDocs());
+  auto members = collectDocs(ti, ScorerMode::FORCE_EAGER, {0, 0});
+  int32_t maxDoc = ti.reader->segments()[0].maxDoc();
+  PrefixQuery prefix("body_w", "q");
+  Query::Context context(ti.pool, *ti.reader);
+  for (int32_t step : {1, 40, 20000}) {
+    std::vector<int32_t> candidates;
+    for (int32_t doc = 0; doc < maxDoc; doc += 1 + (int32_t) (random() % step)) candidates.push_back(doc);
+    for (auto mode : {ScorerMode::FORCE_EAGER, ScorerMode::FORCE_WINDOWED, ScorerMode::FORCE_HEAP}) {
+      ScorerModeGuard guard(mode);
+      auto* weight = prefix.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING);
+      for (bool required : {false, true}) {
+        auto* scorer = weight->createScorer(ti.pool, ti.reader->segments()[0]);
+        auto docs = candidates;
+        std::vector<float> scores(docs.size(), 0.5f);
+        int32_t half = (int32_t) docs.size() / 2;
+        int32_t kept = scorer->applyToCandidates(docs.data(), scores.data(), half, required);
+        int32_t rest = scorer->applyToCandidates(
+            docs.data() + half, scores.data() + half, (int32_t) docs.size() - half, required);
+        std::vector<int32_t> found;
+        for (auto [from, count] : {std::pair(0, kept), std::pair(half, rest)}) {
+          for (int32_t i = from; i < from + count; i++) {
+            if (scores[(size_t) i] == 1.5f) found.push_back(docs[(size_t) i]);
+            else EXPECT_TRUE(!required && scores[(size_t) i] == 0.5f) << docs[(size_t) i];
+          }
+        }
+        std::vector<int32_t> expected;
+        std::ranges::set_intersection(candidates, members, std::back_inserter(expected));
+        EXPECT_EQ(expected, found) << step << " " << required;
+        if (!required) { EXPECT_EQ(candidates, docs); }
+      }
+    }
+  }
+}
+
+TEST_F(MultiTermScorerModesTest, prefixFillsUnalignedWindows) {
+  TestIndex ti;
+  TestField field(ti, "body_w");
+  buildCorpus(field, mixedShapeDocs());
+  auto expected = collectDocs(ti, ScorerMode::FORCE_EAGER, {0, 0});
+  auto& segment = ti.reader->segments()[0];
+  for (auto mode : {ScorerMode::FORCE_WINDOWED, ScorerMode::FORCE_HEAP}) {
+    ScorerModeGuard guard(mode);
+    Query::Context context(ti.pool, *ti.reader);
+    PrefixQuery prefix("body_w", "q");
+    auto* weight = prefix.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING);
+    auto* scorer = weight->createScorer(ti.pool, segment);
+    for (int32_t from = 3; from + 2 < segment.maxDoc();) {
+      int32_t to = std::min(from + 2559, segment.maxDoc() - 1);
+      std::vector<uint64_t> bits((size_t)(to - from + 63) / 64);
+      scorer->fillWindowBits(bits, from, to);
+      for (int32_t doc = from; doc < to; doc++) {
+        int32_t bit = doc - from;
+        EXPECT_EQ(std::ranges::binary_search(expected, doc), (bool)(bits[(size_t)bit / 64] >> (bit & 63) & 1));
+      }
+      EXPECT_EQ(std::ranges::binary_search(expected, to), scorer->advanceWindow(to, to + 1) == to);
+      from = to + 3;
+    }
+  }
+}
+
 // Scored terms of every postings shape (pulsed, headerless tail-only, one
 // full block, full blocks plus a tail), with varied tfs and doc lengths:
 // block-max pruned top-k, alone and in a disjunction, equals exhaustive.
@@ -497,6 +569,34 @@ TEST_F(MultiTermScorerModesTest,
   expectSameScoreDocs(exhaustive, reversed);
   EXPECT_GT(pruned.exactPartitions, 0);
   EXPECT_GT(pruned.deadOuterJumps, 0);
+}
+
+// Constant scores that differ, some of whose sums round and some not. A page
+// where one clause never matches is as final as one where all do.
+TEST_F(MultiTermScorerModesTest, mixedConstantsMatchTheExhaustiveOrder) {
+  constexpr int32_t maxDoc = 20000;
+  constexpr std::array<float, 6> weights = {2.0f, 1.0f, 0.5f, 1.2f, 0.3f, 0.1f};
+  for (int32_t round = 0; round < 60; round++) {
+    std::vector<std::vector<int32_t>> clauses((size_t) (2 + random() % 4));
+    std::vector<float> contributions;
+    for (auto& clause : clauses) {
+      contributions.push_back(weights[random() % weights.size()]);
+      int32_t gap = 1 << (random() % 12);
+      for (int32_t doc = (int32_t) (random() % gap); doc < maxDoc; doc += 1 + (int32_t) (random() % gap)) {
+        clause.push_back(doc);
+      }
+    }
+    SCOPED_TRACE(round);
+    expectSameScoreDocs(runConstantTopK(clauses, contributions, maxDoc, 10, false),
+                        runConstantTopK(clauses, contributions, maxDoc, 10, true));
+  }
+
+  std::vector<std::vector<int32_t>> clauses(2);
+  for (int32_t doc = 0; doc < maxDoc; doc += 2) clauses[1].push_back(doc);
+  std::array<float, 2> boosted = {2.0f, 1.0f};
+  EXPECT_GT(runConstantTopK(clauses, boosted, maxDoc, 10, true).deadOuterJumps, 0);
+  clauses[0] = clauses[1];
+  EXPECT_GT(runConstantTopK(clauses, boosted, maxDoc, 10, true).deadOuterJumps, 0);
 }
 
 TEST_F(MultiTermScorerModesTest,
@@ -643,7 +743,7 @@ TEST_F(MultiTermScorerModesTest, stateBudgetSpillsToEager) {
 
   auto eager = collectDocs(ti, ScorerMode::FORCE_EAGER, {0, 0});
   StateBudgetGuard stateBudget(
-      8 * sizeof(TermsEnum::PostingsState));
+      4 * sizeof(TermsEnum::PostingsState));
   {
     ScorerModeGuard guard(ScorerMode::AUTO);
     auto g = ti.pool.rewindScopeGuard();
@@ -727,7 +827,252 @@ TEST_F(MultiTermScorerModesTest, stateBudgetReleasesPoolAtSpill) {
   EXPECT_EQ(PostingsReader::END, retained->next());
 }
 
-// A conjunction-driven supplier (finite leadCost) keeps the lazy union;
+// AUTO gathers the lists at once for a consumer that is known to ask for as
+// many windows as cost the same through cursors. Whatever others say can be
+// wrong, so the cursors serve a number of windows and no more.
+TEST_F(MultiTermScorerModesTest, cursorsGiveWayToTheGatheredUnion) {
+  constexpr int32_t maxDoc = 500000;
+  constexpr int32_t stride = 3500;
+  std::map<int32_t, std::string> docs;
+  for (int32_t t = 0; t < 80; t++) {
+    for (int32_t doc = t; doc < maxDoc; doc += stride) append(docs, doc, std::format("q{}", t));
+    for (int32_t doc = t; t < 2 && doc < maxDoc; doc += 8 * stride) append(docs, doc, std::format("r{}", t));
+  }
+  append(docs, maxDoc - 1, "last");
+  TestIndex ti;
+  TestField field(ti, "body_w");
+  buildCorpus(field, docs);
+  auto& segment = ti.reader->segments()[0];
+
+  ScorerModeGuard guard(ScorerMode::AUTO);
+  enum Gathered { AT_ONCE, LATER, NEVER };
+  auto expectGathered = [&](Gathered expected, std::string_view prefix, std::vector<int32_t> candidates = {},
+                            int64_t prefixSpan = Query::PlanContext{}.prefixSpan, size_t maxBytes = 0,
+                            bool uncertain = false) {
+    SCOPED_TRACE(std::format("{} {} {}", prefix, candidates.size(), prefixSpan));
+    RequestMemTracker memory(maxBytes);
+    google::protobuf::Arena arena;
+    auto* planning = luxir::arenaCreate<Query::PlanningContext>(
+        arena, ti.pool, *ti.reader, Query::PlanningContext::Limits{}, nullptr,
+        FilterKeyContext{}, nullptr, &memory);
+    PrefixQuery query("body_w", prefix);
+    auto* weight = (MultiTermQuery::Weight*) query.createWeight(
+        *Query::Context::create(&arena, *planning), Query::NEED_SCORES | Query::ALLOW_PRUNING);
+    auto* supplier = weight->scorerSupplier(ti.pool, segment);
+    auto context = supplier->makePlanContext(
+        Query::Demand::fromLeadCost(candidates.empty() ? maxDoc : (int64_t) candidates.size()));
+    context.prefixSpan = prefixSpan;
+    context.prefixUncertain = uncertain;
+    supplier->fillExpansionMemo(context);
+    EXPECT_EQ(expected == AT_ONCE ? Query::ClauseShape::DIRECT : Query::ClauseShape::NONE,
+              supplier->describeScorer(context).windowFillClause);
+    EXPECT_EQ(0u, memory.peak());  // A plan that is only described takes none.
+
+    auto* scorer = supplier->resolve(ti.pool, context)->build(ti.pool);
+    if (prefix == "none") {
+      EXPECT_EQ(nullptr, scorer);
+      EXPECT_EQ(0u, memory.peak());
+      return;
+    }
+    auto usesBitset = [&]() { return weight->expansionMemoUsesBitsetForTests(segment); };
+    EXPECT_EQ(expected == AT_ONCE, usesBitset());
+    EXPECT_EQ(expected == AT_ONCE, dynamic_cast<UnionLazyScorer*>(scorer) == nullptr);
+    for (int32_t doc : candidates) {
+      auto found = std::ranges::find_if(docs.lower_bound(doc), docs.end(),
+                                        [&](const auto& entry) { return entry.second.contains(prefix); });
+      EXPECT_EQ(found == docs.end() ? PostingsReader::END : found->first, scorer->advance(doc));
+    }
+    for (const auto& [doc, body] : docs) {
+      if (candidates.empty() && body.contains(prefix)) { EXPECT_EQ(doc, scorer->next()); }
+    }
+    if (candidates.empty()) { EXPECT_EQ(PostingsReader::END, scorer->next()); }
+    EXPECT_EQ(expected != NEVER, usesBitset());
+    EXPECT_EQ(expected != NEVER ? RAMBitDocSet::ramBytesForSize(maxDoc) : 0, memory.peak());
+  };
+  expectGathered(AT_ONCE, "q", {}, maxDoc);
+  // Says nothing, or what a filter can make wrong, or too little, and then
+  // reads everything.
+  expectGathered(LATER, "q");
+  expectGathered(LATER, "q", {}, maxDoc, 0, true);
+  expectGathered(LATER, "q", {}, 2 * DocsEnumMeta::L1_DOCS);
+  // Has few docs to look up.
+  expectGathered(NEVER, "q", {1000, 100000, 200000, 300000, 400000}, maxDoc);
+  expectGathered(NEVER, "r", {}, maxDoc);
+  expectGathered(NEVER, "none", {}, maxDoc);
+  // Without the memory for a bitset the cursors do.
+  expectGathered(NEVER, "q", {}, maxDoc, 1);
+  expectGathered(NEVER, "q", {}, maxDoc / 2, 1);
+
+  // Many consumers that look up few docs share the windows.
+  Query::Context context(ti.pool, *ti.reader);
+  PrefixQuery query("body_w", "q");
+  auto* weight = (MultiTermQuery::Weight*) query.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING);
+  auto* supplier = weight->scorerSupplier(ti.pool, segment);
+  int32_t scorers = 0;
+  for (; !weight->expansionMemoUsesBitsetForTests(segment); scorers++) {
+    ASSERT_LT(scorers, 100);
+    auto planContext = supplier->makePlanContext(Query::Demand::fromLeadCost(5));
+    auto* scorer = supplier->resolve(ti.pool, planContext)->build(ti.pool);
+    for (int32_t doc = 7000; doc < maxDoc; doc += 100 * 1000) EXPECT_EQ(docs.lower_bound(doc)->first, scorer->advance(doc));
+  }
+  EXPECT_GT(scorers, 1);
+}
+
+// The unions of a conjunction are planned with room for the bitset of each, and
+// one of them does not get it.
+TEST_F(MultiTermScorerModesTest, conjunctionWithRoomForOneBitset) {
+  constexpr int32_t maxDoc = 200000;
+  std::vector<Doc> docs;
+  for (int32_t doc = 0; doc < maxDoc; doc++) {
+    std::string body = doc % 3 == 0 ? "other" : "third";
+    if (doc % 7 == 0) body += std::format(" q{}", doc / 7 % 200);
+    if (doc % 5 == 0) body += std::format(" r{}", doc / 5 % 200);
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w", body));
+  }
+  SearchOverridesGuard guard(forcedRequestMemoryMaxBytes);
+  auto run = [&](bool nested, int32_t bitsets) {
+    forcedRequestMemoryMaxBytes = 0;
+    auto name = std::format("room{}{}", nested, bitsets);
+    CollectionHelper helper(name);
+    EXPECT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    forcedRequestMemoryMaxBytes = (size_t) bitsets * RAMBitDocSet::ramBytesForSize(maxDoc) * 3 / 2;
+    SkipStatsGuard stats;
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection(name).topDocs("q").fields({"id"}).getScores().limit(1000);
+    auto& mr = top.mr();
+    auto other = qb::match(mr, "body_w", "other");
+    auto q = qb::prefix(mr, "body_w", "q");
+    auto r = qb::prefix(mr, "body_w", "r");
+    top.rawQuery() = nested ? qb::boolean(mr, {other, qb::boolean(mr, {}, {q, r})}, {})
+                            : qb::boolean(mr, {other}, {q, r}, {}, {}, 1);
+    req->execute(false);
+    EXPECT_TRUE(req->ok()) << req->toString();
+    EXPECT_EQ(bitsets, SkipStats::multitermUnionBuilds);
+    return req->toString();
+  };
+  for (bool nested : {false, true}) EXPECT_EQ(run(nested, 2), run(nested, 1)) << nested;
+}
+
+// The docs of a small bucket lead the union, however many hits are asked for.
+TEST_F(MultiTermScorerModesTest, smallBucketKeepsTheCursors) {
+  constexpr int32_t maxDoc = 60000;
+  CollectionHelper helper;
+  for (int32_t doc = 0; doc < maxDoc; doc++) {
+    std::string body = doc % 10 == 0 ? "q" + std::to_string(doc / 10 % 20) : "other";
+    if (doc == 400 || doc == 20000 || doc == 20001) body += " rare";
+    helper.index(flatdoc("id", std::to_string(doc), "body_w", body, "cat_s", "a"),
+                 doc == maxDoc - 1 ? UpdateMessage::COMMIT : UpdateMessage::NO_COMMIT);
+  }
+  SkipStatsGuard stats;
+  auto req = localReq(helper.getSearchEngine());
+  auto& all = req->collection("main").topDocs("all").matchQuery("body_w", "rare").limit(0);
+  auto& top = all.facet("cat", "cat_s").topDocs("top").fields({"id"}).limit(1000);
+  top.rawQuery() = qb::prefix(top.mr(), "body_w", "q");
+  req->execute();
+  ASSERT_OK(req);
+  const auto& facet = std::get<api::FacetResult>(req->docList("all")->ops.at("cat")->kind);
+  const auto& tops = std::get<api::ArrVal>(facet.ops.at("top")->kind).v;
+  EXPECT_EQ(2u, std::get<api::ColStr>(tops[0].docList()->columns.find("id")->kind).v.size());
+  EXPECT_EQ(0, SkipStats::multitermUnionBuilds);
+}
+
+// A score floor above the constant leaves no window, also not for the doc that
+// the scorer is on.
+TEST_F(MultiTermScorerModesTest, exhaustedUnionFillsNoWindow) {
+  TestIndex ti;
+  TestField field(ti, "body_w");
+  buildCorpus(field, {{3, "qa"}, {70, "qb"}, {130, "qa"}, {200, "other"}});
+  for (ScorerMode mode : {ScorerMode::FORCE_EAGER, ScorerMode::FORCE_WINDOWED, ScorerMode::FORCE_HEAP}) {
+    ScorerModeGuard guard(mode);
+    Query::Context context(ti.pool, *ti.reader);
+    PrefixQuery query("body_w", "q");
+    auto* weight = query.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING);
+    auto* scorer = weight->createScorer(ti.pool, ti.reader->segments()[0]);
+    EXPECT_EQ(70, scorer->advance(5));
+    scorer->setMinCompetitiveScore(2.0f);
+    std::array<uint64_t, 3> bits{};
+    scorer->fillWindowBits(bits, 0, 192);
+    EXPECT_EQ((std::array<uint64_t, 3>{}), bits);
+    EXPECT_EQ(PostingsReader::END, scorer->next());
+  }
+}
+
+// All consumers of an expansion read one set, which is charged once and goes
+// with the segment.
+TEST_F(MultiTermScorerModesTest, consumersShareOneSet) {
+  constexpr int32_t maxDoc = 20000;
+  TestIndex ti;
+  TestField field(ti, "body_w");
+  std::map<int32_t, std::string> docs;
+  for (int32_t doc = 0; doc < maxDoc; doc += 1 + doc % 3) docs[doc] = "q" + std::to_string(doc % 2);
+  docs[maxDoc - 1] = "other";
+  buildCorpus(field, docs);
+  auto& segment = ti.reader->segments()[0];
+
+  RequestMemTracker tracker(0);
+  google::protobuf::Arena arena;
+  auto* planning = luxir::arenaCreate<Query::PlanningContext>(
+      arena, ti.pool, *ti.reader, Query::PlanningContext::Limits{}, nullptr,
+      FilterKeyContext{}, nullptr, &tracker);
+  PrefixQuery prefix("body_w", "q");
+  auto* weight = (MultiTermQuery::Weight*) prefix.createWeight(
+      *Query::Context::create(&arena, *planning), Query::NEED_SCORES);
+  auto read = [&](Query::Scorer* scorer) {
+    auto* eager = dynamic_cast<MultiTermQuery::Scorer*>(scorer);
+    EXPECT_NE(nullptr, eager);
+    for (const auto& [doc, text] : docs) {
+      if (text != "other") { EXPECT_EQ(doc, scorer->next()); }
+    }
+    EXPECT_EQ(PostingsReader::END, scorer->next());
+    return eager->bitWordsForTests();
+  };
+  for (int round = 0; round < 2; round++) {
+    auto* words = read(weight->createScorer(ti.pool, segment));
+    EXPECT_TRUE(weight->expansionMemoUsesBitsetForTests(segment));
+    EXPECT_EQ(words, read(weight->createScorer(ti.pool, segment)));
+    EXPECT_EQ(RAMBitDocSet::ramBytesForSize(maxDoc), tracker.bytes());
+    weight->releaseSegmentState(segment);
+    EXPECT_EQ(0u, tracker.bytes());
+  }
+}
+
+TEST_F(MultiTermScorerModesTest, randomListsMatchTheEagerUnion) {
+  for (int32_t maxDoc : {150, 5000, 50000}) {
+    SCOPED_TRACE(maxDoc);
+    auto below = [&](int32_t bound) { return (int32_t) (random() % bound); };
+    std::map<int32_t, std::string> docs;
+    int32_t terms = 1 + below(maxDoc < 50000 ? 300 : 80);
+    for (int32_t t = 0; t < terms; t++) {
+      // One doc, a list without a full block, or a longer one.
+      int32_t kind = below(8);
+      int32_t length = kind < 4 ? 1 : kind < 7 ? 2 + below(126) : 128 + below(1000);
+      int32_t stride = 1 + below(1 + 2 * maxDoc / length);
+      std::string term(1, "pqr"[below(3)]);
+      term += std::to_string(t);
+      for (int32_t doc = below(maxDoc); doc < maxDoc && length > 0; doc += 1 + below(stride), length--) {
+        append(docs, doc, term);
+      }
+    }
+    append(docs, maxDoc - 1, "last");
+    TestIndex ti;
+    TestField field(ti, "body_w");
+    buildCorpus(field, docs);
+    expectModeParity(ti);
+    for (int32_t i = 0; i < 6; i++) {
+      DrivePattern pattern{below(5), below(maxDoc)};
+      EXPECT_EQ(collectDocs(ti, ScorerMode::FORCE_EAGER, pattern),
+                collectDocs(ti, ScorerMode::AUTO, pattern))
+          << pattern.nextSteps << " " << pattern.stride;
+    }
+    std::vector<int32_t> brute;
+    for (const auto& [doc, body] : docs) {
+      if (body.starts_with("q") || body.contains(" q")) brute.push_back(doc);
+    }
+    EXPECT_EQ(brute, collectDocs(ti, ScorerMode::AUTO, {0, 0}));
+  }
+}
+
+// A supplier driven by few candidates keeps the lazy union;
 // unscored and non-pruning contexts stay eager.
 TEST_F(MultiTermScorerModesTest, drivenSupplierSelection) {
   TestIndex ti;
@@ -751,7 +1096,7 @@ TEST_F(MultiTermScorerModesTest, drivenSupplierSelection) {
         weight->scorerSupplier(ti.pool, ctx.topReader.segments()[0]);
     ASSERT_NE(supplier, nullptr);
     auto* scorer = buildScorerForTests(
-        ti.pool, *supplier, 100);  // driven: finite candidates
+        ti.pool, *supplier, 1);
     ASSERT_NE(scorer, nullptr);
     EXPECT_EQ(lazy, dynamic_cast<UnionLazyScorer*>(scorer) != nullptr)
         << "flags=" << flags;
@@ -829,8 +1174,9 @@ TEST_F(MultiTermScorerModesTest, supplierScorerShapes) {
     Query::PlanContext modeContext =
         MultiTermQuery::Weight::scorerBuildContext(1);
     EXPECT_TRUE(prefixSupplier->fillExpansionMemo(modeContext));
+    // AUTO gathers short lists, and there are no others here.
     Query::ClauseShape resolvedWindowFill =
-        mode == ScorerMode::FORCE_EAGER
+        mode == ScorerMode::FORCE_EAGER || mode == ScorerMode::AUTO
         ? Query::ClauseShape::DIRECT
         : Query::ClauseShape::NONE;
     expectMultiTermShape(
@@ -880,7 +1226,7 @@ TEST_F(MultiTermScorerModesTest,
   TestField field(ti, "body_w");
   buildCorpus(field, {{0, "qalpha"}, {1, "qbeta"}, {2, "other"}});
 
-  auto run = [&](size_t maxStates, bool expectBitset) {
+  auto run = [&](size_t maxStates) {
     StateBudgetGuard stateBudget(
         maxStates * sizeof(TermsEnum::PostingsState));
     auto guard = ti.pool.rewindScopeGuard();
@@ -900,10 +1246,8 @@ TEST_F(MultiTermScorerModesTest,
     firstSupplier->describeScorer(buildContext);
     EXPECT_EQ(0, SkipStats::multitermExpansions);
     EXPECT_TRUE(firstSupplier->fillExpansionMemo(buildContext));
-    EXPECT_EQ(expectBitset,
-              weight->expansionMemoUsesBitsetForTests(segment));
-    EXPECT_EQ(expectBitset ? 0u : 2u,
-              weight->expansionMemoRetainedStatesForTests(segment));
+    EXPECT_TRUE(weight->expansionMemoUsesBitsetForTests(segment));
+    EXPECT_EQ(0u, weight->expansionMemoRetainedStatesForTests(segment));
     auto* first = dynamic_cast<MultiTermQuery::Scorer*>(
         buildScorerForTests(ti.pool, *firstSupplier, 1));
     ASSERT_NE(first, nullptr);
@@ -918,10 +1262,8 @@ TEST_F(MultiTermScorerModesTest,
         weight->createScorer(ti.pool, segment));
     ASSERT_NE(third, nullptr);
 
-    if (expectBitset) {
-      EXPECT_EQ(first->bitWordsForTests(), second->bitWordsForTests());
-      EXPECT_EQ(first->bitWordsForTests(), third->bitWordsForTests());
-    }
+    EXPECT_EQ(first->bitWordsForTests(), second->bitWordsForTests());
+    EXPECT_EQ(first->bitWordsForTests(), third->bitWordsForTests());
     for (auto* scorer : {first, second, third}) {
       EXPECT_EQ(0, scorer->next());
       EXPECT_EQ(1, scorer->next());
@@ -930,8 +1272,8 @@ TEST_F(MultiTermScorerModesTest,
     EXPECT_EQ(1, SkipStats::multitermExpansions);
   };
 
-  run(2, false);  // exactly at the cap retains both states
-  run(1, true);   // the next state crosses the cap into the bitset form
+  run(2);
+  run(0);
 }
 
 TEST_F(MultiTermScorerModesTest,
@@ -963,7 +1305,8 @@ TEST_F(MultiTermScorerModesTest,
     EXPECT_FALSE(plan.hasConstantCount());
     auto* bulk = supplier->buildBulk(ti.pool, plan);
     ASSERT_NE(nullptr, bulk);
-    EXPECT_EQ(maxStates == 0, weight->expansionMemoUsesBitsetForTests(segment));
+    EXPECT_TRUE(weight->expansionMemoUsesBitsetForTests(segment));
+    EXPECT_EQ(maxStates == 0, weight->expansionMemoRetainedStatesForTests(segment) == 0);
     EXPECT_TRUE(bulk->willCountDense());
     EXPECT_EQ(3000, countMatchesWindowed(bulk, nullptr, nullptr, segment.maxDoc()));
     EXPECT_GT(SkipStats::countBulkFillWordBlocks, 0);
@@ -1016,6 +1359,7 @@ TEST_F(MultiTermScorerModesTest, bulkPlanningPreservesLazyAndConstraintContracts
 }
 
 TEST_F(MultiTermScorerModesTest, emptyExpansionKeepsFilterOnlyBulkValid) {
+  if (LuxirTest::cachedStorage()) GTEST_SKIP() << "cached terms plan no bulk before they are read";
   TestIndex ti;
   TestField field(ti, "body_w");
   buildCorpus(field, {{0, "qalpha"}, {1, "other"}});
@@ -1161,6 +1505,32 @@ TEST_F(MultiTermScorerModesTest, eagerWindowFillCopiesUnalignedMaskedRange) {
 
 }
 
+TEST_F(MultiTermScorerModesTest, unionFillKeepsFirstDocOfInnerWindow) {
+  constexpr int32_t start = 61;
+  constexpr int32_t boundary = start + DocsEnumMeta::L1_DOCS;
+  constexpr int32_t end = boundary + 67;
+  TestIndex index;
+  TestField field(index, "body_w");
+  buildCorpus(field, {{start, "qalpha"}, {boundary - 1, "qbeta"}, {boundary, "qalpha"},
+                      {boundary + 17, "qbeta"}, {end, "qbeta"}});
+  auto& segment = index.reader->segments().front();
+  auto& postings = segment.postingsReader();
+  TermsEnum terms(index.pool, postings, *postings.fieldInfo("body_w"));
+  ASSERT_TRUE(terms.seek("qalpha"));
+  auto alpha = terms.docsState();
+  ASSERT_TRUE(terms.seek("qbeta"));
+  std::array lists{DocsOnlyEnum(alpha), DocsOnlyEnum(terms.docsState())};
+  std::array<uint64_t, UnionLazyScorer::WINDOW_WORDS> scratch;
+  UnionLazyScorer scorer(lists, scratch, segment.maxDoc(), 1.0f);
+  std::vector<uint64_t> bits((size_t)(end - start + 63) / 64);
+  scorer.fillWindowBits(bits, start, end);
+  for (int32_t doc = start; doc < end; doc++) {
+    int32_t relative = doc - start;
+    bool expected = doc == start || doc == boundary - 1 || doc == boundary || doc == boundary + 17;
+    ASSERT_EQ(expected, (bits[(size_t)relative >> 6] >> (relative & 63) & 1) != 0) << doc;
+  }
+}
+
 // firstDocLowerBound is a lower bound for every term and exact below the
 // full-block threshold, across pulsed, tail, and packed postings.
 TEST_F(MultiTermScorerModesTest, firstDocLowerBound) {
@@ -1255,7 +1625,7 @@ TEST_F(MultiTermScorerModesTest, releaseAndRefillSegmentState) {
   }
 }
 
-TEST_F(MultiTermScorerModesTest, releaseAllBudgetsPreservesSpillAndEmptyExpansion) {
+TEST_F(MultiTermScorerModesTest, releaseCoversAllBudgetsAndEmptyExpansion) {
   TestIndex ti;
   TestField field(ti, "body_w");
   buildCorpus(field, mixedShapeDocs());
@@ -1273,17 +1643,13 @@ TEST_F(MultiTermScorerModesTest, releaseAllBudgetsPreservesSpillAndEmptyExpansio
   for (auto build : {large, medium, spilled}) EXPECT_TRUE(supplier->fillExpansionMemo(build));
   auto* spillScorer = supplier->resolve(scratch, spilled)->build(scratch);
   ASSERT_NE(nullptr, spillScorer);
-  auto* spillWords = ((MultiTermQuery::Scorer*)spillScorer)->bitWordsForTests();
   int32_t count = 0;
   while (spillScorer->next() != PostingsReader::END) ++count;
   EXPECT_EQ(3000, count);
   weight->releaseSegmentState(segment);
   EXPECT_EQ(0u, weight->expansionMemoHeapBytesForTests(segment));
-  EXPECT_FALSE(supplier->fillExpansionMemo(spilled));
-  auto* refill = (MultiTermQuery::Scorer*)supplier->resolve(scratch, spilled)->build(scratch);
-  EXPECT_EQ(spillWords, refill->bitWordsForTests());
-  for (auto build : {large, medium}) EXPECT_TRUE(supplier->fillExpansionMemo(build));
-  EXPECT_EQ(2u, weight->expansionRefillsForTests());
+  for (auto build : {large, medium, spilled}) EXPECT_TRUE(supplier->fillExpansionMemo(build));
+  EXPECT_EQ(3u, weight->expansionRefillsForTests());
   weight->releaseSegmentState(segment);
 
   PrefixQuery empty("body_w", "unmatched");

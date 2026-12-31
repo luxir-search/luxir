@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +16,43 @@ inline bool scoreCanReach(float score, double bound, float minCompetitiveScore,
                           double scoreBoundFactor) {
   return ((double) score + bound) * scoreBoundFactor >= (double) minCompetitiveScore;
 }
+
+// Upper bound of a float sum, in any order, of scores each at most its added
+// nonnegative bound. A float sum of n terms can exceed the exact sum by about
+// n float ulps of the total, which callers cover with a headroom factor. When
+// every term is an exact constant, all are multiples of one power of two and
+// their exact sum is at most 2^24 of it, each partial sum is a float: no order
+// rounds and the exact sum is the bound. Without that, a threshold just above
+// the largest total of constant scores (1, 4, 0.5) never proves that no doc
+// can compete, and top hits that tie at that total cannot end the search.
+class FloatSumBound {
+  double sum = 0.0;
+  int grid = std::numeric_limits<int>::max();
+  bool exact = true;
+
+public:
+  // constant: every match of the term scores exactly `bound`.
+  void add(float bound, bool constant) {
+    if (!(bound > 0.0f)) return;
+    sum += (double) bound;
+    if (!constant) {
+      exact = false;
+      return;
+    }
+    int exponent = 0;
+    float mantissa = std::frexp(bound, &exponent);
+    auto bits = (uint32_t) std::ldexp(mantissa, 24);
+    grid = std::min(grid, exponent - 24 + std::countr_zero(bits));
+  }
+
+  bool isExact() const {
+    return sum == 0.0 || (exact && sum <= std::ldexp(1.0, grid + 24));
+  }
+
+  double upper(double headroom) const {
+    return isExact() ? sum : sum * headroom;
+  }
+};
 
 inline uint32_t orderedFloatBits(float value) {
   uint32_t bits = std::bit_cast<uint32_t>(value);
@@ -40,6 +78,24 @@ inline float competitiveScoreThresholdBisection(uint32_t lo, uint32_t hi,
     }
   }
   return floatFromOrderedBits(hi);
+}
+
+// Invert one rounded binary32 addition. Inverting the adds in reverse
+// order gives the same competitive boundary as the original score sum.
+inline float subtractScoreFloor(float floor, float contribution) {
+  constexpr float inf = std::numeric_limits<float>::infinity();
+  if (contribution == 0.0f) return floor;
+  if (!std::isfinite(contribution) || !std::isfinite(floor)) return -inf;
+  float lower = floor == 0.0f ? -std::numeric_limits<float>::denorm_min()
+      : floatFromOrderedBits(orderedFloatBits(floor) - 1);
+  if (lower == -inf) return -inf;
+  double boundary = ((double)floor + lower) * 0.5;
+  auto reaches = [=](float score) { return score + contribution >= floor; };
+  float candidate = (float)(boundary - contribution);
+  auto bits = orderedFloatBits(candidate);
+  if (!reaches(candidate)) return floatFromOrderedBits(bits + 1);
+  if (candidate == -inf || !reaches(floatFromOrderedBits(bits - 1))) return candidate;
+  return competitiveScoreThresholdBisection(orderedFloatBits(-inf), bits - 1, reaches);
 }
 
 inline float competitiveScoreThresholdReference(float minCompetitiveScore,

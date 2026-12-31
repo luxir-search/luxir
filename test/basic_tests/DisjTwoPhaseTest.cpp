@@ -7,13 +7,16 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "luxir/query/BooleanWeight.h"
+#include "luxir/query/MinScoreQuery.h"
 #include "luxir/query/PhraseQuery.h"
 #include "luxir/query/QueryPrep.h"
 #include "luxir/query/TermQuery.h"
@@ -474,6 +477,102 @@ TEST_F(DisjTwoPhaseTest, unknownEmptinessKeepsAnExactProtocolUnderExclusion) {
   req->execute(1); ASSERT_OK(req);
   EXPECT_EQ(11, req->getMatchCount());
   EXPECT_EQ(278, req->getMatchCount("union"));
+}
+
+// A conjunction asks a two-phase union for a candidate and then to confirm it,
+// so a clause inside is asked twice about each doc, at every level.
+TEST_F(DisjTwoPhaseTest, nestedClausesVerifyADocOncePerLevel) {
+  constexpr int DOCS = 200, LEVELS = 8;
+  helper.clear();
+  std::vector<Doc> docs;
+  for (int i = 0; i < DOCS; i++) {
+    std::string body = i % 3 ? "alpha beta pad delta" : "alpha beta delta";
+    if (i % 2) body += " gamma";
+    if (i % 5 < 3) body += " omega";
+    docs.push_back(flatdoc("id", std::to_string(i), "body_w", body));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto& segment = reader->segments()[0];
+
+  using Clauses = std::initializer_list<Query*>;
+  MemPool pool;
+  auto clauses = [&](Clauses from) {
+    auto to = pool.make_span<Query*>(from.size());
+    std::ranges::copy(from, to.begin());
+    return to;
+  };
+  auto boolean = [&](Clauses required, Clauses optional, Clauses prohibited = {}, int minMatch = 0) {
+    return pool.make<BooleanQuery>(clauses(required), clauses(optional), clauses(prohibited), clauses({}), minMatch);
+  };
+  auto term = [&](std::string_view text) { return pool.make<TermQuery>("body_w", text); };
+  std::string_view words[] = {"beta", "delta"};
+  int32_t positions[] = {0, 1};
+  auto* phrase = pool.make<PhraseQuery>("body_w", words, positions);
+  std::function<Query*(Query*)> shapes[] = {
+    [&](Query* inner) { return boolean({term("alpha"), boolean({}, {phrase, inner})}, {}); },
+    [&](Query* inner) { return boolean({term("alpha"), boolean({}, {phrase, boolean({inner}, {}, {term("gamma")})})}, {}); },
+    [&](Query* inner) {
+      return boolean({term("gamma"), boolean({}, {phrase, boolean({}, {term("alpha"), term("beta"), inner}, {}, 2)})}, {});
+    },
+    [&](Query* inner) { return boolean({}, {inner, term("beta"), term("delta")}, {}, 2); },
+    [&](Query* inner) { return pool.make<MinScoreQuery>(inner, 0.0f); }};
+  for (auto& shape : shapes) {
+    SCOPED_TRACE(&shape - shapes);
+    Query* query = term("omega");
+    for (int i = 0; i < LEVELS; i++) query = shape(query);
+    Query::Context context(pool, *reader);
+    auto* supplier = query->createWeight(context, 0)->scorerSupplier(pool, segment, Query::SupplierExecutionMode::RAW_MEMBERSHIP);
+    constexpr auto ALL = std::numeric_limits<int64_t>::max();
+    std::vector<int32_t> pulled, walked;
+    auto* pull = buildScorerForTests(pool, *supplier, ALL);
+    for (int32_t doc = pull->next(); doc != PostingsReader::END; doc = pull->next()) pulled.push_back(doc);
+
+    SkipStatsGuard statsGuard;
+    auto* scorer = buildScorerForTests(pool, *supplier, ALL, Query::ExecutionUse::COUNT_WINDOWS);
+    auto verified = [] { return SkipStats::boundedVerifies + SkipStats::minScoreChecks; };
+    for (int32_t doc = 0; (doc = scorer->advanceWindow(doc, DOCS)) < DOCS; doc++) {
+      walked.push_back(doc);
+      int64_t before = verified();
+      EXPECT_EQ(doc, scorer->advanceWindow(doc, doc + 1));
+      EXPECT_EQ(before, verified());
+    }
+    EXPECT_EQ(pulled, walked);
+    EXPECT_GT(walked.size(), 0u);
+    EXPECT_GT(verified(), 0);
+    EXPECT_LE(verified(), 2 * LEVELS * DOCS);
+  }
+}
+
+// A union asks each member from where the union goes on, which can be before a
+// doc the member returned already. Nothing in between matches, also not a doc
+// that a clause inside accepted and an exclusion took back.
+TEST_F(DisjTwoPhaseTest, askingFromBeforeTheLastAnswerFindsNothingNew) {
+  constexpr int DOCS = 60, MATCH = 50;
+  helper.clear();
+  std::vector<Doc> docs;
+  for (int i = 0; i < DOCS; i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "body_w", i >= 1 && i < 6 ? "alpha beta gamma" : i == MATCH ? "omega" : "pad"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  MemPool pool;
+  auto clauses = [&](std::initializer_list<Query*> from) {
+    auto to = pool.make_span<Query*>(from.size());
+    std::ranges::copy(from, to.begin());
+    return to;
+  };
+  auto term = [&](std::string_view text) { return pool.make<TermQuery>("body_w", text); };
+  Query* both = pool.make<BooleanQuery>(clauses({term("alpha"), term("beta")}), clauses({}), clauses({}), clauses({}), 0);
+  Query* query = pool.make<BooleanQuery>(clauses({}), clauses({both, term("omega")}), clauses({term("gamma")}), clauses({}), 0);
+  Query::Context context(pool, *reader);
+  auto* supplier = query->createWeight(context, 0)->scorerSupplier(
+      pool, reader->segments()[0], Query::SupplierExecutionMode::RAW_MEMBERSHIP);
+  auto* scorer = buildScorerForTests(pool, *supplier, std::numeric_limits<int64_t>::max(), Query::ExecutionUse::COUNT_WINDOWS);
+  for (int from = 0; from < DOCS; from++) {
+    int32_t doc = scorer->advanceWindow(from, DOCS);
+    EXPECT_EQ(from <= MATCH ? MATCH : DOCS, std::min(doc, DOCS)) << "from " << from;
+  }
 }
 
 TEST_F(DisjTwoPhaseTest, prohibitedDisjunctionDefersThroughMandNot) {

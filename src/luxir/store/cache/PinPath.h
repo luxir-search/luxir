@@ -337,6 +337,9 @@ public:
   uint64_t release() noexcept;
 };
 
+// Set in an age while only one-pass reads (CacheRead::onePass) asked for the chunk. The rest is the age.
+inline constexpr uint8_t kOnePass = 0x80;
+
 // The fields of a cached file that a pin reads. None is written after open.
 struct PinFile {
   char* base = nullptr;        // The reservation: file byte i lives at base + i.
@@ -402,12 +405,20 @@ struct PinFile {
   }
   // Small pins keep their chunks young; large ones rely on the restore skip.
   void touch(uint32_t first, uint32_t last) noexcept {
-    if (last - first >= 4) return;
+    if (last - first >= 4) return makeOrdinary(first, last);
     for (uint64_t c = first; c <= last; ++c) touchOne((uint32_t)c);
+  }
+  // An ordinary read of these chunks: a one-pass reader's hint no longer covers them.
+  void makeOrdinary(uint32_t first, uint32_t last) noexcept {
+    for (uint64_t c = first; c <= last; ++c) {
+      std::atomic_ref<uint8_t> age(ages[c]);
+      if (age.load(std::memory_order_relaxed) & kOnePass) age.store(1, std::memory_order_relaxed);
+    }
   }
   void touchOne(uint32_t chunk) noexcept {
     std::atomic_ref<uint8_t> age(ages[chunk]);
-    if (!age.load(std::memory_order_relaxed)) age.store(1, std::memory_order_relaxed);
+    uint8_t now = age.load(std::memory_order_relaxed);
+    if (!now || (now & kOnePass)) age.store(1, std::memory_order_relaxed);  // An ordinary hit: no longer one-pass.
   }
 };
 
@@ -720,6 +731,16 @@ inline const char* residentAddress(const PinFile& file, uint64_t start, uint64_t
 inline std::optional<ReadView> tryPinHeadroom(
     const NodeTable* nodes, PinFile& file, const ReadExtent& extent) {
   if (extent.fileSize() != file.size || file.nodes != nodes) return std::nullopt;
+  if (!extent.length()) return ReadView(file.base + extent.offset(), 0);
+  if (auto* data = residentAddress(file, extent.offset(), extent.end())) return ReadView(data, (size_t)extent.length());
+  return std::nullopt;
+}
+
+[[noreturn, gnu::cold]] void throwForeignExtent(const NodeTable* nodes, const PinFile& file);
+// An enrolled headroom owner's whole pin: the file must belong to its engine and the extent name its size.
+[[gnu::always_inline]] inline std::optional<ReadView> tryPinResident(
+    const NodeTable* nodes, const PinFile& file, const ReadExtent& extent) {
+  if (file.nodes != nodes || extent.fileSize() != file.size) [[unlikely]] throwForeignExtent(nodes, file);
   if (!extent.length()) return ReadView(file.base + extent.offset(), 0);
   if (auto* data = residentAddress(file, extent.offset(), extent.end())) return ReadView(data, (size_t)extent.length());
   return std::nullopt;

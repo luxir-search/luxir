@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <cstddef>
 #include <utility>
 
 namespace luxir {
@@ -24,6 +25,18 @@ struct ReadFrame {
 inline thread_local ReadFrame currentReadFrame;
 
 inline ReadScope* currentReadScope() noexcept { return currentReadFrame.scope; }
+
+// CPU walks that do not enter the storage read facade still check the caller.
+void pollReadRequest();
+
+class ReadRequestPoll {
+  size_t visited = 0;
+
+public:
+  void operator()() {
+    if ((++visited & 255) == 0) pollReadRequest();
+  }
+};
 
 class ReadFrameBinding {
   ReadFrame previous;  // Restore borrowed pointers by value, even after the request is destroyed.

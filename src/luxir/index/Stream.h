@@ -127,7 +127,7 @@ public:
     return ptr_ - 1;
   }
 
-  void writeByte(MemPool &pool, uint8_t val) {
+  LUXIR_INLINE void writeByte(MemPool &pool, uint8_t val) {
     if (left_ == 0) {
       // pull this out into a function?
       sliceSz_ = nextSliceSize(sliceSz_);

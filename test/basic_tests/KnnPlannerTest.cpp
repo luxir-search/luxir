@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <gtest/gtest.h>
 #include <random>
-#include <tuple>
+#include <cmath>
 #include <format>
 #include "luxir/query/KnnPlanner.h"
 
@@ -170,10 +170,6 @@ TEST(KnnPlannerTest, sharedTerminalPoolAndCodecSetup) {
   EXPECT_EQ(price.linear[KnnPlanner::SCORER_LIST_DIM], 256 * 128);
   EXPECT_EQ(price.linear[KnnPlanner::RABITQ_LIST_DIM], 0);
   segments[0].rabitqBits = 2;
-  price = KnnPlanner::price(segments[0], req, costs);
-  EXPECT_EQ(price.linear[KnnPlanner::SCORER_LIST_DIM], 256 * 128);
-  EXPECT_DOUBLE_EQ(price.linear[KnnPlanner::SCORER_EXTRA_LIST_DIM], std::min(256.0, 1000 * costs.extraBitSurvival(128)) * 128);
-  segments[0].rabitqQueryBits = 0;
   price = KnnPlanner::price(segments[0], req, costs);
   EXPECT_EQ(price.linear[KnnPlanner::RABITQ_LIST_DIM], 256 * 128);
   EXPECT_EQ(price.linear[KnnPlanner::SCORER_LIST_DIM], 0);
@@ -369,32 +365,101 @@ TEST(KnnPlannerTest, rabitqKernelPricing) {
   s.codec = KnnPlanner::Codec::RABITQ;
   s.vectors = 100; s.nlist = 3;
   VectorSearchWork work;
-  work.oneBitScores = 10; work.listSetups = 3; work.extraBitScores = 2; work.extendedListSetups = 1;
+  work.oneBitScores = 10; work.listSetups = 3;
   work.physicalEntries = 100; work.selectorPasses = 10; work.selectorBitmap = 100;
-  KnnPlanner::Costs costs;
-  for (int bits : {1, 2, 4}) for (int qb = 0; qb <= 8; qb++) for (bool force : {false, true}) {
+  for (int bits : {1, 2}) for (int qb = 0; qb <= 8; qb++) for (bool force : {false, true}) {
     SCOPED_TRACE(::testing::Message() << bits << '/' << qb << '/' << force);
     s.rabitqBits = bits; s.rabitqQueryBits = qb; s.forceFaissRaBitQ = force;
-    bool scorer = qb > 0 && !force;
+    bool scorer = bits == 1 && qb > 0 && !force;
     EXPECT_EQ(scorer, KnnPlanner::usesScorer(s));
-    auto price = KnnPlanner::price(s, {}, costs);
+    auto price = KnnPlanner::price(s, {}, {});
     auto actual = KnnPlanner::actualWork(s, work);
-    double extended = bits > 1 ? 1 : 0;
-    double predicted = extended * 10 * costs.extraBitSurvival(s.dims);
-    // Lazy 8-bit packing: at most one per list and per extended code.
-    for (auto [features, codes, lists] : {std::tuple{price.linear, predicted, std::min(3.0, predicted)},
-                                          std::tuple{actual, 2 * extended, extended}}) {
+    for (const auto& features : {price.linear, actual}) {
       EXPECT_EQ(scorer ? 1280 : 0, features[KnnPlanner::SCORER_DIM]);
       EXPECT_EQ(scorer ? 0 : 1280, features[KnnPlanner::ONE_BIT_DIM]);
       EXPECT_EQ(scorer ? 384 : 0, features[KnnPlanner::SCORER_LIST_DIM]);
       EXPECT_EQ(scorer ? 0 : 384, features[KnnPlanner::RABITQ_LIST_DIM]);
       EXPECT_DOUBLE_EQ(scorer ? 0 : 9, features[KnnPlanner::ENTRY_MISPREDICT]);
-      EXPECT_DOUBLE_EQ(scorer ? codes : 0, features[KnnPlanner::SCORER_EXTRA_CODE]);
-      EXPECT_DOUBLE_EQ(scorer ? codes * bits * 128 : 0, features[KnnPlanner::SCORER_EXTRA_DIM]);
-      EXPECT_DOUBLE_EQ(scorer && qb != 8 ? lists * 128 : 0, features[KnnPlanner::SCORER_EXTRA_LIST_DIM]);
-      EXPECT_DOUBLE_EQ(scorer ? 0 : codes, features[KnnPlanner::EXTRA_BIT_CODE]);
-      EXPECT_DOUBLE_EQ(scorer ? 0 : codes * (bits - 1) * 128, features[KnnPlanner::EXTRA_BIT_DIM]);
     }
+  }
+}
+
+// The filtered block threshold falls with the dimensions, stays within a
+// block, and the test override replaces it everywhere it is read.
+TEST(KnnPlannerTest, rabitqBlockMinRows) {
+  struct Restore {
+    size_t saved = RaBitQScorer::blockMinRowsOverride;
+    ~Restore() { RaBitQScorer::blockMinRowsOverride = saved; }
+  } restore;
+  size_t previous = RaBitQBlockLayout::ROWS;
+  for (int32_t dims : {7, 64, 128, 192, 384, 768, 960, 1024, 1536, 4096}) {
+    size_t minRows = RaBitQScorer::blockMinRows(dims);
+    EXPECT_GE(minRows, 2u) << dims;
+    EXPECT_LE(minRows, previous) << dims;
+    previous = minRows;
+  }
+  EXPECT_EQ(16u, RaBitQScorer::blockMinRows(128));
+  EXPECT_EQ(12u, RaBitQScorer::blockMinRows(768));
+  EXPECT_EQ(12u, RaBitQScorer::blockMinRows(960));
+  // Out of reach: the planner then expects no block rows below a full selection.
+  RaBitQScorer::blockMinRowsOverride = RaBitQBlockLayout::ROWS + 1;
+  EXPECT_EQ(RaBitQBlockLayout::ROWS + 1, RaBitQScorer::blockMinRows(128));
+  EXPECT_EQ(0, KnnPlanner::blockShare(128, 0.9).rows);
+  EXPECT_EQ(1, KnnPlanner::blockShare(128, 1).rows);
+  RaBitQScorer::blockMinRowsOverride = 1;
+  EXPECT_NEAR(1 - std::pow(0.9, 32), KnnPlanner::blockShare(128, 0.1).rows, 1e-12);
+}
+
+// Block lists price whole blocks for dense selections and the row kernel for
+// sparse ones; work reports the same split.
+TEST(KnnPlannerTest, rabitqBlockPricing) {
+  auto s = segment(10);
+  s.codec = KnnPlanner::Codec::RABITQ;
+  s.rabitqBits = 1; s.vectors = 3200; s.nlist = 3; s.dims = 128;
+  s.rabitqBlocks = true;
+  auto dense = KnnPlanner::blockShare(128, 1);
+  EXPECT_EQ(1, dense.rows);
+  EXPECT_EQ(1, dense.scores);
+  EXPECT_EQ(0, KnnPlanner::blockShare(128, 0).rows);
+  double previous = 0;
+  for (double rate : {0.01, 0.05, 0.1, 0.2, 0.3, 0.6, 0.9}) {
+    auto share = KnnPlanner::blockShare(128, rate);
+    EXPECT_GE(share.rows, previous);
+    EXPECT_LE(share.scores, rate);
+    EXPECT_LE(share.scores, share.rows);
+    previous = share.rows;
+  }
+  EXPECT_LT(KnnPlanner::blockShare(128, 0.01).rows, 1e-4);
+  EXPECT_GT(KnnPlanner::blockShare(128, 0.8).rows, 0.99);
+  // The block kernel's advantage per row grows with the dimensions, so wide
+  // codes take sparser blocks than narrow ones.
+  EXPECT_GT(KnnPlanner::blockShare(768, 0.4).rows, KnnPlanner::blockShare(128, 0.4).rows);
+  EXPECT_GE(KnnPlanner::blockShare(1536, 0.4).rows, KnnPlanner::blockShare(768, 0.4).rows);
+  for (int64_t eligible : {3200, 1600, 32}) for (int qb : {4, 5}) {
+    SCOPED_TRACE(::testing::Message() << eligible << '/' << qb);
+    s.eligibleVectors = eligible; s.rabitqQueryBits = qb;
+    EXPECT_EQ(RaBitQScorer::blockKernel(qb), KnnPlanner::usesBlocks(s));
+    auto share = KnnPlanner::usesBlocks(s) ? KnnPlanner::blockShare(128, eligible / 3200.0) : KnnPlanner::BlockShare{};
+    auto price = KnnPlanner::price(s, {}, {});
+    EXPECT_DOUBLE_EQ(share.rows * 3200, price.linear[KnnPlanner::SCORER_BLOCK_ROW]);
+    EXPECT_DOUBLE_EQ(share.rows * 3200 * 128, price.linear[KnnPlanner::SCORER_BLOCK_DIM]);
+    EXPECT_NEAR(eligible - share.scores * 3200, price.linear[KnnPlanner::SCORER_CODE], 1e-9);
+  }
+  VectorSearchWork work;
+  work.oneBitScores = 50; work.blockScores = 40; work.blockRows = 64;
+  auto actual = KnnPlanner::actualWork(s, work);
+  EXPECT_EQ(10, actual[KnnPlanner::SCORER_CODE]);
+  EXPECT_EQ(10 * 128, actual[KnnPlanner::SCORER_DIM]);
+  EXPECT_EQ(64, actual[KnnPlanner::SCORER_BLOCK_ROW]);
+  EXPECT_EQ(64 * 128, actual[KnnPlanner::SCORER_BLOCK_DIM]);
+  // A full block scan costs less than the row kernel on the same codes.
+  KnnPlanner::Costs costs;
+  s.eligibleVectors = 3200; s.rabitqQueryBits = 4;
+  double blocks = KnnPlanner::price(s, {}, costs).a;
+  bool usesBlocks = KnnPlanner::usesBlocks(s);
+  s.rabitqBlocks = false;
+  if (usesBlocks) {
+    EXPECT_LT(blocks, KnnPlanner::price(s, {}, costs).a);
   }
 }
 

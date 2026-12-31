@@ -43,9 +43,15 @@ struct SchemaReference {
   SchemaVersion version;
 };
 
+struct PluginFieldIdentity {
+  std::string_view field;
+  std::string_view identity;
+};
+
 struct SchemaInfo {
   ::hpp_proto::bytes_view source_def;
   map_view<std::string_view, SchemaVersion> introduced;
+  std::span<const PluginFieldIdentity> plugin_fields;
 };
 
 struct AuxIndexInfo {
@@ -57,6 +63,7 @@ struct AuxIndexInfo {
   std::span<const FileDescriptor> files;
   ::hpp_proto::bytes_view opaque_meta;
   uint64_t built_core_gen = 0;
+  std::string_view definition_hash;
 };
 
 struct CatalogRange {
@@ -113,7 +120,7 @@ struct IndexInfo {
 
 #define LUXIR_TD(M) static_assert(std::is_trivially_destructible_v<M>);
 LUXIR_TD(CatalogRange) LUXIR_TD(IndexInfo) LUXIR_TD(SegmentInfo) LUXIR_TD(AuxIndexInfo)
-LUXIR_TD(SchemaVersion) LUXIR_TD(SchemaReference) LUXIR_TD(SchemaInfo) LUXIR_TD(FileDescriptor)
+LUXIR_TD(SchemaVersion) LUXIR_TD(SchemaReference) LUXIR_TD(SchemaInfo) LUXIR_TD(PluginFieldIdentity) LUXIR_TD(FileDescriptor)
 LUXIR_TD(IndexSortKey)
 #undef LUXIR_TD
 

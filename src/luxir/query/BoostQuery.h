@@ -30,6 +30,18 @@ public:
     return child->recoverableAsPredicate();
   }
 
+  bool prefersExternalFiltersForTally() const noexcept override {
+    return boost > 0.0f && child->prefersExternalFiltersForTally();
+  }
+
+  Query* takeFilters(MemPool& pool, std::span<Query*> filter, std::span<Query*> prohibited) const override {
+    Query* filtered = child->takeFilters(pool, filter, prohibited);
+    if (filtered == nullptr) return nullptr;
+    auto* query = pool.make<BoostQuery>(filtered, boost);
+    query->markPlannerGenerated();
+    return query;
+  }
+
   bool equalsSameKind(const Query& other) const override {
     const auto& rhs = static_cast<const BoostQuery&>(other);
     return sameScoringClause(this, &rhs);
@@ -40,6 +52,7 @@ public:
   }
 
   Query* getChild() const { return child; }
+  bool hasPositionalPrices() const noexcept override { return child->hasPositionalPrices(); }
   float getBoost() const { return boost; }
 
   std::optional<ValueEnvelope> requiredValueEnvelope(

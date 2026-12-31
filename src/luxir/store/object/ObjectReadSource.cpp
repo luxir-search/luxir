@@ -49,8 +49,8 @@ public:
 
 } // namespace
 
-ObjectReadSource::ObjectReadSource(std::shared_ptr<ObjectStore> store, ReadIdentity identity, uint64_t size)
-    : store(std::move(store)), fileIdentity(std::move(identity)), bytes(size) {}
+ObjectReadSource::ObjectReadSource(std::shared_ptr<ObjectStore> store, ReadIdentity identity, uint64_t size, std::shared_ptr<void> lease)
+    : store(std::move(store)), fileIdentity(std::move(identity)), bytes(size), lease(std::move(lease)) {}
 
 ReadSource::Shape ObjectReadSource::shape() const {
   auto result = store->rangeShape();

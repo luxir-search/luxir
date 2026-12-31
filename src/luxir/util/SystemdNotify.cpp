@@ -3,6 +3,10 @@
 
 #include "SystemdNotify.h"
 
+// systemd is Linux only. Elsewhere there is no service manager to notify, and
+// the socket flags used below (SOCK_CLOEXEC, SOCK_NONBLOCK) do not exist.
+#ifdef __linux__
+
 #include <arpa/inet.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -158,3 +162,17 @@ bool probeHealth(const std::string& host, int port, bool tls, std::chrono::milli
 }
 
 } // namespace luxir::systemd
+
+#else
+
+namespace luxir::systemd {
+
+bool notify(std::string_view) { return false; }
+
+std::chrono::microseconds watchdogTimeout() { return {}; }
+
+bool probeHealth(const std::string&, int, bool, std::chrono::milliseconds) { return false; }
+
+} // namespace luxir::systemd
+
+#endif

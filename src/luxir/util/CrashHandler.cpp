@@ -58,6 +58,7 @@ constexpr unsigned kSymbolizeSeconds = 5;
 
 std::atomic<bool> installed{false};
 std::atomic<bool> crashing{false};
+std::atomic<pthread_t> reporter{};  // the thread writing the report, once `crashing`
 volatile sig_atomic_t fatalSignal = 0;
 
 // Filled once at install so the handler only copies bytes.
@@ -218,9 +219,13 @@ void writeReport(int fd, void* context) {
 
 void onFatalSignal(int sig, siginfo_t* info, void*) {
   if (crashing.exchange(true)) {
+    // A fault while writing the report ends the process at once (this handler
+    // stays installed, so an abort() here would otherwise land in it again).
+    if (pthread_equal(reporter.load(), pthread_self())) dieBy(sig);
     // Another thread is reporting; it ends the process.
     for (;;) pause();
   }
+  reporter.store(pthread_self());
   fatalSignal = sig;
   Report report{sig, info, InflightRegistry::currentThread(), {}};
   _Unwind_Backtrace(collectFrame, &report.frames);
@@ -325,7 +330,12 @@ void installCrashHandler() {
 
   struct sigaction action {};
   action.sa_sigaction = onFatalSignal;
-  action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
+  // No SA_RESETHAND: it resets the disposition process-wide on the first
+  // delivery, so a second thread faulting while the first writes its report
+  // would kill the process mid-report instead of parking. dieBy() restores the
+  // default itself, and a fault of the blocked signal inside the handler is
+  // forced to its default action by the kernel.
+  action.sa_flags = SA_SIGINFO | SA_ONSTACK;
   sigemptyset(&action.sa_mask);
   for (int sig : kFatalSignals) sigaction(sig, &action, nullptr);
   std::set_terminate(onTerminate);

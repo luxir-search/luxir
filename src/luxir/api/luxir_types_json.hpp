@@ -36,6 +36,19 @@ struct from<JSON, google::protobuf::NullValue> {
   }
 };
 
+// Glaze's default optional reader borrows a raw string_view from the JSON input.
+// Decode the contained string through hpp-proto so it is unescaped, validated
+// and stored in the request arena, just like a non-optional string.
+template <>
+struct from<JSON, std::optional<std::string_view>> {
+  template <auto Opts>
+  static void op(auto &value, ::hpp_proto::concepts::is_non_owning_context auto &ctx, auto &it, auto &end) {
+    if (!util::parse_null<Opts>(value, ctx, it, end)) {
+      util::from_json<Opts>(value.emplace(), ctx, it, end);
+    }
+  }
+};
+
 // optional_indirect_view<T> is the non-owning singular optional message field (TopDocs.query,
 // Match.val, ...). hpp-proto only ships glz for the optional_indirect_view_REF wrapper; the
 // generated glz binds the raw member, so add from/to for the raw view here (arena-allocate on

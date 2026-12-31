@@ -7,22 +7,37 @@
 
 namespace luxir {
 
-// Which half of the API a listener serves.  DATA is search, update and the
-// read-only views clients need; ADMIN is collection lifecycle, schema
-// changes, cache control, stats and metrics, and replication and snapshots.
-// ALL serves both (tests and --server.admin.combined).
-enum class ListenerRole : uint8_t { ALL, DATA, ADMIN };
+// ALL serves the data and admin APIs (tests and --server.admin.combined).
+enum class ListenerRole : uint8_t { ALL, DATA, ADMIN, SEARCH };
 
-inline bool servesData(ListenerRole role) { return role != ListenerRole::ADMIN; }
-inline bool servesAdmin(ListenerRole role) { return role != ListenerRole::DATA; }
+enum class ListenerSurface : uint8_t { DATA, ADMIN, DATA_ADMIN, SEARCH, HEALTH };
+
+constexpr bool serves(ListenerRole role, ListenerSurface surface) {
+  if (role == ListenerRole::ALL) return true;
+  switch (surface) {
+    case ListenerSurface::DATA: return role == ListenerRole::DATA;
+    case ListenerSurface::ADMIN: return role == ListenerRole::ADMIN;
+    case ListenerSurface::DATA_ADMIN: return role == ListenerRole::DATA || role == ListenerRole::ADMIN;
+    case ListenerSurface::SEARCH: return role == ListenerRole::DATA || role == ListenerRole::SEARCH;
+    case ListenerSurface::HEALTH: return true;
+  }
+  return false;
+}
 
 inline const char* listenerRoleName(ListenerRole role) {
   switch (role) {
     case ListenerRole::DATA: return "data";
     case ListenerRole::ADMIN: return "admin";
+    case ListenerRole::SEARCH: return "search";
     case ListenerRole::ALL: break;
   }
   return "data+admin";
+}
+
+// Diagnostic suffix for an operation refused by this listener.
+inline const char* wrongListenerSuffix(ListenerRole role) {
+  if (role == ListenerRole::SEARCH) return " is not served on the search listener";
+  return role == ListenerRole::DATA ? " is served on the admin listener" : " is served on the data listener";
 }
 
 }  // namespace luxir

@@ -155,6 +155,10 @@ public:
     return listing;
   }
 
+  // Whether an open should do without the full listing: none was needed so
+  // far, and the directory is remote, where it takes many requests.
+  bool avoidListing(const Directory& dir) const { return !listed && (dir.capabilities() & Directory::REMOTE); }
+
   // Only STATE selects a root. Scans are recovery fallback, never publication:
   // a healthy tip is read without listing the directory.
   static Manifest load(Directory& dir, const IncarnationState* claimed = nullptr) {
@@ -176,6 +180,9 @@ public:
         result.epoch = epoch;
         result.names.push_back(name(gen, epoch));
         return result;
+      }
+      if (dir.manifestRecovery() == Directory::ManifestRecovery::TIP_ONLY) {
+        throw std::runtime_error("STATE selects a missing or invalid whole-object manifest");
       }
       const auto& listing = result.listingOf(dir);
       // STATE may have advanced or disappeared while the listing was collected.
@@ -221,12 +228,22 @@ public:
     }
     std::array<std::string, 1> root{name(gen, epoch)};
     auto contents = withFooter(bytes);
-    if (dir.publishFile(root[0], contents, Directory::PublishMode::CREATE_ONLY)) return;
-    auto existing = dir.readControl(root[0]);
-    if (!existing || existing->size() != contents.size() || memcmp(existing->data(), contents.data(), contents.size())) {
-      throw std::runtime_error("manifest candidate name already contains different bytes");
+    std::exception_ptr unknown;
+    try {
+      if (dir.publishFile(root[0], contents, Directory::PublishMode::CREATE_ONLY)) return;
+    } catch (const PublicationOutcomeUnknown&) {
+      unknown = std::current_exception();
     }
-    dir.sync(root);
+    try {
+      auto existing = dir.readControl(root[0]);
+      if (!existing || existing->size() != contents.size() || memcmp(existing->data(), contents.data(), contents.size())) {
+        throw std::runtime_error("manifest candidate name already contains different bytes");
+      }
+      dir.sync(root);
+    } catch (...) {
+      if (unknown) std::rethrow_exception(unknown);
+      throw;
+    }
   }
 
   // A follower can repair a corrupt local copy from the authoritative bytes.

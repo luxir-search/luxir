@@ -12,6 +12,8 @@
 #include <memory_resource>
 #include <type_traits>
 
+#include "luxir/util/luxir_util.h"
+
 namespace luxir {
 
 template <class T, size_t ChunkShift = 9>
@@ -133,7 +135,7 @@ public:
     capacity = firstSize;
   }
 
-  void push_back(const T& value) {
+  LUXIR_INLINE void push_back(const T& value) {
     assert(count < maxSize);
     if (count == capacity) grow();
     std::memcpy(&chunks[count >> ChunkShift][count & (CHUNK_SIZE - 1)],

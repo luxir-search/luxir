@@ -46,11 +46,14 @@ TenantCatalog::TenantCatalog(DirectoryFactory& factory, std::string_view tenant,
   if (auto memory = factory.memory()) tenantAccount = memory->child(std::string(tenant));
 }
 
-void TenantCatalog::initialize(DirectoryFactory& factory, bool writable) {
+void TenantCatalog::initialize(DirectoryFactory& factory, bool writable, std::string_view reservation) {
   auto root = factory.directory(authoritative, "");
   auto marker = root->readControl("LAYOUT");
   if (!marker) {
     auto children = factory.children(authoritative, "");
+    if (!reservation.empty()) std::erase_if(children, [&](const auto& entry) {
+      return !entry.directory && entry.name == reservation;
+    });
     if (!children.empty()) {
       std::string entries;
       for (size_t i = 0; i < std::min(children.size(), (size_t)3); i++) {
@@ -172,12 +175,12 @@ void TenantCatalog::requireOwner(const Entry& entry) const {
   if (entry.node != node) throw CollectionServedByError(entry.node);
 }
 
-void TenantCatalog::requireLifetime(const State& state) {
+void TenantCatalog::requireLifetime(const State& state, bool diagnose) {
   if (node.empty() || lifetime.empty()) throw std::logic_error("catalog mutation requires a node id and lifetime");
   auto current = state.nodes.find(node);
   if (current != state.nodes.end() && current->second != lifetime) {
     pendingRetirements.store(0, std::memory_order_relaxed);
-    logSuperseded(*supersededLogged, tenant, node);
+    if (diagnose) logSuperseded(*supersededLogged, tenant, node);
     throw NodeSupersededError(node);
   }
 }
@@ -211,11 +214,20 @@ bool TenantCatalog::assign(std::string_view id, std::string_view expectedNode, s
   return assigned;
 }
 
-std::optional<TenantCatalog::Entry> TenantCatalog::find(std::string_view name) {
-  auto state = read();
+static std::optional<TenantCatalog::Entry> findEntry(const TenantCatalog::State& state, std::string_view name) {
   for (const auto& entry : state.entries) if (entry.name == name && entry.state == "active") return entry;
   for (const auto& entry : state.entries) if (entry.name == name && entry.state == "reserved") return entry;
   return {};
+}
+
+std::optional<TenantCatalog::Entry> TenantCatalog::find(std::string_view name) {
+  return findEntry(read(), name);
+}
+
+std::optional<TenantCatalog::Entry> TenantCatalog::findForWriter(std::string_view name) {
+  auto state = read();
+  requireLifetime(state, false); // Let the caller fence its writer before diagnostics.
+  return findEntry(state, name);
 }
 
 TenantCatalog::Entry TenantCatalog::owned(std::string_view id) {
@@ -346,9 +358,9 @@ std::shared_ptr<StorageMemory> TenantCatalog::account(std::string_view id) {
 }
 uint64_t TenantCatalog::bytes(std::string_view id) { auto a = account(id); return a ? a->bytes() : 0; }
 
-std::shared_ptr<Directory> TenantCatalog::directory(std::string_view id) {
+std::shared_ptr<Directory> TenantCatalog::directory(std::string_view id, bool writer) {
   incarnationNumber(id);
-  return factory.directory(authoritative, path + "/i/" + std::string(id), {account(id)});
+  return factory.directory(authoritative, path + "/i/" + std::string(id), {account(id), writer});
 }
 
 std::optional<std::string> TenantCatalog::current(std::string_view name) {
@@ -406,6 +418,28 @@ void TenantCatalog::activate(std::string_view name, std::string_view id, std::st
     selected->state = "active";
     selected->retired_ms.reset();
     return true;
+  });
+}
+
+void TenantCatalog::activate(std::span<const std::pair<std::string, std::string>> names) {
+  mutate([&](State& state) {
+    std::vector<Entry*> selected;
+    for (const auto& [name, id] : names) {
+      for (const auto& entry : state.entries) {
+        if (entry.name == name && entry.state == "active") throw CollectionExistsError("collection '" + name + "' already exists");
+      }
+      auto entry = std::ranges::find(state.entries, id, &Entry::id);
+      if (entry == state.entries.end() || entry->name != name || entry->state != "reserved") {
+        throw std::runtime_error("activation requires a reserved incarnation");
+      }
+      requireOwner(*entry);
+      selected.push_back(&*entry);
+    }
+    for (auto* entry : selected) {
+      entry->state = "active";
+      entry->retired_ms.reset();
+    }
+    return !selected.empty();
   });
 }
 
@@ -521,7 +555,7 @@ void TenantCatalog::removeIncarnation(std::string_view id) {
   std::array<std::string, 1> names{"STATE"};
   dir->deleteDurably(names);
   Signal::emit("incarnationStateRemoved", this);
-  factory.removeTree(authoritative, path + "/i/" + std::string(id));
+  if (!factory.removeTree(authoritative, path + "/i/" + std::string(id))) return;
   mutate([&](State& state) {
     return std::erase_if(state.entries, [&](const auto& current) {
       if (current.id != id || current.state != "retiring") return false;

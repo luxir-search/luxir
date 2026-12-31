@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "S3List.h"
 
+#include <algorithm>
 #include <charconv>
+#include <span>
+#include <uni_algo/conv.h>
 
 namespace luxir::s3 {
 namespace {
@@ -49,29 +52,6 @@ Element take(std::string_view& xml) {
   return {name, text};
 }
 
-std::string textOf(std::string_view text) {
-  std::string result;
-  while (!text.empty()) {
-    auto amp = text.find_first_of("&<");
-    result.append(text.substr(0, amp));
-    if (amp == text.npos) break;
-    if (text[amp] != '&') badList();
-    auto end = text.find(';', amp + 1);
-    if (end == text.npos) badList();
-    auto entity = text.substr(amp + 1, end - amp - 1);
-    if (entity == "amp") result += '&';
-    else if (entity == "quot") result += '"';
-    else if (entity == "apos") result += '\'';
-    else if (entity == "lt") result += '<';
-    else if (entity == "gt") result += '>';
-    else if (entity == "#34" || entity == "#x22") result += '"';
-    else if (entity == "#39" || entity == "#x27") result += '\'';
-    else badList();
-    text.remove_prefix(end + 1);
-  }
-  return result;
-}
-
 std::string decodeKey(std::string_view key) {
   auto encoded = textOf(key);
   std::string decoded;
@@ -103,7 +83,204 @@ std::optional<std::string_view> field(std::string_view xml, std::string_view nam
   return found;
 }
 
+bool isSpace(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+
+void skipSpace(std::string_view& xml) {
+  while (!xml.empty() && isSpace(xml[0])) xml.remove_prefix(1);
+}
+
+// Removes a name of ASCII letters, digits and the marks that S3 uses in names. Empty where none starts.
+std::string_view takeName(std::string_view& xml) {
+  auto first = [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == ':'; };
+  size_t size = 0;
+  if (!xml.empty() && first(xml[0])) {
+    auto later = [&](char c) { return first(c) || (c >= '0' && c <= '9') || c == '-' || c == '.'; };
+    for (size = 1; size < xml.size() && later(xml[size]); ++size) {}
+  }
+  auto name = xml.substr(0, size);
+  xml.remove_prefix(size);
+  return name;
+}
+
+// Reads the rest of a reference after its ampersand and returns its XML 1.0 character.
+std::optional<char32_t> takeReference(std::string_view& text) noexcept {
+  auto end = text.find(';');
+  if (end == text.npos) return {};
+  auto entity = text.substr(0, end);
+  text.remove_prefix(end + 1);
+  if (entity == "amp") return U'&';
+  if (entity == "lt") return U'<';
+  if (entity == "gt") return U'>';
+  if (entity == "quot") return U'"';
+  if (entity == "apos") return U'\'';
+  if (!entity.starts_with('#')) return {};
+
+  bool hex = entity.starts_with("#x");
+  auto digits = entity.substr(hex ? 2 : 1);
+  if (digits.empty()) return {};
+  uint32_t value = 0;
+  for (char digit : digits) {
+    uint32_t d = digit >= '0' && digit <= '9' ? (uint32_t)(digit - '0')
+        : hex && digit >= 'a' && digit <= 'f' ? (uint32_t)(digit - 'a' + 10)
+        : hex && digit >= 'A' && digit <= 'F' ? (uint32_t)(digit - 'A' + 10) : 16;
+    if (d == 16) return {};
+    value = std::min<uint32_t>(value * (hex ? 16 : 10) + d, 0x110000);  // Past the last character, and it stays there.
+  }
+  bool allowed = value == 0x9 || value == 0xA || value == 0xD || (value >= 0x20 && value <= 0xD7FF) ||
+      (value >= 0xE000 && value <= 0xFFFD) || (value >= 0x10000 && value <= 0x10FFFF);
+  if (!allowed) return {};
+  return (char32_t)value;
+}
+
+// Character data as XML 1.0 allows it without a DTD: no control character but tab and line ends, and every &
+// begins one of the five references that need no declaration or the number of a character that XML allows.
+bool characterData(std::string_view text) noexcept {
+  while (!text.empty()) {
+    auto c = (unsigned char)text[0];
+    text.remove_prefix(1);
+    if (c < 0x20 && !isSpace((char)c)) return false;
+    if (c == '&' && !takeReference(text)) return false;
+  }
+  return true;
+}
+
+// Takes = and a quoted value, which is character data without a tag in it.
+bool takeValue(std::string_view& xml, std::string_view& value) {
+  skipSpace(xml);
+  if (!xml.starts_with('=')) return false;
+  xml.remove_prefix(1);
+  skipSpace(xml);
+  if (xml.empty() || (xml[0] != '"' && xml[0] != '\'')) return false;
+  auto end = xml.find(xml[0], 1);
+  if (end == xml.npos) return false;
+  value = xml.substr(1, end - 1);
+  xml.remove_prefix(end + 1);
+  return !value.contains('<') && characterData(value);
+}
+
+// Removes the XML declaration, if the text starts with one: a version 1.x, then an encoding and a standalone
+// flag where present, in that order and nothing else. False for one written another way, and for any other
+// processing instruction, a style sheet's included: its name only begins with xml.
+bool takeDeclaration(std::string_view& xml) {
+  if (!xml.starts_with("<?")) return true;
+  xml.remove_prefix(2);
+  if (takeName(xml) != "xml") return false;
+  int last = -1;  // Of version, encoding and standalone, the one read last.
+  while (true) {
+    bool spaced = !xml.empty() && isSpace(xml[0]);
+    skipSpace(xml);
+    if (xml.starts_with("?>")) break;
+    auto name = takeName(xml);
+    std::string_view value;
+    if (!spaced || !takeValue(xml, value)) return false;
+    int field = name == "version" ? 0 : name == "encoding" ? 1 : name == "standalone" ? 2 : -1;
+    if (field <= last || (last < 0 && field != 0)) return false;
+    last = field;
+    if (field == 0) {
+      if (!value.starts_with("1.") || value.size() < 3 || value.find_first_not_of("0123456789", 2) != value.npos) return false;
+    } else if (field == 1) {
+      auto rest = value;
+      if (takeName(rest).empty() || !rest.empty() || value.contains(':') || value[0] == '_') return false;
+    } else if (value != "yes" && value != "no") {
+      return false;
+    }
+  }
+  xml.remove_prefix(2);
+  return last >= 0;
+}
+
+// Captures one named element, with an optional set of direct child captures.
+struct CheckedField {
+  std::string_view name;
+  std::span<CheckedField> children = {};
+  std::string_view content = {};
+  bool seen = false;
+  bool duplicate = false;
+  bool text = true; // The content holds no child elements.
+
+  bool unique() const noexcept { return seen && !duplicate; }
+  std::string_view leaf() const noexcept { return unique() && text ? content : std::string_view(); }
+};
+
+// Takes one element from the front of `xml`, as plain XML: tags with names and quoted attributes, each start
+// tag closed by its end tag in order, character data with references between them. A comment, a CDATA
+// section, a processing instruction and nesting past a few levels are refused.
+bool checkedElement(std::string_view& xml, int depth, std::span<CheckedField> fields) noexcept {
+  if (depth > 4 || !xml.starts_with('<')) return false;
+  xml.remove_prefix(1);
+  auto name = takeName(xml);
+  if (name.empty()) return false;
+  auto field = std::ranges::find(fields, name, &CheckedField::name);
+  while (true) {
+    bool spaced = !xml.empty() && isSpace(xml[0]);
+    skipSpace(xml);
+    if (xml.empty()) return false;
+    if (xml[0] == '>' || xml[0] == '/') break;
+    std::string_view value;
+    if (!spaced || takeName(xml).empty() || !takeValue(xml, value)) return false;
+  }
+  std::string_view content;
+  bool text = true;
+  if (xml[0] == '/') {
+    if (!xml.starts_with("/>")) return false;
+    xml.remove_prefix(2);
+  } else {
+    xml.remove_prefix(1);
+    auto begin = xml.data();
+    auto children = field == fields.end() ? std::span<CheckedField>() : field->children;
+    while (true) {
+      auto markup = xml.find('<');
+      if (markup == xml.npos || !characterData(xml.substr(0, markup))) return false;
+      xml.remove_prefix(markup);
+      if (xml.starts_with("</")) break;
+      if (!checkedElement(xml, depth + 1, children)) return false;
+      text = false;
+    }
+    content = std::string_view(begin, (size_t)(xml.data() - begin));
+    xml.remove_prefix(2);
+    if (takeName(xml) != name) return false;
+    skipSpace(xml);
+    if (!xml.starts_with('>')) return false;
+    xml.remove_prefix(1);
+  }
+  if (field != fields.end()) {
+    field->duplicate = field->seen;
+    field->seen = true;
+    field->content = content;
+    field->text = text;
+  }
+  return true;
+}
+
+bool checkedDocument(std::string_view xml, std::string_view name, std::span<CheckedField> children) noexcept {
+  xml = trim(xml);
+  if (!takeDeclaration(xml)) return false;
+  skipSpace(xml);
+  CheckedField root{name, children};
+  return checkedElement(xml, 0, std::span(&root, 1)) && root.seen && trim(xml).empty();
+}
+
+std::string_view plainLeaf(const CheckedField& field) noexcept {
+  auto text = trim(field.leaf());
+  return text.contains('&') ? std::string_view() : text;
+}
+
 } // namespace
+
+std::string textOf(std::string_view text) {
+  std::string result;
+  while (!text.empty()) {
+    auto amp = text.find_first_of("&<");
+    result.append(text.substr(0, amp));
+    if (amp == text.npos) break;
+    if (text[amp] != '&') badList();
+    text.remove_prefix(amp + 1);
+    auto scalar = takeReference(text);
+    if (!scalar) badList();
+    result += una::utf32to8(std::u32string_view(&*scalar, 1));
+  }
+  return result;
+}
 
 std::string encode(std::string_view bytes, bool keepSlash) {
   constexpr std::string_view hex = "0123456789ABCDEF";
@@ -146,7 +323,8 @@ std::string scalar(std::string_view xml, std::string_view envelope, std::string_
 
 bool isError(std::string_view xml) {
   xml = skipDeclaration(xml);
-  return xml.starts_with("<Error>") || xml.starts_with("<Error ");
+  constexpr std::string_view root = "<Error";
+  return xml.starts_with(root) && xml.size() > root.size() && (xml[root.size()] == '>' || isSpace(xml[root.size()]));
 }
 
 ObjectStore::Page parseList(std::string_view xml) {
@@ -200,6 +378,32 @@ std::string_view errorCode(std::string_view xml) {
     // A truncated or non-XML error response still has an HTTP status.
   }
   return {};
+}
+
+ErrorFields wholeError(std::string_view xml) noexcept {
+  CheckedField fields[] = {{"Code"}, {"Region"}};
+  if (!checkedDocument(xml, "Error", fields)) return {};
+  auto code = plainLeaf(fields[0]);
+  if (code.empty()) return {};
+  return {code, plainLeaf(fields[1])};
+}
+
+std::string_view stsErrorCode(std::string_view xml) noexcept {
+  CheckedField code{"Code"};
+  CheckedField error{"Error", std::span(&code, 1)};
+  if (!checkedDocument(xml, "ErrorResponse", std::span(&error, 1)) || !error.unique()) return {};
+  return plainLeaf(code);
+}
+
+std::optional<StsFields> stsFields(std::string_view xml) noexcept {
+  CheckedField keys[] = {{"AccessKeyId"}, {"SecretAccessKey"}, {"SessionToken"}, {"Expiration"}};
+  CheckedField arn{"Arn"};
+  CheckedField fields[] = {{"Credentials", keys}, {"AssumedRoleUser", std::span(&arn, 1)}};
+  CheckedField result{"AssumeRoleWithWebIdentityResult", fields};
+  if (!checkedDocument(xml, "AssumeRoleWithWebIdentityResponse", std::span(&result, 1)) ||
+      !result.unique() || !fields[0].unique() || !fields[1].unique() || trim(arn.leaf()).empty() ||
+      std::ranges::any_of(keys, [](const CheckedField& key) { return trim(key.leaf()).empty(); })) return {};
+  return StsFields{keys[0].leaf(), keys[1].leaf(), keys[2].leaf(), keys[3].leaf(), arn.leaf()};
 }
 
 } // namespace luxir::s3

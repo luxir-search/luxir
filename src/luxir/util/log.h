@@ -80,9 +80,11 @@ public:
   bool allow(uint64_t& skipped) noexcept {
     int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
+    // A zero gap turns limiting off at once: a deadline set under an earlier,
+    // longer gap must not keep holding lines back.
+    int64_t gap = settings().rateLimitMs.load(std::memory_order_relaxed);
     int64_t due = next.load(std::memory_order_relaxed);
-    if (now < due || !next.compare_exchange_strong(due, now + settings().rateLimitMs.load(std::memory_order_relaxed),
-                                                   std::memory_order_relaxed)) {
+    if (gap > 0 && (now < due || !next.compare_exchange_strong(due, now + gap, std::memory_order_relaxed))) {
       held.fetch_add(1, std::memory_order_relaxed);
       return false;
     }

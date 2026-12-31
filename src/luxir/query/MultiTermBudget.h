@@ -41,11 +41,14 @@ struct MultiTermLimits {
 // not scheduling; work can pass a limit by at most one slice per concurrent scan.
 class MultiTermBudget : public ScanAllowance {
   MultiTermLimits limits;
+  // The budget that has the limits when this one is a share of it.
+  MultiTermBudget* whole;
   std::atomic<int64_t> examined{0};
   std::atomic<int64_t> postings{0};
 
 public:
-  explicit MultiTermBudget(MultiTermLimits limits = {}) : limits(limits) {}
+  explicit MultiTermBudget(MultiTermLimits limits = {}, MultiTermBudget* whole = nullptr)
+      : limits(limits), whole(whole) {}
 
   const MultiTermLimits& getLimits() const noexcept { return limits; }
 
@@ -63,6 +66,20 @@ public:
     return postings.load(std::memory_order_relaxed);
   }
 
+  // A share tracks its own charges for refunding. Admission uses the balance
+  // of the budget that enforces the request's limits.
+  int64_t remainingTerms() const noexcept {
+    if (whole) return whole->remainingTerms();
+    return limits.maxTermsExamined > 0 ? std::max<int64_t>(0, limits.maxTermsExamined - termsExamined())
+                                      : std::numeric_limits<int64_t>::max();
+  }
+
+  int64_t remainingPostings() const noexcept {
+    if (whole) return whole->remainingPostings();
+    return limits.maxPostings > 0 ? std::max<int64_t>(0, limits.maxPostings - postingsCharged())
+                                  : std::numeric_limits<int64_t>::max();
+  }
+
   // Work can pass the limit by at most one slice per concurrent scan.
   // A future deadline/cancel poll gets a ~50 us interval.
   static constexpr int64_t SCAN_SLICE = 4096;
@@ -71,6 +88,7 @@ public:
 
   int64_t charge(int64_t visited) override {
     int64_t total = examined.fetch_add(visited, std::memory_order_relaxed) + visited;
+    if (whole) return whole->charge(visited);
     if (total > limits.maxTermsExamined) return 0;
     // Avoid overflow when the configured limit is INT64_MAX.
     return std::min(SCAN_SLICE - 1, limits.maxTermsExamined - total) + 1;
@@ -80,7 +98,14 @@ public:
 
   [[nodiscard]] bool chargePostings(int64_t count) {
     int64_t total = postings.fetch_add(count, std::memory_order_relaxed) + count;
+    if (whole) return whole->chargePostings(count);
     return limits.maxPostings <= 0 || total <= limits.maxPostings;
+  }
+
+  // Gives the whole back what this share has charged.
+  void refund() noexcept {
+    whole->examined.fetch_sub(termsExamined(), std::memory_order_relaxed);
+    whole->postings.fetch_sub(postingsCharged(), std::memory_order_relaxed);
   }
 
   [[noreturn]] void throwTermsExamined(std::string_view what) const {

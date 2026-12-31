@@ -68,6 +68,8 @@ TEST_F(ExecutionHierarchyTest, exposedDemandScalesConsumerHints) {
   EXPECT_DOUBLE_EQ(250, exposed.sparedWork);
   demand.expectedCandidates = -1;
   EXPECT_DOUBLE_EQ(-1, demand.exposedTo(250, 1000).expectedCandidates);
+  // 86 * (51 / 86.0) is a little more than 51.
+  EXPECT_EQ(51, Query::Demand::fromLeadCost(86).exposedTo(51, 86).candidates);
 }
 
 TEST_F(ExecutionHierarchyTest, termPlanBuildsAllRecordedProducts) {

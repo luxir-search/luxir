@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <deque>
 #include <limits>
@@ -224,6 +225,59 @@ TEST_F(DisMaxFloorForwardingTest, floorReachesPerFieldDisjuncts) {
   ASSERT_EQ(off.hits.size(), on.hits.size());
   EXPECT_EQ(off.hits[0].doc, on.hits[0].doc);
   EXPECT_LT(on.visited, off.visited);
+}
+
+// At positive tie the per-field disjunctions are flattened into one grouped
+// MaxScore: the same docs with the same score bits as the unflattened dis_max
+// scored exhaustively, while a demoted term no longer has to be visited.
+TEST_F(DisMaxFloorForwardingTest, flattenedPositiveTieKeepsScoreBits) {
+  struct Unflattened {
+    Unflattened() { BooleanQuery::DisjunctionTestFlags::disableDisMaxFlatteningForTests = true; }
+    ~Unflattened() { BooleanQuery::DisjunctionTestFlags::disableDisMaxFlatteningForTests = false; }
+  };
+  int iterations = (int)std::min<int64_t>(300, LuxirTest::scaleTestWork(300));
+  for (int it = 0; it < iterations; it++) {
+    MemPool pool;
+    float tie = std::array{0.1f, 0.3f, 0.7f}[rng() % 3];
+    Query* query = randomDisMax(pool, tie);
+    int32_t k = std::array{1, 10, 50}[rng() % 3];
+    TopK expected;
+    {
+      Unflattened guard;
+      expected = run(*query, k, false);
+    }
+    SCOPED_TRACE(::testing::Message() << "iteration " << it << " tie " << tie);
+    for (bool pruning : {false, true}) {
+      TopK actual = run(*query, k, pruning);
+      ASSERT_EQ(expected.hits.size(), actual.hits.size());
+      for (size_t i = 0; i < expected.hits.size(); i++) {
+        EXPECT_EQ(expected.hits[i].doc, actual.hits[i].doc);
+        EXPECT_EQ(std::bit_cast<uint32_t>(expected.hits[i].score),
+                  std::bit_cast<uint32_t>(actual.hits[i].score));
+      }
+    }
+  }
+
+  MemPool pool;
+  auto fieldQuery = [&](const char* field) -> Query* {
+    auto terms = pool.make_span<Query*>(3);
+    terms[0] = pool.make<TermQuery>(field, "t0");
+    terms[1] = pool.make<TermQuery>(field, "t1");
+    terms[2] = pool.make<TermQuery>(field, "t60");
+    return pool.make<BooleanQuery>(std::span<Query*>{}, terms,
+                                   std::span<Query*>{}, std::span<Query*>{});
+  };
+  Query* parts[] = {fieldQuery("title_w"), fieldQuery("body_w")};
+  auto* dismax = DisMaxQuery::make(pool, parts, 0.3f);
+  TopK flat = run(*dismax, 1, true);
+  TopK nested;
+  {
+    Unflattened guard;
+    nested = run(*dismax, 1, true);
+  }
+  ASSERT_EQ(1u, flat.hits.size());
+  EXPECT_EQ(nested.hits[0].doc, flat.hits[0].doc);
+  EXPECT_LT(flat.visited, nested.visited);
 }
 
 }  // namespace

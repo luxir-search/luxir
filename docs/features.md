@@ -115,6 +115,16 @@ whole machine. Designed from the start for parallelism on modern hardware.
 - **SIMD codecs** for postings and numeric data (FastPFOR-based bit-packing,
   StreamVByte), roaring-style two-level bitsets for document sets, and BM25
   hot loops written to auto-vectorize.
+- **Numeric column compression:** Each 4096-value block of a numeric
+  column picks the smallest of frame-of-reference with a linear fit,
+  frame-of-reference with patched outliers, a per-block dictionary (status codes), run lengths (sorted
+  or clustered columns) and, for float and double fields, ALP decimal
+  scaling (prices stored as doubles pack like the integers they came from).
+  Every encoding is lossless. Range filters compare packed values without
+  decoding them in constant FOR, dictionary and ALP blocks of up to 32
+  bits and settle run-length blocks per run; metrics, range
+  facets, date histograms and int term facets take constant blocks and
+  runs whole and count dictionary codes instead of decoding values.
 - **Segment pruning.** Field presence and bounds let root weights skip segments
   where their query cannot match. When every segment excludes a root and its
   context needs no whole-index preparation, planning skips construction of
@@ -125,7 +135,7 @@ whole machine. Designed from the start for parallelism on modern hardware.
   work while preserving exact top-k results.
 - **Sort pruning:** Field-sorted top-k queries skip whole blocks of values
   that cannot be competitive. Per-block min/max zone maps enable pruning
-  even without a points (BKD) index.
+  even without a points (BKD) index, also when some documents have no value.
 - **Range pruning:** Numeric ranges and value sets skip irrelevant column
   blocks, accept fully covered blocks, and inspect only the values that
   need it: crossing blocks are split by their 512-value leaf zones, and
@@ -228,7 +238,8 @@ clauses, as non-scoring filters, as facet domains, and as fusion sources.
 Anywhere a query goes, it can be a structured object or an expression string.
 
 - `match` (analyzed, AND/OR operator, minimum-match; numeric and date
-  equality through columns), `phrase` (positional, with slop), `boolean`
+  equality through columns), `phrase` (positional, with slop),
+  `match_phrase_prefix` (a phrase whose last word is a prefix), `boolean`
   (required, optional, prohibited, and filter clauses with minimum-match),
   `any_of` (exact value-set membership), `exists`, and match-all.
 - `range` over numeric, date, string, ID, and text fields, either side open.
@@ -237,9 +248,13 @@ Anywhere a query goes, it can be a structured object or an expression string.
   (`NOW/DAY-30DAYS`, `2024-06-25||+2d/d`) with a request-stable `NOW`,
   evaluated in a request time zone (IANA name or fixed offset).
 - `prefix`, `wildcard` (`*` and `?`), `regex` (anchored whole-term), and
-  `fuzzy` (edit distance up to 2, with blended scoring so a rare misspelling
-  never outranks the exact term; fuzzy clauses take part in block-max pruning
-  like any other clause). Prefix, wildcard, regex, and TEXT/STRING/ID `match`
+  `fuzzy` (edit distance up to 2 in Unicode code points, an adjacent
+  transposition counting as one edit; Elasticsearch-style `fuzziness`
+  (`AUTO`, `AUTO:low,high`); blended scoring by default so a rare misspelling
+  never outranks the exact term, with `top_terms`, `top_terms_boost`, and
+  `constant_score` rewrites; fuzzy clauses take part in block-max pruning
+  like any other clause). `match` takes `fuzziness` too, making each analyzed
+  term fuzzy. Prefix, wildcard, regex, and TEXT/STRING/ID `match`
   take an opt-in `case_insensitive` flag. Match scores case variants as one word,
   with the exact case of the query preferred slightly, weighted term frequency
   summed before BM25 saturation, and shared statistics. The others keep constant
@@ -263,7 +278,7 @@ Anywhere a query goes, it can be a structured object or an expression string.
 - Request `min_score` (Elasticsearch-style): documents scoring below it are
   dropped from the returned list, the exact count, and facet and metric
   domains alike.
-- `knn` dense vector search, `sparse` dot-product search, `geo_box`,
+- `knn` dense vector search, `sparse` dot-product search, `rank_feature`, `geo_box`,
   `geo_distance`, and `geo_polygon`.
 - `multi_match`: search one text across weighted fields. `combined`
   (default) scores TEXT fields sharing an analyzer and long-term policy as
@@ -280,7 +295,18 @@ Anywhere a query goes, it can be a structured object or an expression string.
   a boolean disjunction. Duplicate queries contribute separately.
 - `simple_query`: a syntax for end-user input that never fails to parse (`+`/`-`, `|`,
   quoted phrases with `~N` slop, grouping, trailing-`*` prefix, `~N` fuzzy
-  terms, and `field:value` terms against an allowlist).
+  terms). Fields take weights. [Qualifiers](guide/query-reference.md#qualifiers)
+  allow `name:value` terms: listed fields, patterns such as `*_attr`, or names of
+  your own such as `year:1965`, which can search several fields or filter without
+  scoring.
+- [Typo tolerance](guide/typo-tolerance.md) in `simple_query`: misspelled words
+  (`blaed runer`), and words that are split or joined differently (`wifi`, `wi-fi`,
+  `wi fi`), ranked behind what was typed. Word lengths, digits that must not
+  change and words to leave alone are configurable, for each field too.
+- [Instant search](guide/instant-search.md) with `instant_query`: the same syntax for
+  results while someone types. Completes the word at the caret, tolerates typos in it
+  too, needs all words, each in its best field, boosts by popularity and recency, and
+  goes on with documents that lack a word if a list has few results.
 - `expr`, the [query language](guide/query-language.md) for developers: a
   bare string anywhere the JSON API takes a query. Fielded terms and phrases,
   AND/OR/NOT with real precedence, `+`/`-`, ranges (`year_i:[1960 TO 1970}`)
@@ -306,6 +332,8 @@ Anywhere a query goes, it can be a structured object or an expression string.
 - Sorting by column values, query score, value expressions
   (`popularity_i + score * $weight`), and reader order; ascending or
   descending; lexicographic over several keys; `offset` and `limit` paging.
+  Elasticsearch-style `missing` (`_first`, `_last`, or a literal value) and
+  multi-value `mode` (`min`, `max`, `sum`, `avg`, `median`) per sort clause.
 - [Grouping](guide/searching.md#collapsing-results): `collapse` returns one
   document per distinct key (one result per product, for example), with exact
   group and document totals on request. The displayed member can differ from
@@ -331,11 +359,14 @@ Anywhere a query goes, it can be a structured object or an expression string.
   The output pipes straight back into NDJSON ingest.
 - Hybrid fusion: weighted reciprocal rank fusion, or weighted linear fusion
   of normalized scores (min-max, L1, L2, max, z-score, DBSF, fixed bounds,
-  sigmoid, or raw, set per source), over named sources with shared and
-  per-source filters, `limit` and `offset` over the fused list, and facets and
+  sigmoid, or raw, set per source) combined by sum, CombMNZ, CombANZ, max,
+  min, median, or the arithmetic, geometric or harmonic mean, with a choice
+  of what a source that missed a document contributes, over named sources
+  with shared and per-source filters, `limit` and `offset` over the fused
+  list, per-hit per-source scores and ranks on request, and facets and
   metrics over the fused candidate set.
-- A warnings channel: declared degradations (a clamped fuzzy distance, a
-  skipped calendar bucket) carry a code and a message in the response instead
+- A warnings channel: declared degradations (a clamped fuzzy distance,
+  truncated fuzzy expansions, a skipped calendar bucket) carry a code and a message in the response instead
   of silently changing the query.
 - Opt-in execution profiles (`profile: true`) with per-segment strategy,
   inputs, and timing for instrumented operations (string facets today), and
@@ -351,10 +382,14 @@ Anywhere a query goes, it can be a structured object or an expression string.
   order with zero counts included, daylight-saving changes handled.
 - Nesting: sub-facets under buckets, metrics per bucket, and a ranked
   `top_docs` (or `fusion`) list per bucket, all in one request.
-- Expression metrics: `avg`, `sum`, `min`, `max`, distinct counts
-  (`cardinality`), `percentile`, and exact `percentile_rank` over value
+- Expression metrics: `avg`, `sum`, `min`, `max`, value counts
+  (`value_count`), distinct counts (`cardinality`), `percentile`, and exact `percentile_rank` over value
   expressions (`sum(price_f * qty_i) / sum(qty_i)`), at query level or per
   bucket; facets can sort by a named metric.
+- [Mergeable sketch states](guide/faceting.md#mergeable-sketch-states):
+  `percentile_state` and `cardinality_state` export versioned t-digest and
+  distinct-count states, and `percentile_merge` / `cardinality_merge` merge
+  states from other collections or shards server-side.
 - Easy [multi-select navigation](guide/faceting.md#easy-multi-select-with-selected):
   put choices in each facet's `selected` array. Luxir builds the filters and
   automatically counts alternatives with the other facets' selections applied.
@@ -365,6 +400,10 @@ Anywhere a query goes, it can be a structured object or an expression string.
   instead.
 - Facet controls: limit, mincount, and a missing bucket. Counts are exact by
   default.
+- [Bucket order and paging](guide/faceting.md#bucket-order-and-paging): sort
+  field facets by count, value, or metrics, page through values in value
+  order with `after`, and page through key tuples of several fields with
+  [composite buckets](guide/faceting.md#composite-buckets).
 
 ## Vector search
 
@@ -407,11 +446,14 @@ Anywhere a query goes, it can be a structured object or an expression string.
 - `similarity` threshold in the metric's own space (maximum L2 distance,
   minimum dot product or cosine), with Elasticsearch `knn.similarity`
   semantics: below-threshold neighbors leave results, counts, and facets.
-- Deterministic: parallel vector search returns bit-identical results to a
-  serial run.
+- Exact vector search returns the same results in parallel and serial runs.
+  Approximate RaBitQ search can, rarely, differ between parallel runs because
+  its confidence pruning shares a bound across scan tasks; `max_parallel: 1`
+  makes it repeatable.
 - Sparse vector fields (`sparse_vector`) accept string keys and uint32 ids
   in one vocabulary. Document weights use binary16 precision. The `sparse`
-  query scores by dot product. See [Sparse vector](guide/query-reference.md#sparse-vector).
+  query scores by dot product, and `rank_feature` by a saturation, log or
+  sigmoid function of one dimension. See [Sparse vector](guide/query-reference.md#sparse-vector).
 
 ## Geo
 
@@ -454,10 +496,16 @@ Anywhere a query goes, it can be a structured object or an expression string.
 - Crash-safe commits: after a crash, Luxir reopens the last durable commit.
 - One writer per data directory, enforced by a lock; `--read-only` nodes serve
   a directory that another process is writing.
+- Index on a [shared filesystem](guide/operations.md#shared-filesystem) or on
+  [S3](guide/operations.md#direct-s3-writer-experimental) (experimental): a
+  writer can start, index, commit, and exit, and the next one with the same node
+  id continues from its last commit, on any machine. Only one writer at a time
+  can commit. While one is still running, a second one is refused on a shared
+  filesystem, and takes over on S3.
 - [Replication](guide/replication.md): followers keep a verified, continuously
   updated copy of a writer's collections and serve searches from it. Writes can
   wait until followers serve them, and reads can wait for a given commit.
-  Failover is manual (`luxir promote`).
+  `luxir promote` turns a follower's copy into a writer.
 - Background merging that parallelizes inside a single merge, admitted
   against a node-wide indexing-RAM budget. `--max-ram-mb` sizes the whole node
   from one number (25% of system or cgroup RAM by default).
@@ -476,7 +524,6 @@ Anywhere a query goes, it can be a structured object or an expression string.
 ## Status
 
 Luxir is pre-1.0 and moving fast; interfaces can change without
-back-compat. Each query runs on one node, and failover between replicas is
-manual. There is no distributed query execution or authentication. This page
-lists shipped capabilities; the [operations guide](guide/operations.md)
-states the deployment boundary and the current limitations.
+back-compat. There is no built-in authentication. This page lists shipped
+capabilities; the [operations guide](guide/operations.md) states the deployment
+boundary and the current limitations.
