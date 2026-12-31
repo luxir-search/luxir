@@ -28,7 +28,7 @@ public:
   // of equal keys average RUN or more. `changes`: neighbors that differ.
   static constexpr size_t RUN = 16;
   // What `changes` alone rules out. Each of the others changes the key at most twice.
-  static bool possible(size_t n, size_t changes) { return RUN * changes >= n && 3 * changes <= 2 * n; }
+  static bool possible(size_t n, size_t changes) { return n > 0 && RUN * changes >= n && 3 * changes <= 2 * n; }
   bool find(std::span<const int64_t> keys, size_t changes) {
     size_t n = keys.size();
     assert(n <= MAX_KEYS);

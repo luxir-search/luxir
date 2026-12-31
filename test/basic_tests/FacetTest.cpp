@@ -3,6 +3,7 @@
 
 #include <set>
 #include <gtest/gtest.h>
+#include <chrono>
 #include <latch>
 #include <mutex>
 #include <thread>
@@ -2651,25 +2652,31 @@ TEST_F(FacetTest, canceledFoldOfColumnMetricsEndsWithTheFailure) {
   // The caller waits in one facet while the only worker counts and folds the other.
   oneapi::tbb::global_control width(oneapi::tbb::global_control::max_allowed_parallelism, 2);
   auto caller = std::this_thread::get_id();
-  std::latch folding{1}, canceled{1};
+  std::latch folding{1};
   std::atomic<int> segments{0};
+  std::atomic<bool> canceled{false};
   Signal::listen("searchRootChildStart", [&](void*, void*, void*) -> void* {
     if (std::this_thread::get_id() != caller) return nullptr;
+    // Made ahead: taking its stack trace is slow.
+    RequestError error("sibling failure", "invalid_request");
     folding.wait();
-    req->tg->cancel();
-    canceled.count_down();
-    throw RequestError("sibling failure", "invalid_request");
+    throw error;
   });
   Signal::listen("facetFoldSegment", [&](void*, void*, void*) -> void* {
     if (segments.fetch_add(1) == 0) {
       folding.count_down();
-      canceled.wait();
+      auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while (!canceled && std::chrono::steady_clock::now() < until) {
+        canceled = oneapi::tbb::is_current_task_group_canceling();
+        std::this_thread::yield();
+      }
     }
     return nullptr;
   });
   helper.getSearchEngine().dispatch(*req.get(), -1, SearchEngine::Receiver::MAY_EXECUTE);
   Signal::unlisten("facetFoldSegment");
   Signal::unlisten("searchRootChildStart");
+  EXPECT_TRUE(canceled);
   EXPECT_FALSE(req->ok());
   EXPECT_EQ("sibling failure", req->errorMsg());
   EXPECT_LT(segments.load(), 4);
