@@ -641,6 +641,134 @@ TEST(DirectWriterTest, IdleCollectionRetiresWithoutASearch) {
   EXPECT_TRUE(poll([&] { return !store->probe(dataKey); }));
 }
 
+// Every listed page is a request, so a reopened writer serves before it lists
+// its index, and retires what older writers left after that.
+TEST(DirectWriterTest, ReopenServesBeforeItListsTheIndex) {
+  auto store = std::make_shared<RamObjectStore>(std::chrono::milliseconds(), 2);
+  fixtureReader = store->client();
+  auto clear = scope_guard([] { fixtureReader.reset(); });
+  Temp scratch;
+  CleanupTime time;
+  auto config = ramWriterConfig(scratch.path);
+  config.store.retention_ms = 100;
+  auto writer = std::make_unique<LuxirNode>(config, Mode::PULL, time.clock());
+  ASSERT_TRUE(add(*writer, "one"));
+  auto old = writer->getCollection("main")->getShard()->getSnapshots().snapshot();
+  auto tree = "t/t0/i/" + old->id.incarnation + '/';
+  auto dropped = tree + old->files.front().name;
+  ASSERT_TRUE(add(*writer, "two"));
+  ASSERT_TRUE(CollectionHelper(*writer).indexAll({}, UpdateMessage::COMMIT, 1).success);
+  auto live = writer->getCollection("main")->getShard()->getSnapshots().snapshot();
+  ASSERT_NE(old->files.front().name, live->files.front().name);
+  writer.reset();
+  ASSERT_TRUE(store->probe(dropped));
+
+  auto listed = [&] {
+    return std::ranges::any_of(store->takeRequests(), [&](const auto& request) {
+      return request.operation == RamObjectStore::LIST && request.key == tree;
+    });
+  };
+  store->takeRequests();
+  SignalGate sweep("orphanSweep", 1), swept("orphanSweepDone");
+  writer = std::make_unique<LuxirNode>(config, Mode::PULL, time.clock());
+  EXPECT_EQ(2u, searchRows(*writer).size());
+  ASSERT_TRUE(add(*writer, "three"));
+  ASSERT_TRUE(CollectionHelper(*writer).indexAll({}, UpdateMessage::COMMIT, 1).success);
+  ASSERT_TRUE(sweep.wait());
+  EXPECT_FALSE(listed());
+  EXPECT_TRUE(store->probe(dropped));
+
+  sweep.open();
+  ASSERT_TRUE(swept.wait());
+  EXPECT_TRUE(listed());
+  auto& registry = writer->getCollection("main")->getShard()->getSnapshots();
+  for (const auto& file : registry.snapshot()->files) EXPECT_TRUE(store->probe(tree + file.name)) << file.name;
+  time.advance(100);
+  registry.expire();
+  EXPECT_TRUE(poll([&] { return !store->probe(dropped); }));
+  for (const auto& file : registry.snapshot()->files) EXPECT_TRUE(store->probe(tree + file.name)) << file.name;
+  writer.reset();
+  LuxirNode reopened(config, Mode::PULL, time.clock());
+  EXPECT_EQ(3u, searchRows(reopened).size());
+}
+
+// A commit can replace a live-docs file the opened commit had, while a merge
+// that selected its generation has yet to open it.
+TEST(DirectWriterTest, SweepLeavesTheFilesOfARunningMerge) {
+  auto store = std::make_shared<RamObjectStore>();
+  fixtureReader = store->client();
+  auto clear = scope_guard([] { fixtureReader.reset(); });
+  Temp scratch;
+  CleanupTime time;
+  auto config = ramWriterConfig(scratch.path);
+  config.store.retention_ms = 100;
+  auto files = [](LuxirNode& node) {
+    std::set<std::string> names;
+    for (const auto& file : node.getCollection("main")->getShard()->getSnapshots().snapshot()->files) names.insert(file.name);
+    return names;
+  };
+  auto writer = std::make_unique<LuxirNode>(config, Mode::PULL, time.clock());
+  std::vector<Doc> docs;
+  for (auto id : {"one", "two", "three"}) docs.push_back(flatdoc("id", id, "text_w", "needle", "title_s", "t"));
+  ASSERT_TRUE(CollectionHelper(*writer).indexAll(docs, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(add(*writer, "four"));
+  auto undeleted = files(*writer);
+  ASSERT_TRUE(CollectionHelper(*writer).deleteById("one", UpdateMessage::COMMIT).success);
+  auto opened = files(*writer);
+  writer.reset();
+
+  SignalGate sweep("orphanSweep", 1), swept("orphanSweepDone"), merge("mergeStart", 1);
+  writer = std::make_unique<LuxirNode>(config, Mode::PULL, time.clock());
+  auto shard = writer->getCollection("main")->getShard();
+  shard->getReaderManager().idleAfterUs = 0;
+  auto merging = std::async(std::launch::async,
+                            [&] { return CollectionHelper(*writer).indexAll({}, UpdateMessage::COMMIT, 1).success; });
+  ASSERT_TRUE(merge.wait());
+  ASSERT_TRUE(CollectionHelper(*writer).deleteById("two", UpdateMessage::COMMIT).success);
+  auto current = files(*writer);
+  std::vector<std::string> replaced;
+  for (const auto& name : opened) if (!undeleted.contains(name) && !current.contains(name)) replaced.push_back(name);
+  ASSERT_EQ(1u, replaced.size());
+  auto liveDocs = "t/t0/i/" + shard->getSnapshots().snapshot()->id.incarnation + '/' + replaced.front();
+  sweep.open();
+  ASSERT_TRUE(swept.wait());
+  time.advance(100);
+  shard->getSnapshots().expire();
+  EXPECT_FALSE(poll([&] { return !store->probe(liveDocs); }, 1s));
+
+  merge.open();
+  EXPECT_TRUE(merging.get());
+  writer->collections().refreshSharedStorage(writer->getControlExecutor()).get();
+  EXPECT_EQ((std::vector<std::pair<std::string, std::string>>{{"four", "stored four"}, {"three", "t"}}), searchRows(*writer));
+  EXPECT_EQ(1u, shard->requireIndexWriter()->stats(false, false).segments);
+  // The writer lets go of it once the merge is done.
+  time.advance(100);
+  shard->getSnapshots().expire();
+  EXPECT_TRUE(poll([&] { return !store->probe(liveDocs); }));
+}
+
+TEST(DirectWriterTest, CloseWaitsForTheSweepAndSkipsItsListing) {
+  auto store = std::make_shared<RamObjectStore>();
+  fixtureReader = store->client();
+  auto clear = scope_guard([] { fixtureReader.reset(); });
+  Temp scratch;
+  auto config = ramWriterConfig(scratch.path);
+  auto writer = std::make_unique<LuxirNode>(config, Mode::PULL);
+  ASSERT_TRUE(add(*writer, "one"));
+  writer.reset();
+
+  SignalGate sweep("orphanSweep", 1), swept("orphanSweepDone");
+  writer = std::make_unique<LuxirNode>(config, Mode::PULL);
+  ASSERT_TRUE(sweep.wait());
+  auto closing = std::async(std::launch::async, [&] { writer.reset(); });
+  EXPECT_EQ(std::future_status::timeout, closing.wait_for(200ms));
+  sweep.open();
+  ASSERT_EQ(std::future_status::ready, closing.wait_for(10s));
+  EXPECT_TRUE(swept.calls().empty());
+  LuxirNode reopened(config, Mode::PULL);
+  EXPECT_EQ(1u, searchRows(reopened).size());
+}
+
 TEST(DirectWriterTest, SharedReservationFencesBothBootstrapOrders) {
   for (bool directWaits : {false, true}) {
     SCOPED_TRACE(directWaits);

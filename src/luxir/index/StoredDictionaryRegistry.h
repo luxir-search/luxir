@@ -6,13 +6,16 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include "StoredFieldIds.h"
 #include "luxir/reader/StoredChunkCodec.h"
 #include "luxir/schema/Schema.h"
 
 namespace luxir {
 
-// No indexing RAM charge for retained dictionaries. This mutex never nests
-// another lock: callers may already hold IndexWriter's publication/index locks.
+// What the stored fields of a collection's segments share: compression
+// dictionaries and field ids. No indexing RAM charge for retained dictionaries.
+// This mutex never nests another lock: callers may already hold
+// IndexWriter's publication/index locks.
 class StoredDictionaryRegistry {
 public:
   struct Token {
@@ -31,6 +34,7 @@ private:
   using Slots = std::map<std::string, Slot, std::less<>>;
   std::mutex mutex;
   Slots slots;
+  std::map<std::pair<std::string, std::string>, std::shared_ptr<StoredFieldIds>> fieldIds_;  // by space path and resource
   uint64_t nextEpoch = 0;
 
   static bool samePolicy(const StoredChunkFormat& a, const StoredChunkFormat& b) {
@@ -70,6 +74,19 @@ public:
     // Removed resources disappear; re-adding one gets a fresh epoch, so an
     // old training attempt cannot publish through an A -> B -> A change.
     slots.swap(next);
+  }
+
+  std::shared_ptr<StoredFieldIds> fieldIds(std::string_view spacePath, std::string_view resource) {
+    std::lock_guard lock(mutex);
+    auto& ids = fieldIds_[{std::string(spacePath), std::string(resource)}];
+    if (!ids) ids = std::make_shared<StoredFieldIds>();
+    return ids;
+  }
+
+  // For a collection that starts over without segments.
+  void clearFieldIds() {
+    std::lock_guard lock(mutex);
+    fieldIds_.clear();
   }
 
   std::optional<Token> token(std::string_view resource, const StoredChunkFormat& format) {

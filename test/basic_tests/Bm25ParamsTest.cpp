@@ -210,3 +210,14 @@ TEST_F(Bm25ParamsTest, resolvedViewShowsInheritedAndVariantValues) {
   EXPECT_EQ("2", text(reps["s"]["k1"]));
   EXPECT_FALSE(reps["s"].template get<glz::generic_sorted_u64::object_t>().contains("b"));
 }
+
+TEST(Bm25ScorerTest, lengthCodesScoredTogether) {
+  Similarity::BM25Scorer scorer(1.3f, 1.2f, 0.75f, 2.0f, 17.0f);
+  std::array<int32_t, 256> tf;
+  for (size_t code = 0; code < tf.size(); code++) tf[code] = code % 9 == 0 ? INT32_MAX : (int32_t)(code * 7 % 50);
+  std::array<float, 256> scores;
+  scorer.scoreCodes(tf, scores);
+  for (size_t code = 0; code < tf.size(); code++) {
+    EXPECT_EQ(scorer.score((float)tf[code], (int64_t)code), scores[code]) << code;
+  }
+}

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <functional>
 #include <span>
 #include <stdint.h>
 #include <string_view>
@@ -57,9 +58,12 @@ public:
   explicit SimilarTerms(MemPool& pool, size_t fields = 1, bool hasDeletes = false)
       : pool(pool), fields(fields), hasDeletes(hasDeletes) {}
 
-  // Adds one segment's range (see visitSimilar) and returns its summed docFreq.
+  // Adds one segment's range (see visitSimilar) and returns its summed docFreq. If terms are
+  // found by how they begin, `whole` can tell the edits of all of one. Otherwise what is similar
+  // as a whole was added before.
   template<bool Beginning = false>
-  int64_t add(TermsEnum& te, const SimilarRange& range, size_t field = 0, int32_t deletes = 0) {
+  int64_t add(TermsEnum& te, const SimilarRange& range, size_t field = 0, int32_t deletes = 0,
+              const std::function_ref<int(std::string_view)>* whole = nullptr) {
     int64_t docFreqs = 0;
     te.seekOrd(range.lo);
     for (int64_t ord = range.lo; ord < range.hi; ord++) {
@@ -71,7 +75,7 @@ public:
         if (!bytes.empty()) memcpy(copy, bytes.data(), bytes.size());
         std::string_view term(copy, bytes.size());
         found = index.emplace(term, (uint32_t)terms.size()).first;
-        terms.push_back({term, Beginning ? SimilarTerm::NO_EDITS : range.edits, SimilarTerm::NO_EDITS,
+        terms.push_back({term, !Beginning ? range.edits : whole ? (*whole)(term) : SimilarTerm::NO_EDITS, SimilarTerm::NO_EDITS,
                          pool.make_span_zeroed<Similarity::TermStats>(fields),
                          hasDeletes ? pool.make_span_zeroed<int64_t>(fields) : std::span<int64_t>()});
       }
@@ -79,7 +83,7 @@ public:
       if constexpr (Beginning) {
         term.beginningEdits = range.edits;
         // The whole search already visited every field and segment for this term.
-        if (term.edits != SimilarTerm::NO_EDITS) continue;
+        if (!whole && term.edits != SimilarTerm::NO_EDITS) continue;
       }
       auto& stats = term.stats[field];
       int32_t docFreq = te.docFreq();

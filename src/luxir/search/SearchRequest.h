@@ -44,6 +44,7 @@ class SearchResponse;
 class OwnershipRelation;
 class ProtobufSearchParser;
 class RootOp;
+struct TopDocsPinPlans;
 enum class SourceSelectionTiming { ORDERED, EARLY };
 
 // Cumulative count of emitter pauses caused by reply() flow control.
@@ -141,6 +142,10 @@ public:
   // min_commit wait. Its queue wait runs from here to execution.
   std::chrono::steady_clock::time_point ready;
   bool counting = false;
+  // Its searchShape() if the scheduler places it, else zero.
+  uint64_t shape = 0;
+  // Where it runs, for the metrics.
+  std::optional<MetricStage> placement;
   // Every returned document must have a stored _source (an export): one without
   // fails the request instead of coming back null.
   bool requireSource = false;
@@ -159,6 +164,7 @@ public:
   std::shared_ptr<QueryPruning> pruning;
   std::shared_ptr<TermHeadsSearch> similarTerms;  // The same for all query trees.
   std::shared_ptr<WordRowsSearch> wordRows;
+  std::shared_ptr<ColumnCodesSearch> columnCodes;
   const ReqProto& proto;            // borrowed non-owning view over the request bytes
   google::protobuf::Arena& arena;   // engine object allocator (NOT proto storage)
   std::shared_ptr<IndexReader> reader;
@@ -224,6 +230,7 @@ public:
   logs::DeferredLog deferredLogs;
   // Optional sink for explain; filled by actual parse/lowering, never execution.
   std::vector<std::string>* resolvedFields = nullptr;
+  TopDocsPinPlans* pinPlans = nullptr;
 
   // Record the latched cause once on the final response. A paused emitter may
   // be assembling that response, so both entry points take mutex.
@@ -308,7 +315,7 @@ public:
   /// transport must invoke `resume` exactly once when the connection drains
   /// below its low-water mark (or immediately on error - the producer's next
   /// reply() then observes CANCEL).  Which thread fires it is the transport's
-  /// placement choice (HTTP uses its connection shard except for value 1;
+  /// placement choice (HTTP uses its connection shard if the search ran there;
   /// gRPC uses an arena worker); producers must not assume one.
   /// The default is for transports without flow control: resume immediately.
   virtual void resumeWhenDrained(std::function<void()> resume) { resume(); }
@@ -374,13 +381,10 @@ public:
 
   // --- Rounds ---------------------------------------------------------------
   //
-  // A list whose query has a further step, and that found too few documents
-  // for this one, leaves its results out and asks to run again.  When nothing
-  // of the request runs any more, such lists run in a further round: a body of
-  // their own that leaves the other results as they are.
+  // A list can leave its results out and ask to run again. Once the current
+  // work drains, a new round runs those lists and their children.
   void runAgain(ListStep& list) {
     std::lock_guard<std::mutex> lock(mutex);
-    list.step++;
     repeats.push_back(&list);
   }
 

@@ -254,7 +254,7 @@ public:
   virtual uint32_t segmentTypeParameters() const { return 0; }
 
   // TODO: check standard on cast of int to bool (check generated code too)
-  bool indexed() { return (bool) (flags_ & INDEX_DOCS); }
+  bool indexed() const { return (bool) (flags_ & INDEX_DOCS); }
 
   bool rangeIndexed() const { return (bool) (flags_ & INDEX_RANGE); }
 
@@ -386,6 +386,12 @@ public:
   TextFieldType(std::string_view name, int flags = INDEX_DOCS_FREQS_POSITIONS,
                 std::string_view tokenizer = "whitespace", std::vector<std::string> filters = {});
   void signatureProps(SignatureProps& out) const override;
+  uint64_t analysisFingerprint() const {
+    return indexed() && !isPluginOutput() ? analyzer_->fingerprint(longTerms) : 0;
+  }
+  bool matchesAnalysisFingerprint(uint64_t fingerprint) const {
+    return fingerprint && fingerprint == analysisFingerprint();
+  }
 
   // Whether a text has the same terms in a field of the other type.
   bool analyzesLike(const TextFieldType& other) const {

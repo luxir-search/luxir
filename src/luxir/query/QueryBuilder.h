@@ -636,9 +636,6 @@ public:
             field));
       }
       auto encoded = values.numerics();
-      if (encoded.size() == 1) {
-        return pool.make<NumericPredicateQuery>(field, encoded[0], encoded[0]);
-      }
       auto intervals = pool.make_span<PointsReader::ValueRange>(encoded.size());
       size_t intervalCount = 0;
       for (int64_t value : encoded) {
@@ -651,8 +648,12 @@ public:
           intervals[intervalCount++] = {value, value};
         }
       }
+      // Members without a gap are a range, which compares and prices better.
+      if (intervalCount == 1) {
+        return pool.make<NumericPredicateQuery>(field, intervals[0].lo, intervals[0].hi);
+      }
       return pool.make<NumericPredicateQuery>(
-          field, encoded, intervals.first(intervalCount));
+          field, encoded, intervals.first(intervalCount), NumericPredicateQuery::makeMemberBits(pool, encoded));
     }
 
     assert(values.termBacked());
@@ -1471,10 +1472,11 @@ private:
 
   Query* buildPhrasePrefix(const ResolvedFieldHandle& target, std::span<const std::string_view> tokens,
       std::span<const int64_t> positions, int32_t slop, int32_t maxExpansions,
-      PhraseAnchors anchors = {}, std::string_view endColumn = {}, Query* limitFallback = nullptr);
+      PhraseAnchors anchors = {}, std::string_view endColumn = {}, Query* limitFallback = nullptr,
+      std::optional<float> prefixLengthWeight = {});
 
 public:
-  Query* createOpenPhrasePrefix(std::string_view field, std::string_view text);
+  Query* createOpenPhrasePrefix(std::string_view field, std::string_view text, std::optional<float> prefixLengthWeight = {});
 
   Query* createMarkedPhrase(const ResolvedFieldHandle& target,
                             std::span<const std::string_view> values,

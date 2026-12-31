@@ -10,8 +10,8 @@
 
 namespace luxir {
 
-// Binds whole parts of several segments on cached images in one shared round,
-// before their readers pin them one at a time. A resident part is pinned in
+// Binds parts, or slices of parts, of several segments on cached images in one
+// shared round, before their readers pin them one at a time. A resident part is pinned in
 // place; the others are required together and adopted into the scope, so each
 // reader's own pin then finds its bytes held. Best effort: a part that cannot
 // be pinned or read here is left to the reader's demand path, which reports
@@ -28,6 +28,8 @@ public:
   SharedPartRound& operator=(const SharedPartRound&) = delete;
 
   void add(SegmentCore& core, field_parts::Slice slice, PartKind kind) noexcept;
+  // Whether any part added so far was not resident.
+  bool misses() const { return required != 0; }
   // Submits the misses, waits for them and adopts what arrived. Returns the parts required.
   size_t finish();
 };

@@ -29,9 +29,11 @@ class StoredFieldsMetadata {
   const StoredDictionaryResource* openDictionary(bool residentOnly) const;
 
 public:
+  // Empty for an id that no doc of this segment uses.
   std::span<const PackedTerm> fieldNames() const noexcept { return names; }
   bool sourceBacked(size_t fid) const noexcept { return fid < backed.size() && backed[fid]; }
   int32_t fieldId(std::string_view name) const {
+    if (name.empty()) return -1;
     for (size_t i = 0; i < names.size(); ++i) {
       if (names[i] == name) return (int32_t)i;
     }

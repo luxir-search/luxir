@@ -83,6 +83,11 @@ struct FieldRecordHeader {
   int64_t numValues = 0;  // Values in the column, zero without a column.
   field_parts::IndexedTotals indexedTotals;  // Zero for an unindexed field.
   field_parts::Bounds bounds;  // Value range for pruning, if available.
+  uint64_t analysisFingerprint = 0;  // Unknown or mixed when zero.
+
+  static bool hasAnalysisFingerprint(FieldType::Type type, FieldType::flag_type flags) noexcept {
+    return type == FieldType::TEXT && (flags & FieldType::INDEX_DOCS);
+  }
 
   field_parts::ColumnKind columnKind() const noexcept {
     return parts.has(FieldPart::COLUMN) ? field_parts::columnKind(type, flags) : field_parts::ColumnKind::NONE;
@@ -159,16 +164,17 @@ private:
   DecodedFieldRecord(const FieldRecordHeader& header, int32_t ordinal);
   DecodedFieldRecord(const DecodedFieldRecord&) = delete;
 
-  // The table follows the fixed record. Totals and bounds require 8-byte alignment.
+  // The table follows the fixed record. Totals, fingerprints and bounds need 8-byte alignment.
   static uint32_t totalsOffset(FieldPartSet parts) noexcept {
     return (uint32_t)alignUp(sizeof(DecodedFieldRecord) + parts.size() * sizeof(PartOffset), alignof(uint64_t));
   }
 
-  static uint32_t boundsOffset(FieldPartSet parts, FieldType::flag_type flags) noexcept {
-    return totalsOffset(parts) + ((flags & FieldType::INDEX_DOCS) ? sizeof(field_parts::IndexedTotals) : 0);
+  static uint32_t boundsOffset(FieldPartSet parts, FieldType::Type type, FieldType::flag_type flags) noexcept {
+    return totalsOffset(parts) + ((flags & FieldType::INDEX_DOCS) ? sizeof(field_parts::IndexedTotals) : 0)
+        + (FieldRecordHeader::hasAnalysisFingerprint(type, flags) ? sizeof(uint64_t) : 0);
   }
 
-  uint32_t boundsOffset() const noexcept { return boundsOffset(parts, flags); }
+  uint32_t boundsOffset() const noexcept { return boundsOffset(parts, type, flags); }
 
   template <class T>
   const T& at(uint32_t offset) const noexcept {
@@ -206,6 +212,10 @@ public:
   const field_parts::IndexedTotals& indexedTotals() const noexcept {
     static constexpr field_parts::IndexedTotals empty;
     return (flags & FieldType::INDEX_DOCS) ? at<field_parts::IndexedTotals>(totalsOffset(parts)) : empty;
+  }
+
+  uint64_t analysisFingerprint() const noexcept {
+    return FieldRecordHeader::hasAnalysisFingerprint(type, flags) ? at<uint64_t>(boundsOffset() - sizeof(uint64_t)) : 0;
   }
 
   // Every doc with the field has exactly one term, so no doc is in two postings lists.

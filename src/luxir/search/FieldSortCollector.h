@@ -5,6 +5,7 @@
 
 #include "luxir/query/PostingsUnion.h"
 #include "luxir/search/Collector.h"
+#include "luxir/search/MatchKeyComparator.h"
 #include "luxir/search/SortField.h"
 #include "luxir/util/heap.h"
 #include "luxir/util/luxir_util.h"
@@ -103,6 +104,8 @@ public:
       : descriptor(descriptor) {
       if (descriptor.getKind() == SortClause::COLUMN) {
         comparator = descriptor.getSortField().createComparator(*reader);
+      } else if (descriptor.getKind() == SortClause::MATCH) {
+        comparator = std::make_unique<MatchKeyComparator>(descriptor.getMatchOrder(), descriptor.getOrder() == SortField::DESC);
       } else if (descriptor.getKind() == SortClause::EXPR) {
         expr = std::make_unique<ExprState>();
         expr->fields.resize(descriptor.getValueProgram().nodes.size());
@@ -203,10 +206,14 @@ public:
   // tiedTail marks the latter: gathered keys settle everything but primary
   // ties, which walk clauses 1..n against the bottom, and admissions copy
   // those clauses into the slot beside the key. tailDoc is the doc those reads
-  // last positioned tail columns at (rewind on a backward read).
+  // last positioned tail columns at (rewind on a backward read). The second
+  // clause can be ahead of it, at gatheredDoc, the last whose key was gathered.
+  // So a driver may go on behind gatheredDoc or go back before tailDoc, but not
+  // return to a doc between them, which positionTail asserts.
   FieldComparator* keyColumn = nullptr;
   bool tiedTail = false;
   int32_t tailDoc = -1;
+  int32_t gatheredDoc = -1;
   bool hasExpr = false;
   bool needsScores = true;
   bool needsSort = true;
@@ -433,6 +440,7 @@ public:
     segmentWalkCard = 0;
     segmentMaxDoc = segment.maxDoc();
     tailDoc = -1;
+    gatheredDoc = -1;
     currentSegment = &segment;
     seedRuns.clear();
     seedRoundRuns.clear();
@@ -667,7 +675,7 @@ public:
                                                 Query::ExecutionUse::MATCH_WINDOWS);
   }
 
-  // COLUMN comparators bake direction into their stored values (sortMultiplier).
+  // COLUMN and MATCH comparators bake direction into their stored values.
   // SCORE, DOC, and EXPR apply direction in this clause walk.
   template <bool Member = false>
   int compareRank(const SortDoc& docA, const SortDoc& docB,
@@ -678,6 +686,7 @@ public:
       int cmp = 0;
       switch (clause.descriptor.getKind()) {
         case SortClause::COLUMN:
+        case SortClause::MATCH:
           if (source == CompareSource::CURRENT_DOC) {
             if constexpr (Member) {
               cmp = clause.comparator->compareCurrent(docA.slot, docA.doc, docB.doc);
@@ -1360,29 +1369,73 @@ private:
       }
       if (tiedTail && i != 0 && pq.size() == (size_t)topCount) setBottom();
       if (i == docs.size()) return;
+      if (tiedTail) return admitTied(segment, docs, keys, batch, i);
 
       int64_t bottomKey = batch->slotKeys[pq.top().slot];
       for (; i < docs.size(); i++) {
         int64_t key = keys[i];
         segdoc doc(segment, docs[i]);
         if (key > bottomKey) continue;
-        if (key == bottomKey
-            && (tiedTail ? !beatsBottomOnTail(doc) : doc >= pq.top().doc)) {
-          continue;
-        }
+        if (key == bottomKey && doc >= pq.top().doc) continue;
 
         SortDoc& bottom = pq.top();
         int32_t slot = bottom.slot;
         batch->slotKeys[slot] = key;
-        if (tiedTail) {
-          positionTail(docs[i]);
-          copyTail(slot, doc);
-        }
         bottom = SortDoc(doc, 0.0f, slot);
         pq.updateTop();
-        if (tiedTail) setBottom();
         bottomKey = batch->slotKeys[pq.top().slot];
         recordAdmission(docs.size(), i);
+      }
+    }
+  }
+
+  // The replacement loop for a sort with a tail, from docs[i]. The second clause is
+  // gathered as well, if it can be, for the docs whose first key does not lose: most
+  // of them may tie the bottom.
+  LUXIR_NOINLINE void admitTied(int32_t segment, std::span<const int32_t> docs,
+                                std::span<const int64_t> keys,
+                                FieldComparator::KeyBatch* batch, size_t i) {
+    constexpr size_t BATCH = 128;
+    int32_t entering[BATCH];
+    int32_t at[BATCH];  // in docs
+    int64_t secondKeys[BATCH] = {};
+    auto* second = clauses[1].comparator != nullptr ? clauses[1].comparator->keyBatch() : nullptr;
+    size_t from = second != nullptr ? 2 : 1;
+    int64_t bottomKey = batch->slotKeys[pq.top().slot];
+    while (true) {
+      while (i < docs.size() && keys[i] > bottomKey) i++;
+      size_t n = 0;
+      for (; i < docs.size() && n < BATCH; i++) {
+        entering[n] = docs[i];
+        at[n] = (int32_t)i;
+        n += keys[i] <= bottomKey;
+      }
+      if (n == 0) return;
+      positionTail(entering[0]);
+      if (second != nullptr) {
+        second->gatherKeys({entering, n}, {secondKeys, n});
+        gatheredDoc = entering[n - 1];
+      }
+      for (size_t c = 0; c < n; c++) {
+        int64_t key = keys[(size_t)at[c]];
+        if (key > bottomKey) continue;
+        segdoc doc(segment, entering[c]);
+        SortDoc& bottom = pq.top();
+        int32_t slot = bottom.slot;
+        if (key == bottomKey) {
+          int64_t bottomSecond = second != nullptr ? second->slotKeys[slot] : secondKeys[c];
+          if (secondKeys[c] > bottomSecond) continue;
+          if (secondKeys[c] == bottomSecond && !beatsBottomOnTail(doc, from)) continue;
+        }
+        positionTail(entering[c], from);
+        batch->slotKeys[slot] = key;
+        if (second != nullptr) second->slotKeys[slot] = secondKeys[c];
+        copyTail(slot, doc, from);
+        bottom = SortDoc(doc, 0.0f, slot);
+        pq.updateTop();
+        setBottom();
+        bottomKey = batch->slotKeys[pq.top().slot];
+        recordAdmission(docs.size(), (size_t)at[c]);
       }
     }
   }
@@ -1390,18 +1443,20 @@ private:
   // Tail clause state is keyed by the doc last read in this segment: every
   // read of a tail column at a doc (window admissions, per-doc collect, folds)
   // goes through here first, or a forward-only cursor left past the doc reads
-  // it as missing.
-  void positionTail(int32_t doc) {
+  // it as missing. Clauses before `from` are not read at it.
+  void positionTail(int32_t doc, size_t from = 1) {
     if (doc < tailDoc) {
       for (size_t i = 1; i < clauses.size(); i++) {
         if (clauses[i].comparator != nullptr) clauses[i].comparator->rewind();
       }
+      gatheredDoc = -1;
     }
+    assert(from > 1 || doc > gatheredDoc);
     tailDoc = doc;
   }
 
-  void copyTail(int32_t slot, segdoc doc) {
-    for (size_t i = 1; i < clauses.size(); i++) {
+  void copyTail(int32_t slot, segdoc doc, size_t from = 1) {
+    for (size_t i = from; i < clauses.size(); i++) {
       RuntimeClause& clause = clauses[i];
       if (clause.comparator != nullptr) clause.comparator->copy(slot, doc);
       else if (clause.descriptor.getKind() == SortClause::EXPR) {
@@ -1410,12 +1465,12 @@ private:
     }
   }
 
-  // A doc whose primary key ties the bottom: whether it outranks the bottom
-  // on the remaining clauses, then segdoc (the full sort order).
-  LUXIR_NOINLINE bool beatsBottomOnTail(segdoc doc) {
-    positionTail(doc.docId());
+  // A doc that ties the bottom on the clauses before `from`: whether it outranks
+  // the bottom on the remaining clauses, then segdoc (the full sort order).
+  LUXIR_NOINLINE bool beatsBottomOnTail(segdoc doc, size_t from) {
+    positionTail(doc.docId(), from);
     SortDoc candidate(doc, 0.0f, -1);
-    return compare(pq.top(), candidate, CompareSource::CURRENT_DOC, nullptr, 1) > 0;
+    return compare(pq.top(), candidate, CompareSource::CURRENT_DOC, nullptr, from) > 0;
   }
 
   // Attribution only: the gathered-doc index of this heap change, doc-precise

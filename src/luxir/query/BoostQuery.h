@@ -34,6 +34,14 @@ public:
     return boost > 0.0f && child->prefersExternalFiltersForTally();
   }
 
+  Query* takeFilters(MemPool& pool, std::span<Query*> filter, std::span<Query*> prohibited) const override {
+    Query* filtered = child->takeFilters(pool, filter, prohibited);
+    if (filtered == nullptr) return nullptr;
+    auto* query = pool.make<BoostQuery>(filtered, boost);
+    query->markPlannerGenerated();
+    return query;
+  }
+
   bool equalsSameKind(const Query& other) const override {
     const auto& rhs = static_cast<const BoostQuery&>(other);
     return sameScoringClause(this, &rhs);

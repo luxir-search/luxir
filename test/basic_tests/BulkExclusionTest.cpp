@@ -968,6 +968,47 @@ TEST_F(BulkExclusionTest, exactCountKeepsScoreBitsOfSumsAroundExclusion) {
 
 // Ranking a clause apart from its count needs a block of postings to skip for
 // every hit of the page, and a segment that is counted by whole windows.
+// 1 + f + f is 1.5 or the next float above it, depending on the order. The floor
+// that a full page raises changes the order, but not the returned score.
+TEST_F(BulkExclusionTest, pagesOfUnionAgreeOnNearTies) {
+  CollectionHelper h;
+  CollectionHelper::UpdateBuilder update;
+  for (int32_t doc = 0; doc < 100000; doc++) {
+    update.add(flatdoc("body_w", doc == 0 ? "d" : doc == 5000 ? "a b c" : doc > 5000 && doc < 80000 ? "a" : "pad"));
+  }
+  ASSERT_TRUE(h.submit(update.commit()).success);
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto& segment = reader->segments().front();
+  TermQuery a("body_w", "a"), b("body_w", "b"), c("body_w", "c"), d("body_w", "d"), pad("body_w", "pad");
+  constexpr float f = 0x1.000004p-2f;
+  ConstantScoreQuery ca(&a, 1.0f), cb(&b, f), cc(&c, f), cd(&d, 1.5f);
+  Query* clauses[] = {&ca, &cb, &cc, &cd};
+  Query* excluded[] = {&pad};
+  BooleanQuery query({}, clauses, excluded, {});
+  using Use = Query::ExecutionUse;
+  for (int32_t topK : {1, 2}) {
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    auto* weight = query.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING);
+    auto build = [&](Use use) {
+      auto* supplier = weight->scorerSupplier(pool, segment);
+      auto plan = supplier->planBulk(use, {});
+      EXPECT_EQ(Query::ScorerSupplier::BulkAnswer::YES, plan.available);
+      return supplier->buildBulk(pool, plan);
+    };
+    auto* exact = build(Use::EXACT_CANDIDATE_SCORING);
+    ASSERT_NE(nullptr, exact);
+    ASSERT_TRUE(exact->supportsExactCandidateScoring());
+    TopDocsCollector collector(topK);
+    collectTopKWindowed(0, build(Use::SCORED_WINDOWS), nullptr, collector, nullptr, segment.maxDoc(), true, exact);
+    auto hits = collector.sort();
+    ASSERT_EQ((size_t) topK, hits.size());
+    EXPECT_EQ(0, hits[0].doc.docId());
+    EXPECT_EQ(1.5f, hits[0].score);
+  }
+}
+
 TEST_F(BulkExclusionTest, loneClauseIsRankedApartWhereThatCanSkip) {
   ProhibitedCacheGuard noCache(true);
   WholeMembershipGuard noWhole(true);

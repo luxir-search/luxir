@@ -174,6 +174,10 @@ public:
   }
 };
 
+// The row of a node that has its call from elsewhere: a name that stands for a value which
+// the engine finds in its own way (see ValueExprOptions::matchKey).
+const ValueFunction& engineValueFunction();
+
 // What a function's make receives, valid for the duration of the call. The
 // accessors throw ValueCallError naming the function and the argument.
 class ValueCallContext {

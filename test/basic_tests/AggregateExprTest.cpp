@@ -3883,6 +3883,78 @@ TEST_F(AggregateExprTest, filteredColumnRangesFoldOnlyCoveredLeaves) {
   check("rank_i:[8193 TO 8198]", 0);
 }
 
+// Under a range filter on their own column, min and max come from the range's
+// first and last points: the values, the count and the segments without a match
+// are those of the walk over the filter's documents.
+TEST_F(AggregateExprTest, extremesOfTheFilteredRangeReadItsPoints) {
+  CollectionHelper helper;
+  helper.clear();
+  helper.getIndexWriter()->setMergeFactor(100);
+  SchemaBuilder schema;
+  for (std::string_view name : {"at_l", "at_ls", "other_l"}) {
+    auto& field = schema.field(name);
+    field.type = api::FieldDef::FieldClass::INT;
+    field.index = api::FieldDef::IndexMode::RANGE;
+    field.column = true;
+    field.multi = name == "at_ls" ? api::FieldDef::MultiMode::ARRAY : api::FieldDef::MultiMode::SINGLE;
+  }
+  schema.set(helper.collection());
+  constexpr int PER_SEGMENT = 3000;
+  for (int s = 0; s < 3; s++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < PER_SEGMENT; i++) {
+      int64_t value = s * 100'000 + (int64_t)i * 7919 % PER_SEGMENT * 10;
+      auto doc = flatdoc("id", std::to_string(s) + "_" + std::to_string(i), "other_l", -value);
+      if (i % 11) {
+        doc.emplace_back("at_l", value);
+        doc.emplace_back("at_ls", std::vector<int64_t>{value});
+      }
+      docs.push_back(std::move(doc));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  SearchOverridesGuard guard(disableColumnSummaryAggregatesForTests, SkipStats::enabled);
+  SkipStats::enabled = true;
+  // arms: segments read from their points; the bounds of the others miss the range.
+  auto check = [&](std::string_view range, std::string_view ops, int64_t arms, bool domains) {
+    std::string json = std::format(R"json({{"ops":{{"q":{{"top_docs":{{"limit":0,"query":"{}","ops":{}}}}}}}}})json", range, ops);
+    SCOPED_TRACE(json);
+    AggregateExecutionStats walkStats, stats;
+    disableColumnSummaryAggregatesForTests = true;
+    SkipStats::reset();
+    auto walked = runSharedSketchRequest(helper, json, walkStats);
+    EXPECT_EQ(0, SkipStats::rangeExtremePointsArms);
+    disableColumnSummaryAggregatesForTests = false;
+    SkipStats::reset();
+    auto read = runSharedSketchRequest(helper, json, stats);
+    EXPECT_EQ(walked.values, read.values);
+    EXPECT_EQ(arms, SkipStats::rangeExtremePointsArms);
+    EXPECT_EQ(domains, SkipStats::exactDomainDocSetCollections + SkipStats::exactDomainStreamFallbacks > 0);
+  };
+  for (std::string field : {"at_l", "at_ls"}) {
+    // A multi field is reduced per document first.
+    auto metric = [&](std::string_view name) {
+      return field == "at_l" ? std::format("{}({})", name, field) : std::format("{0}({0}({1}))", name, field);
+    };
+    std::string both = std::format(R"json({{"l":"{}","h":"{}"}})json", metric("min"), metric("max"));
+    std::string one = std::format(R"json({{"span":"{} - {}"}})json", metric("max"), metric("min"));
+    for (auto [range, arms] : {std::pair{"[15 TO 100015]", 2}, {"[105 TO 14995]", 1}, {"[* TO *]", 3},
+                               {"[200000 TO *]", 1}, {"[50000 TO 60000]", 0}, {"[11 TO 19]", 1}}) {
+      check(field + ":" + range, one, arms, false);
+      // Reducers do not fuse: each op reads the points for itself.
+      check(field + ":" + range, both, field == "at_l" ? arms : 2 * arms, false);
+    }
+    // Another metric or another column reads the documents.
+    check(field + ":[15 TO 100015]", std::format(R"json({{"s":"{} + {}"}})json", metric("sum"), metric("max")), 0, true);
+    check(field + ":[15 TO 100015]", R"json({"o":"min(other_l)"})json", 0, true);
+  }
+  // So does a segment with deletes, or with a document of several values.
+  ASSERT_TRUE(helper.deleteById("1_1", UpdateMessage::COMMIT).success);
+  check("at_l:[15 TO 100015]", R"json({"span":"max(at_l) - min(at_l)"})json", 1, true);
+  ASSERT_TRUE(helper.indexAll(std::array{flatdoc("id", "several", "at_ls", vec_i(20, 300))}, UpdateMessage::COMMIT).success);
+  check("at_ls:[15 TO 100015]", R"json({"span":"max(max(at_ls)) - min(min(at_ls))"})json", 1, true);
+}
+
 TEST_F(AggregateExprTest, columnBatchWalkMatchesDocWalk) {
   CollectionHelper helper;
   helper.getIndexWriter()->setMergeFactor(100);

@@ -388,6 +388,22 @@ in the segments the root's proof leaves possible, and stay pinned for the
 request. A request with no term to resolve reads them in one shared round
 when the first supplier is built.
 
+Geo and range field queries choose their leaves of the points index. They
+declare only its directory (or the column of a segment without points), which
+is enough to price a segment's plan: subtrees and leaf bounds are in it, and
+every leaf but the last is full. The first leaf or column value that is not
+resident then starts one round for all segments execution visits. In each it
+reads what the plan predicted there needs: the leaves the shape contains or
+crosses, only the crossing ones for an exact count, or the column where the
+plan checks or scans values. A page that may stop early reads the first segment
+it visits alone, and shares rounds from the second on. Nearby leaves are read
+together, across 16 KiB or the source's gap if that is wider. The whole part is
+read once when the leaves are four fifths of it, where each run of them after
+the first counts as another eighth of the part, at most 1 MiB. Leaves are
+pinned in the scope of the reader that decodes them, and a wrong prediction
+costs that segment a round of its own. Direct images, and leaves that are all
+resident, are read through one pointer.
+
 Snapshot open puts headers and catalogs from all new segments in one transient
 round. It drains started reads and reports the lowest failing segment's error.
 Each core pins only its validated catalog into a dedicated persistent scope;
@@ -606,13 +622,16 @@ Monotonic sidecars, version and ownership columns and OrdMap columns stay
 FOR.
 
 Readers use a kind's structure rather than decoding where they can. Range
-filters compare FOR residuals, DICT codes and the ALP integers of a block
-without exceptions against bounds mapped into the slot domain once per
-block (`NumBlockInfo::slotComparable`). A RUNS block is not compared in its
+filters compare FOR residuals, DICT codes, ALP integers and patched
+residuals against bounds mapped into the slot domain once per block
+(`NumBlockInfo::slotComparable`); the bits of a block's exceptions, whose
+slots read 0, are then replaced by what their stored values say. An exact
+set tests each value a slot of at most 8 bits can stand for once per block,
+and probes the slots in the resulting bits. In a multivalued column, exact
+sets and blocks with exceptions decode instead. A RUNS block is not compared in its
 slot domain: its run values are decoded and each run is compared once
 against the value bounds, which settles the block's leaves one compare per
-run (a block whose matching runs are adjacent as one interval). Patched
-blocks decode the values they must check. Zone walks (`walkIntColZones`, used
+run (a block whose matching runs are adjacent as one interval). Zone walks (`walkIntColZones`, used
 by metrics, range facets and date histograms, and int term facets) hand a
 constant block or a RUNS block's runs to the consumer whole, as a value with
 its in-domain count or documents, and a DICT block's values as its
@@ -760,7 +779,9 @@ errors. Weight construction checks the fields that execution uses.
 | term, term set, combined fields | a term is absent if its field has no record or no indexed terms, or its dictionary bounds exclude the term. Every alternative must be absent for a term set or combined-field query. |
 | phrase | an absent term, or a segment without positions where verification is disabled or the stored resource is absent. The field's absence within a stored resource is found on open. |
 | prefix, term range | no record, no indexed terms, or dictionary bounds disjoint from the prefix or range |
-| fuzzy and other expansions | no record or no indexed terms |
+| wildcard, regexp | as prefix, for the literal every match starts with; as a term when only one matches |
+| fuzzy | as prefix, for the first `prefix_length` characters |
+| other expansions | no record or no indexed terms |
 | numeric range or value set | no record or no admitted value inside the scalar bounds |
 | exists | no record |
 | geo box, distance, polygon | no record or a query bounding box disjoint from the geo bounds |

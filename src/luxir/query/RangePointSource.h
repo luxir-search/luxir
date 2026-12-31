@@ -34,11 +34,15 @@ struct RangePointSource {
   static constexpr int64_t& bkdArms = SkipStats::rangeFieldBKDArms;
   static constexpr int64_t& scanArms = SkipStats::rangeFieldScanArms;
 
-  static IntColReader* openColumn(MemPool& pool, PostingsReader& postingsReader,
-                                  const DecodedFieldRecord& info, std::string_view queryName) {
+  static void checkField(const DecodedFieldRecord& info, std::string_view queryName) {
     if (info.type != FieldType::INTERVAL) {
       throw std::runtime_error(std::string(queryName) + " requires a range field");
     }
+  }
+
+  static IntColReader* openColumn(MemPool& pool, PostingsReader& postingsReader,
+                                  const DecodedFieldRecord& info, std::string_view queryName) {
+    checkField(info, queryName);
     auto* column = pool.make<IntColReader>(postingsReader, info);
     if (!column->multiValued() || column->numValues() % 2 != 0) {
       throw std::runtime_error(std::string(queryName) + ": malformed range column");

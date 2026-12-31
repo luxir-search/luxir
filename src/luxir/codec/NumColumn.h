@@ -589,6 +589,26 @@ public:
     return std::nullopt;
   }
 
+  // f(slot, value) for each slot value of a slotComparable block of a few
+  // bits, by the value it decodes to, exceptions aside: every width's worth of
+  // them, or a DICT block's codes.
+  template <class F>
+  void forEachSlotValue(int64_t blockNum, F&& f) const {
+    const NumBlockInfo& info = blockInfo(blockNum);
+    assert(info.slotComparable());
+    uint32_t count = 1u << info.bits();
+    if (info.residualComparable()) {
+      for (uint32_t slot = 0; slot < count; slot++) f(slot, reconstruct(info, 0, slot));
+    } else if constexpr (WithGcd) {
+      if (info.kind() == NumBlockKind::DICT) {
+        auto entries = dictionary(blockNum);
+        for (uint32_t code = 0; code < entries.size(); code++) f(code, entries[code]);
+      } else {
+        for (uint32_t slot = 0; slot < count; slot++) f(slot, NumBlockCodecs::patchedValue(info, slot));
+      }
+    }
+  }
+
   // A DICT block's dictionary: its distinct values, ascending, indexed by
   // the codes decodeResidualFrame yields.
   class Dictionary {

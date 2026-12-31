@@ -19,6 +19,9 @@ class TextTokenWalk {
   CheckpointRecorder* checkpoints;
 
 public:
+  // Bump when the walk, value gap or long-term fitting changes terms or positions.
+  static constexpr uint8_t VERSION = 1;
+
   struct Span {
     int64_t start, end;
     bool operator==(const Span&) const = default;

@@ -1855,9 +1855,11 @@ static void buildNumericPartRound(CollectionHelper& helper) {
   schema.set(helper.collection());
   auto writer = helper.getIndexWriter();
   writer->setMergeFactor(10);
+  // Enough chunks that the open does not bring in the column with its own reads.
+  const int docs = 3000 * (int)(minCacheChunk() / 4096);
   for (int seg : {0, 1}) {
     std::vector<Doc> rows;
-    for (int i = 0; i < 3000; ++i) {
+    for (int i = 0; i < docs; ++i) {
       rows.push_back(flatdoc("id", std::format("s{}d{}", seg, i), "number_i", (int64_t)((i * 7919 + seg) % 6000)));
     }
     ASSERT_TRUE(helper.indexAll(rows).success);

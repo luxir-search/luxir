@@ -17,6 +17,8 @@ class SchemaCache {
   using Key = std::tuple<std::string, std::string, std::string, api::SchemaVersion>;
   std::mutex mutex;
   std::map<Key, std::weak_ptr<Schema>> entries;
+  // Scope the content cache by tenant so the shared set has one charge.
+  std::multimap<std::pair<std::string, uint64_t>, std::weak_ptr<const SynonymSet>> synonymSets;
   size_t additions = 0;
   std::shared_ptr<StorageMemory> memory = std::make_shared<StorageMemory>();
 

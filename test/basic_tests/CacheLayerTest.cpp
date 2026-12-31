@@ -608,6 +608,7 @@ class MergeFaultTest : public ::testing::TestWithParam<MergeFault> {};
 
 TEST_P(MergeFaultTest, FailedMergeKeepsEveryDocument) {
   auto fault = GetParam();
+  if (fault.fullFileAfter >= 0 && !std::filesystem::exists("/dev/full")) GTEST_SKIP() << "/dev/full is unavailable";
   auto path = std::filesystem::temp_directory_path() / ("luxir-merge-fault-" + newUuid());
   auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
   auto config = cachedConfig("fs", path.string());

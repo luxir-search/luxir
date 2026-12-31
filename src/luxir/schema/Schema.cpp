@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "Schema.h"
+#include "luxir/query/Synonyms.h"
 #include "luxir/reader/Space.h"
 #include "luxir/util/log.h"
 #include <algorithm>
@@ -1292,6 +1293,30 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
     parseSchemaDef(base->sourceDef_, baseSrc, baseArena);
   }
 
+  using SynonymPair = std::pair<std::string_view, api::Synonyms>;
+  std::vector<SynonymPair> synonymPairs;
+  for (const auto& [name, entries] : baseSrc.synonyms) {
+    if (!def.synonyms.contains(name)) {
+      synonymPairs.emplace_back(name, entries);
+      schema->synonymSets.emplace(name, base->synonymSets.at(std::string(name)));
+    }
+  }
+  for (const auto& [name, wire] : def.synonyms) {
+    try {
+      if (name.empty()) throw RequestError("A set needs a name");
+      std::vector<SynonymEntry> entries;
+      entries.reserve(wire.entries.size());
+      for (const auto& entry : wire.entries) entries.push_back(SynonymSet::readEntry(entry, entries.size() + 1));
+      if (!schema->synonymSets.emplace(name, std::make_shared<SynonymSet>(std::move(entries))).second) {
+        throw RequestError("Duplicate set name");
+      }
+      synonymPairs.emplace_back(name, wire);
+    } catch (const RequestError& e) {
+      throw SchemaError(std::format("Synonym set '{}': {}", name, e.what()));
+    }
+  }
+  std::ranges::sort(synonymPairs, {}, &SynonymPair::first);
+
   sv_flat_set newNames;
   for (const auto& [name, fd] : def.fields) newNames.insert(name);
   for (const auto& [name, fd] : def.templates) {
@@ -1495,6 +1520,7 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
       (e.isTemplate ? templatePairs : fieldPairs).push_back({e.name, &e.def});
     }
     luxir::api::SchemaDef src;
+    src.synonyms = api::map_view<std::string_view, api::Synonyms>(std::span<const SynonymPair>(synonymPairs));
     // A SET without index_sort keeps the base setting; one without keys clears it.
     if (authoredSort && !authoredSort->keys.empty()) src.index_sort = authoredSort;
     src.fields = luxir::api::map_view<std::string_view, hpp_proto::indirect_view<api::FieldDef>>(

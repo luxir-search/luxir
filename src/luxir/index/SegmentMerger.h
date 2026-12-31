@@ -135,6 +135,7 @@ class SegmentMerger {
     FieldType::Type type = FieldType::Type::NONE;
     int32_t flags = 0;
     bool keepEnds = false;
+    uint64_t analysisFingerprint = 0;
   };
 
   struct MergeFieldInfo {
@@ -1146,10 +1147,12 @@ private:
   template <class Fields>
   static FieldMergePlan planFieldMerge(const Fields& fields, const FieldType* current, bool sourceHasEnds = false) {
     auto type = fields.front().record->type;
+    auto fingerprint = fields.front().record->analysisFingerprint();
     int32_t flags = 0;
     int32_t commonFlags = ~0, indexedFlags = 0;
     auto storage = FieldType::storage(type);
     for (const auto& field : fields) {
+      if (fingerprint && fingerprint != field.record->analysisFingerprint()) fingerprint = 0;
       flags |= field.record->flags;
       if (storage == FieldType::Storage::TEXT && (field.record->flags & FieldType::INDEX_DOCS)) {
         commonFlags &= field.record->flags;
@@ -1178,7 +1181,7 @@ private:
       if (current && current->type_ == type) flags = (flags & ~indexFlags) | (current->flags_ & indexFlags);
       else if (!allIndexed(fields)) flags &= ~FieldType::INDEX_DOCS_FREQS_POSITIONS;
     }
-    return {current, type, flags, keepEnds};
+    return {current, type, flags, keepEnds, fingerprint};
   }
 
   static int64_t pointValueBound(const MergeFieldInfo& field) {
@@ -1325,7 +1328,7 @@ private:
       StoredChunkFormat format = storedFormat(std::string_view(fields[0].record->name));
       int64_t largest = format.chunkTarget, orderedReaders = 0, largestTransient = 0;
       bool stage = false;
-      uint64_t namesBound = 0;
+      uint64_t namesBound = StoredFieldIds::LIMIT;  // the output can use any shared id
       for (const auto& field : fields) {
         auto& part = *field.record->stored();
         largest = std::max(largest, part.maxChunkBytes);
@@ -3074,6 +3077,7 @@ private:
       field.header.type = sourceField.type;
       field.header.flags = plan.flags;
       field.header.typeParameters = sourceField.typeParameters;
+      field.header.analysisFingerprint = plan.analysisFingerprint;
       field.setPostings(std::move(written));
       merger.installTextPresence(space, sortedFields, field, preparedNorms.presence, plan.keepEnds);
       if (norms) field.setNorms(*norms);
@@ -3165,6 +3169,7 @@ private:
     outputFieldInfo.header.type = type;
     outputFieldInfo.header.flags = allFlags;
     outputFieldInfo.header.typeParameters = firstInfo.typeParameters;
+    outputFieldInfo.header.analysisFingerprint = batch.plan.analysisFingerprint;
     NormsWriter::PreparedNorms preparedNorms;
     if (textStorage) {
       preparedNorms = NormsWriter::prepare(pool, postingsWriter, space.ordinal, normBytes,
@@ -3417,7 +3422,8 @@ private:
     std::vector<const DecodedFieldRecord*> infos(space.segs.size());
     for (auto& field : fields) infos[field.seg->ord] = field.record.get();
     auto format = storedFormat(name);
-    StoredFieldsWriter writer(postingsWriter, format, storedDictionary(space, name, format, infos, bootstrap));
+    auto fieldIds = storedDictionaries.fieldIds(postingsWriter.spacePath(space.ordinal), name);
+    StoredFieldsWriter writer(postingsWriter, format, storedDictionary(space, name, format, infos, bootstrap), fieldIds);
     using Access = StoredFieldsReader::Access;
     struct Source {
       std::optional<OperationReadScope> indexReads;
@@ -3462,7 +3468,10 @@ private:
       if (info && continuous(seg) && !seg.hasDeletes() && (!best || info->stored()->chunksBytes > infos[best->ord]->stored()->chunksBytes)
           && copyable(seg)) best = &seg;
     }
-    if (best) writer.adoptFieldTable(metadata(*best)->fieldNames());
+    if (best) {
+      writer.adoptFieldTable(metadata(*best)->fieldNames());
+      fieldIds->follow(metadata(*best)->fieldNames(), infos[best->ord]->stored()->chunksBytes);
+    }
 
     auto& temps = postingsWriter.getDirectory().privateTemps;
     StoredRuns runs(temps, storedRunPlan(fields), "stored fields");
@@ -3540,7 +3549,8 @@ private:
         copyThrough(reader.numChunks());
       }
       sources[seg.ord].backed.reset();
-      Signal::emit("storedExtentChunksCopied", &copiedChunks);
+      int32_t chunks = reader.numChunks();
+      Signal::emit("storedExtentChunksCopied", &copiedChunks, &chunks);
     };
     if (!reorder) {
       for (auto& seg : space.segs) extent(seg);
@@ -4191,7 +4201,7 @@ private:
       emitDoc(*sortedFields[source], values, start, end, dest);
     }
 
-    Signal::emit("mergeNumericBlocksCopied", &copiedBlocks);
+    Signal::emit("mergeNumericBlocksCopied", &copiedBlocks, &endOut);
     auto written = valuesWriter.finish(postingsWriter, std::move(valuesOut));
     assert(endOut == written.numValues);
     assert(!rankedInputs || ranks.numValues() == written.numValues);
