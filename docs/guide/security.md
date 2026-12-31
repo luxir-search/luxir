@@ -15,6 +15,8 @@ FIPS-approved cryptography from a validated module.
 | gRPC data | 9401 | `--server.host` | `Searcher`, `Indexer`, `Admin/GetSchema` |
 | HTTP admin | 9402 | `--server.admin.host` (`127.0.0.1`) | collection lifecycle, schema writes, `_stats`, `/metrics`, `_snapshot`, `/_replication` |
 | gRPC admin | 9403 | `--server.admin.host` | the rest of `luxir.Admin` |
+| HTTP search | disabled | `--server.search.host` (`127.0.0.1`) | `GET` or `POST /collections/{collection}/_search`, `GET /health`, `GET /ready` |
+| gRPC search | disabled | `--server.search.host` | `luxir.Searcher/Search` and the standard gRPC health service |
 
 To serve clients on other hosts, set `--server.host 0.0.0.0` (or one
 interface's address). Leave `--server.admin.host` on loopback unless followers
@@ -28,7 +30,16 @@ The data listeners answer admin routes with 404 `wrong_listener` (gRPC:
 silently reaching the wrong surface. `--server.admin.combined` serves
 everything on the data listeners; it exists for single-host development.
 
-gRPC descriptor reflection is off unless `--server.grpc.reflection` is set.
+Enable the search-only listeners with `--server.search.http.port` for HTTP or
+`--server.search.grpc.port` for gRPC. Use them behind a proxy or gateway, or on a
+trusted network. Anyone who can connect can run any search on any collection
+reachable by the search API. Luxir has no API keys or per-collection
+permissions. Apply access and query restrictions at the gateway if you need
+them. The search listeners refuse other routes with 404 `wrong_listener`
+over HTTP and `UNIMPLEMENTED` over gRPC.
+
+`--server.grpc.reflection` enables descriptor reflection on the data and admin
+listeners only.
 
 ## TLS
 
@@ -36,8 +47,8 @@ gRPC descriptor reflection is off unless `--server.grpc.reflection` is set.
 luxir --server.host 0.0.0.0 --tls.cert server.pem --tls.key server.key
 ```
 
-`--tls.cert` (a PEM chain, leaf first) and `--tls.key` turn on TLS for all
-four listeners. Plaintext connections to a TLS listener fail. Every listener
+`--tls.cert` (a PEM chain, leaf first) and `--tls.key` turn on TLS for every
+listener. Plaintext connections to a TLS listener fail. Every listener
 reads the files again and picks up a renewed certificate within ten minutes,
 without a restart; open connections are not interrupted.
 

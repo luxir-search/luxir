@@ -16,7 +16,7 @@ namespace luxir {
 // spellings can have different geometry, for example after a removed stop word.
 struct TypedLayout {
   enum class Origin : uint8_t {
-    EXCLUDED, ORIGINAL, JOIN, MARK, SPLIT, FREE_CORRECTION, CORRECTION, COMPLETION
+    EXCLUDED, ORIGINAL, JOIN, MARK, SPLIT, FREE_CORRECTION, CORRECTION, COMPLETION, SYNONYM
   };
 
   struct Run {
@@ -48,6 +48,7 @@ struct TypedLayout {
           return s.allowedIn(Reading::TYPED) ? Origin::FREE_CORRECTION : Origin::CORRECTION;
         case Spelling::Kind::COMPLETION: return Origin::COMPLETION;
         case Spelling::Kind::NEIGHBORS: return Origin::EXCLUDED;  // no text of its own
+        case Spelling::Kind::SYNONYM: return Origin::SYNONYM;
       }
       std::unreachable();
     }

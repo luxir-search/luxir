@@ -14,6 +14,7 @@
 
 #include "IntColWriter.h"
 #include "PostingsWriter.h"
+#include "StoredFieldIds.h"
 #include "luxir/reader/Postings.h"
 #include "luxir/reader/ReaderErrors.h"
 #include "luxir/reader/StoredFieldsReader.h"
@@ -87,7 +88,9 @@ private:
   // materializing a std::string per addValue call).
   boost::unordered_flat_map<std::string, uint32_t,
                             PackedTermHash, PackedTermEqual> fieldNameToId;
-  std::vector<PackedTerm> fieldNames;  // indexed by stored-field id
+  // Indexed by stored-field id. Empty for a shared id this segment does not use.
+  std::vector<PackedTerm> fieldNames;
+  std::shared_ptr<StoredFieldIds> sharedIds;
   // Fields whose values may live in the docs' source instead, resolved to ids
   // at finish() so that merges can adopt a source's field table first.
   std::vector<std::string> sourceBackedNames;
@@ -138,8 +141,9 @@ public:
   // The caller resolves the format from the schema's StoredFieldType.
   explicit StoredFieldsWriter(PostingsWriter& pw,
                               const StoredChunkFormat& format = {},
-                              std::shared_ptr<const StoredCompressionDictionary> dictionary = {})
-    : postingsWriter(pw), format_(format),
+                              std::shared_ptr<const StoredCompressionDictionary> dictionary = {},
+                              std::shared_ptr<StoredFieldIds> sharedIds = {})
+    : postingsWriter(pw), format_(format), sharedIds(std::move(sharedIds)),
       compressor(dictionary)
   {
     if (dictionary && !dictionary->matches(format)) {
@@ -314,28 +318,25 @@ public:
     return srcFormat.sameLayout(format_) && srcDictionary == compressor.dictionary();
   }
 
-  size_t fieldCount() const { return fieldNames.size(); }
+  size_t fieldCount() const { return fieldNameToId.size(); }
 
   bool containsFieldTable(std::span<const PackedTerm> names) const {
-    return names.size() <= fieldNames.size() && std::ranges::equal(names, std::span(fieldNames).first(names.size()));
+    for (size_t i = 0; i < names.size(); ++i)
+      if (!names[i].empty() && (!hasFieldId(i) || fieldNames[i] != names[i])) return false;
+    return true;
   }
 
-  // Adopt the source's field-id table: every existing id must map to the same
-  // name; names beyond our table extend it.  Returns false (table unchanged)
-  // on any mismatch.
+  // Adopt the source's field-id table: no id may have different names, and no
+  // name different ids. Returns false (table unchanged) otherwise.
   bool adoptFieldTable(std::span<const PackedTerm> names) {
-    size_t common = (std::min)(names.size(), fieldNames.size());
-    for (size_t i = 0; i < common; i++) {
-      if (fieldNames[i] != names[i]) {
-        return false;
-      }
+    for (size_t i = 0; i < names.size(); ++i) {
+      if (names[i].empty()) continue;
+      if (hasFieldId(i)) {
+        if (fieldNames[i] != names[i]) return false;
+      } else if (fieldNameToId.contains(std::string_view(names[i]))) return false;
     }
-    for (size_t i = fieldNames.size(); i < names.size(); i++) {
-      uint32_t id = (uint32_t)fieldNames.size();
-      auto name = std::string_view(names[i]);
-      fieldNames.emplace_back(postingsWriter.copyTerm(name));
-      fieldNameToId.emplace(std::string(name), id);
-    }
+    for (size_t i = 0; i < names.size(); ++i)
+      if (!names[i].empty() && !hasFieldId(i)) setFieldId((uint32_t)i, std::string_view(names[i]));
     return true;
   }
 
@@ -398,10 +399,21 @@ private:
     if (it != fieldNameToId.end()) {
       return it->second;
     }
-    uint32_t id = (uint32_t)fieldNames.size();
-    fieldNames.emplace_back(postingsWriter.copyTerm(fieldName));
-    fieldNameToId.emplace(std::string(fieldName), id);
+    auto shared = sharedIds ? sharedIds->idOf(fieldName) : std::nullopt;
+    // Another name can hold the id if this segment copied an older numbering.
+    uint32_t id = shared && !hasFieldId(*shared) ? *shared
+        : (uint32_t)std::max(fieldNames.size(), sharedIds && !shared ? (size_t)StoredFieldIds::LIMIT : 0);
+    setFieldId(id, fieldName);
     return id;
+  }
+
+  bool hasFieldId(size_t id) const { return id < fieldNames.size() && !fieldNames[id].empty(); }
+
+  void setFieldId(uint32_t id, std::string_view name) {
+    assert(!name.empty());  // marks an unused id
+    if (id >= fieldNames.size()) fieldNames.resize((size_t)id + 1, postingsWriter.copyTerm({}));
+    fieldNames[id] = postingsWriter.copyTerm(name);
+    fieldNameToId.emplace(std::string(name), id);
   }
 
   void writeFieldHeader(uint32_t fid, uint32_t numValues) {

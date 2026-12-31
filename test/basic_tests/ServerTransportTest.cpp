@@ -278,6 +278,30 @@ TEST_F(ServerTransportTest, unixSocketAlongsideExplicitTcpPort) {
   expectServes(tcpChannel, "tcp_side", tcpChannel);
 }
 
+// Writes stay on the socket, and the network only searches.
+TEST_F(ServerTransportTest, searchPortBesideUnixSocket) {
+  auto options = socketOptions();
+  options.insert(options.end(), {"--server.search.grpc.port", "0"});
+  ServerProcess s(options);
+  int port = loggedPort(s, "search");
+  ASSERT_GT(port, 0) << s.output;
+  ASSERT_TRUE(s.readUntil("GRPCServer listening on " + address())) << s.output;
+#ifdef __linux__
+  EXPECT_EQ(std::set<int>{port}, tcpListeners(s.pid()));
+#endif
+  auto search = connect("127.0.0.1:" + std::to_string(port));
+  expectHealthy(search);
+  api::CreateCollectionRequest create;
+  create.name = "refused";
+  Reply<api::CreateCollectionResponse> created;
+  grpc::ClientContext context;
+  deadline(context);
+  auto status = hppUnaryCall(search.get(), rpc::CreateCollection, &context, create, &created);
+  EXPECT_EQ(grpc::StatusCode::UNIMPLEMENTED, status.error_code()) << status.error_message();
+  auto channel = connect(address());
+  expectServes(channel, "over_uds", channel);
+}
+
 TEST_F(ServerTransportTest, unixSocketUsesTls) {
   TlsTestCerts certs;
   auto options = socketOptions();

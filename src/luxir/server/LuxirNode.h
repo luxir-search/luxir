@@ -140,7 +140,8 @@ public:
     bool created;
   };
   // Publishes the change, using it as the initial schema on an auto-created collection.
-  SchemaPublication updateSchema(const CollectionId& id, const api::SchemaDef& def, api::SchemaRequest_::Mode mode);
+  SchemaPublication updateSchema(const CollectionId& id, const api::SchemaDef& def, api::SchemaRequest_::Mode mode,
+                                 std::optional<uint64_t> expectedGeneration = {});
 
   std::shared_ptr<Collection> createCollection(const CollectionId& id, const api::SchemaDef* schema = nullptr);
   std::shared_ptr<Collection> createCollection(std::string_view name, const api::SchemaDef* schema = nullptr) {

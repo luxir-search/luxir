@@ -673,15 +673,16 @@ class ProximityPrices : public Prices {
     double covered = demand.expectedWindows >= 0 ? demand.expectedWindows : candidates;
     double fraction = std::min(covered, windows) / std::max(1.0, windows);
     double postings = 0;
-    for (const auto& term : terms) {
-      const auto& a = *term.alternative;
+    for (size_t t = 0; t < terms.size(); ++t) {
+      const auto& a = *terms[t].alternative;
       if (a.field != (int32_t)field) continue;
       if (a.completion && !a.completion->segments.empty()) {
         // A prefix walk touches lists throughout its live windows, even
         // when only a few of their documents need a positional check.
         postings += fraction * (double)a.completion->segments[(size_t)segment.ord].terms.sum;
       } else {
-        postings += std::min(candidates, (double)a.docFreq(segment)) * (a.phrase || a.completion ? 2 : 1);
+        size_t lists = a.phrase ? labels[t]->label.row().size() : a.completion ? 2 : 1;
+        postings += std::min(candidates, (double)a.docFreq(segment)) * (double)lists;
       }
     }
     return postings;
@@ -881,6 +882,7 @@ class ProximityPrices : public Prices {
         auto& out = *occurrences[slots.size()];
         out.clear();
         auto labels = std::span(priced).subspan(slot.begin, slot.end - slot.begin);
+        int32_t widest = 0;
         if (!labels.empty() && values.size() == 1 && values.front().start == 0 && values.front().end == 1) {
           probe.singleton = true;
           for (const auto& offer : labels) {
@@ -894,10 +896,10 @@ class ProximityPrices : public Prices {
           }
         } else if (!labels.empty()) {
           probe.readPositions = true;
-          field.source->slot(labels, out);
+          widest = field.source->slot(labels, out);
         }
         largest = std::max(largest, out.size());
-        slots.push_back({out, slot.geometry, slot.pass});
+        slots.push_back({out, slot.geometry, slot.pass, widest});
       }
       best = std::max(best, positionalBonus(field, planned, slots, values, largest, geometry.runs));
     }
@@ -938,9 +940,9 @@ class ProximityPrices : public Prices {
       if (occurrences.empty()) occurrences.push_back(pool.make_vec<ClosenessPlace>());
       auto& out = *occurrences.front();
       PricedClosenessLabel offer{&exactLabel, u};
-      field.source->slot(std::span(&offer, 1), out);
+      int32_t widest = field.source->slot(std::span(&offer, 1), out);
       probe.readPositions = true;
-      ClosenessSlot slot{out, typed};
+      ClosenessSlot slot{out, typed, Pass::NEVER, widest};
       float exact = positionalBonus(field, plan.fields[f], std::span(&slot, 1), values, out.size(),
                                     weight.getQuery().getLayout()->runs);
       // Longer occurrences can earn start alone, at the same tf-1 price.

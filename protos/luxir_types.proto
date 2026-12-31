@@ -185,6 +185,17 @@ message Diversify {
   }
 }
 
+message Pin {
+  enum Ignore {
+    NONE = 0;
+    SELECTIONS = 1;
+    FILTERS = 2;
+  }
+  string id = 1;
+  optional int64 at = 2; // One-based position in the whole list.
+  Ignore ignore = 3;
+}
+
 message TopDocs {
   // Operations evaluated on each returned row, with that row as incoming domain.
   map<string, SearchOp> row_ops = 26;
@@ -253,6 +264,8 @@ message TopDocs {
 
   // Return snippets of stored text in the _highlight_ column.
   Highlight highlight = 27;
+  repeated Pin pins = 29; // Promote eligible documents before paging.
+  optional bool explain_pins = 33; // Report a result for every pin. Ignored if pins is empty.
 }
 
 // Which named clauses (Query.name) of a result list _matched_queries_ reports.
@@ -1363,6 +1376,38 @@ message InstantQuery {
   // with '+' or a name, and beside another one of the list. Each entry is one
   // word, analyzed for each field. A list in JSON. Unset = ["and"], empty = none.
   ArrStr optional_between = 16;
+  // Words that stand for others: "synonyms": [["couch", "sofa"], {"from": ["hp", "h-p"],
+  // "to": "hewlett packard", "weight": 0.5}]. A document with the other words matches as
+  // if it had the typed ones, with no typo and nothing missing. Entries apply to words as
+  // they are typed, also to the last one, but not to its completions or to corrections,
+  // and not inside quotes, after an exclusion, or in filters. Of two entries for the same
+  // words, one inside the other, the longer applies. An empty list means none.
+  Synonyms synonyms = 17;
+}
+
+// Entries of synonyms. JSON writes the list itself.
+message Synonyms {
+  repeated SynonymEntry entries = 1;
+}
+
+message SynonymEntry {
+  oneof kind {
+    // The name of a stored set of entries.
+    string name = 1;
+    // Texts that all stand for each other. JSON: a list.
+    ArrStr equal = 2;
+    // One direction. JSON: an object.
+    SynonymRule rule = 3;
+  }
+}
+
+// Typing one of "from" also finds each of "to", not the other way round. Every field
+// reads the texts with its own analysis. JSON takes a text or a list for both.
+message SynonymRule {
+  repeated string from = 1;
+  repeated string to = 2;
+  // Multiplies the score of a match through this entry, above 0 and at most 1. Default 1.
+  optional double weight = 3;
 }
 
 message InstantFactors {
@@ -1379,6 +1424,9 @@ message InstantFactors {
   // corrected one.
   // Finite and at least 1. Unset = 1.1.
   optional double whole_word = 4;
+  // Extra factor on matches through an entry of synonyms, beside its weight.
+  // Above 0 and at most 1. Unset = 1.
+  optional double synonyms = 5;
 }
 
 message InstantField {
@@ -1393,6 +1441,8 @@ message InstantField {
   Typos typos = 5;
   // Overrides the query's spacing switch for this field.
   optional bool spacing = 6;
+  // False: the query's synonyms do not apply to this field.
+  optional bool synonyms = 7;
 }
 
 // In JSON true or false, {"typos": true | "whole" | false} on the query, or
@@ -1960,23 +2010,49 @@ message GroupTable {
   map<string, Val> ops = 4;
 }
 
+message PinResult {
+  enum DropReason {
+    NONE = 0;
+    UNAVAILABLE = 1; // Missing, deleted, or outside the incoming domain.
+    FILTER = 2; // Excluded by a list filter.
+    SELECTION = 3; // Excluded by a facet selection or an except_ops filter.
+    GROUP = 4; // Another pin leads the group, or collapse drops the missing key.
+  }
+  string id = 1;
+  optional int64 at = 2; // A qualifying pin's actual one-based place before offset.
+  DropReason dropped = 3; // Set for dropped pins, which have no place.
+  // A qualifying pin beyond the end of the page, or with limit 0, reports its
+  // one-based reservation in place of at. A short list may move the pin up.
+  optional int64 reserved = 4;
+}
+
 // A batch of returned documents.  Document i is the merge of columns row i
 // and docs[i]; all-columns (docs absent) and all-docs (columns empty) are
 // just the degenerate cases.  Which fields land where follows the request's
 // DocFormat; under COLUMNS an all-missing discovered column is left out of
 // the batch, under ADAPTIVE placement is per batch and field.
 message DocList {
-  // Match count when count_limit is nonzero or the estimate_count flag applies.
-  // Counts groups with collapse; otherwise Fusion counts source-union documents
-  // before paging.
+  // Match count before paging when count_limit is nonzero or estimate_count applies.
+  // With pins, includes the union of organic matches and eligible pins. With
+  // collapse, counts distinct groups in that union after applying the missing-key policy.
+  // Fusion counts the source-union documents, or their groups with collapse.
   optional sint64 found = 1;
+  // Increment to found from pins. With collapse this is the number of pinned
+  // groups absent from the organic matches. Only the leading pin of a group
+  // contributes to the union, even when it adds a document to an existing group.
+  optional sint64 found_pinned = 17;
+  // With explain_pins, one result per written pin in order, in the first batch
+  // of the list even if the page is empty.
+  repeated PinResult pins = 18;
   // True when found is a lower bound. Neither this nor found_estimated means
   // the count is exact.
   bool found_gte = 9;
   // True when found was extrapolated from a sample of the index; it may be
   // above or below the exact count, within what index statistics allow.
   bool found_estimated = 16;
-  optional sint64 found_docs = 2; // Collapse only, when count_limit is nonzero, after missing=drop.
+  // Collapse only, with found: distinct organic documents and leading pinned
+  // documents before paging, excluding documents dropped by the missing policy.
+  optional sint64 found_docs = 2;
   optional sint64 found_groups = 8; // Diversify only, with nonzero count_limit: distinct eligible keys.
   // What `found` counts of the documents that have all words of the query. Set
   // with `found` if others may lack some, and never more. Both are lower bounds
@@ -4479,6 +4555,10 @@ message SchemaDef {
   // The next commit drops from the segments the overlays whose definition
   // was removed or changed.
   repeated SegmentOverlayDef segment_overlays = 7;
+
+  // Named synonym sets used where an instant query names them. SET replaces
+  // the named entries. An empty list defines an empty set.
+  map<string, Synonyms> synonyms = 10;
 }
 
 // A merge policy selection (SchemaDef.merge_policy) and the size limits the
@@ -4551,6 +4631,8 @@ message SchemaRequest {
   // Updates only: as CommitParams.wait_for_bucket.
   bool wait_for_bucket = 7;
   optional uint64 wait_for_bucket_timeout_ms = 8; // absent = 30000
+  // Update only. Require the current schema generation to have this value.
+  optional uint64 expected_generation = 9;
 }
 
 message SchemaResponse {
@@ -4561,4 +4643,5 @@ message SchemaResponse {
   // "index_sort_cleared" when a REPLACE_ALL omits the current index_sort.
   repeated Warning warnings = 4;
   BucketResult bucket = 5;
+  optional uint64 generation = 6; // generation of the returned schema
 }

@@ -40,4 +40,17 @@ TEST_F(ServerShutdownTest, sigtermShutsDownCleanly) {
   }
 }
 
+TEST_F(ServerShutdownTest, searchListenersStartAndDrain) {
+  ServerProcess s({"--server.admin.combined", "--server.http.port=0", "--server.http.threads=1",
+                   "--server.grpc.port=0", "--server.grpc.threads=1", "--server.http.max-connections=16",
+                   "--server.search.http.port=0", "--server.search.grpc.port=0",
+                   "--store.backend", "fs", "--store.data-dir", dataDir.string()});
+  ASSERT_TRUE(s.readUntil("(search, max 16 connections)")) << s.output;
+  ASSERT_TRUE(s.readUntil("(search, max receive message size")) << s.output;
+  int status = s.stop();
+  ASSERT_TRUE(WIFEXITED(status)) << s.output;
+  EXPECT_EQ(0, WEXITSTATUS(status)) << s.output;
+  EXPECT_NE(std::string::npos, s.output.find("Shutdown complete")) << s.output;
+}
+
 } // namespace

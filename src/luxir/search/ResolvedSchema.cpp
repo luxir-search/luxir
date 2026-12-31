@@ -73,6 +73,19 @@ std::string ReaderManager::resolvedSchema() {
   auto fields = schema->signatures();
   Json result;
   result["generation"] = schema->gen_;
+  if (!schema->synonymSets.empty()) {
+    std::pmr::monotonic_buffer_resource arena;
+    api::SchemaDef authored;
+    schema->toProto(&authored, arena);
+    api::SchemaDef view;
+    view.synonyms = authored.synonyms;
+    std::string json;
+    Json sets;
+    if (!api::write_json(view, json) || glz::read_json(sets, json)) {
+      throw std::runtime_error("Cannot render synonym sets");
+    }
+    result["synonyms"] = std::move(sets["synonyms"]);
+  }
   result["fields"] = Json::object_t{};
   for (const auto& [name, signature] : fields) {
     auto& logical = result["fields"][signature.logicalName];

@@ -998,7 +998,8 @@ continue.
 
 ## Network ports and security
 
-Luxir listens on four ports: a data and an admin listener per protocol.
+By default Luxir listens on four ports, with a data and an admin listener per
+protocol. Search-only listeners are opt-in.
 
 | Surface | Port | Binds | Control |
 |---|---:|---|---|
@@ -1006,11 +1007,13 @@ Luxir listens on four ports: a data and an admin listener per protocol.
 | gRPC data | 9401 | `--server.host` | `--server.grpc.port` (HTTP port plus one) |
 | HTTP/JSON admin | 9402 | `--server.admin.host` | `--server.admin.http.port` (HTTP port plus two) |
 | gRPC admin | 9403 | `--server.admin.host` | `--server.admin.grpc.port` (gRPC port plus two) |
+| HTTP/JSON search | disabled | `--server.search.host` | `--server.search.http.port` |
+| gRPC search | disabled | `--server.search.host` | `--server.search.grpc.port` |
 
 The gRPC data listener can listen on a
 [Unix domain socket](#unix-domain-socket) instead of its port.
 
-Both hosts default to `127.0.0.1`. The data listeners serve search, update,
+All bind addresses default to `127.0.0.1`. The data listeners serve search, update,
 and the read-only views clients need (collection lists, schema reads, health).
 The admin listeners serve collection lifecycle, schema changes, cache control,
 `_stats` and `/metrics`, and the replication and snapshot routes followers
@@ -1018,9 +1021,21 @@ use; the data listeners answer those with 404 `wrong_listener` (gRPC:
 `UNIMPLEMENTED`). Disable HTTP with `--no-http`. `--server.admin.combined`
 serves both halves on the data listeners, for single-host development only.
 
+Set a search port to enable that transport. A port of `0` requests an
+OS-assigned port, which Luxir logs at startup. `--no-http` disables the HTTP
+search listener along with the other HTTP listeners. Enabled search listeners
+use the same TLS settings and transport thread settings as the data listeners.
+Each gRPC listener has its own transport memory quota.
+
+Point your proxy or gateway at the search-only ports. They allow searches and
+health probes. Clients that reach them can run any search on any collection.
+See [Security](security.md). With the gRPC data listener on a
+[Unix domain socket](#unix-domain-socket), a client on the same host can write
+while the network can only search.
+
 ### gRPC only
 
-`--grpc-only` (the same as `--no-http`) starts neither HTTP/JSON listener. gRPC
+`--grpc-only` (the same as `--no-http`) starts no HTTP/JSON listener. gRPC
 serves indexing, search, schema and collection administration, statistics,
 cache control and the standard health service, on the same data and admin
 listeners as before. A gRPC-only node does without the things only HTTP offers:
@@ -1137,10 +1152,11 @@ a deep read/write check of every collection or storage device.
 
 ### Readiness and load balancers
 
-`GET /ready` says whether a load balancer should send this node traffic: 200
-when ready, 503 with a `reason` when not. Point load balancers and Kubernetes
-readiness probes at it, and keep liveness probes on `/health`: restarting a
-follower that is catching up only delays it.
+`GET /ready` returns 200 when a load balancer can send this node traffic and
+503 otherwise. The data and admin listeners include a `reason` with the 503.
+Point load balancers and Kubernetes readiness probes at `/ready` and send
+liveness probes to `/health`. Restarting a follower that is catching up only
+delays it.
 
 A writer opens its collections before it listens, so it is ready as soon as it
 answers. A [follower](replication.md) is ready once it has read its source's

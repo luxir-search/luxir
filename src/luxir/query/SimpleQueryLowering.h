@@ -66,6 +66,7 @@ struct SimpleQueryOptions {
   bool noEditAtCaret = false;  // the letters of the word at the caret stay, in every field
   std::span<const std::string_view> optionalBetween;  // see TypedWords::Place::between
   std::optional<FieldTypoOptions> fieldTypos;
+  const Synonyms* synonyms = nullptr;
   // A clause scores best + tie * (sum - best) over its fields.
   float tie = 1.0f;
   // See SimpleQuerySyntax.

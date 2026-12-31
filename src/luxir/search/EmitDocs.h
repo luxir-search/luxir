@@ -1239,6 +1239,7 @@ struct ExtraColumn {
   std::function<void(int64_t i, luxir::api::Val& out, std::pmr::memory_resource& mr)> value;
   std::function<void(SearchResponse&, std::span<const segdoc>, std::span<const uint32_t>,
                      std::span<const float>, std::span<api::Val>, RequestMemResource&)> batchValue = {};
+  bool requiresMatch = false;
 };
 
 struct SortPlan;
@@ -1544,6 +1545,7 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
   auto& req = response.req;
   int columnSize = (int)segDocs.size();
   bool returnScores = options.scores;
+  constexpr bool nullableScores = std::is_same_v<std::invoke_result_t<GetScore&, int64_t>, std::optional<float>>;
 
   // indirect sort the documents so we can access them in order of both segment and docid
   std::vector<RowIndex> sortedIdx(segDocs.size());
@@ -1687,12 +1689,28 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
         if (rf.source.extra->batchValue) {
           if (batchScores.empty()) {
             batchScores.resize((size_t)columnSize);
-            for (int i = 0; i < columnSize; i++) batchScores[(size_t)i] = getScore(batchStart + i);
+            for (int i = 0; i < columnSize; i++) {
+              if constexpr (nullableScores) batchScores[(size_t)i] = getScore(batchStart + i).value_or(0.0f);
+              else batchScores[(size_t)i] = getScore(batchStart + i);
+            }
           }
           auto fn = rf.source.extra->batchValue;
           std::span<const float> scores(batchScores);
-          addFieldLoader(pendingLoaders, runs, [fn, segDocs, scores, values, columnSize, &scopedMemory, &response](std::span<RowIndex> rows) {
-            fn(response, segDocs, rows, scores, std::span<api::Val>(values, (size_t)columnSize), scopedMemory);
+          auto out = std::span<api::Val>(values, (size_t)columnSize);
+          if constexpr (nullableScores) {
+            if (rf.source.extra->requiresMatch) {
+              addFieldLoader(pendingLoaders, runs, [fn, segDocs, scores, out, batchStart, &getScore,
+                  &scopedMemory, &response](std::span<RowIndex> rows) {
+                std::vector<RowIndex> matched;
+                for (auto row : rows) if (getScore(batchStart + row)) matched.push_back(row);
+                if (!matched.empty()) fn(response, segDocs, matched, scores, out, scopedMemory);
+              });
+              registerColumn();
+              continue;
+            }
+          }
+          addFieldLoader(pendingLoaders, runs, [fn, segDocs, scores, out, &scopedMemory, &response](std::span<RowIndex> rows) {
+            fn(response, segDocs, rows, scores, out, scopedMemory);
           });
         } else {
           for (int i = 0; i < columnSize; i++) rf.source.extra->value(batchStart + i, values[i], scopedMemory);
@@ -1864,12 +1882,18 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
     auto& scoresProto = build::columnSlot(docListProto.columns, colCap, "_score_", mr);
     auto& floatColProto = scoresProto.kind.template emplace<luxir::api::ColFloat>();
     float* scores = build::allocArray(floatColProto.v, columnSize, mr);
-    for (int i = 0; i < columnSize; i++) {
-      scores[i] = getScore(batchStart + i);
-    }
-    // Every hit has a score, so the sentinel is a value no hit scored.
     std::vector<uint8_t> present((size_t)columnSize, 1);
+    for (int i = 0; i < columnSize; i++) {
+      if constexpr (nullableScores) {
+        auto score = getScore(batchStart + i);
+        present[(size_t)i] = score.has_value();
+        scores[i] = score.value_or(0.0f);
+      } else scores[i] = getScore(batchStart + i);
+    }
     floatColProto.missing_val = pickMissingVal<ColEmit<float>>({scores, (size_t)columnSize}, present);
+    if constexpr (nullableScores) {
+      for (int i = 0; i < columnSize; i++) if (!present[(size_t)i]) scores[i] = floatColProto.missing_val;
+    }
   }
 
   auto loadAndJoin = [&](SegmentRuns work, const char* signal) {
@@ -1967,15 +1991,18 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
   placeBatchColumns(placement, columnFields, columnPresent, docListProto.columns, rowColumns,
                     (size_t)columnSize, scoreRows, columnFate, rowCaps, mr);
 
-  // Scores bypass the row columns: every doc has one, and a direct
-  // write avoids the all-present column's sentinel ambiguity (a real
-  // 0.0 score would collide with ColFloat's default missing_val).
+  // Write row scores directly so genuine zeroes retain their values.
   if (!rowCaps.empty() && columnSize > 0) {
     auto* rows = scatterColumnsToRows(rowColumns, docListProto, (size_t)columnSize, rowCaps, mr);
     if (scoreRows) {
       for (int i = 0; i < columnSize; i++) {
-        build::mapSlot<luxir::api::Val>(rows[i].fields, rowCaps[i], "_score_", mr)->kind =
-            getScore(batchStart + i);
+        if constexpr (nullableScores) {
+          if (auto score = getScore(batchStart + i)) {
+            build::mapSlot<luxir::api::Val>(rows[i].fields, rowCaps[i], "_score_", mr)->kind = *score;
+          }
+        } else {
+          build::mapSlot<luxir::api::Val>(rows[i].fields, rowCaps[i], "_score_", mr)->kind = getScore(batchStart + i);
+        }
       }
     }
   }
@@ -2207,10 +2234,11 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
     }
   };
   for (const auto& extra : extraColumns) addExtraName(extra.name);
-  for (const auto& decorator : decorators) addExtraName(decorator.decorator->columnName());
   for (const auto& decorator : decorators) {
     auto name = decorator.decorator->columnName();
-    if (matchKeyNamed(name)) throw RequestError("Decorator column '" + std::string(name) + "' conflicts with a reserved output name");
+    if (matchKeyNamed(name) || name == "_pinned_")
+      throw RequestError("Decorator column '" + std::string(name) + "' conflicts with a reserved output name");
+    addExtraName(name);
   }
   // The emitter synthesizes scores; retrieval also exposes virtual versions.
   for (std::string_view reserved : {"_score_", "_version_", "_source_", "_source"}) {
@@ -2261,7 +2289,7 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
     }
     // The emitter returns _sort_ as an extra column (sortValuesColumn); a
     // resolution without one, such as a parse-time check, skips it.
-    if (f == "_sort_") return;
+    if (f == "_sort_" || f == "_pinned_") return;
     // The match keys as well (MatchKeys), where a list has them.
     if (matchKeyNamed(f)) {
       if (discover) throw RequestError("Field '" + std::string(f) + "' is not available here. Use it in the sort or fields of a list.");

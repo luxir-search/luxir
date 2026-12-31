@@ -9,11 +9,13 @@
 #include "luxir/server/Collections.h"
 #include "luxir/query/KnnTuning.h"
 #include "luxir/server/UnixSocket.h"
+#include <arpa/inet.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
 #include <algorithm>
+#include <format>
 #include <fstream>
 #include <limits>
 #include "luxir/util/log.h"
@@ -256,6 +258,12 @@ void LuxirConfig::addOptions(CLI::App& app) {
                  "Admin gRPC listen port (default: gRPC port + 2)");
   app.add_flag("--server.admin.combined", server.admin.combined,
                "Serve the admin surface on the data listeners instead of separate ones (development only)");
+  app.add_option("--server.search.host", server.search.host, "Address the search-only listeners bind")
+      ->default_val(server.search.host);
+  app.add_option("--server.search.http.port", server.search.http_port, "Search-only HTTP listen port (disabled if omitted)")
+      ->check(CLI::Range(0, 65535));
+  app.add_option("--server.search.grpc.port", server.search.grpc_port, "Search-only gRPC listen port (disabled if omitted)")
+      ->check(CLI::Range(0, 65535));
 
   app.add_option("--tls.cert", server.tls.cert, "PEM certificate chain; enables TLS on every listener");
   app.add_option("--tls.key", server.tls.key, "PEM private key for --tls.cert");
@@ -742,6 +750,40 @@ void LogConfig::validate() const {
   if (slow_search_source_chars < 0) throw std::invalid_argument("log.slow-search-source-chars must not be negative");
   if (rate_limit_ms < 0) throw std::invalid_argument("log.rate-limit-ms must not be negative");
   if (summary_interval_s < 0) throw std::invalid_argument("log.summary-interval-s must not be negative");
+}
+
+// Two listeners may have one port only at different IP addresses, where the
+// system decides. A name can stand for several addresses, and gRPC starts when
+// only some of them are free: clients of the others reach the other listener.
+void ServerConfig::checkPorts() const {
+  struct Listener { const char* option; const std::string& host; int port; };
+  std::vector<Listener> listeners;
+  if (grpc.port >= 0) listeners.push_back({"server.grpc.port", host, grpc.port});
+  if (http.enabled) listeners.push_back({"server.http.port", host, http.port});
+  if (!admin.combined) {
+    listeners.push_back({"server.admin.grpc.port", admin.host, admin.grpc_port});
+    if (http.enabled) listeners.push_back({"server.admin.http.port", admin.host, admin.http_port});
+  }
+  if (search.grpc_port) {
+    listeners.push_back({"server.search.grpc.port", search.host, *search.grpc_port});
+  }
+  if (http.enabled && search.http_port) {
+    listeners.push_back({"server.search.http.port", search.host, *search.http_port});
+  }
+  auto isAddress = [](const std::string& name) {
+    in6_addr buffer;
+    return inet_pton(AF_INET, name.c_str(), &buffer) == 1 || inet_pton(AF_INET6, name.c_str(), &buffer) == 1;
+  };
+  for (size_t i = 0; i < listeners.size(); ++i) {
+    for (size_t j = 0; j < i; ++j) {
+      const auto& a = listeners[j];
+      const auto& b = listeners[i];
+      if (a.port == 0 || a.port != b.port) continue;
+      if (a.host != b.host && isAddress(a.host) && isAddress(b.host)) continue;
+      throw std::invalid_argument(std::format("{} and {} are both {}: each listener needs its own port", a.option,
+                                              b.option, a.port));
+    }
+  }
 }
 
 void LuxirConfig::normalize() {

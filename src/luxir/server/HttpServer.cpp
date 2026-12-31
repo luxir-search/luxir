@@ -141,7 +141,7 @@ static constexpr const char* kTooManyUpdates = "too_many_updates";
 // The HTTP status for a classified failure: the error's kind decides, except
 // for conditions with an HTTP idiom of their own.
 static http::status httpStatusFor(const ErrorInfo& info) {
-  if (info.code == "commit_incarnation_mismatch") return http::status::conflict;
+  if (info.code == "commit_incarnation_mismatch" || info.code == kSchemaGenerationConflict) return http::status::conflict;
   // A storage plugin's refusal of an update for the collection's writer
   // (an update gate, or a writer precondition): another node, or another
   // generation of this node's writer, writes the collection now.
@@ -801,8 +801,8 @@ private:
     std::string value;
   };
 
-  // Known paths answer a wrong method with 405 and an Allow header; only an
-  // unknown path is 404.  A read-only node then refuses mutations with 403.
+  // After listener admission, a known path answers a wrong method with 405
+  // and an Allow header. A read-only node then refuses mutations with 403.
   enum class Route {
     NONE, BUILD_INFO, HEALTH, READY, TENANT_LIST, COLLECTION_LIST, COLLECTION_CREATE, COLLECTION_DELETE, COLLECTION_RENAME, COLLECTION_SWAP, COLLECTION_SPLIT, SEARCH, UPDATE, STATS, METRICS, SCHEMA,
     DOC, MGET, DELETE_IDS,
@@ -824,8 +824,6 @@ private:
     // is a malformed URL, not a request for the default collection (which is the
     // omitted body field), so dispatch rejects it before any handler resolves it.
     bool emptyCollection = false;
-    // The path is a route of the other listener (data vs admin); answered 404.
-    bool otherListener = false;
     bool prettyDefault = false;
     // Route::PLUGIN: the registered routes for the path and its captures.
     std::optional<HttpRouteRegistry::Match> plugin;
@@ -1342,11 +1340,17 @@ private:
 
     route_ = matchRoute(target);
     operation_ = target;
-    if (!listenerServes(route_, parser_->get().method())) {
-      route_ = RouteMatch{};
-      route_.otherListener = true;
-    }
+    auto method = parser_->get().method();
+    bool allowed = listenerServes(route_, method);
+    if (!allowed) route_ = RouteMatch{};
     startRequestMetric();
+    if (!allowed) {
+      // Refuse before admitting a body or sending 100 Continue.
+      if (!parser_->is_done()) keepAlive_ = false;
+      respondError({ErrorKind::NOT_FOUND, "wrong_listener", std::string(target) + wrongListenerSuffix(role_)},
+                   requestId_, method == http::verb::head);
+      return;
+    }
     // The request's scope is settled with its route, before the buffered and
     // streaming paths split; nothing carries over from an earlier request.
     tenant_ = route_.tenantRoute ? route_.tenant : std::string(CollectionId::kDefaultTenant);
@@ -2032,41 +2036,37 @@ private:
     return m;
   }
 
-  // Whether this connection's listener serves the matched route for `method`.
-  // Lifecycle, schema writes, stats, metrics, replication and snapshots are
-  // admin routes; search and update are data routes; the read-only listings
-  // health and readiness are on both.
-  bool listenerServes(const RouteMatch& m, http::verb method) const {
-    if (role_ == ListenerRole::ALL) return true;
-    bool admin = true;
+  static ListenerSurface routeSurface(const RouteMatch& m, http::verb method) {
     switch (m.route) {
-      case Route::NONE: case Route::BUILD_INFO: case Route::HEALTH: case Route::READY:
+      case Route::HEALTH: case Route::READY:
+        return ListenerSurface::HEALTH;
+      case Route::SEARCH:
+        return ListenerSurface::SEARCH;
+      case Route::NONE: case Route::BUILD_INFO:
       case Route::TENANT_LIST: case Route::COLLECTION_LIST:
-        return true;
-      case Route::SEARCH: case Route::UPDATE: case Route::DOC: case Route::MGET: case Route::DELETE_IDS:
-        admin = false;
-        break;
+        return ListenerSurface::DATA_ADMIN;
+      case Route::UPDATE: case Route::DOC: case Route::MGET: case Route::DELETE_IDS:
+        return ListenerSurface::DATA;
       case Route::SCHEMA:
-        if (method == http::verb::get || method == http::verb::head) return true;
-        break;
+        return method == http::verb::get || method == http::verb::head
+            ? ListenerSurface::DATA_ADMIN : ListenerSurface::ADMIN;
       case Route::PLUGIN:
-        admin = false;
         for (const auto* candidate : m.plugin->routes) {
-          if (candidate->method == http::to_string(method)) admin = candidate->admin;
+          if (candidate->method == http::to_string(method) && candidate->admin) return ListenerSurface::ADMIN;
         }
-        break;
+        return ListenerSurface::DATA;
       default:
-        break;
+        return ListenerSurface::ADMIN;
     }
-    return admin ? servesAdmin(role_) : servesData(role_);
   }
 
-  ErrorInfo noRouteError(std::string_view target) const {
-    if (route_.otherListener) {
-      return {ErrorKind::NOT_FOUND, "wrong_listener",
-              std::string(target) + " is served on the " +
-                  (role_ == ListenerRole::DATA ? "admin" : "data") + " listener"};
-    }
+  bool listenerServes(const RouteMatch& m, http::verb method) const {
+    if (role_ == ListenerRole::ALL) return true;
+    return serves(role_, routeSurface(m, method)) &&
+        (role_ != ListenerRole::SEARCH || methodAllowed(m.allow, method));
+  }
+
+  static ErrorInfo noRouteError(std::string_view target) {
     return ErrorInfo::of(ErrorKind::NOT_FOUND, "no such route: " + std::string(target));
   }
 
@@ -2172,7 +2172,8 @@ private:
         if (auto follower = node_.getFollower(); !pending.empty() || (follower && !follower->ready(pending))) {
           OverlayJsonBuilder json;
           json.string("status", "not ready");
-          json.string("reason", pending);
+          // A follower's reason can name a collection that is catching up.
+          if (role_ != ListenerRole::SEARCH) json.string("reason", pending);
           respondJson(http::status::service_unavailable, json.finish());
         } else {
           respondJson(http::status::ok, R"({"status":"ready"})");
@@ -2305,7 +2306,18 @@ private:
             return;
           }
         }
-        handleSchemaSet(std::move(req.body()), coll, mode);
+        std::optional<uint64_t> expectedGeneration;
+        if (const std::string* generation = findParam(params, "expected_generation")) {
+          uint64_t value = 0;
+          const char* last = generation->data() + generation->size();
+          auto [end, error] = std::from_chars(generation->data(), last, value);
+          if (error != std::errc{} || end != last) {
+            respondError(ErrorInfo::of(ErrorKind::INVALID_REQUEST, "expected_generation must be an unsigned integer"));
+            return;
+          }
+          expectedGeneration = value;
+        }
+        handleSchemaSet(std::move(req.body()), coll, mode, expectedGeneration);
         break;
       }
       case Route::PLUGIN:
@@ -3433,7 +3445,7 @@ private:
   }
 
   void handleSchemaSet(std::string body, const std::string& coll,
-                       luxir::api::SchemaRequest_::Mode mode) {
+                       luxir::api::SchemaRequest_::Mode mode, std::optional<uint64_t> expectedGeneration) {
     struct SchemaSetState {
       std::string body;
       std::pmr::monotonic_buffer_resource resource;
@@ -3458,15 +3470,17 @@ private:
     // updateSchema persists (fsync) under the publication mutex, and may
     // create the collection: control-executor work.
     auto shardPin = makeShardPin();
-    enqueue(node_.getControlExecutor(), [self = shared_from_this(), state, shardPin, mode, wait, target = LuxirNode::target(tenant_, coll)] {
+    enqueue(node_.getControlExecutor(), [self = shared_from_this(), state, shardPin, mode, wait, expectedGeneration,
+                                         target = LuxirNode::target(tenant_, coll)] {
       try {
-        auto [id, snapshot, created] = self->node_.updateSchema(target, state->def, mode);
+        auto [id, snapshot, created] = self->node_.updateSchema(target, state->def, mode, expectedGeneration);
         auto members = created ? ReplicationSource::Members::SUBSCRIBED : ReplicationSource::Members::SERVING;
         self->respondPublished(shardPin, std::move(id), snapshot->id, wait, members,
             [snapshot](const CommitWaits::PublicationResult& result) {
               std::pmr::monotonic_buffer_resource arena;
               api::SchemaResponse response;
               snapshot->schema->toProto(&response.schema.emplace(), arena);
+              response.generation = snapshot->schema->gen_;
               response.commit = api::build::arenaStr(arena, snapshot->id.token());
               result.apply(response);
               response.warnings = snapshot->schema->responseWarnings(arena);
@@ -5337,7 +5351,7 @@ void HttpServer::start() {
   doAccept();
   // Snapshot pins are taken through the replication routes, so only a listener
   // that serves them expires them.
-  if (servesAdmin(role)) {
+  if (serves(role, ListenerSurface::ADMIN)) {
     replicationTimer.emplace(acceptIoc);
     armReplicationExpiry();
   }

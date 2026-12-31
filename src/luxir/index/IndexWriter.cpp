@@ -2309,6 +2309,9 @@ Inverter& IndexWriter::obtainInverter(uint64_t updateVersion, std::shared_ptr<Sc
         [this](std::string_view resource, const StoredChunkFormat& format) {
           return storedDictionaries.lookup(resource, format);
         });
+    newInverter->storedFieldIds = [this](std::string_view spacePath, std::string_view resource) {
+      return storedDictionaries.fieldIds(spacePath, resource);
+    };
     newInverter->sourceSeq = &nextSourceSeq;
     newInverter->existingField = [this](std::string_view name) {
       auto reader = snapshots.readers.getReader();
@@ -5896,6 +5899,7 @@ void IndexWriter::testDeleteAllData() {
     lastCommitTime = 0;
   }
   storedDictionaries.setSchema({});
+  storedDictionaries.clearFieldIds();
   storedDictionaries.setSchema(StoredDictionaryRegistry::prepareSchema(*getSchema()));
   std::pmr::monotonic_buffer_resource arena;
   api::IndexInfo initial;

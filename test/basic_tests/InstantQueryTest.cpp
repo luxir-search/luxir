@@ -685,6 +685,52 @@ TEST_F(InstantQueryTest, relaxationGatesAreIndependent) {
   }
 }
 
+TEST_F(InstantQueryTest, valueOnlyListsKeepTheirLoweringWhenNoSynonymApplies) {
+  helper.clear();
+  constexpr const char* words[]{"red", "blue", "green", "yellow"};
+  std::vector<Doc> docs;
+  for (int i = 0; i < 48; ++i) {
+    docs.push_back(flatdoc("id", std::to_string(i), "sku_ss", vecs(words[rng() % 4], words[rng() % 4])));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef schema;
+  ASSERT_TRUE(api::read_json(schema, R"({"synonyms":{"unused":[["hp","hewlett"]],"hasRed":[["red","ruby"]]}})", arena));
+  helper.collection().updateSchema(schema, api::SchemaRequest::Mode::SET);
+  for (int i = 0; i < 24; ++i) {
+    bool enabled = i % 2 == 0;
+    bool idField = i >= 4 && i % 5 == 0;
+    std::string text = i < 4 ? "red blue" : std::format("{} {}", words[rng() % 4], words[rng() % 4]);
+    if (idField) text = std::format("{} {}", rng() % 48, rng() % 48);
+    if (i % 3 == 2) text += ' ';
+    auto search = [&](std::string_view synonyms) {
+      return run(std::format(R"({{"instant_query":{{"fields":[{{"field":"{}","synonyms":{}}}],
+        "operator":"{}","prefix":{},"relax":{}{}}}}})", idField ? "id" : "sku_ss", enabled,
+        i % 4 == 3 ? "or" : "and", i % 3 != 0, i % 4 < 2 ? "false" : R"({"typos_below":99,"max_missing":1})",
+        synonyms), text, true);
+    };
+    auto baseline = search("");
+    ASSERT_OK(baseline);
+    for (auto settings : {R"(,"synonyms":[])", enabled ? R"(,"synonyms":["unused"])" : R"(,"synonyms":["hasRed"])"}) {
+      SCOPED_TRACE(::testing::Message() << text << " " << i << " " << settings);
+      auto actual = search(settings);
+      ASSERT_OK(actual);
+      EXPECT_EQ(ranked(*baseline), ranked(*actual));
+      EXPECT_EQ(baseline->getMatchCount(), actual->getMatchCount());
+      auto* a = static_cast<RootOp::Calc*>(baseline->rootCalc.get());
+      auto* b = static_cast<RootOp::Calc*>(actual->rootCalc.get());
+      for (; a && b; a = static_cast<RootOp::Calc*>(a->earlier.get()), b = static_cast<RootOp::Calc*>(b->earlier.get())) {
+        auto* left = static_cast<TopDocsReq*>(a->getOp().subOps.at("q"));
+        auto* right = static_cast<TopDocsReq*>(b->getOp().subOps.at("q"));
+        EXPECT_EQ(left->requirements.countLimit, right->requirements.countLimit);
+        ASSERT_TRUE(left->resultQuery && right->resultQuery);
+        EXPECT_TRUE(left->resultQuery->equals(*right->resultQuery));
+      }
+      EXPECT_EQ(a == nullptr, b == nullptr);
+    }
+  }
+}
+
 // "always" is there without a run that counts, and finds what waiting for any count finds.
 TEST_F(InstantQueryTest, alwaysWaitsForNoCount) {
   helper.clear();
@@ -2849,6 +2895,50 @@ TEST_F(InstantQueryTest, openQuoteTryUnderfilledHeapAndCountModes) {
   EXPECT_TRUE(openQuoteDetail(*explain).empty());
 }
 
+TEST_F(InstantQueryTest, pinsUseThePhraseMembershipOfAnOpenQuote) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_un", "red fox"),
+                               flatdoc("id", "2", "title_un", "red swift fox")}, UpdateMessage::COMMIT).success);
+  auto req = runSelectionList(helper, R"({"profile":true,"query":{"instant_query":{
+      "q":"\"red fo","fields":["title_un"],"relax":false}},"pins":["2"],
+      "get_scores":true,"fields":["id"],"document_format":"rows","count_limit":-1})");
+  ASSERT_OK(req);
+  EXPECT_TRUE(openQuoteDetail(*req).empty());
+  EXPECT_EQ(2, req->docList()->found);
+  EXPECT_EQ(1, req->docList()->found_pinned);
+  auto docs = req->docList()->docs;
+  ASSERT_EQ(2u, docs.size());
+  EXPECT_EQ("2", std::get<std::string_view>(docs[0].fields.at("id")->kind));
+  EXPECT_FALSE(docs[0].fields.contains("_score_"));
+  EXPECT_TRUE(docs[1].fields.contains("_score_"));
+}
+
+TEST_F(InstantQueryTest, latePinUsesTheOrganicPrefixBeforeSkippingRelaxation) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_un", "computer amber"),
+                               flatdoc("id", "2", "title_un", "computer amber"),
+                               flatdoc("id", "3", "title_un", "computer")}, UpdateMessage::COMMIT).success);
+  constexpr std::string_view body = R"({"query":{"instant_query":{
+      "q":"computer amber ","fields":["title_un"],"typos":false,
+      "relax":{"typos_below":0,"missing_below":20,"max_missing":1}}},
+      "pins":[{"id":"1","at":20}],"fields":["id"],"limit":1})";
+  auto req = runSelectionList(helper, body);
+  ASSERT_OK(req);
+  EXPECT_EQ(0, selectionStep(*req));
+  auto docs = req->getAllDocs();
+  ASSERT_EQ(1u, docs.size());
+  EXPECT_EQ("2", std::get<std::string>(*find(docs[0], "id")));
+
+  auto evidence = runSelectionList(helper, R"({"query":{"instant_query":{
+      "q":"computer amber ","fields":["title_un"],"typos":false,
+      "relax":{"typos_below":0,"missing_below":20,"max_missing":1}}},
+      "pins":["3"],"get_scores":true,"document_format":"rows","fields":["id"],"limit":1})");
+  ASSERT_OK(evidence);
+  EXPECT_GT(selectionStep(*evidence), 0);
+  ASSERT_EQ(1u, evidence->docList()->docs.size());
+  EXPECT_TRUE(evidence->docList()->docs[0].fields.contains("_score_"));
+}
+
 TEST_F(InstantQueryTest, openQuoteEstimateIsNotLimitedToTheRankedHits) {
   SearchOverridesGuard restore(TopDocsReq::disableOpenQuoteTryForTests);
   helper.clear();
@@ -3453,26 +3543,30 @@ TEST_F(InstantQueryTest, shortRelaxStepKeepsAllHits) {
     for (int parallel : {-2, -1}) for (bool further : {false, true}) {
       for (auto [word, hits] : cases) {
         SCOPED_TRACE(std::format("{} hits, merged={}, max_parallel={}, further={}", hits, merged, parallel, further));
-        auto run = [&](int limit) {
+        auto run = [&](int offset, int limit) {
           auto text = further ? std::format(R"("q":"{0}one {0}two {0}six ","fields":["body_w"])", word)
               : std::format(R"("q":"computer {} ","fields":["title_name"],"typos":false)", word);
           return runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{{},
             "relax":{{"typos_below":20,"missing_below":20,"max_missing":{}}}}}}},
-            "limit":{},"count_limit":0,"get_scores":true,"fields":["id"]}})", text, 1 + further, limit), parallel);
+            "offset":{},"limit":{},"count_limit":0,"get_scores":true,"fields":["id"]}})",
+              text, 1 + further, offset, limit), parallel);
         };
-        auto compact = run(10);
-        auto full = run(24);
+        constexpr int offset = 3, limit = 7, pageEnd = offset + limit;
+        auto compact = run(offset, limit);
+        auto full = run(0, 24);
         ASSERT_OK(compact);
         ASSERT_OK(full);
-        // Ten documents with all words fill the page.
-        EXPECT_EQ(selectionStep(*compact), further + (hits < (further ? 20 : 10)));
+        // The shortcut needs enough hits to cover the offset as well.
+        EXPECT_EQ(selectionStep(*compact), further + (hits < (further ? 20 : pageEnd)));
         EXPECT_EQ(selectionStep(*full), further + (hits < 20));
         auto list = [](const LocalReq& req) -> const TopDocsReq& {
           auto& root = static_cast<RootOp::Calc*>(req.rootCalc.get())->getOp();
           return static_cast<const TopDocsReq&>(*root.subOps.at("q"));
         };
         auto step = [&](const LocalReq& req) -> const ListStep& { return *list(req).step; };
-        EXPECT_EQ(10, list(*compact).topCount);
+        EXPECT_EQ(pageEnd, list(*compact).pageEnd);
+        EXPECT_EQ(pageEnd, list(*compact).rowsToKeep);
+        EXPECT_EQ(pageEnd, list(*compact).topCount);
         std::vector<segdoc> first;
         for (auto* req : {&*compact, &*full}) {
           ASSERT_EQ(selectionStep(*req) > 0, step(*req).first.has_value());
@@ -3485,12 +3579,12 @@ TEST_F(InstantQueryTest, shortRelaxStepKeepsAllHits) {
         const auto& want = *full->docList();
         const auto& got = *compact->docList();
         expectSameCounts(want, got);
-        ASSERT_EQ(got.row_count, 10);
+        ASSERT_EQ(got.row_count, limit);
         auto ids = [](const api::DocList& list) { return std::get<api::ColStr>(list.columns.at("id").kind).v; };
         auto scores = [](const api::DocList& list) { return std::get<api::ColFloat>(list.columns.at("_score_").kind).v; };
         auto bits = [](float score) { return std::bit_cast<uint32_t>(score); };
-        EXPECT_TRUE(std::ranges::equal(ids(want).first(10), ids(got)));
-        EXPECT_TRUE(std::ranges::equal(scores(want).first(10), scores(got), {}, bits, bits));
+        EXPECT_TRUE(std::ranges::equal(ids(want).subspan(offset, limit), ids(got)));
+        EXPECT_TRUE(std::ranges::equal(scores(want).subspan(offset, limit), scores(got), {}, bits, bits));
       }
     }
   }
@@ -4771,6 +4865,27 @@ TEST_F(InstantQueryTest, relaxWithSelections) {
     }
   }
   for (int n : steps) EXPECT_GT(n, 0);
+}
+
+// Documents outside the domain of a list do not decide whether it relaxes.
+TEST_F(InstantQueryTest, relaxCountsWithinTheDomain) {
+  std::vector<Doc> docs;
+  for (int i = 0; i < 48; i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "brand_s", "x", "tenant_s", i < 8 ? "t1" : "t2",
+                           "title_un", i >= 3 && i < 8 ? "studio" : "studio headphones"));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT);
+  for (auto mode : {"any", "all"}) {
+    auto req = localReq(helper.getSearchEngine());
+    auto json = std::format(R"({{"ops":{{"q":{{"domain":{{"filter":["tenant_s:t1"]}},"top_docs":{{
+        "query":{{"instant_query":{{"q":"studio headphones","fields":["title_un"],"prefix":false,"typos":false,
+            "relax":{{"missing_below":20,"max_missing":1}}}}}},"count_limit":-1,"fields":["id"],
+        "ops":{{"brand":{{"field_facet":{{"field":"brand_s","selected":["x"],"selection_mode":"{}"}}}}}}}}}}}}}})", mode);
+    ASSERT_TRUE(api::read_json(req->rawRequest(), build::arenaStr(req->mr, json), req->mr)) << json;
+    req->collection(helper.collection().getId().name).execute(-2);
+    ASSERT_TRUE(req->ok());
+    EXPECT_EQ(8, req->getMatchCount("q")) << mode;
+  }
 }
 
 TEST_F(InstantQueryTest, relaxWithDomainConsumingQuery) {

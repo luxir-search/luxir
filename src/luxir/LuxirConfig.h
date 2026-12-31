@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 #include <oneapi/tbb/info.h>
@@ -77,6 +78,13 @@ struct ServerConfig {
     bool combined = false;
   } admin;
 
+  struct Search {
+    std::string host = "127.0.0.1";
+    // Each transport is disabled until its port is set. 0 requests an OS-assigned port.
+    std::optional<int> http_port;
+    std::optional<int> grpc_port;
+  } search;
+
   TlsConfig tls;
 
   // Cap on buffered (rendered/serialized) response bytes, per HTTP connection
@@ -115,6 +123,8 @@ struct ServerConfig {
   int memory_pressure_hysteresis_percent = 5;
   int64_t memory_pressure_sample_ms = 250;
   void validate() const;
+  /// Throws when two listeners would share a port. Only for a process that listens.
+  void checkPorts() const;
   // Threads of the node's control executor (ControlExecutor): administration,
   // schema changes, collection lifecycle, replication transfers and timers,
   // and detailed stats. Dedicated OS threads outside the worker pool.

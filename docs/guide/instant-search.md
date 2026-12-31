@@ -302,6 +302,14 @@ Do this for the title only. In a long text, the stem of a misspelled word is oft
 there by accident, and then the word is no longer corrected. `_t` has stems for English.
 Documents that are in the collection before it has the variant need to be indexed again.
 
+## Synonyms
+
+Give `instant_query` a `synonyms` array to find another name for what the user
+typed. For example, `"synonyms":[["usa","united states of america"]]` lets
+each side find the other, even with the caret right after `usa`. Add a set name
+to the array to use entries from the schema. See [Synonyms](typo-tolerance.md#synonyms)
+for a runnable search, ranking and field settings.
+
 ## The box in the browser
 
 Send one request per key. Waiting for a pause in the typing only makes the page feel
@@ -529,8 +537,10 @@ trying another value needs no change to the index.
 | `disableTypoToleranceOnWords` | none | `disableOnWords` | `no_edit_words` in `typos` |
 | `allowTyposOnNumericTokens` | `enable_typos_for_numerical_tokens`, `enable_typos_for_alpha_numerical_tokens` | `disableOnNumbers` | `no_edits` in `typos` |
 | `queryType` | `prefix` | `prefixSearch` | `prefix` |
+| synonym records | `synonym_sets` | `synonyms` | [`synonyms`](typo-tolerance.md#synonyms) |
 | `minProximity`, the `proximity` criterion | part of `_text_match`, `prioritize_token_position` | the `proximity` rule, `proximityPrecision` | [`proximity`](query-reference.md#words-close-together) |
 | `removeWordsIfNoResults` | `drop_tokens_threshold` | `matchingStrategy` | `relax` |
+| `promote` in a rule | `pinned_hits` | a rule that pins | [`pins`](searching.md#pinned-results) |
 | `facets`, `facetFilters` | `facet_by`, `filter_by` | `facets`, `filter` | `field_facet` with `selected` |
 | `attributesToHighlight` | `highlight_fields` | `attributesToHighlight` | `highlight` |
 

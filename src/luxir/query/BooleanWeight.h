@@ -1140,7 +1140,7 @@ public:
       return windowEnd >= max ? PostingsReader::END : windowEnd;
     }
     if (windowFilter != nullptr
-        && windowFilter->prepare(windowStart, windowEnd) == 0) {
+        && !windowFilter->prepare(windowStart, windowEnd)) {
       prepareOutputWindow(out);
       return windowEnd >= max ? PostingsReader::END : windowEnd;
     }
@@ -1166,7 +1166,7 @@ public:
     }
     skipCount(SkipStats::mandOptBulkWindows);
     if (windowFilter != nullptr
-        && windowFilter->prepare(windowStart, windowEnd) == 0) {
+        && !windowFilter->prepare(windowStart, windowEnd)) {
       return windowEnd >= max ? PostingsReader::END : windowEnd;
     }
     clearWindowBits();
@@ -3425,13 +3425,13 @@ private:
       }
 
       // Produce this window: chunks of lead docs, one pass per other clause.
-      if (windowFilter != nullptr && !windowFilter->probes()
+      if (windowFilter != nullptr && windowFilter->requiresBoundedWindow()
           && upTo - leadDoc >= kWindowSize) {
         upTo = leadDoc + kWindowSize - 1;
       }
       out.max = upTo + 1;
       if (windowFilter != nullptr && !windowFilter->probes()
-          && windowFilter->prepare(leadDoc, upTo + 1) == 0) {
+          && !windowFilter->prepare(leadDoc, upTo + 1)) {
         out.min = leadDoc;
         return upTo + 1;
       }
@@ -3482,8 +3482,7 @@ private:
                 std::numeric_limits<double>::infinity());
           }
         } else {
-          bool fillFilter =
-              windowFilter != nullptr && !windowFilter->probes();
+          bool fillFilter = windowFilter != nullptr && !windowFilter->probes();
           if (filter != nullptr || fillFilter) n = retainAccepted(accepted, fillFilter, n);
           for (size_t c = 1; c < scorers.size() && n > 0; c++) {
             const double remaining = exactDrive
@@ -3582,13 +3581,13 @@ private:
       }
 
       skipCount(SkipStats::conjDisjGroupScoreWindows);
-      if (windowFilter != nullptr && !windowFilter->probes()
+      if (windowFilter != nullptr && windowFilter->requiresBoundedWindow()
           && upTo - leadDoc >= kWindowSize) {
         upTo = leadDoc + kWindowSize - 1;
       }
       out.max = upTo + 1;
       if (windowFilter != nullptr && !windowFilter->probes()
-          && windowFilter->prepare(leadDoc, upTo + 1) == 0) {
+          && !windowFilter->prepare(leadDoc, upTo + 1)) {
         out.min = leadDoc;
         return upTo + 1;
       }
@@ -3781,7 +3780,7 @@ private:
     windowEnd = domain.end(filter, windowBase, windowEnd);
 
     if (windowFilter != nullptr
-        && windowFilter->prepare(windowBase, windowEnd) == 0) {
+        && !windowFilter->prepare(windowBase, windowEnd)) {
       return false;
     }
     clearWindowBits(windowBits);
@@ -3898,14 +3897,10 @@ private:
       return false;
     }
 
-    int32_t requestedEnd = windowBase + kWindowSize;
-    if (requestedEnd < windowBase) {
-      requestedEnd = max;
-    }
-    windowEnd = std::min(requestedEnd, max);
+    windowEnd = windowBase + std::min(kWindowSize, max - windowBase);
     windowEnd = domain.end(filter, windowBase, windowEnd);
     if (windowFilter != nullptr
-        && windowFilter->prepare(windowBase, windowEnd) == 0) {
+        && !windowFilter->prepare(windowBase, windowEnd)) {
       return false;
     }
 
@@ -4047,12 +4042,10 @@ private:
                                 int32_t& windowEnd, Consumer consume) {
     windowEnd = max;
     if (windowFilter != nullptr && !windowFilter->probes()) {
-      int32_t requestedEnd = min + kWindowSize;
-      if (requestedEnd < min) {
-        requestedEnd = max;
+      if (windowFilter->requiresBoundedWindow()) {
+        windowEnd = min + std::min(kWindowSize, max - min);
       }
-      windowEnd = std::min(max, requestedEnd);
-      if (windowFilter->prepare(min, windowEnd) == 0) {
+      if (!windowFilter->prepare(min, windowEnd)) {
         return windowEnd;
       }
     }
@@ -4647,7 +4640,8 @@ public:
 
     skipCount(SkipStats::conjMatchFallbacks);
     // A filter that fills windows cannot prepare the rest of one again.
-    int32_t limit = windowFilter != nullptr && !windowFilter->probes() ? kWindowSize : matchesPerWindow;
+    int32_t limit = windowFilter != nullptr && windowFilter->requiresBoundedWindow()
+        ? kWindowSize : matchesPerWindow;
     int32_t windowEnd;
     auto emit = [&](int32_t doc) {
       assert(out.size < kWindowSize);
@@ -6249,6 +6243,10 @@ public:
   constexpr static int32_t kWindowSize = DocsEnumMeta::L1_DOCS;
   constexpr static int32_t kWindowWords = kWindowSize / 64;
   constexpr static size_t kBs1MinClauses = 16;
+  // Zeroing the score row costs about as much as a few hundred postings, so
+  // it pays only when the clauses being filled average at least 4096/16 = 256
+  // per window.
+  constexpr static int32_t kDenseFillMaxWindowsPerPosting = 16;
   // The identity avoids streaming the largest postings list by probing it
   // once per doc from the smaller terms. A df ratio alone misprices that
   // trade because dense word-encoded postings stream cheaply. Bound the
@@ -6260,8 +6258,7 @@ public:
 private:
   // Drive from the domain when card*nClauses*W < sum(clause.cost()). W models
   // a scalar advance relative to vectorized block decode and is sensitive to
-  // both implementations. W_ARRAY is lower because stream-side membership
-  // uses ArrDocSet::get instead of a bit lookup.
+  // both implementations. It decides the order of a sum, see allowAnySumOrder.
   constexpr static int64_t W_BITSET = 32;
   constexpr static int64_t W_ARRAY = 28;
   static_assert((kWindowSize % 64) == 0);
@@ -6287,8 +6284,9 @@ private:
   std::span<bool> compactThresholdReady;
   std::span<uint64_t> windowBits;
   // One shared per-window score accumulation row for all fill modes.
-  // Never cleared: a slot is valid only under a set window bit, and
-  // addWindowScore overwrites on the first touch of a window.
+  // A slot is valid only under a set window bit. fillDense zeroes the row
+  // before accumulating; the other fills never clear it and addWindowScore
+  // overwrites on the first touch of a window.
   // Clauses add into it in fill order, so the sum's rounding depends on
   // which clauses are essential in a window. Score bits are not guaranteed
   // identical across execution paths.
@@ -6313,7 +6311,12 @@ private:
 
   int32_t maxDoc;
   int64_t aggregateClauseCost;
+  // Postings of the essential clauses of the current partition. Zero when the
+  // clause costs were not retained.
+  int64_t essentialClauseCost = 0;
   DomainWindow domain;
+  std::array<uint64_t, kWindowWords> domainMaskScratch;
+  DomainWindow::Mask domainMask;
   int32_t windowStart = 0;
   int32_t windowEnd = 0;
   int32_t outerWindowStart = 0;
@@ -6332,6 +6335,7 @@ private:
   float uniformConstant = 0.0f;
   bool exactUniformConstant = false;
   bool exactSums = false;  // constant scores whose sums never round
+  bool anySumOrder = false;  // see allowAnySumOrder
   bool disjConjCountPath = false;
   std::span<ClauseFloorTarget> clauseFloors;
 
@@ -6646,6 +6650,13 @@ private:
     splitIndex = computeWindowSplit();
     nextPartitionMcs = computeNextPartitionMcs();
     markEssentialScorers();
+    essentialClauseCost = 0;
+    if (!clauseCosts.empty()) {
+      for (size_t i = splitIndex; i < scorers.size(); i++) {
+        essentialClauseCost += std::min<int64_t>(
+            clauseCosts[(size_t) windowOrder[i]], maxDoc);
+      }
+    }
     std::fill(compactThresholdReady.begin(), compactThresholdReady.end(), false);
     if (exactUniformConstant) {
       skipCount(SkipStats::maxScoreExactConstantPartitions);
@@ -6689,20 +6700,13 @@ private:
       } else {
         minWindowSize = 1;
       }
-      int32_t minWindowEnd = start + minWindowSize;
-      if (minWindowEnd < start) {
-        minWindowEnd = max;
-      }
+      int32_t minWindowEnd = start + std::min(minWindowSize, max - start);
       end = std::max(end, minWindowEnd);
     }
 
     end = std::min(std::min(end, max), maxDoc);
     if (end <= start) {
-      int32_t requestedEnd = start + kWindowSize;
-      if (requestedEnd < start) {
-        requestedEnd = max;
-      }
-      end = std::min(std::min(requestedEnd, max), maxDoc);
+      end = start + std::min(kWindowSize, max - start);
     }
     return end;
   }
@@ -6729,21 +6733,16 @@ private:
     if (!outerWindowReady || start < outerWindowStart || start >= outerWindowEnd) {
       setupOuterWindow(start, max);
     }
-    windowStart = start;
-    int32_t requestedEnd = windowStart + kWindowSize;
-    if (requestedEnd < windowStart) {
-      requestedEnd = max;
-    }
-    windowEnd = std::min(std::min(std::min(requestedEnd, outerWindowEnd), max), maxDoc);
+    setWindowBounds(start, std::min(outerWindowEnd, max));
     skipCount(SkipStats::maxScoreInnerWindows);
   }
 
   int32_t consumeOuterWindow(ScoreWindow& out, int32_t max) {
-    windowEnd = outerWindowEnd;
+    windowEnd = std::min(outerWindowEnd, max);
     out.min = windowStart;
-    out.max = outerWindowEnd;
+    out.max = windowEnd;
     out.size = 0;
-    return outerWindowEnd >= max ? PostingsReader::END : outerWindowEnd;
+    return windowEnd == max ? PostingsReader::END : windowEnd;
   }
 
   bool positionEssentialScorers(int32_t& top1, int32_t& top2, int32_t& top1Index) {
@@ -6775,12 +6774,7 @@ private:
     if (top1 <= windowStart) {
       return;
     }
-    windowStart = top1;
-    int32_t requestedEnd = windowStart + kWindowSize;
-    if (requestedEnd < windowStart) {
-      requestedEnd = max;
-    }
-    windowEnd = std::min(std::min(std::min(requestedEnd, outerWindowEnd), max), maxDoc);
+    setWindowBounds(top1, std::min(outerWindowEnd, max));
     skipCount(SkipStats::maxScoreAnchorJumps);
   }
 
@@ -6972,7 +6966,7 @@ private:
   bool prepareExhaustiveWindow(DocSet* filter, int32_t min, int32_t max) {
     setDomainWindow(filter, min, max);
     if (windowFilter != nullptr
-        && windowFilter->prepare(windowStart, windowEnd) == 0) {
+        && !windowFilter->prepare(windowStart, windowEnd)) {
       return false;
     }
     prepareExclusionWindow();
@@ -7039,6 +7033,40 @@ private:
     windowBits[(size_t) (index >> 6)] |= 1ULL << (index & 63);
   }
 
+  // The cost is that of the clauses the fill streams. A common clause that is
+  // not essential adds nothing to the row, so it must not count toward it.
+  bool useDenseFill(int64_t filledClauseCost) const {
+    return filledClauseCost >= maxDoc / kDenseFillMaxWindowsPerPosting;
+  }
+
+  // Unfiltered accumulation of the essential clauses, or of every clause, into
+  // a zeroed row: no first-touch branch, which is unpredictable while clauses
+  // overlap. 0 + score == score and the clause order is unchanged, so the sums
+  // match addWindowScore bit for bit (but for a -0 score, which becomes +0).
+  void fillDense(bool allClauses) {
+    std::fill_n(windowScores.data(), windowEnd - windowStart, 0.0f);
+    int32_t blockDocs[Postings::DOCS_BLOCK_SIZE];
+    float blockScores[Postings::DOCS_BLOCK_SIZE];
+    for (size_t i = scorers.size(); i-- > 0; ) {
+      if (!allClauses && !isEssential[i]) {
+        continue;
+      }
+      auto* scorer = scorers[i];
+      if (scorer->docId() < windowStart) {
+        scorer->advance(windowStart);
+      }
+      int32_t n;
+      while ((n = scorer->fillScoreBlock(blockDocs, blockScores,
+                                         Postings::DOCS_BLOCK_SIZE, windowEnd)) > 0) {
+        for (int32_t j = 0; j < n; j++) {
+          int32_t index = blockDocs[j] - windowStart;
+          windowScores[(size_t) index] += blockScores[j];
+          setWindowBit(index);
+        }
+      }
+    }
+  }
+
   LUXIR_INLINE void addWindowScore(int32_t index, float score) {
     uint64_t& word = windowBits[(size_t) (index >> 6)];
     uint64_t mask = 1ULL << (index & 63);
@@ -7050,22 +7078,25 @@ private:
     }
   }
 
-  LUXIR_INLINE bool acceptsDoc(DocSet* filter, const FixedBitSet* domainBits, int32_t doc) const {
-    if (windowFilter != nullptr && !windowFilter->accepts(doc)) {
-      return false;
+  // What a prepared window accepts. The fill loops copy it, so that their
+  // writes do not force a reload for each posting.
+  struct Acceptance {
+    DomainWindow::Mask domain;
+    DomainWindow::Mask filter;
+    DomainWindow::Mask excluded;
+    bool all;
+
+    LUXIR_INLINE bool get(int32_t doc) const {
+      return all || (domain.get(doc) && filter.get(doc)
+                     && (excluded.acceptsAll() || !excluded.get(doc)));
     }
-    if (isExcluded(doc)) {
-      return false;
-    }
-    if (filter == nullptr) {
-      return true;
-    }
-    if (domainBits != nullptr) {
-      return domainBits->get(doc);
-    }
-    // ARRAY correctness fallback. Domain-driven execution consumes its
-    // sorted span directly; other routes may use this binary-search lookup.
-    return filter->get(doc);
+  };
+
+  Acceptance acceptance() const {
+    auto filter = windowFilter == nullptr ? DomainWindow::Mask{} : windowFilter->mask();
+    DomainWindow::Mask excluded{exclusionBits, windowStart};
+    return {domainMask, filter, excluded,
+            domainMask.acceptsAll() && filter.acceptsAll() && excluded.acceptsAll()};
   }
 
   bool verifyMatch(Query::Scorer* scorer, int32_t doc) const {
@@ -7087,23 +7118,16 @@ private:
     if (nClauses <= 0 || nClauses > std::numeric_limits<int64_t>::max() / weight) {
       return false;
     }
-    int64_t scale = nClauses * weight;
     // Drive cost is roughly card*nClauses scalar advances. Stream cost is
-    // roughly sum(clause.cost()) vectorized decodes. ARRAY gets a lower W
-    // because stream-side membership is an ArrDocSet::get binary search,
-    // while BITSET membership is a bit lookup.
-    return card <= (aggregateClauseCost - 1) / scale;
+    // roughly sum(clause.cost()) vectorized decodes.
+    return card <= (aggregateClauseCost - 1) / (nClauses * weight);
   }
 
-  // Window bounds only - none of setupWindow's max-score machinery. Used by
-  // the domain-driven and counting paths, which never consult impacts.
+  // Cap an anchored window to one L1 block without overflowing at segment end.
   void setWindowBounds(int32_t start, int32_t max) {
+    assert(start <= max && max <= maxDoc);
     windowStart = start;
-    int32_t requestedEnd = windowStart + kWindowSize;
-    if (requestedEnd < windowStart) {
-      requestedEnd = max;
-    }
-    windowEnd = std::min(std::min(requestedEnd, max), maxDoc);
+    windowEnd = start + std::min(kWindowSize, max - start);
   }
 
   void setDomainWindow(DocSet* filter, int32_t start, int32_t max) {
@@ -7218,8 +7242,15 @@ private:
   // canonical ones when its clauses are added in canonical order.
   // No clause-level threshold is ever pushed by this bulk scorer, so the
   // block fills below cannot skip docs.
-  LUXIR_NOINLINE void fillEssentialCandidates(DocSet* filter, const FixedBitSet* domainBits) {
+  LUXIR_NOINLINE void fillEssentialCandidates() {
     clearWindowBits();
+    const auto accepted = acceptance();
+    // Filtered fills can reject nearly every posting before it reaches the
+    // row, so only windows that accept every doc take the zeroed-row path.
+    if (accepted.all && useDenseFill(essentialClauseCost)) {
+      fillDense(false);
+      return;
+    }
     int32_t blockDocs[Postings::DOCS_BLOCK_SIZE];
     float blockScores[Postings::DOCS_BLOCK_SIZE];
     for (size_t i = scorers.size(); i-- > 0; ) {
@@ -7235,7 +7266,7 @@ private:
                                          Postings::DOCS_BLOCK_SIZE, windowEnd)) > 0) {
         for (int32_t j = 0; j < n; j++) {
           int32_t doc = blockDocs[j];
-          if (acceptsDoc(filter, domainBits, doc)) {
+          if (accepted.get(doc)) {
             int32_t index = doc - windowStart;
             addWindowScore(index, blockScores[j]);
           }
@@ -7246,6 +7277,10 @@ private:
 
   LUXIR_NOINLINE void fillBs1Candidates() {
     clearWindowBits();
+    if (useDenseFill(aggregateClauseCost)) {
+      fillDense(true);
+      return;
+    }
     int32_t blockDocs[Postings::DOCS_BLOCK_SIZE];
     float blockScores[Postings::DOCS_BLOCK_SIZE];
     for (size_t i = scorers.size(); i-- > 0; ) {
@@ -7273,14 +7308,31 @@ private:
     out.scores = outScores;
   }
 
-  bool prepareFilterWindow(ScoreWindow& out) {
-    if (windowFilter != nullptr
-        && windowFilter->prepare(windowStart, windowEnd) == 0) {
+  bool prepareFilterWindow(ScoreWindow& out, DocSet* filter) {
+    auto mask = domain.prepareMask(filter, domainMaskScratch, windowStart, windowEnd);
+    if (!mask && sumOrderMatters()) {
+      // Read it all the same: what the clauses have left decides the order.
+      std::ranges::fill(domainMaskScratch, 0);
+      mask = DomainWindow::Mask{domainMaskScratch, windowStart};
+    }
+    if (!mask || (windowFilter != nullptr
+                  && !windowFilter->prepare(windowStart, windowEnd))) {
       prepareOutputWindow(out);
       return false;
     }
+    domainMask = *mask;
     prepareExclusionWindow();
     return true;
+  }
+
+  // An empty window can be the first of many in a gap between members. Where
+  // the next one starts decides which floor it sees, and so the order of sums.
+  int32_t afterEmptyWindow(DocSet* filter, int32_t max) {
+    int32_t next = windowEnd;
+    if (sumOrderMatters()) return next >= max ? PostingsReader::END : next;
+    if (windowFilter != nullptr) next = windowFilter->nextMember(next, max);
+    if (filter != nullptr) next = domain.nextMember(*filter, next, max);
+    return next >= max ? PostingsReader::END : next;
   }
 
   void recordBufferDrops(int32_t before, int32_t after) {
@@ -7405,8 +7457,7 @@ private:
   }
 
   LUXIR_NOINLINE void fillRequiredIntersectionCandidates(
-      ScoreWindow& out, DocSet* filter, const FixedBitSet* domainBits,
-      std::span<Query::Scorer*> required) {
+      ScoreWindow& out, std::span<Query::Scorer*> required) {
     assert(exactUniformConstant);
     assert(firstRequired < splitIndex);
     assert(required.size() == scorers.size() - firstRequired);
@@ -7420,6 +7471,7 @@ private:
 
     float requiredScore = constantTotals[required.size()];
     int32_t innerSize = windowEnd - windowStart;
+    const auto accepted = acceptance();
     auto bits = requiredIntersection.bits();
     for (int32_t word = 0; word < kWindowWords; word++) {
       uint64_t wordBits = bits[(size_t) word];
@@ -7430,7 +7482,7 @@ private:
           break;
         }
         int32_t doc = windowStart + index;
-        if (acceptsDoc(filter, domainBits, doc)) {
+        if (accepted.get(doc)) {
           out.docs[(size_t) out.size] = doc;
           out.scores[(size_t) out.size] = requiredScore;
           out.size++;
@@ -7470,17 +7522,15 @@ private:
   // blocks stream straight to the candidate buffer with no bitset/score-row
   // accumulation pass. The non-essential side is still swept clause-at-a-time
   // over the whole buffer rather than probed per candidate.
-  LUXIR_NOINLINE void fillSingleEssentialCandidates(ScoreWindow& out, DocSet* filter,
-                                                    const FixedBitSet* domainBits,
-                                                    int32_t essentialIdx) {
+  LUXIR_NOINLINE void fillSingleEssentialCandidates(ScoreWindow& out, int32_t essentialIdx) {
     prepareOutputWindow(out);
     auto* scorer = scorers[(size_t) essentialIdx];
     if (scorer->docId() < windowStart) {
       scorer->advance(windowStart);
     }
 
-    if (filter == nullptr && windowFilter == nullptr
-        && exclusionScorers.empty()) {
+    const auto accepted = acceptance();
+    if (accepted.all) {
       int32_t n;
       while ((n = scorer->fillScoreBlock(out.docs.data() + out.size,
                                          out.scores.data() + out.size,
@@ -7500,7 +7550,7 @@ private:
                                        Postings::DOCS_BLOCK_SIZE, windowEnd)) > 0) {
       for (int32_t j = 0; j < n; j++) {
         int32_t doc = blockDocs[j];
-        if (!acceptsDoc(filter, domainBits, doc)) {
+        if (!accepted.get(doc)) {
           continue;
         }
         assert(out.size < kWindowSize);
@@ -7512,8 +7562,9 @@ private:
     applyNonEssentialSweeps(out);
   }
 
-  LUXIR_NOINLINE void finalizeBs1Candidates(ScoreWindow& out, DocSet* filter, const FixedBitSet* domainBits) {
+  LUXIR_NOINLINE void finalizeBs1Candidates(ScoreWindow& out) {
     prepareOutputWindow(out);
+    const auto accepted = acceptance();
 
     int32_t innerSize = windowEnd - windowStart;
     for (int32_t word = 0; word < kWindowWords; word++) {
@@ -7528,7 +7579,7 @@ private:
         // Shared-row fill defers filter membership to one check per candidate.
         // Selective filters may accumulate rejected docs, but this mode is
         // restricted to dense, all-essential windows.
-        if (acceptsDoc(filter, domainBits, doc)) {
+        if (accepted.get(doc)) {
           float score = windowScores[(size_t) index];
           if (score >= minCompetitiveScore) {
             out.docs[(size_t) out.size] = doc;
@@ -7555,6 +7606,7 @@ public:
     for (auto* scorer : exclusionScorers) scorer->reset();
     if (windowFilter != nullptr) windowFilter->reset();
     domain = {};
+    domainMask = {};
     windowStart = windowEnd = outerWindowStart = outerWindowEnd = 0;
     outerWindowReady = false;
     splitIndex = firstRequired = 0;
@@ -7667,13 +7719,25 @@ public:
   // An exhaustive window adds them in that order, and so does a pruned window
   // whose non-essential clauses are the leading ones: its essential sums come
   // first and its sweeps run from the last non-essential clause down.
+  // The candidates have passed the exclusions already.
   bool supportsExactCandidateScoring() const override {
-    return exclusionScorers.empty() && requiredScorers.empty();
+    return requiredScorers.empty();
   }
 
   bool scoresInAnyOrder() const override {
     return exactUniformConstant || exactSums;
   }
+
+  // Two orders of up to 128 nonnegative addends differ by less than 2^-16 of
+  // the sum, the margin within which such a ranking scores again.
+  void allowAnySumOrder() override {
+    anySumOrder = supportsExactCandidateScoring() && scorers.size() <= 128
+        && std::ranges::all_of(scorers, [](Query::Scorer* scorer) {
+             return scorer->getScoreBounds(PostingsReader::END).lo >= 0.0f;
+           });
+  }
+
+  bool sumOrderMatters() const { return !anySumOrder && !scoresInAnyOrder(); }
 
   void scoreCandidatesExact(std::span<int32_t> docs,
                             std::span<float> scores) override {
@@ -7720,6 +7784,10 @@ public:
     if (min >= max) {
       return PostingsReader::END;
     }
+    auto* exact = windowFilter == nullptr ? nullptr : windowFilter->exactDocSet();
+    if ((exact != nullptr && exact->card() == 0) || (filter != nullptr && filter->card() == 0)) {
+      return PostingsReader::END;
+    }
     if (minCompetitiveScore > this->minCompetitiveScore) {
       this->minCompetitiveScore = minCompetitiveScore;
       if (!clauseFloors.empty()) {
@@ -7737,38 +7805,36 @@ public:
       }
     }
 
-    if (filter != nullptr && filter->card() == 0) {
-      return PostingsReader::END;
+    if (sumOrderMatters()) {
+      min = domain.next(filter, min);
+      if (min >= max) {
+        return PostingsReader::END;
+      }
     }
-    min = domain.next(filter, min);
-    if (min >= max) {
-      return PostingsReader::END;
-    }
-    if (shouldDriveFromDomain(filter)) {
+    // Driving from the domain adds in canonical order. Above this density
+    // windows are faster, for a consumer that does not depend on the order.
+    if (shouldDriveFromDomain(filter)
+        && (sumOrderMatters()
+            || filterDensityBelow(filter->card(), maxDoc, kMaskFilterDensityInverse))) {
       setDomainWindow(filter, min, max);
       domainDriveWindows++;
-      if (!prepareFilterWindow(out)) {
-        return windowEnd >= max ? PostingsReader::END : windowEnd;
+      if (!prepareFilterWindow(out, nullptr)) {
+        return afterEmptyWindow(filter, max);
       }
       fillDomainDrivenCandidates(out, filter);
       out.canonicalScores = true;  // scoreDomainDoc adds in canonical order
       return windowEnd >= max ? PostingsReader::END : windowEnd;
     }
 
-    const FixedBitSet* domainBits = nullptr;
-    if (filter != nullptr && filter->type == DocSet::BITSET) {
-      domainBits = &((BitDocSet*) filter)->bits();
-    }
-
     setupWindow(min, max);
     out.canonicalScores = scoresInAnyOrder() || nonEssentialAreLeadingClauses();
     if (splitIndex < scorers.size() && useBs1ForWindow()) {
-      if (!prepareFilterWindow(out)) {
-        return windowEnd >= max ? PostingsReader::END : windowEnd;
+      if (!prepareFilterWindow(out, filter)) {
+        return afterEmptyWindow(filter, max);
       }
       bs1Windows++;
       fillBs1Candidates();
-      finalizeBs1Candidates(out, filter, domainBits);
+      finalizeBs1Candidates(out);
     } else if (!disableWindowDispatchForTests && splitIndex == scorers.size()) {
       skipCount(SkipStats::maxScoreDeadOuterJumps);
       int32_t next = consumeOuterWindow(out, max);
@@ -7779,63 +7845,58 @@ public:
         if (exactUniformConstant && firstRequired < splitIndex) {
           auto required = prepareRequiredScorers();
           int32_t common = seekRequiredIntersection(required, windowStart);
-          if (common >= outerWindowEnd) {
+          if (common >= std::min(outerWindowEnd, max)) {
             int32_t next = consumeOuterWindow(out, max);
             numCandidates += out.size;
             return next;
           }
           anchorWindowAt(common, max);
-          if (!prepareFilterWindow(out)) {
-            return windowEnd >= max ? PostingsReader::END : windowEnd;
+          if (!prepareFilterWindow(out, filter)) {
+            return afterEmptyWindow(filter, max);
           }
-          fillRequiredIntersectionCandidates(out, filter, domainBits, required);
+          fillRequiredIntersectionCandidates(out, required);
         } else {
           int32_t top1 = PostingsReader::END;
           int32_t top2 = PostingsReader::END;
           int32_t top1Index = -1;
           if (!positionEssentialScorers(top1, top2, top1Index)
-              || top1 >= outerWindowEnd) {
+              || top1 >= std::min(outerWindowEnd, max)) {
             int32_t next = consumeOuterWindow(out, max);
             numCandidates += out.size;
             return next;
           }
           anchorWindowAt(top1, max);
-          if (scorers.size() - splitIndex == 1) {
-            if (!prepareFilterWindow(out)) {
-              return windowEnd >= max ? PostingsReader::END : windowEnd;
+          bool singleEssential = scorers.size() - splitIndex == 1;
+          if (!singleEssential) {
+            if (top2 >= windowEnd) {
+              singleEssential = true;
+              skipCount(SkipStats::maxScoreTop2Conversions);
+            } else if (top2 - kWindowSize / 2 >= top1) {
+              windowEnd = top2;
+              singleEssential = true;
+              skipCount(SkipStats::maxScoreHalfWindowClips);
             }
-            fillSingleEssentialCandidates(out, filter, domainBits, top1Index);
-          } else if (top2 >= windowEnd) {
-            skipCount(SkipStats::maxScoreTop2Conversions);
-            if (!prepareFilterWindow(out)) {
-              return windowEnd >= max ? PostingsReader::END : windowEnd;
-            }
-            fillSingleEssentialCandidates(out, filter, domainBits, top1Index);
-          } else if (top2 - kWindowSize / 2 >= top1) {
-            windowEnd = std::min(windowEnd, top2);
-            skipCount(SkipStats::maxScoreHalfWindowClips);
-            if (!prepareFilterWindow(out)) {
-              return windowEnd >= max ? PostingsReader::END : windowEnd;
-            }
-            fillSingleEssentialCandidates(out, filter, domainBits, top1Index);
+          }
+          if (!prepareFilterWindow(out, filter)) {
+            return afterEmptyWindow(filter, max);
+          }
+          if (singleEssential) {
+            fillSingleEssentialCandidates(out, top1Index);
           } else {
-            if (!prepareFilterWindow(out)) {
-              return windowEnd >= max ? PostingsReader::END : windowEnd;
-            }
-            fillEssentialCandidates(filter, domainBits);
+            fillEssentialCandidates();
             finalizeCandidates(out);
           }
         }
       } else if (scorers.size() - splitIndex == 1) {
-        if (!prepareFilterWindow(out)) {
-          return windowEnd >= max ? PostingsReader::END : windowEnd;
+        if (!prepareFilterWindow(out, filter)) {
+          return afterEmptyWindow(filter, max);
         }
-        fillSingleEssentialCandidates(out, filter, domainBits, windowOrder[splitIndex]);
+        fillSingleEssentialCandidates(out, windowOrder[splitIndex]);
       } else {
-        if (!prepareFilterWindow(out)) {
-          return windowEnd >= max ? PostingsReader::END : windowEnd;
+        if (!prepareFilterWindow(out, filter)) {
+          return afterEmptyWindow(filter, max);
         }
-        fillEssentialCandidates(filter, domainBits);
+        fillEssentialCandidates();
         finalizeCandidates(out);
       }
     } else {
@@ -7872,7 +7933,7 @@ public:
       domainDriveWindows++;
       prepareOutputWindow(out);
       if (windowFilter != nullptr
-          && windowFilter->prepare(windowStart, windowEnd) == 0) {
+          && !windowFilter->prepare(windowStart, windowEnd)) {
         return windowEnd >= max ? PostingsReader::END : windowEnd;
       }
       prepareExclusionWindow();
@@ -7929,7 +7990,7 @@ public:
       setDomainCountWindow(filter, min, max);
       domainDriveWindows++;
       if (windowFilter != nullptr
-          && windowFilter->prepare(windowStart, windowEnd) == 0) {
+          && !windowFilter->prepare(windowStart, windowEnd)) {
         return windowEnd >= max ? PostingsReader::END : windowEnd;
       }
       prepareExclusionWindow();
@@ -10582,6 +10643,7 @@ class BooleanQuery::Weight final : public Query::Weight {
       Query::ScorerSupplier* bodySupplier = nullptr;
       BulkPlan bodyPlan;
       std::span<PlannedSupplier> filters;
+      DocSet* exactFilter = nullptr;
       int64_t filterCost = 0;
       bool probe = false;
 
@@ -12411,10 +12473,10 @@ class BooleanQuery::Weight final : public Query::Weight {
         // partition order, and an unmatched term contributes nothing.
         plan.windowScores = WindowScores::EXACT_NONNEGATIVE;
       }
-      // A pure scored disjunction rescores candidates exactly, which the
+      // A scored disjunction rescores candidates exactly, which the
       // exact-count composition needs from its scoring bulk.
       if (needsScores && use == BulkUse::EXACT_CANDIDATE_SCORING
-          && prohibited.empty() && mandatoryShapeSuppliers.empty()) {
+          && mandatoryShapeSuppliers.empty()) {
         plan.supportsExactCandidateScoring = BulkAnswer::YES;
       }
       return plan;
@@ -12744,6 +12806,20 @@ class BooleanQuery::Weight final : public Query::Weight {
         return exactMandOpt;
       }
 
+      bool triedBody = allowsPruning && use == BulkUse::SCORED_WINDOWS
+          && mandatoryShapeSuppliers.size() == 1 && mandatoryScores[0] != 0
+          && mandatoryShapeSuppliers[0] != nullptr
+          && optionalSources.empty() && minShouldMatch == 0 && prohibitedSources.empty()
+          && describeResolved(mandatoryShapeSuppliers[0],
+                 makePlanContext(Query::Demand::fromLeadCost(localFilterCost))).directKind
+              == Query::DirectScorerKind::TERM;
+      if (triedBody) {
+        // Let a lone term use its own competitive window bounds.
+        auto body = planWindowFilteredBody(
+            mandatoryShapeSuppliers[0], localFilterCost, use, bulkContext);
+        if (body.available == BulkAnswer::YES) return body;
+      }
+
       // Let a direct filter participate in the same cost ordering as the
       // scored required terms. The cheapest required clause owns a docs-only
       // candidate feed, while the scored clauses define the competitive
@@ -12779,7 +12855,7 @@ class BooleanQuery::Weight final : public Query::Weight {
 
       // Exclusions are admitted only by the candidate conjunction above.
       // The scored-body plus WindowFilter fallback has no AND-NOT stage.
-      if (!prohibitedSources.empty()) {
+      if (!prohibitedSources.empty() || triedBody) {
         return noBulkPlan();
       }
 
@@ -12804,9 +12880,12 @@ class BooleanQuery::Weight final : public Query::Weight {
             needsScores, allowsPruning, uniformConstantCandidate,
             executionMode, scorePolicy);
       }
-      if (bodySupplier == nullptr) {
-        return noBulkPlan();
-      }
+      return planWindowFilteredBody(bodySupplier, localFilterCost, use, bulkContext);
+    }
+
+    BulkPlan planWindowFilteredBody(Query::ScorerSupplier* bodySupplier, int64_t localFilterCost,
+                                   BulkUse use, const BulkScorerContext& bulkContext) {
+      if (bodySupplier == nullptr) return noBulkPlan();
       int64_t bodyCost = bodySupplier->cost();
       BulkScorerContext childContext{
           localFilterCost, filterSuppliers};
@@ -12823,12 +12902,37 @@ class BooleanQuery::Weight final : public Query::Weight {
         return noBulkPlan();
       }
 
+      auto attach = [&](std::span<PlannedSupplier> filters, DocSet* exact, bool probe) {
+        auto* state = pool.make<FilteredBodyPlan>();
+        state->owner = this;
+        state->bodySupplier = bodySupplier;
+        state->bodyPlan = bodyPlan;
+        state->filterCost = localFilterCost;
+        state->probe = probe;
+        state->exactFilter = exact;
+        state->filters = pool.make_span<PlannedSupplier>(filters.size());
+        for (size_t i = 0; i < filters.size(); i++) {
+          auto& filter = filters[i];
+          filter.plan = filter.supplier->resolve(pool, filter.buildContext);
+          state->filters[i] = filter;
+        }
+        BulkPlan plan = bodyPlan;
+        plan.buildState = state;
+        return plan;
+      };
+
       bool probe = bodyPlan.windowFilterConsumption == WindowFilterConsumption::FILL_OR_PROBE
           && !disableFilterMaskProbeForTests
           && localFilterCost > 0
           && localFilterCost >= (int64_t) segment.maxDoc()
                                    / kMaskProbeMinFilterDensityInverse
           && bodyCost <= (localFilterCost - 1) / kMaskProbeAdvanceWeight;
+      if (allowsPruning && use == BulkUse::SCORED_WINDOWS
+          && filterSuppliers.size() == 1 && filterSuppliers[0] != nullptr) {
+        if (auto* exact = filterSuppliers[0]->exactDocSet()) {
+          return attach({}, exact, probe && exact->type == DocSet::BITSET);
+        }
+      }
       // A mask consumes the physical windows reached by the body, not just
       // its candidate docids. Resolve the filter for the consumption chosen
       // here so a sparse verifier cannot turn into a whole-column scan.
@@ -12880,33 +12984,22 @@ class BooleanQuery::Weight final : public Query::Weight {
                       costs.begin() + i + 1);
         }
       }
-      auto* state = pool.make<FilteredBodyPlan>();
-      state->owner = this;
-      state->bodySupplier = bodySupplier;
-      state->bodyPlan = bodyPlan;
-      state->filterCost = localFilterCost;
-      state->probe = probe;
-      state->filters = pool.make_span<PlannedSupplier>(filters.size());
-      for (size_t i = 0; i < filters.size(); i++) {
-        filters[i].plan = filters[i].supplier->resolve(
-            pool, filterContext);
-        state->filters[i] = filters[i];
-      }
-      BulkPlan plan = bodyPlan;
-      plan.buildState = state;
-      return plan;
+      return attach({filters.data(), filters.size()}, nullptr, probe);
     }
 
     BulkScorer* buildFilteredBodyBulk(
         MemPool& targetPool, const FilteredBodyPlan& plan) {
-      auto scorers = targetPool.make_span<Query::Scorer*>(
-          plan.filters.size());
-      for (size_t i = 0; i < plan.filters.size(); i++) {
-        scorers[i] = plan.filters[i].plan->build(targetPool);
-        if (scorers[i] == nullptr) return nullptr;
+      WindowFilter* filter;
+      if (plan.exactFilter != nullptr) {
+        filter = targetPool.make<WindowFilter>(targetPool, *plan.exactFilter, plan.probe);
+      } else {
+        auto scorers = targetPool.make_span<Query::Scorer*>(plan.filters.size());
+        for (size_t i = 0; i < plan.filters.size(); i++) {
+          scorers[i] = plan.filters[i].plan->build(targetPool);
+          if (scorers[i] == nullptr) return nullptr;
+        }
+        filter = targetPool.make<WindowFilter>(targetPool, scorers, plan.probe, plan.filterCost);
       }
-      auto* filter = targetPool.make<WindowFilter>(
-          targetPool, scorers, plan.probe, plan.filterCost);
       BulkScorer* bulk = plan.bodySupplier->buildBulk(targetPool, plan.bodyPlan);
       if (bulk == nullptr) return nullptr;
       bool attached = bulk->attachWindowFilter(filter);

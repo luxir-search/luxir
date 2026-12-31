@@ -1348,6 +1348,17 @@ struct SegmentOverlayDef {
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> params;
   int32_t min_docs = 0;
 };
+struct SynonymRule {
+  std::span<const std::string_view> from;
+  std::span<const std::string_view> to;
+  std::optional<double> weight = {};
+};
+struct SynonymEntry {
+  std::variant<std::monostate, std::string_view, ArrStr, SynonymRule> kind;
+};
+struct Synonyms {
+  std::span<const SynonymEntry> entries;
+};
 struct SchemaDef {                                                // needs StoredResourceDef, MergePolicyDef, SegmentOverlayDef
   using IdMode = luxir::api::SchemaDef_::IdMode;
   using IndexSort = luxir::api::SchemaDef_::IndexSort;
@@ -1360,6 +1371,7 @@ struct SchemaDef {                                                // needs Store
   std::optional<MergePolicyDef> merge_policy;
   std::optional<AppendOnly> append_only;
   std::span<const SegmentOverlayDef> segment_overlays;
+  map_view<std::string_view, Synonyms> synonyms = {};
 };
 struct ColVal { std::span<const Val> v; };                        // span<incomplete Val> OK
 struct ColVector { std::span<const Vector> v; };
@@ -1367,7 +1379,8 @@ struct ArrVector { std::span<const Vector> v; };
 struct SchemaResponse {
   std::string_view commit; std::optional<SchemaDef> schema; std::optional<ReplicaResult> replicas;
   std::span<const Warning> warnings;
-  std::optional<BucketResult> bucket = {}; };  // needs SchemaDef
+  std::optional<BucketResult> bucket = {};
+  std::optional<uint64_t> generation = {}; };  // needs SchemaDef
 struct SchemaRequest {                                           // needs SchemaDef
   using Mode = luxir::api::SchemaRequest_::Mode;
   std::string_view collection;
@@ -1378,6 +1391,7 @@ struct SchemaRequest {                                           // needs Schema
   bool wait_for_bucket = false;
   std::optional<uint64_t> wait_for_bucket_timeout_ms = {};
   Mode mode = Mode::SET;                                      // align 4 (enum)
+  std::optional<uint64_t> expected_generation = {};
 };
 struct CreateCollectionRequest {
   std::string_view name; std::optional<SchemaDef> schema; std::string_view tenant;
@@ -1451,6 +1465,15 @@ struct Highlight {
   std::optional<bool> escape_html;
   Format format = Format::TAGGED;
 };
+namespace Pin_ {
+enum class Ignore { NONE = 0, SELECTIONS = 1, FILTERS = 2 };
+}
+struct Pin {
+  using Ignore = Pin_::Ignore;
+  std::string_view id;
+  std::optional<int64_t> at;
+  Ignore ignore = Ignore::NONE;
+};
 struct TopDocs {                                                 // all indirect/span/opt-scalar
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> row_ops;
   ::hpp_proto::optional_indirect_view<Query> query;
@@ -1470,6 +1493,8 @@ struct TopDocs {                                                 // all indirect
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> decorate;
   ::hpp_proto::optional_indirect_view<MatchedQueries> matched_queries;
   ::hpp_proto::optional_indirect_view<Highlight> highlight;
+  std::span<const Pin> pins;
+  std::optional<bool> explain_pins;
 };
 struct Fusion {                                                  // needs TopDocs, RrfFusion, LinearFusion
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> row_ops;
@@ -1572,8 +1597,20 @@ struct GroupTable {
   std::span<const ArrVal> ranks;
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> ops;
 };
+namespace PinResult_ {
+enum class DropReason { NONE = 0, UNAVAILABLE = 1, FILTER = 2, SELECTION = 3, GROUP = 4 };
+}
+struct PinResult {
+  using DropReason = PinResult_::DropReason;
+  std::string_view id;
+  std::optional<int64_t> at;
+  DropReason dropped = DropReason::NONE;
+  std::optional<int64_t> reserved;
+};
 struct DocList {                                                // needs Column (map by value)
   std::optional<std::int64_t> found;
+  std::optional<std::int64_t> found_pinned;
+  std::span<const PinResult> pins;
   std::optional<std::int64_t> found_docs;
   std::optional<std::int64_t> found_groups;
   std::optional<std::int64_t> found_complete;
@@ -1840,6 +1877,7 @@ struct InstantField {
   std::optional<FieldProximity> proximity = {};
   std::optional<Typos> typos = {};
   std::optional<bool> spacing = {};
+  std::optional<bool> synonyms = {};
 };
 struct RelaxThreshold {
   std::variant<std::monostate, int64_t, bool> kind;
@@ -1857,6 +1895,7 @@ struct InstantFactors {
   std::optional<double> spacing;
   std::optional<double> missing;
   std::optional<double> whole_word;
+  std::optional<double> synonyms = {};
 };
 struct InstantQuery {                                          // needs Qualifier,Typos,Relax,InstantPrefix
   using Operator = luxir::api::Match_::Operator;
@@ -1876,6 +1915,7 @@ struct InstantQuery {                                          // needs Qualifie
   std::optional<bool> spacing = {};
   std::optional<InstantFactors> factors = {};
   std::optional<ArrStr> optional_between = {};
+  std::optional<Synonyms> synonyms = {};
 };
 struct RangeQuery {                                            // needs Val
   using Relation = luxir::api::RangeQuery_::Relation;

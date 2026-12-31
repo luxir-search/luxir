@@ -44,6 +44,7 @@ class SearchResponse;
 class OwnershipRelation;
 class ProtobufSearchParser;
 class RootOp;
+struct TopDocsPinPlans;
 enum class SourceSelectionTiming { ORDERED, EARLY };
 
 // Cumulative count of emitter pauses caused by reply() flow control.
@@ -229,6 +230,7 @@ public:
   logs::DeferredLog deferredLogs;
   // Optional sink for explain; filled by actual parse/lowering, never execution.
   std::vector<std::string>* resolvedFields = nullptr;
+  TopDocsPinPlans* pinPlans = nullptr;
 
   // Record the latched cause once on the final response. A paused emitter may
   // be assembling that response, so both entry points take mutex.
