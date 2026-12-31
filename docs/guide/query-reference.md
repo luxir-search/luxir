@@ -835,7 +835,7 @@ long form says what each name does, and can define names of your own:
   the same rules as the top-level `fields`, including weights. A name for fields
   that can only match values, such as numbers and dates, filters automatically.
   Without `fields` the entry stands for the schema's field with the typed name.
-- `"filter": true` matches an exact value instead, in any of the fields, which
+- `"filter": true` matches a whole value in any of the fields, which
   can also be numbers, dates or strings but have no weights. In a text field it
   matches all the terms of the value, or their phrase if the value is quoted and
   the field can match phrases. It restricts the results without scoring them,
@@ -844,6 +844,13 @@ long form says what each name does, and can define names of your own:
   `year:1965 | year:1966`, which is one filter. A value that no document can
   have, such as one that is too long for the field, finds nothing. Only a value
   without a word in a text field, such as a stop word, is left out as everywhere.
+- `"typos": true` on a string filter lets `brand:NKIE` find `Nike` if earlier
+  readings find nothing. It ignores letter case and searches every value tied
+  for closest. Without `typos`, the filter skips this reading. A filter with
+  `typos` needs a string field and cannot have a text field beside it. Under a
+  pattern such as `*_attr` it means something for the string fields only. On a name
+  that searches text, the name's settings take precedence over the field's settings,
+  then the query's.
 
 Beside any other clause, `|` makes a filter an ordinary alternative that adds no
 score: `dune | year:1965` finds either. `-year:1965` excludes the documents that
@@ -911,6 +918,11 @@ filters of those that end in `_s`.
 With `"typos": true`, plain words also find words that are spelled a little
 differently in the index. [Typo tolerance](typo-tolerance.md) shows it with examples,
 and which fields to use.
+
+On a string qualifier filter, `typos` uses the lengths for a word that is nowhere
+(one edit from 4 characters, two from 7). The same lengths and protections can be
+set on the name. A hyphen can count as one edit, so `genre:scifi` can find `sci-fi`.
+The filter keeps only the nearest values and lists them in `typed_values`.
 
 | Typed | Also finds | Share of the score |
 |---|---|---|

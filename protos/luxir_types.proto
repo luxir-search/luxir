@@ -1623,6 +1623,10 @@ message Qualifier {
   // one clause. A value that none of the fields can read is literal text.
   // A trailing '*' matches a beginning in STRING, ID and INT fields.
   bool filter = 2;
+
+  // For a STRING filter, opt into the closest values when earlier readings
+  // find nothing. For a scoring name, override the field and query settings.
+  Typos typos = 3;
 }
 
 // How facet selections filter the enclosing TopDocs results and its

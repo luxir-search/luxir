@@ -22,6 +22,7 @@
 
 #include "luxir/analysis/AnalysisRegistry.h"
 #include "luxir/api/build.h"
+#include "luxir/query/DigitEdits.h"
 #include "luxir/query/MultiTermBudget.h"
 #include "luxir/query/TypedLayout.h"
 #include "luxir/query/TypedText.h"
@@ -49,6 +50,7 @@ class SimpleQueryLowering {
     std::string_view name;
     std::span<const Field> fields;
     bool filter = false;  // an exact value of any of them, which only restricts
+    std::optional<FieldTypoPolicy> typos = {};
   };
 
   // What units without a name of their own search: the request's fields, or
@@ -178,6 +180,7 @@ public:
     captureLayout = opts.words && (opts.proximity || opts.synonyms || opts.captureLayout || resolver().explains());
     if (!opts.analyzer.empty()) analyzer = globalAnalysisRegistry().compiledAnalyzer(opts.analyzer).get();
     request.binding.fields = list(opts.instantFields.empty() ? textFields(opts.fields) : textFields(opts.instantFields));
+    checkWordPaths(request.binding.fields);
     if (opts.weighByOrder && resolver().explains()) {
       resolver().note(fmt::format("{} fields:{}", opts.query, weighted(request.binding.fields)));
     }
@@ -185,7 +188,12 @@ public:
     for (const Entry& entry : opts.qualifiers) {
       const auto& [name, qualifier] = entry;
       try {
+        auto typos = qualifierPolicy(name, qualifier);
         if (qualifier.fields.empty()) {
+          if (typos && !name.contains('*')) {
+            const auto* target = fieldFor(name, OpClass::SEARCH);
+            if (target && (qualifier.filter || !canScore(target))) checkFilterTypos(std::span(&target, 1));
+          }
           schemaNames.push_back(&entry);
           continue;
         }
@@ -193,7 +201,7 @@ public:
         if (!binding.name.empty() && binding.name != name) {
           throw std::runtime_error(fmt::format("is the same name as '{}', which differs only in case", binding.name));
         }
-        binding = bind(name, qualifier);
+        binding = bind(name, qualifier, typos);
       } catch (const RequestError& e) {
         throw RequestError(fmt::format("{} qualifier '{}': {}", opts.query, name, e.what()), e.code);
       } catch (const std::runtime_error& e) {
@@ -213,7 +221,7 @@ public:
     const Unit* single = onlyUnit(input.units);
     // Beside the only unit there is nothing that could stand without it.  With a
     // name, which may be text, it is two.
-    dropsSilent = opts.searchBox || opts.words || !single || !single->head.empty();
+    dropsSilent = opts.searchBox || (opts.words && !opts.onlyNamedWords) || !single || !single->head.empty();
     if (input.caret) {
       caretUnit = &input.units[input.caret->unit];
       caretOffset = input.caret->offset;
@@ -286,7 +294,18 @@ private:
     if (opts.caret) {
       for (auto& f : fields) f.prefix &= completes(*f.target);
     }
-    if (opts.words && !opts.literalOnly && (std::ranges::any_of(fields, isText) || hasValueSynonyms(fields))) {
+    if (opts.weighByOrder) weighByOrder(requested, fields);
+    return fields;
+  }
+
+  bool gathersIn(std::span<const Field> fields) const {
+    return opts.words && (!opts.onlyNamedWords || std::ranges::any_of(fields, [](const Field& f) {
+      return isText(f) && f.typos && !f.typos->off;
+    }));
+  }
+
+  void checkWordPaths(std::span<const Field> fields) const {
+    if (gathersIn(fields) && !opts.literalOnly && (std::ranges::any_of(fields, isText) || hasValueSynonyms(fields))) {
       const std::string& path = fields.front().target->path;
       for (const Field& f : fields) {
         if (f.target->path == path) continue;
@@ -294,8 +313,6 @@ private:
                                        "together; use explicit to_parent queries", opts.query, path, f.target->path));
       }
     }
-    if (opts.weighByOrder) weighByOrder(requested, fields);
-    return fields;
   }
 
   const Field* settingsOf(const ResolvedFieldHandle& target) const {
@@ -355,7 +372,46 @@ private:
     for (size_t i = 0; i < fields.size(); i++) fields[i].weight = 1.0f / (float)(2 * i + 1);
   }
 
-  Binding bind(std::string_view name, const api::Qualifier& qualifier) {
+  std::optional<FieldTypoPolicy> qualifierPolicy(std::string_view name, const api::Qualifier& qualifier) {
+    if (!qualifier.typos) return {};
+    auto label = fmt::format("{} qualifier '{}'", opts.query, name);
+    auto policy = FieldTypoOptions{{}, {}, false}.resolve(&*qualifier.typos, {}, "qualifier");
+    if (resolver().explains()) {
+      const auto& typos = *qualifier.typos;
+      std::string note = fmt::format("{} typos: {}", label, typos.off ? "off" : "on");
+      if (typos.lengths) fmt::format_to(std::back_inserter(note), ", lengths [{}]", fmt::join(typos.lengths->v, ", "));
+      if (typos.no_edits) fmt::format_to(std::back_inserter(note), ", no_edits [{}]", fmt::join(typos.no_edits->v, ", "));
+      if (typos.no_edit_words) fmt::format_to(std::back_inserter(note), ", no_edit_words [{}]",
+                                            fmt::join(typos.no_edit_words->v, ", "));
+      resolver().note(std::move(note));
+    }
+    return policy;
+  }
+
+  // A text field reads any words as typed, so the closest values beside one
+  // would never be looked for.
+  static void checkFilterTypos(std::span<const ResolvedFieldHandle* const> targets) {
+    auto has = [&](FieldType::Type type) {
+      return std::ranges::any_of(targets, [&](const auto* target) { return target->fieldType->type() == type; });
+    };
+    if (!has(FieldType::STRING)) throw RequestError("'typos' on a filter requires a STRING field");
+    if (has(FieldType::TEXT)) throw RequestError("'typos' on a filter cannot be combined with a TEXT field");
+  }
+
+  void applyQualifierTypos(Field& field, const api::Typos& typos) {
+    if (!field.typos) {
+      field.typos = &typos;
+      return;
+    }
+    auto* merged = api::build::allocMessage<api::Typos>(arena);
+    *merged = typos;
+    if (!typos.off && !typos.lengths) merged->lengths = field.typos->lengths;
+    if (!typos.no_edits) merged->no_edits = field.typos->no_edits;
+    if (!typos.no_edit_words) merged->no_edit_words = field.typos->no_edit_words;
+    field.typos = merged;
+  }
+
+  Binding bind(std::string_view name, const api::Qualifier& qualifier, std::optional<FieldTypoPolicy> typos) {
     if (!typeableName(name)) {
       throw std::runtime_error("a name with 'fields' must not be empty, start with '+', '-' or '|', or "
                                "contain a space, a double quote, '*', ':', '(', ')' or '\\'");
@@ -363,7 +419,18 @@ private:
     bool filter = qualifier.filter || std::ranges::none_of(qualifier.fields, [&](const api::WeightedField& f) {
       return canScore(&resolver().resolve(f.field, OpClass::SEARCH));
     });
-    return {name, list(filter ? filterFields(qualifier.fields) : textFields(qualifier.fields)), filter};
+    auto fields = filter ? filterFields(qualifier.fields) : textFields(qualifier.fields);
+    if (typos) {
+      if (filter) {
+        boost::container::small_vector<const ResolvedFieldHandle*, 8> targets;
+        for (const auto& field : fields) targets.push_back(field.target);
+        checkFilterTypos(targets);
+      } else {
+        for (auto& field : fields) applyQualifierTypos(field, *qualifier.typos);
+      }
+    }
+    if (!filter) checkWordPaths(fields);
+    return {name, list(fields), filter, filter ? typos : std::nullopt};
   }
 
   // The fields of a list that hold the exact value of a filter.
@@ -687,9 +754,16 @@ private:
   // ---- words that may be spelled differently ----
 
   // An order in which only the same field bindings are equal.
-  static bool fieldsBefore(std::span<const Field> a, std::span<const Field> b) {
-    return std::ranges::lexicographical_compare(a, b, [](const Field& x, const Field& y) {
-      return std::tie(x.target->physicalName, x.weight, x.prefix) < std::tie(y.target->physicalName, y.weight, y.prefix);
+  bool fieldsBefore(std::span<const Field> a, std::span<const Field> b) const {
+    return std::ranges::lexicographical_compare(a, b, [&](const Field& x, const Field& y) {
+      auto left = std::tie(x.target->physicalName, x.weight, x.prefix);
+      auto right = std::tie(y.target->physicalName, y.weight, y.prefix);
+      if (left != right) return left < right;
+      if (!opts.fieldTypos || (x.typos == y.typos && x.spacing == y.spacing)) return false;
+      auto px = opts.fieldTypos->resolve(x.typos, x.spacing, opts.query);
+      auto py = opts.fieldTypos->resolve(y.typos, y.spacing, opts.query);
+      if (px.corrections != py.corrections) return px.corrections < py.corrections;
+      return std::ranges::lexicographical_compare(px.noEditWords, py.noEditWords);
     });
   }
 
@@ -943,7 +1017,7 @@ private:
     bool votes = std::ranges::none_of(clauses, &Clause::required);  // or else optional clauses only rank
     bool some = votes && minMatch > 1 && minMatch < (int32_t)clauses.size();
     // Anyone can type a name of its own for each word, if a pattern allows them.
-    auto alike = [](const Clause& a, const Clause& b) {
+    auto alike = [&](const Clause& a, const Clause& b) {
       return a.required != b.required ? a.required : fieldsBefore(a.operand->fields, b.operand->fields);
     };
     struct List {
@@ -951,7 +1025,7 @@ private:
       bool stays = false;
       bool withSynonyms = true;
     };
-    std::map<Clause, List, decltype(alike)> lists;
+    std::map<Clause, List, decltype(alike)> lists(alike);
     for (const Clause& c : clauses) {
       if (isPlainWord(c.operand)) lists[c].operands.push_back(c.operand);
     }
@@ -1289,7 +1363,7 @@ private:
     const Binding& binding = *read.binding;
     auto text = read.text;
     Lowered out = match(read);
-    if (!opts.words || scope.excluded || unit.sign == Sign::PROHIBITED || binding.filter) return out;
+    if (!gathersIn(binding.fields) || scope.excluded || unit.sign == Sign::PROHIBITED || binding.filter) return out;
     if (opts.literalOnly && opts.optionalBetween.empty() && !scoresCloseness(binding.fields)) return out;
     if (std::ranges::none_of(binding.fields, isText) && !hasValueSynonyms(binding.fields)
         && (caret == 0 || std::ranges::none_of(binding.fields, prefixValue))) return out;
@@ -1374,7 +1448,7 @@ private:
   std::optional<std::string_view> commonPath(std::span<const Field> fields) {
     if (fields.empty()) return std::nullopt;
     const std::string& path = fields.front().target->path;
-    if (!opts.words || opts.literalOnly || path == resolver().path()) return std::nullopt;
+    if (!gathersIn(fields) || opts.literalOnly || path == resolver().path()) return std::nullopt;
     bool same = std::ranges::all_of(fields, [&](const Field& f) { return f.target->path == path; });
     return same ? std::optional<std::string_view>(path) : std::nullopt;
   }
@@ -1522,7 +1596,17 @@ private:
       field.synonyms = specified->synonyms;
       field.prefixLengthWeight = specified->prefixLengthWeight;
     }
-    return Binding{name, list(std::span(&field, 1)), qualifier->filter || !canScore(target)};
+    bool filter = qualifier->filter || !canScore(target);
+    std::optional<FieldTypoPolicy> typos;
+    if (qualifier->typos) {
+      // A pattern also lets fields be typed that have no closest values.
+      if (filter && target->fieldType->type() == FieldType::STRING) {
+        typos = FieldTypoOptions{{}, {}, false}.resolve(&*qualifier->typos, {}, opts.query);
+      } else if (!filter) {
+        applyQualifierTypos(field, *qualifier->typos);
+      }
+    }
+    return Binding{name, list(std::span(&field, 1)), filter, typos};
   }
 
   // name:* as a query, or null (degrade to text).
@@ -1803,9 +1887,25 @@ private:
     return true;
   }
 
+  static bool sameLetters(std::string_view a, std::string_view b) {
+    auto take = [](std::string_view& text) {
+      int n = fuzzy_units::sequenceAt(text, 0);
+      const auto* bytes = (const uint8_t*)text.data();
+      uint32_t cp = n > 1 ? fuzzy_units::decodeSequence(bytes, n)
+          : (uint32_t)bytes[0] | (n == 0 ? fuzzy_units::INVALID_UNIT : 0);
+      text.remove_prefix((size_t)std::max(1, n));
+      return automaton::simpleCaseFold(cp);
+    };
+    while (!a.empty() && !b.empty()) {
+      if (take(a) != take(b)) return false;
+    }
+    return a.empty() && b.empty();
+  }
+
   SimpleQueryNode stringReadings(const ValueReading& read, const ParsedValue& typed) {
     const Binding& binding = *read.binding;
-    if (!opts.searchBox || !typed.source || !binding.filter || read.fields.empty()
+    bool mayCorrect = binding.typos && !binding.typos->corrections.off && !opts.excluded && !typed.excluded;
+    if ((!opts.searchBox && !mayCorrect) || !typed.source || !binding.filter || read.fields.empty()
         || !std::ranges::all_of(read.fields, [](const Field& f) {
           return f.valueWord() && f.type().indexed() && f.target->flatPrefix.empty();
         })) {
@@ -1819,15 +1919,28 @@ private:
       return perField(selected, make).q.unit;
     };
     boost::container::small_vector<Field, 8> caseless, prefixes;
+    boost::container::small_vector<SimpleQueryReadings::NearestField, 8> nearest;
+    auto path = commonPath(binding.fields);
     bool mayBegin = mayComplete(binding, typed);
     for (const auto& f : read.fields) {
       auto term = normalized(f, typed.text);
-      if (caseable(f, term)) caseless.push_back(f);
+      bool canIgnoreCase = caseable(f, term);
+      if (opts.searchBox && canIgnoreCase) caseless.push_back(f);
       if (mayBegin && f.prefix && f.type().supports(FieldType::PREFIX) && !term.empty()) {
         prefixes.push_back(f);
       }
+      if (!mayCorrect || !canIgnoreCase || !f.type().supports(FieldType::FUZZY)) continue;
+      const auto& policy = *binding.typos;
+      using Mode = TypedWords::NoEdits;
+      auto protects = [&](Mode mode) { return ((uint8_t)policy.corrections.noEdits & (uint8_t)mode) != 0; };
+      auto [one, two] = policy.corrections.lengths.value_or(std::pair(4, 7));
+      int length = fuzzy_units::count(term);
+      if (length < one || (protects(Mode::DIGIT_WORDS) && hasDecimalDigit(term))) continue;
+      if (std::ranges::any_of(policy.noEditWords, [&](auto word) { return sameLetters(term, normalized(f, word)); })) continue;
+      nearest.push_back({f.name.substr(namePrefix(path)), api::build::arenaStr(arena, term), length >= two ? 2 : 1,
+                         protects(Mode::DIGITS), protects(Mode::FIRST_LETTER)});
     }
-    if (caseless.empty() && prefixes.empty()) return {};
+    if (caseless.empty() && prefixes.empty() && nearest.empty()) return {};
     bool limited = !prefixes.empty() && tooShort({binding.name, prefixes, true}, typed.text);
     const auto* otherCase = arm(caseless, [&](const Field& f) {
       auto leaf = matchLeaf(f, literal, api::Match_::Operator::AND);
@@ -1845,7 +1958,8 @@ private:
     });
     auto exact = match(read).q;
     auto* readings = api::build::allocMessage<SimpleQueryReadings>(arena);
-    *readings = {exact.unit, otherCase, beginning, report(binding, typed, ValueChange::NONE), limited};
+    *readings = {exact.unit, otherCase, beginning, {}, report(binding, typed, ValueChange::NONE), limited};
+    std::ranges::copy(nearest, api::build::allocArray(readings->nearest, nearest.size(), arena));
     return {.readings = readings, .path = exact.path};
   }
 

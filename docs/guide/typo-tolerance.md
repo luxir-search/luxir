@@ -148,7 +148,11 @@ counts a fifth as usual. [Few results](query-reference.md#few-results) has the e
 | `dune -mesiah` | An exclusion that guessed could hide good results. |
 | `year:1965`, where `year` searches a number field | The value `1965` is exact. |
 | `mess*`, `mesiah~` | The pattern says itself what may differ. |
-| `AB-1201`, in a string field | Another part number is another part. |
+| `AB-1201`, in a string filter without `typos` on the name | String filters leave typos alone by default. |
+
+With `typos` on a string filter's name, `brand:nkie` can find `Nike`, and
+`genre:scifi` can find `sci-fi`. The filter ignores letter case and uses the
+nearest values. For a part number, set `"no_edits": ["digits"]` to keep its digits.
 
 ## Choose the fields
 

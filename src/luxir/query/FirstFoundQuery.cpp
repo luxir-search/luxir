@@ -3,12 +3,15 @@
 
 #include "FirstFoundQuery.h"
 
+#include <map>
 #include <set>
 
 #include "AutomatonQuery.h"
 #include "BooleanQuery.h"
 #include "BoostQuery.h"
+#include "FuzzyQuery.h"
 #include "ReadDeclarer.h"
+#include "TermInSetQuery.h"
 #include "TermQuery.h"
 #include "ToParentQuery.h"
 #include "luxir/api/build.h"
@@ -51,6 +54,44 @@ bool equalArm(const Query* a, const Query* b) {
   return a == b || (a && b && a->equals(*b));
 }
 
+using ClosestTerms = std::pmr::map<const Query*, std::pmr::set<std::pmr::string, std::less<>>>;
+
+// Keep the row scope of each field while replacing the fuzzy leaves with
+// membership in exactly the terms that won across all fields and segments.
+Query* rewriteNearest(MemPool& pool, Query& query, const ClosestTerms& closest,
+                      std::pmr::vector<std::string_view>& names) {
+  switch (query.getKind()) {
+    case QueryKind::BOOLEAN: {
+      auto children = static_cast<const BooleanQuery&>(query).getOptional();
+      auto rewritten = pool.make_span<Query*>(children.size());
+      size_t size = 0;
+      for (auto* child : children) {
+        if (auto* matched = rewriteNearest(pool, *child, closest, names)) rewritten[size++] = matched;
+      }
+      if (size < 2) return size ? rewritten.front() : nullptr;
+      return pool.make<BooleanQuery>(std::span<Query*>{}, rewritten.first(size),
+                                     std::span<Query*>{}, std::span<Query*>{});
+    }
+    case QueryKind::TO_PARENT: {
+      auto& join = static_cast<const ToParentQuery&>(query);
+      auto* child = rewriteNearest(pool, *join.getChild(), closest, names);
+      return child ? pool.make<ToParentQuery>(child, join.getSource(), join.getRelation(), join.getReduction())
+                   : nullptr;
+    }
+    case QueryKind::FUZZY: {
+      auto found = closest.find(&query);
+      if (found == closest.end()) return nullptr;
+      auto values = pool.make_span<std::string_view>(found->second.size());
+      std::ranges::transform(found->second, values.begin(), [&](const auto& name) {
+        return api::build::arenaStr(pool, name);
+      });
+      names.insert(names.end(), values.begin(), values.end());
+      return pool.make<TermInSetQuery>(static_cast<const FuzzyQuery&>(query).getField(), values);
+    }
+    default: std::unreachable();
+  }
+}
+
 } // namespace
 
 bool FirstFoundMemo::Key::operator==(const Key& rhs) const {
@@ -64,12 +105,12 @@ size_t FirstFoundMemo::Hash::operator()(const Key& key) const {
 bool FirstFoundQuery::equalsSameKind(const Query& rhs) const {
   const auto& q = static_cast<const FirstFoundQuery&>(rhs);
   return limitedBeginning == q.limitedBeginning && equalArm(exact, q.exact)
-      && equalArm(otherCase, q.otherCase) && equalArm(beginning, q.beginning);
+      && equalArm(otherCase, q.otherCase) && equalArm(beginning, q.beginning) && equalArm(nearest, q.nearest);
 }
 
 uint64_t FirstFoundQuery::hashImpl() const {
   uint64_t hash = mixHash(Query::hashImpl(), limitedBeginning);
-  for (const auto* arm : {exact, otherCase, beginning}) hash = mixHash(hash, arm ? arm->hash() : 0);
+  for (const auto* arm : {exact, otherCase, beginning, nearest}) hash = mixHash(hash, arm ? arm->hash() : 0);
   return hash;
 }
 
@@ -82,7 +123,7 @@ FilterKeyScope FirstFoundQuery::appendFilterKey(FilterKeyBuilder& out, const Fil
   out.appendKind(kind);
   out.appendInt32(limits.maxExpansions);
   out.appendBool(limitedBeginning);
-  for (const auto* arm : {exact, otherCase, beginning}) {
+  for (const auto* arm : {exact, otherCase, beginning, nearest}) {
     out.appendBool(arm != nullptr);
     if (arm) scope = strongestFilterKeyScope(scope, arm->appendFilterKey(out, ctx));
   }
@@ -90,7 +131,7 @@ FilterKeyScope FirstFoundQuery::appendFilterKey(FilterKeyBuilder& out, const Fil
 }
 
 void FirstFoundQuery::validateLogicalImpl(PlanningContext& planning, float multiplier) const {
-  for (const auto* arm : {exact, otherCase, beginning}) {
+  for (const auto* arm : {exact, otherCase, beginning, nearest}) {
     if (arm) arm->validateLogical(planning, multiplier);
   }
 }
@@ -163,6 +204,65 @@ FirstFoundQuery::Reading FirstFoundQuery::choose(Context& context) const {
       });
       if (found) return {Kind::BEGINNING};
     }
+    if (nearest) {
+      RequestMemResource memory(context.planningContext().memoryTracker, {}, "typed nearest values");
+      ClosestTerms closest(&memory);
+      struct Expansion {
+        const FuzzyQuery* leaf;
+        size_t segment;
+        MultiTermBudget* budget;
+        int64_t terms = 0;
+        int64_t postings = 0;
+      };
+      std::pmr::vector<Expansion> expansions(&memory);
+      int distance = SimilarPattern::MAX_EDITS + 1;
+      terms(*nearest, context.planningContext(), [&](Query& leaf, PlanningContext& source) {
+        assert(leaf.getKind() == QueryKind::FUZZY);
+        auto& fuzzy = static_cast<const FuzzyQuery&>(leaf);
+        auto& scoped = lookup(source);
+        auto& budget = scoped.multiTermBudget();
+        const auto& limits = budget.getLimits();
+        bool limited = limits.maxExpansions > 0 || limits.maxPostings > 0;
+        fuzzy.visitNearest(scoped, [&](const FuzzyQuery::NearestMatch& match) {
+          if (match.edits < distance) {
+            closest.clear();
+            expansions.clear();
+            distance = match.edits;
+          }
+          if (match.edits != distance) return;
+          auto& names = closest[&leaf];
+          if (!names.contains(match.term)) names.emplace(match.term);
+          if (limited) {
+            if (expansions.empty() || expansions.back().leaf != &fuzzy || expansions.back().segment != match.segment) {
+              expansions.emplace_back(&fuzzy, match.segment, &budget);
+            }
+            auto& expansion = expansions.back();
+            expansion.terms++;
+            expansion.postings += match.docFreq;
+          }
+        });
+        return false;
+      });
+      // Scan limits apply during the walk. Only the closest terms expand to postings.
+      for (const auto& expansion : expansions) {
+        auto& budget = *expansion.budget;
+        if (expansion.terms > budget.maxExpansions()) {
+          budget.throwTooManyExpansions(std::format("nearest values on field '{}'", expansion.leaf->getField()));
+        }
+        if (expansion.postings > 0 && !budget.chargePostings(expansion.postings)) {
+          budget.throwPostings(std::format("nearest values on field '{}'", expansion.leaf->getField()));
+        }
+      }
+      if (!closest.empty()) {
+        std::pmr::vector<std::string_view> names(&memory);
+        auto* query = rewriteNearest(context.pool, *nearest, closest, names);
+        std::ranges::sort(names);
+        auto unique = std::ranges::unique(names).begin() - names.begin();
+        auto values = context.pool.make_span<std::string_view>((size_t)unique);
+        std::copy_n(names.begin(), unique, values.begin());
+        return {Kind::NEAREST, values, query};
+      }
+    }
   } catch (const ResourceExhaustedError& error) {
     if (!expansionLimit(error)) throw;
     return {Kind::LIMITED};
@@ -180,16 +280,17 @@ FirstFoundQuery::Reading FirstFoundQuery::resolve(PlanningContext& view, google:
   return reading;
 }
 
-Query* FirstFoundQuery::selected(Kind reading) const {
-  if (reading == Kind::OTHER_CASE) return otherCase;
-  if (reading == Kind::BEGINNING) return beginning;
+Query* FirstFoundQuery::selected(const Reading& reading) const {
+  if (reading.kind == Kind::NEAREST) return reading.rewritten;
+  if (reading.kind == Kind::OTHER_CASE) return otherCase;
+  if (reading.kind == Kind::BEGINNING) return beginning;
   return exact;
 }
 
 Query::Weight* FirstFoundQuery::createWeight(Context& context, int32_t flags, float multiplier) {
-  auto reading = resolve(context.planningContext(), context.arena()).kind;
+  auto reading = resolve(context.planningContext(), context.arena());
   auto& query = *selected(reading);
-  if (reading != Kind::BEGINNING && reading != Kind::OTHER_CASE) {
+  if (reading.kind != Kind::BEGINNING && reading.kind != Kind::OTHER_CASE && reading.kind != Kind::NEAREST) {
     return context.buildForwardedChildWeight(*this, query, flags, multiplier);
   }
   // Admission has already enforced the limits. The selected query can
@@ -210,11 +311,16 @@ Query::Weight* FirstFoundQuery::createWeight(Context& context, int32_t flags, fl
     replay(source);
     return false;
   });
+#ifndef NDEBUG
+  if (reading.kind == Kind::NEAREST && context.logicalValidationActive()) {
+    query.validateLogical(context.planningContext(), multiplier);
+  }
+#endif
   return context.buildForwardedChildWeight(*this, query, flags, multiplier);
 }
 
 void FirstFoundQuery::visitImpl(QueryVisitor& visitor, Context& context, float boost) const {
-  selected(resolve(context.planningContext(), context.arena()).kind)->visit(visitor, context, boost);
+  selected(resolve(context.planningContext(), context.arena()))->visit(visitor, context, boost);
 }
 
 void FirstFoundQuery::readReport(api::TypedValue& value, google::protobuf::Arena& arena) const {
@@ -223,11 +329,16 @@ void FirstFoundQuery::readReport(api::TypedValue& value, google::protobuf::Arena
   value.reading = reading.kind;
   value.values = reading.values;
   if (source.proofNotes && (reading.kind == Kind::BEGINNING || reading.kind == Kind::OTHER_CASE)) {
-    terms(*selected(reading.kind), source, [&](const Query& leaf, PlanningContext& view) {
+    terms(*selected(reading), source, [&](const Query& leaf, PlanningContext& view) {
       source.proofNotes->push_back(std::format("op {}: {}", view.opName,
                                              static_cast<const MultiTermQuery&>(leaf).describe()));
       return false;
     });
+  }
+  if (source.proofNotes && reading.kind == Kind::NEAREST) {
+    std::string note = std::format("op {}: nearest values", source.opName);
+    for (auto term : reading.values) std::format_to(std::back_inserter(note), " '{}'", term);
+    source.proofNotes->push_back(std::move(note));
   }
 }
 

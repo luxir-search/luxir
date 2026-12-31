@@ -188,10 +188,12 @@ type, with the same request:
   filter even if you leave out `"filter": true`. With years from 1982 to 2019,
   `year:19` finds the years in the 1900s. `year:1982` finds that exact year.
   `released:2012-04-1` finds dates from April 10 through 19.
-- **What is meant exactly stays exact.** Quoted words, exclusions, filters and patterns
+- **What is meant exactly stays exact.** Closed quotes, exclusions and patterns
   such as `run*` are [never corrected](typo-tolerance.md#what-is-never-corrected).
-  In a text phrase with an open quote, the last word can complete. An open
-  quote in a string filter holds one value.
+  In a text phrase with an open quote, the last word can complete. An open quote
+  in a string filter holds one value. A name with `"typos": true` can find the
+  closest string values if the typed value, other letter cases and beginnings
+  find nothing.
 - **`+` keeps a word.** A list with few results goes on with films that lack a word.
   `+harison blaed` allows that for `blaed` only.
 - **Nobody has to know any of this.** The signs mean something only where a word begins or

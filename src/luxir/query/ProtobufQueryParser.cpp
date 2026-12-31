@@ -29,6 +29,7 @@
 #include "luxir/query/DisMaxQuery.h"
 #include "luxir/query/ExprParser.h"
 #include "luxir/query/FirstFoundQuery.h"
+#include "luxir/query/FuzzyQuery.h"
 #include "luxir/query/GeoBoxQuery.h"
 #include "luxir/query/GeoDistanceQuery.h"
 #include "luxir/query/GeoPolygonQuery.h"
@@ -604,6 +605,29 @@ bool setTypoOptions(SimpleQueryOptions& options, const Request& request, bool de
           || !std::ranges::equal(policy.noEditWords, defaults.noEditWords);
     }
   }
+  bool bareWords = defaultsOn || corrects || spaces || options.proximity
+      || (request.optional_between && !request.optional_between->v.empty());
+  // A name can be the only part of the request that needs word correction.
+  auto searchesText = [&](std::string_view name) {
+    try {
+      const auto& field = options.fieldResolver->resolve(name, OpClass::SEARCH);
+      return field.fieldType->type() == FieldType::TEXT && field.fieldType->indexed();
+    } catch (const RequestError&) {
+      return false;  // name validation happens when the bindings are read
+    }
+  };
+  for (const auto& [name, qualifier] : request.qualifiers) {
+    if (!qualifier.typos || qualifier.filter) continue;
+    bool text = qualifier.fields.empty() ? name.contains('*') || searchesText(name)
+        : std::ranges::any_of(qualifier.fields, [&](const auto& f) { return searchesText(f.field); });
+    if (!text) continue;
+    overrides = true;
+    if (!qualifier.typos->off) {
+      corrects = true;
+      spaces |= request.spacing.value_or(true);
+    }
+  }
+  options.onlyNamedWords = !bareWords && corrects;
   if (overrides && (corrects || spaces)) options.fieldTypos = fields;
   options.optionalBetween = optionalBetween(request.optional_between, options.query, defaultsOn || corrects);
   if (defaultsOn || corrects || spaces) {
@@ -676,6 +700,7 @@ luxir::Query* ProtobufQueryParser::parseSimpleQuery(const luxir::api::SimpleQuer
   // Applied by the lowering, where user clauses are distinguishable from
   // per-field expansion.
   options.min_match = sq.min_match;
+  options.excluded = context.prohibited;
   setTypoOptions(options, sq, false);
   if (!options.words && (options.proximity || !options.optionalBetween.empty())) {
     options.literalOnly = true;
@@ -900,9 +925,24 @@ Query* ProtobufQueryParser::parseReadings(const SimpleQueryReadings& readings) {
   auto* otherCase = readings.otherCase ? parse(*readings.otherCase) : nullptr;
   if (otherCase && !FirstFoundQuery::hasAlternateCase(*otherCase)) otherCase = nullptr;
   auto* beginning = readings.beginning ? parse(*readings.beginning) : nullptr;
-  if (!otherCase && !beginning && !readings.limitedBeginning) return exact;
+  Query* nearest = nullptr;
+  if (!readings.nearest.empty()) {
+    auto clauses = pool.make_span<Query*>(readings.nearest.size());
+    std::ranges::transform(readings.nearest, clauses.begin(), [&](const auto& f) -> Query* {
+      const auto& target = context.fields.resolve(f.name, OpClass::SEARCH, context.opName);
+      auto lower = [&]() -> Query* {
+        return pool.make<FuzzyQuery>(api::build::arenaStr(pool, target.physicalName), f.term, f.edits,
+            FuzzyQuery::Nearest{f.protectDigits, f.protectFirst});
+      };
+      if (target.path == context.fields.path()) return lower();
+      return inPath(target.path, {RowReduction::MAXIMUM}, lower);
+    });
+    nearest = clauses.size() == 1 ? clauses.front()
+        : pool.make<BooleanQuery>(std::span<Query*>{}, clauses, std::span<Query*>{}, std::span<Query*>{});
+  }
+  if (!otherCase && !beginning && !nearest && !readings.limitedBeginning) return exact;
   auto& view = *req->createPlanningContext(*context.view.get());
-  auto* choice = pool.make<FirstFoundQuery>(exact, otherCase, beginning, readings.limitedBeginning,
+  auto* choice = pool.make<FirstFoundQuery>(exact, otherCase, beginning, nearest, readings.limitedBeginning,
                                             view, req->firstFoundMemo());
   typedChoices[readings.value] = choice;
   return choice;

@@ -241,6 +241,43 @@ Query::Weight* ForcePrepareQuery::createWeight(Context& context, int32_t flags,
                                                       multiplier);
 }
 
+void FuzzyQuery::visitNearest(Context& context, std::function_ref<void(const NearestMatch&)> visit) const {
+  assert(nearest);
+  auto* fieldInfo = context.getCachedFieldInfo(field);
+  if (!fieldInfo) return;
+  context.bindDictionaries(*fieldInfo);
+
+  // With a protected first letter, seek each equivalent literal lead and
+  // allow edits in its caseless tail. The dictionary ranges are disjoint.
+  std::vector<std::string> spellings;
+  if (nearest->protectFirst) {
+    size_t bytes = fuzzy_units::prefixBytes(term, 1);
+    auto lead = (const uint8_t*)term.data();
+    auto unit = bytes == 1 ? lead[0] : fuzzy_units::decodeSequence(lead, (int)bytes);
+    for (int32_t cp : automaton::caseAlternates((int32_t)unit)) {
+      uint8_t utf8[4];
+      int len = fuzzy_units::encode((uint32_t)cp, utf8);
+      spellings.emplace_back((const char*)utf8, (size_t)len).append(term.substr(bytes));
+    }
+  }
+  std::vector<SimilarPattern> patterns;
+  for (const auto& spelling : spellings) patterns.emplace_back(spelling, maxEdits, false, true, 1, true);
+  if (patterns.empty()) patterns.emplace_back(term, maxEdits, false, true, nearest->protectFirst ? 1 : 0, true);
+
+  auto& budget = context.multiTermBudget();
+  bool limitPostings = budget.getLimits().maxPostings > 0;
+  MemPool scratch;
+  ReadRequestPoll poll;
+  scanMatches(context, scratch, *fieldInfo, patterns,
+              [&](TermsEnum& te, const SimilarPattern& pattern, const SimilarRange& range, size_t segment, int64_t&) {
+    assert(range.hi == range.lo + 1);
+    poll();
+    auto found = (std::string_view)te.term();
+    auto edits = nearest->protectDigits ? digitPreservingEdits(pattern, found) : std::optional(range.edits);
+    if (edits) visit({found, segment, *edits, limitPostings ? te.docFreq() : 0});
+  });
+}
+
 Query* FuzzyQuery::rewriteToDisjunction(Context& context) const {
   CachedFieldInfo* cachedFieldInfo = context.getCachedFieldInfo(getField());
   if (cachedFieldInfo == nullptr) return context.pool.make<MatchNoDocsQuery>();

@@ -13,6 +13,7 @@
 #include <string_view>
 
 #include "luxir/util/luxir_util.h"
+#include "luxir/util/automaton/CaseAlternates.h"
 
 namespace luxir {
 
@@ -156,6 +157,7 @@ private:
   int n;
   bool prefixMode;
   bool transpositions;
+  bool caseless;
 
   uint8_t dead() const { return (uint8_t)(k + 1); }
 
@@ -208,6 +210,7 @@ private:
   // Advance the distance rows by one complete unit.
   State consume(const State& s, uint32_t c) const {
     assert(s.j < UINT16_MAX);
+    if (caseless) c = automaton::simpleCaseFold(c);
     State d;
     d.last = c;
     d.j = (uint16_t)(s.j + 1);
@@ -267,14 +270,24 @@ private:
   // a query unit at a cell already at k, or the second half of a swap.
   template <typename F>
   LUXIR_INLINE void forEachLiveUnit(const State& s, F&& f) const {
+    auto emit = [&](uint32_t u) {
+      if (caseless && u <= 0x10ffff) {
+        auto alternates = automaton::caseAlternates((int32_t)u);
+        if (!alternates.empty()) {
+          for (int32_t alternate : alternates) f((uint32_t)alternate);
+          return;
+        }
+      }
+      f(u);
+    };
     int lo = std::max(0, (int)s.j - k);
     int hi = std::min(n - 1, (int)s.j + k);
     for (int i = lo; i <= hi; i++) {
-      if (cell(s, i) == k) f(query[i]);
+      if (cell(s, i) == k) emit(query[i]);
     }
     if (!transpositions || s.j == 0) return;
     for (int i = std::max(2, (int)s.j + 1 - k); i <= std::min(n, (int)s.j + 1 + k); i++) {
-      if (query[i - 1] == s.last && prevCell(s, i - 2) < k) f(query[i - 2]);
+      if (query[i - 1] == s.last && prevCell(s, i - 2) < k) emit(query[i - 2]);
     }
   }
 
@@ -344,9 +357,9 @@ public:
   // `query` holds the n units of the fuzzy term and must outlive the
   // automaton and its copies.
   LevenshteinAutomaton(std::span<const uint32_t> query, int maxEdits,
-                       bool prefixMode = false, bool transpositions = true)
+                       bool prefixMode = false, bool transpositions = true, bool caseless = false)
     : query(query.data()), k(maxEdits), n((int)query.size()), prefixMode(prefixMode),
-      transpositions(transpositions) {
+      transpositions(transpositions), caseless(caseless) {
     assert(k >= 0 && k <= 2);
   }
 

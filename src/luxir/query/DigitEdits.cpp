@@ -63,7 +63,7 @@ std::optional<int> digitPreservingEdits(const SimilarPattern& pattern, std::stri
       if (!pattern.isPrefix()) return {};
       break;
     }
-    uint32_t unit = takeUnit(term);
+    uint32_t unit = pattern.foldUnit(takeUnit(term));
     bool insert = !decimalDigit(unit);
     next.first = std::max(0, count - limit);
     next.last = std::min(length, count + limit);

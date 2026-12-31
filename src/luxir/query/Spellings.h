@@ -137,7 +137,7 @@ struct TypedWords {
     bool off = false;
     bool spacingOff = false;
 
-    bool operator==(const Corrections&) const = default;
+    auto operator<=>(const Corrections&) const = default;
   };
 
   struct Factors {

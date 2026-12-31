@@ -1819,16 +1819,17 @@ struct RescoreQuery {
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> vars;
   std::optional<float> min_score;
 };
-struct Qualifier {
-  std::span<const WeightedField> fields;
-  bool filter = false;
-};
 struct TypoLengths { std::span<const int32_t> v; };
 struct Typos {
   std::optional<TypoLengths> lengths;
   bool off = false;
   std::optional<ArrStr> no_edits = {};
   std::optional<ArrStr> no_edit_words = {};
+};
+struct Qualifier {
+  std::span<const WeightedField> fields;
+  bool filter = false;
+  std::optional<Typos> typos = {};
 };
 struct Proximity {
   bool off = false;

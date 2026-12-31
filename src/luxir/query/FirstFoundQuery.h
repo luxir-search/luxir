@@ -23,6 +23,7 @@ class FirstFoundMemo {
   struct Reading {
     api::TypedValue::Reading kind;
     std::span<const std::string_view> values = {};
+    Query* rewritten = nullptr;
   };
   boost::unordered_flat_map<Key, Reading, Hash> readings;
 };
@@ -33,6 +34,7 @@ class FirstFoundQuery final : public Query {
   Query* exact;
   Query* otherCase;
   Query* beginning;
+  Query* nearest;
   bool limitedBeginning;
   PlanningContext& reportContext;
   FirstFoundMemo& memo;
@@ -41,7 +43,7 @@ class FirstFoundQuery final : public Query {
 
   Reading choose(Context&) const;
   Reading resolve(PlanningContext&, google::protobuf::Arena&) const;
-  Query* selected(Kind) const;
+  Query* selected(const Reading&) const;
 
   bool equalsSameKind(const Query&) const override;
   uint64_t hashImpl() const override;
@@ -49,9 +51,9 @@ class FirstFoundQuery final : public Query {
   void visitImpl(QueryVisitor&, Context&, float) const override;
 
 public:
-  FirstFoundQuery(Query* exact, Query* otherCase, Query* beginning, bool limitedBeginning,
+  FirstFoundQuery(Query* exact, Query* otherCase, Query* beginning, Query* nearest, bool limitedBeginning,
                   PlanningContext& reportContext, FirstFoundMemo& memo)
-      : Query(QueryKind::FIRST_FOUND), exact(exact), otherCase(otherCase), beginning(beginning),
+      : Query(QueryKind::FIRST_FOUND), exact(exact), otherCase(otherCase), beginning(beginning), nearest(nearest),
         limitedBeginning(limitedBeginning), reportContext(reportContext), memo(memo) {}
 
   bool recoverableAsPredicate() const noexcept override { return true; }

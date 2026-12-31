@@ -62,6 +62,7 @@ struct SimpleQueryOptions {
   // How plain words are looked up together (see TypedText).  Unset = each on its
   // own, as it is typed.
   std::optional<TypedWords::Rules> words;
+  bool onlyNamedWords = false;  // a scoring qualifier is the only reason to gather words
   std::span<const std::string_view> noEditWords;
   bool noEditAtCaret = false;  // the letters of the word at the caret stay, in every field
   std::span<const std::string_view> optionalBetween;  // see TypedWords::Place::between
@@ -105,9 +106,18 @@ struct SimpleQueryNode {
 };
 
 struct SimpleQueryReadings {
+  struct NearestField {
+    std::string_view name;
+    std::string_view term;  // normalized, as for the exact arm
+    int edits;
+    bool protectDigits;
+    bool protectFirst;
+  };
+
   const api::Query* exact;
   const api::Query* otherCase;
   const api::Query* beginning;
+  std::span<const NearestField> nearest;
   size_t value;  // in the typed values of this box
   bool limitedBeginning;
 };

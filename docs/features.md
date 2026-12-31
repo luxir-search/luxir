@@ -301,7 +301,8 @@ Anywhere a query goes, it can be a structured object or an expression string.
   allow `name:value` terms: listed fields, patterns such as `*_attr`, or names of
   your own such as `year:1965`. Numbers and dates filter automatically and take
   ranges such as `year:1980..1989`. String and integer filters take a typed `*`
-  to match beginnings.
+  to match beginnings. A string filter can opt into typos on its name and find
+  the nearest values.
 - [Typo tolerance](guide/typo-tolerance.md) in `simple_query`: misspelled words
   (`blaed runer`), and words that are split or joined differently (`wifi`, `wi-fi`,
   `wi fi`), ranked behind what was typed. Word lengths, digits that must not
