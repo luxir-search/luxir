@@ -123,6 +123,26 @@ TEST_F(SimpleQueryTest, numericFieldExactMatch) {
   docs = search("pop_i:10 +alpha", {"title_un"});
   ASSERT_EQ(1u, docs.size());
   EXPECT_TRUE(hasId(docs, "n1"));
+
+  EXPECT_TRUE(search("alpha pop_i:20", {"title_un"}).empty());
+  docs = search("alpha pop_i:*", {"title_un"});
+  ASSERT_EQ(1u, docs.size());
+  EXPECT_TRUE(hasId(docs, "n1"));
+}
+
+TEST_F(SimpleQueryTest, nameWithoutAValue) {
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "shoe", "title_un", "shoes", "brand_s", "Acme"),
+                              flatdoc("id", "brand", "title_un", "brand")}, UpdateMessage::COMMIT).success);
+  auto req = localReq(helper.getSearchEngine());
+  auto& top = req->collection("main").topDocs("q").fields({"id"}).limit(-1);
+  ASSERT_TRUE(api::read_json(top.rawQuery(), R"({"simple_query":{"q":"shoes brand:",
+      "fields":["title_un"],"qualifiers":{"brand":{"fields":["brand_s"]}}}})", top.mr()));
+  req->execute();
+  ASSERT_OK(req);
+  auto docs = req->getDocs();
+  ASSERT_EQ(1u, docs.size());
+  EXPECT_TRUE(hasId(docs, "shoe"));
+  EXPECT_TRUE(req->hasWarning("qualifier_without_value"));
 }
 
 TEST_F(SimpleQueryTest, numericFieldSyntaxDegradesWithWarning) {
@@ -276,7 +296,7 @@ TEST_F(SimpleQueryTest, alternativesBesideFilters) {
     auto& top = req->collection("main").topDocs("q");
     std::string message;
     EXPECT_TRUE(api::read_json(top.rawQuery(), fmt::format(R"({{"simple_query":{{"q":"{}","fields":["title_un"],"operator":"{}",
-        "min_match":{},"qualifiers":{{"year":{{"fields":["year_i"],"filter":true}},"kind":{{"fields":["kind_s"],"filter":true}}}}}}}})",
+        "min_match":{},"qualifiers":{{"year_i":{{}},"year":{{"fields":["year_i"]}},"kind":{{"fields":["kind_s"],"filter":true}}}}}}}})",
         q, op == Operator::AND ? "and" : "or", minMatch), top.mr(), &message)) << message;
     top.fields({"id"}).limit(-1);
     req->execute();
@@ -290,6 +310,7 @@ TEST_F(SimpleQueryTest, alternativesBesideFilters) {
     }
     EXPECT_EQ(want, found);
   };
+  check("dune year_i:1965", Operator::OR, 0, [](const Has& d) { return d.dune && d.year; });
   // '+' under OR requires its operand, and the rest of the run only ranks.
   check("+dune | year:1965 herbert", Operator::OR, 0, [](const Has& d) { return d.dune; });
   check("year:1965 | +dune", Operator::OR, 0, [](const Has& d) { return d.dune; });
@@ -1187,8 +1208,8 @@ TEST_F(TypedInputTest, randomInputFollowsTheGuide) {
     }
     if (how == INSTANT) readMinus(units);
     std::string_view qualifiers = names == Names::NONE ? "{}" : names == Names::SCHEMA
-        ? R"({"*":{"filter":true},"*_un":{},"p":{"fields":["year_i","kind_s"],"filter":true}})"
-        : R"({"t":{"fields":["title_un"]},"k":{"fields":["kind_s"],"filter":true},"y":{"fields":["year_i"],"filter":true},
+        ? R"({"*":{"filter":true},"*_un":{},"year_i":{},"p":{"fields":["year_i","kind_s"],"filter":true}})"
+        : R"({"t":{"fields":["title_un"]},"k":{"fields":["kind_s"],"filter":true},"y":{"fields":["year_i"]},
             "p":{"fields":["year_i","kind_s"],"filter":true}})";
     std::string settings = fmt::format(R"("fields":["title_un"],"operator":"{}","qualifiers":{})", all ? "and" : "or", qualifiers);
     if (how == INSTANT) {

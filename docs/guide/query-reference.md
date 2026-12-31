@@ -804,6 +804,11 @@ and `*` in a name matches any characters:
 {"simple_query": {"q": "dune color_attr:red", "fields": ["title_t"], "qualifiers": ["title_t","*_attr"]}}
 ```
 
+The value must touch the colon. With `title_t` declared, `title_t: dune` searches
+for `dune` in the usual fields. The name is left out, and `simple_query`
+warns. An empty phrase or group, such as `title_t:""` or `title_t:()`, also
+leaves the name out.
+
 `["*"]` allows every queryable field, for a tool whose users know the schema. The
 long form says what each name does, and can define names of your own:
 
@@ -824,11 +829,10 @@ long form says what each name does, and can define names of your own:
 ```
 
 - `fields` is what a name of your own searches, and `t:*` finds documents with a
-  value in any of these fields. They follow the same rules as the top-level
-  `fields`: words, prefixes, fuzzy words and phrases all work, a field can have a
-  weight, and numbers and dates need `filter`. Without `fields` the entry stands
-  for the schema's field with the typed name, which can be of any type that
-  matches a value.
+  value in any of these fields. A name for fields that can search words follows
+  the same rules as the top-level `fields`, including weights. A name for fields
+  that can only match values, such as numbers and dates, filters automatically.
+  Without `fields` the entry stands for the schema's field with the typed name.
 - `"filter": true` matches an exact value instead, in any of the fields, which
   can also be numbers, dates or strings but have no weights. In a text field it
   matches all the terms of the value, or their phrase if the value is quoted and
@@ -858,8 +862,8 @@ alternatives that it is one of. They are together one clause, whatever the
 | `dune \| year:1965 messiah \| kind:book` | one from each pair, so the two filters alone are enough |
 
 A value that none of the fields can read, such as `year:dune`, is literal text
-with a warning, and so is a filter's value with `*` or `~` behind it, such as
-`year:196*`.
+with a warning. Filter values such as `year:196*` and `year:1965~1` also become
+literal text with a warning. `year:1965~0` matches the value `1965`.
 
 If several entries fit a typed name, one of your own comes first, then the name
 itself, then the longest pattern, and of equally long ones the first in byte
@@ -1104,10 +1108,10 @@ shows [searches that combine the syntax with typos](instant-search.md#precise-se
 | Credit for [words close together](#words-close-together) | off | on |
 | Fields without weights | count the same | count 1, 1/3, 1/5 and so on, in their order |
 | `"` that is not closed | is ignored | begins a phrase that goes to the end |
-| `-` before a digit, or at the very beginning | excludes | is part of the word: `-10an fitting` |
+| `-` before a digit, before `.` and a digit, or at the very beginning | excludes | is part of the word, as in `-10an fitting` or `price:(-.1)` |
 | Nothing to search for, such as `""` or `&` | finds nothing | finds every document, with score `1` |
 | Only filters and exclusions | score `0` | score `1`, so `popularity` and `recency` order them |
-| A name in `qualifiers` without a value at the end, such as `shoes brand:` | is text | is left out, as the value is still to come |
+| A name in `qualifiers` without a value, such as `shoes brand:` | is left out with a warning | is left out |
 | Syntax that cannot apply | is text, with a warning | is text |
 
 At the very beginning, `-` still excludes what only a syntax can mean: a quote, a

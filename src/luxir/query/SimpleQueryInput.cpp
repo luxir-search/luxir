@@ -272,19 +272,20 @@ private:
     return scan.atEnd() || tokenFinished(scan);
   }
 
-  // After the '~' of a word.  A number no int can hold counts as 0.
+  // After the '~' of a word. Filters can only take a zero that was typed.
   std::optional<int32_t> readEdits() {
     std::string_view digits = restOfToken();
     if (digits.empty()) return std::nullopt;
     int32_t edits = 0;
     auto [last, error] = std::from_chars(digits.data(), digits.data() + digits.size(), edits);
-    return error == std::errc() ? edits : 0;
+    return error == std::errc() ? edits : -1;
   }
 
   // Whether the sign before the token in buf is a '-' of the token itself.
   bool minusIsText() const {
     if (!syntax.searchBox || sign != Sign::PROHIBITED) return false;
-    return waitingStart == first || (buf[0] >= '0' && buf[0] <= '9');
+    auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    return waitingStart == first || digit(buf[0]) || (buf[0] == '.' && buf.size() > 1 && digit(buf[1]));
   }
 
   // Returns whether the token says something.  The name: of a group does not

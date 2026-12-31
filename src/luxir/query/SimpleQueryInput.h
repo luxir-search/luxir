@@ -49,7 +49,7 @@ struct SimpleQueryUnit {
   bool minusUnlessNamed = false;   // the '-' of -name:foo is a sign only if the name leads to a field
   bool openQuote = false;
   int32_t slop = 0;
-  std::optional<int32_t> edits{};  // FUZZY: as typed; unset for a bare '~'
+  std::optional<int32_t> edits{};  // FUZZY: as typed, -1 for overflow, unset for a bare '~'
   size_t members = 0;              // GROUP: how many of the next units are inside
   SourceSpan raw{};                // with sign, name, quotes and suffix
   SourceSpan value{};              // what `text` was read from
@@ -78,9 +78,9 @@ struct SimpleQueryInput {
 
 struct SimpleQuerySyntax {
   // An opening quote without a partner opens a phrase that goes to the end of
-  // the input, and a '-' before a digit, or at the very beginning, belongs to
-  // the plain word after it.  Otherwise the quote is an extraneous character,
-  // and the '-' a sign.
+  // the input, and a '-' before a digit or a dot followed by a digit, or at the
+  // very beginning, belongs to the plain word after it. Otherwise the quote is
+  // an extraneous character, and the '-' a sign.
   bool searchBox = false;
 };
 

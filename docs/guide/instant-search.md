@@ -182,7 +182,7 @@ type, with the same request:
   box by accident. Everything else works in every `instant_query`.
 - **A name can forgive or filter.** `actor` searches a text field, so `actor:har` completes and
   `actor:harison` is corrected. `genre` and `year` have `"filter": true` and match only
-  the exact value: `year:19` finds nothing until the year is complete.
+  the exact value. Numbers and dates filter even if you leave out `"filter": true`.
 - **What is meant exactly stays exact.** Quoted words, exclusions, filters and patterns
   such as `run*` are [never corrected](typo-tolerance.md#what-is-never-corrected).
   Only the last word of a quote that is still open is completed.

@@ -652,38 +652,32 @@ TEST_F(SimpleQueryParserTest, matchOperatorOnlyOnTextLeaves) {
 // ---- numeric column fields: exact match; wildcard/fuzzy and bad values degrade ----
 
 TEST_F(SimpleQueryParserTest, numericFieldExactMatch) {
-  // popularity:10 style - an exact numeric match (a degenerate [10,10] range
-  // downstream), no analyzer operator on the leaf
   auto r = parse("count:10");
-  const auto& m = asMatch(*r.root);
+  ASSERT_EQ(1u, asBool(*r.root).filter.size());
+  const auto& leaf = asBool(*r.root).filter.front();
+  const auto& m = asMatch(leaf);
   EXPECT_EQ("count", m.field);
-  EXPECT_EQ("10", matchVal(*r.root));
+  EXPECT_EQ("10", matchVal(leaf));
   EXPECT_EQ(Operator::OPERATOR_UNSPECIFIED, m.operator_);
   EXPECT_TRUE(r.warnings.empty());
 }
 
 TEST_F(SimpleQueryParserTest, floatFieldExactMatch) {
   auto r = parse("rating:4.5");
-  const auto& m = asMatch(*r.root);
-  EXPECT_EQ("rating", m.field);
-  EXPECT_EQ("4.5", matchVal(*r.root));
+  EXPECT_EQ("(#rating:4.5)", show(r.root));
   EXPECT_TRUE(r.warnings.empty());
 }
 
 TEST_F(SimpleQueryParserTest, dateFieldExactMatch) {
   auto r = parse("created:2024-01-01");
-  const auto& m = asMatch(*r.root);
-  EXPECT_EQ("created", m.field);
-  EXPECT_EQ("2024-01-01", matchVal(*r.root));
+  EXPECT_EQ("(#created:2024-01-01)", show(r.root));
   EXPECT_TRUE(r.warnings.empty());
 }
 
 TEST_F(SimpleQueryParserTest, quotedNumericValueIsExactMatch) {
   // quotes on a numeric field are value delimiters, not a phrase
   auto r = parse("count:\"10\"");
-  const auto& m = asMatch(*r.root);
-  EXPECT_EQ("count", m.field);
-  EXPECT_EQ("10", matchVal(*r.root));
+  EXPECT_EQ("(#count:10)", show(r.root));
   EXPECT_TRUE(r.warnings.empty());
 }
 
@@ -700,21 +694,26 @@ TEST_F(SimpleQueryParserTest, numericFieldWildcardDegrades) {
 }
 
 TEST_F(SimpleQueryParserTest, numericFieldFuzzyDegrades) {
-  for (std::string_view q : {"count:10~1", "count:10~", "count:10~7"}) {
+  for (std::string_view q : {"count:10~1", "count:10~", "count:10~7", "count:10~99999999999"}) {
     auto r = parse(q);
     EXPECT_EQ("body", asMatch(*r.root).field);
     EXPECT_EQ(q, matchVal(*r.root));
     ASSERT_EQ(1u, r.warnings.size());
     EXPECT_EQ("numeric_field_syntax", r.warnings[0].code);
   }
+  EXPECT_EQ("(#count:10)", show(parse("count:10~0").root));
+  EXPECT_EQ("(#count:10)", show(parse("count:(10~00)").root));
+  qualifiers = R"({"title":{"filter":true},"status":{"filter":true}})";
+  EXPECT_EQ("(#status:in_stock)", show(parse("status:in_stock~0").root));
+  const auto phrase = parse("title:quick\\ brown~0");
+  ASSERT_EQ(1u, asBool(*phrase.root).filter.size());
+  EXPECT_EQ(Operator::AND, asMatch(asBool(*phrase.root).filter.front()).operator_);
 }
 
 TEST_F(SimpleQueryParserTest, numericFieldExistenceStar) {
   // field:* is the universal has-a-value idiom, independent of field type.
   auto r = parse("count:*");
-  const auto* exists = std::get_if<api::ExistsQuery>(&r.root->kind);
-  ASSERT_NE(nullptr, exists);
-  EXPECT_EQ("count", exists->field);
+  EXPECT_EQ("(#count:*)", show(r.root));
   EXPECT_TRUE(r.warnings.empty());
 }
 
@@ -1030,10 +1029,6 @@ TEST_F(SimpleQueryParserTest, corners) {
       {"()-b", "(+*:* -body:b)", "(+*:* -body:b)"},
       {"(title:\"\")-b", "body:-b", "body:-b"},
       {"(site:\"\")-b", "(body:site: body:-b)", "(+body:site: +body:-b)"},
-      // a field name without a value is text
-      {"title:", "body:title:", "body:title:"},
-      {"title:\"", "body:title:", "body:title:"},
-      {"title:~1", "body:title:~1", "body:title:~1"},
       {":a", "body::a", "body::a"},
       // a sign before a name that is text covers its phrase too
       {"-site:\"a b\"", "(+*:* -(body:site: body:\"a b\"~0))", "(+*:* -(+body:site: +body:\"a b\"~0))"},
@@ -1057,6 +1052,30 @@ TEST_F(SimpleQueryParserTest, corners) {
   }
 }
 
+TEST_F(SimpleQueryParserTest, aNameNeedsAnAdjacentValue) {
+  op = Operator::AND;
+  words.emplace();
+  qualifiers = R"({"title":{},"by":{"fields":["title"]}})";
+  for (bool instant : {false, true}) {
+    searchBox = instant;
+    for (auto [typed, expected] : {std::pair{"title: blade", "blade"}, {"blade title: run", "blade run"},
+                                 {"-title: blade", "blade"}, {"a | title: b", "a | () b"},
+                                 {"title:\"\"", ""}, {"title:()", ""}, {"+BY: blade", "blade"},
+                                 {"title:~1", ""}, {"title:\"", ""}, {"title:(", ""}}) {
+      SCOPED_TRACE(typed);
+      auto r = parse(typed);
+      EXPECT_EQ(show(parse(expected).root), show(r.root));
+      ASSERT_EQ(instant ? 0u : 1u, r.warnings.size());
+      if (!instant) {
+        EXPECT_TRUE(hasWarning(r, "qualifier_without_value"));
+      }
+    }
+    auto unknown = parse("terminator: dark fate");
+    EXPECT_EQ("~:terminator: dark fate", show(unknown.root));
+    EXPECT_TRUE(unknown.warnings.empty());
+  }
+}
+
 TEST_F(SimpleQueryParserTest, nameBeforeGroup) {
   qualifiers = R"(["title","status","count"])";
   struct Case { std::string_view q, any, all; };  // the tree under OR and under AND
@@ -1076,9 +1095,9 @@ TEST_F(SimpleQueryParserTest, nameBeforeGroup) {
       {"title:(site:a)", "title:site:a", "title:site:a"},
       {"title:(-site:\"a b\" c)", "(title:c -(title:site: title:\"a b\"~0))", "(+title:c -(+title:site: +title:\"a b\"~0))"},
       // a value the field cannot read is text for what is around the group
-      {"count:(1 | 2)", "(count:1 count:2)", "(count:1 count:2)"},
-      {"count:(a 1 b* \"c d\")", "(body:a count:1 body:b* body:\"c d\"~0)", "(+body:a +count:1 +body:b* +body:\"c d\"~0)"},
-      {"title:(count:(a 1))", "(title:a count:1)", "(+title:a +count:1)"},
+      {"count:(1 | 2)", "(#(count:1 count:2))", "(#(count:1 count:2))"},
+      {"count:(a 1 b* \"c d\")", "(#count:1 body:a body:b* body:\"c d\"~0 @1)", "(#count:1 +body:a +body:b* +body:\"c d\"~0)"},
+      {"title:(count:(a 1))", "(#count:1 title:a @1)", "(#count:1 +title:a)"},
       {"title:(count:a)", "title:count:a", "title:count:a"},
       // nothing inside says nothing, like ()
       {"title:()", "nothing", "nothing"},
@@ -1094,9 +1113,9 @@ TEST_F(SimpleQueryParserTest, nameBeforeGroup) {
       {"site:()-a", "(body:site: body:-a)", "(+body:site: +body:-a)"},
       {"title:(-site:(a))", "(+*:* -(title:site: title:a))", "(+*:* -(+title:site: +title:a))"},
       // The name has to touch the opening parenthesis.
-      {"title: (a)", "(body:title: body:a)", "(+body:title: +body:a)"},
+      {"title: (a)", "body:a", "body:a"},
       {"title:(a", "title:a", "title:a"},
-      {"title:\"(a)", "(body:title: body:a)", "(+body:title: +body:a)"},
+      {"title:\"(a)", "body:a", "body:a"},
       {"title\\:(a)", "(body:title: body:a)", "(+body:title: +body:a)"},
       {"rating:(1)", "(body:rating: body:1)", "(+body:rating: +body:1)"}}) {
     SCOPED_TRACE(c.q);
@@ -1108,11 +1127,12 @@ TEST_F(SimpleQueryParserTest, nameBeforeGroup) {
   EXPECT_EQ("'a' is not a valid integer value for field 'count'; treated as text",
             parse("count:(1 a)").warnings[0].message);
   EXPECT_TRUE(parse("count:(1 2) site:(1) rating:(1)").warnings.empty());
-  // Beyond the depth limit the name is text, as the parenthesis is.
+  // A parenthesis beyond the depth limit cannot attach a value to the name.
   std::string nested = std::string(63, '(') + "title:(a)" + std::string(63, ')');  // the result refers to it
   auto deep = parse(nested);
-  EXPECT_EQ("(+body:title: +body:a)", show(deep.root));
+  EXPECT_EQ("body:a", show(deep.root));
   EXPECT_TRUE(hasWarning(deep, "depth_clamped"));
+  EXPECT_TRUE(hasWarning(deep, "qualifier_without_value"));
 }
 
 TEST_F(SimpleQueryParserTest, warningsFollowTheInput) {
@@ -1142,10 +1162,10 @@ TEST_F(SimpleQueryParserTest, qualifiersWithoutFieldsAreSchemaNames) {
       {"{}", "a title:b", "(body:a body:title:b)"},
       {"{}", "title:*", "body:title:*"},
       {R"(["title","nosuch"])", "title:a status:b Title:c nosuch:d", "(title:a body:status:b body:Title:c body:nosuch:d)"},
-      {R"(["*"])", "title:a count:1 nosuch:b new_s:*", "(title:a count:1 body:nosuch:b new_s:*)"},
+      {R"(["*"])", "title:a count:1 nosuch:b new_s:*", "(#count:1 title:a body:nosuch:b new_s:* @1)"},
       // the schema is asked for what is typed, so the field need not exist
       {R"(["*_s"])", "new_s:a new_t:b status:c _x_s:d", "(new_s:a body:new_t:b body:status:c body:_x_s:d)"},
-      {R"(["t*e","*t*"])", "title:(a status:b) count:1 url:c", "((title:a status:b) count:1 body:url:c)"},
+      {R"(["t*e","*t*"])", "title:(a status:b) count:1 url:c", "(#count:1 (title:a status:b) body:url:c @1)"},
       // a filter, where the field can read the value
       {R"({"*":{"filter":true}})", "a status:x -count:1 rating:*", "(#status:x #rating:* body:a -count:1 @1)"},
       {R"({"*":{"filter":true}})", "count:x status:y*", "(body:count:x body:status:y*)"},
@@ -1164,7 +1184,7 @@ TEST_F(SimpleQueryParserTest, qualifiersWithoutFieldsAreSchemaNames) {
 }
 
 TEST_F(SimpleQueryParserTest, qualifiersWithFieldsAreOwnNames) {
-  qualifiers = R"({"t":{"fields":["title^2","body"]}, "n":{"fields":["count"],"filter":true}, "s":{"fields":["status"],"filter":true}, "one":{"fields":["title"]}})";
+  qualifiers = R"({"t":{"fields":["title^2","body"]}, "n":{"fields":["count"]}, "s":{"fields":["status"],"filter":true}, "one":{"fields":["title"]}})";
   struct Case { std::string_view q, any, all; };  // the tree under OR and under AND
   for (const auto& c : {
       Case{"t:a", "(title:a^2 body:a)", "(title:a^2 body:a)"},
@@ -1292,10 +1312,11 @@ TEST_F(SimpleQueryParserTest, everyQualifierIsChecked) {
   };
   for (auto [json, part] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
       {R"({"x":{"fields":["title","nosuch"]}})", "nosuch"},
-      {R"({"x":{"fields":["count"]}})", "not supported on int field"},
+      {R"({"x":{"fields":["title","count"]}})", "not supported on int field"},
       {R"({"x":{"fields":["title^0"]}})", "must be finite and > 0"},
       {R"({"x":{"fields":["count","nosuch"],"filter":true}})", "nosuch"},
       {R"({"x":{"fields":["count^2"],"filter":true}})", "field 'count' has a weight, but a filter adds no score"},
+      {R"({"x":{"fields":["count^2"]}})", "field 'count' has a weight, but a filter adds no score"},
       {R"({"x":{"fields":[{"field":""}],"filter":true}})", ""}}) {
     auto text = error(json);
     EXPECT_TRUE(text.starts_with("simple_query qualifier 'x': ")) << json << ": " << text;

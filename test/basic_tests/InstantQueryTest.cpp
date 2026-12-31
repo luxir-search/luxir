@@ -1801,21 +1801,23 @@ TEST_F(InstantQueryTest, nothingTypedFindsEverything) {
 }
 
 TEST_F(InstantQueryTest, minusOfAWord) {
-  helper.indexAll({flatdoc("id", "4", "title_un", "brass fitting 10an", "sku_s", "-10an")}, UpdateMessage::COMMIT);
+  helper.indexAll({flatdoc("id", "4", "title_un", "brass fitting 10an", "sku_s", "-10an", "price_f", -0.1),
+                   flatdoc("id", "5", "price_f", 0.1)}, UpdateMessage::COMMIT);
   EXPECT_EQ("4", ids("-10an fitting"));
   EXPECT_EQ("4", ids("fitting -10an"));
   EXPECT_EQ("4", ids("fitting (-10an)"));
   EXPECT_EQ("13", ids(" -blade"));
   // Elsewhere it is a sign, and always before something that only a syntax has.
   EXPECT_EQ("2", ids("man -blade"));
-  EXPECT_EQ("234", ids("-\"blade runner\""));
-  EXPECT_EQ("234", ids("-title_un:blade", R"(,"qualifiers":["title_un"])"));
+  EXPECT_EQ("2345", ids("-\"blade runner\""));
+  EXPECT_EQ("2345", ids("-title_un:blade", R"(,"qualifiers":["title_un"])"));
   EXPECT_EQ("", ids("-nosuch:blade"));  // no name, so a word
-  EXPECT_EQ("1234", ids("-nosuch:(blade)"));  // without documents that have both
-  EXPECT_EQ("124", ids("-weap*"));
+  EXPECT_EQ("12345", ids("-nosuch:(blade)"));  // without documents that have both
+  EXPECT_EQ("1245", ids("-weap*"));
   // It belongs to the value of a string.
   EXPECT_EQ("4", scores(run(R"({"instant_query":{"fields":["sku_s"]}})", "-10an")).begin()->first);
   EXPECT_TRUE(scores(run(R"({"instant_query":{"fields":["sku_s"]}})", "10an")).empty());
+  EXPECT_EQ("4", ids("price:(-.1)", R"(,"qualifiers":{"price":{"fields":["price_f"]}})"));
 }
 
 TEST_F(InstantQueryTest, anOpenExclusionGroupExcludesBothAlternatives) {
@@ -2313,11 +2315,13 @@ TEST_F(InstantQueryTest, tieOverTheFields) {
 // The list stays as it is until the value of a name follows.
 TEST_F(InstantQueryTest, nameWithoutAValueYet) {
   static constexpr std::string_view NAMES = R"(,"qualifiers":{"title_un":{},"by":{"fields":["title_un"]},"n":{"fields":["views_i"],"filter":true}})";
-  for (auto name : {"title_un:", "by:", "By:", "n:", "n: ", "+by:", "-by:", "by:\"", "by:(", "| by:"}) {
+  for (auto name : {"title_un:", "by:", "By:", "n:", "n: ", "+by:", "-by:", "by:\"", "by:\"\"", "by:(", "by:()", "| by:"}) {
     EXPECT_EQ("13", ids(std::format("story {}", name), NAMES)) << name;
     EXPECT_EQ("123", ids(name, NAMES)) << name;
   }
-  EXPECT_EQ("", ids("by: story", NAMES));  // not the last
+  EXPECT_EQ("13", ids("by: story", NAMES));
+  EXPECT_EQ("13", ids("-by: story", NAMES));
+  EXPECT_EQ("1", ids("runner | by: story", NAMES));
   EXPECT_EQ("13", ids("story blade:", NAMES));  // no name, so a word
   EXPECT_EQ("", ids("story nosuch:", NAMES));
   EXPECT_EQ("", ids("story by:"));
@@ -3364,6 +3368,9 @@ TEST_F(InstantQueryTest, adaptivePrefixLengthWithPopularity) {
   auto grouped = search("((har", adaptivePrefix);
   ASSERT_OK(grouped);
   expectSameRows(*adaptive->docList(), *grouped->docList(), "unused");
+  auto emptyName = search("year: har", adaptivePrefix);
+  ASSERT_OK(emptyName);
+  expectSameRows(*adaptive->docList(), *emptyName->docList(), "unused");
   TypoQuery::exhaustiveProximityForTests = true;
   auto exhaustive = search("har", adaptivePrefix);
   ASSERT_OK(exhaustive);

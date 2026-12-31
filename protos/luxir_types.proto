@@ -1217,7 +1217,8 @@ message SimpleQuery {
   int32 min_match = 4;
 
   // The names that name:value syntax may use. Empty = none: every other name is
-  // literal text, never an error.
+  // literal text, never an error. A name without a value is omitted, with a
+  // warning in SimpleQuery. A value must touch the colon.
   //
   // An entry without fields stands for the schema's field with that name, typed
   // as it is written here. The name can be a pattern, in which '*' matches any
@@ -1319,8 +1320,8 @@ message FieldProximity {
 // settings fail it. An empty q, or one without any word, matches every document.
 message InstantQuery {
   // The raw user input. A quote that is not closed yet is a phrase to the end,
-  // and a '-' before a digit, or before a plain word at the very beginning, is
-  // part of the word.
+  // and a '-' before a digit, before '.' and a digit, or before a plain word
+  // at the very beginning is part of the word.
   string q = 1;
 
   // What words without a name of their own search, as SimpleQuery.fields.
@@ -1597,16 +1598,16 @@ message Typos {
 }
 
 // What a name typed as name:value in a SimpleQuery or an InstantQuery searches,
-// both of which are meant wherever this says SimpleQuery: free text, or with
-// filter an exact value. name:(a b) is a group of such values, name:a and name:b,
+// both of which are meant wherever this says SimpleQuery: free text or an
+// exact value. name:(a b) is a group of such values, name:a and name:b,
 // and name:* finds documents with a value in any of the fields.
 message Qualifier {
-  // Unset = the schema's field with the typed name. Without filter the unfielded
-  // terms' rules for SimpleQuery.fields hold here too. With it a field can be of
-  // any type that matches a value, and has no weight.
+  // Unset = the schema's field with the typed name. A scoring name follows
+  // SimpleQuery.fields. A filter can use any field that matches a value.
   repeated WeightedField fields = 1;
 
-  // The value is an exact one, in any of the fields; in a text field, all of its
+  // A name whose fields cannot search free text is always a filter. Filter
+  // fields cannot have weights. In a text field the value matches all its
   // terms, or their phrase when the value is quoted and the field can match
   // phrases. It goes into the filter list of its clause level, so it always
   // restricts that level, whatever the operator, and never scores. So does a

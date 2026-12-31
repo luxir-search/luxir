@@ -299,8 +299,8 @@ Anywhere a query goes, it can be a structured object or an expression string.
   trailing-`*` prefix, `~N` fuzzy terms). Fields take weights.
   [Qualifiers](guide/query-reference.md#qualifiers)
   allow `name:value` terms: listed fields, patterns such as `*_attr`, or names of
-  your own such as `year:1965`, which can search several fields or filter without
-  scoring.
+  your own such as `year:1965`. Names can search several fields, and names for
+  numbers and dates filter automatically.
 - [Typo tolerance](guide/typo-tolerance.md) in `simple_query`: misspelled words
   (`blaed runer`), and words that are split or joined differently (`wifi`, `wi-fi`,
   `wi fi`), ranked behind what was typed. Word lengths, digits that must not

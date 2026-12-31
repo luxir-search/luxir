@@ -113,8 +113,7 @@ class SimpleQueryLowering {
   bool overridesProximity = false;
   bool gatheredQuote = false;
   boost::unordered_flat_map<std::string, Binding> ownNames;  // by the name in small letters
-  bool singleWordAtCaret = false;  // the whole input is one word after joining bare groups
-  const Unit* last = nullptr;  // the last unit of a search box, which may be a name waiting for a value
+  bool singleWordAtCaret = false;  // the whole input is one word after joining bare groups and omitting empty names
   const Unit* caretUnit = nullptr;
   size_t caretOffset = 0;
   // The qualifiers without fields, in the order in which they are asked: names
@@ -162,7 +161,6 @@ public:
   SimpleQueryResult run(std::string_view q, std::optional<size_t> caret) {
     auto input = parseSimpleQueryInput(q, arena, {opts.searchBox}, caret);
     const Unit* single = onlyUnit(input.units);
-    if (opts.searchBox && !input.units.empty()) last = &input.units.back();
     // Beside the only unit there is nothing that could stand without it.  With a
     // name, which may be text, it is two.
     dropsSilent = opts.searchBox || opts.words || !single || !single->head.empty();
@@ -205,8 +203,8 @@ private:
         throw std::runtime_error(fmt::format(
             "{} 'fields' entry '{}' is not a queryable text/string/id field: {}", opts.query, f, e.what()));
       }
-      target->fieldType->requireCapability(FieldType::FREE_TEXT, [&] { return fmt::format("{} fields", opts.query); }, f);
-      if (!target->fieldType->indexed()) {
+      if (!canScoreWords(target)) {
+        target->fieldType->requireCapability(FieldType::FREE_TEXT, [&] { return fmt::format("{} fields", opts.query); }, f);
         throw std::runtime_error(fmt::format(
             "{} 'fields' entry '{}' is not a queryable text/string/id field", opts.query, f));
       }
@@ -312,7 +310,10 @@ private:
       throw std::runtime_error("a name with 'fields' must not be empty, start with '+', '-' or '|', or "
                                "contain a space, a double quote, '*', ':', '(', ')' or '\\'");
     }
-    return {name, list(qualifier.filter ? filterFields(qualifier.fields) : textFields(qualifier.fields)), qualifier.filter};
+    bool filter = qualifier.filter || std::ranges::none_of(qualifier.fields, [&](const api::WeightedField& f) {
+      return canScore(&resolver().resolve(f.field, OpClass::SEARCH));
+    });
+    return {name, list(filter ? filterFields(qualifier.fields) : textFields(qualifier.fields)), filter};
   }
 
   // The fields of a list that hold the exact value of a filter.
@@ -346,11 +347,17 @@ private:
     return unit.kind == Kind::GROUP && unit.sign == Sign::NONE && unit.head.empty();
   }
 
-  const Unit* onlyUnit(std::span<const Unit> units) const {
+  bool nameWithoutValue(const Unit& unit) {
+    if (unit.head.empty() || unit.kind == Kind::PREFIX) return false;
+    return (unit.kind == Kind::GROUP ? unit.members == 0 : unit.text.empty()) && bindingOf(unit.name());
+  }
+
+  const Unit* onlyUnit(std::span<const Unit> units) {
     const Unit* single = nullptr;
     for (const Unit& unit : units) {
       // A pipe already counts as a unit, even where it keeps a bare group intact.
       if (defaultAnd && bareGroup(unit)) continue;
+      if (nameWithoutValue(unit)) continue;
       if (single) return nullptr;
       single = &unit;
     }
@@ -368,6 +375,12 @@ private:
     for (size_t i = 0; i < units.size();) {
       const Unit& unit = units[i];
       i++;
+      if (nameWithoutValue(unit)) {
+        if (!opts.searchBox) warn("qualifier_without_value", fmt::format("qualifier '{}' has no value", unit.name()));
+        // A pipe at an empty value cannot use the next word in its place.
+        level.pipe = false;
+        continue;
+      }
       switch (unit.kind) {
         case Kind::PIPE:
           level.pipe = level.reaches;
@@ -1074,10 +1087,6 @@ private:
   }
 
   void addWord(Level& level, const Unit& unit, const Scope& scope, size_t caret) {
-    if (&unit == last && unit.kind == Kind::WORD && unit.text.empty() && bindingOf(unit.name())) {
-      add(level, unit.sign, {});  // `shoes brand:`, and the value comes next
-      return;
-    }
     if (unit.minusUnlessNamed && !bindingOf(unit.name())) {
       Unit word{.kind = Kind::WORD};
       word.text = word.token = api::build::arenaStr(arena, fmt::format("-{}", unit.token));
@@ -1085,11 +1094,9 @@ private:
       return;
     }
 
-    // A head that searches nothing leaves the whole token as literal text, and so
-    // does a missing value, except in name:* (has a value).  A value that the
-    // field cannot read makes a plain word of all that is typed.
+    // Unknown names and values their fields cannot read stay as literal text.
     std::optional<Binding> named;
-    Kind kind = unit.kind;
+    Kind kind = unit.kind == Kind::FUZZY && unit.edits == 0 ? Kind::WORD : unit.kind;
     std::string_view text = unit.token;
     if (!unit.head.empty() && !unit.text.empty()) {
       named = bindingOf(unit.name());
@@ -1115,6 +1122,7 @@ private:
       text = api::build::arenaStr(arena, fmt::format("{}{}", text, unit.suffix));
     }
     std::optional<int32_t> edits = unit.edits;
+    if (edits == -1) edits = 0;
     if (kind == Kind::FUZZY && edits > 2) {
       warn("fuzzy_clamped",
            fmt::format("fuzzy edit distance {} clamped to the supported maximum of 2", *edits));
@@ -1355,6 +1363,16 @@ private:
 
   static bool isText(const Field& f) { return f.type().type() == FieldType::Type::TEXT; }
 
+  static bool canScoreWords(const ResolvedFieldHandle* field) {
+    return field && field->fieldType->indexed() && field->fieldType->supports(FieldType::FREE_TEXT);
+  }
+
+  // A name filters where no field of it can add a score.  A dimension of a sparse
+  // vector is no word, but it has a weight.
+  static bool canScore(const ResolvedFieldHandle* field) {
+    return canScoreWords(field) || (field && field->fieldType->type() == FieldType::SPARSE_VECTOR);
+  }
+
   FieldResolver& resolver() {
     return opts.fieldResolver ? *opts.fieldResolver : *localFields;
   }
@@ -1427,7 +1445,7 @@ private:
       field.synonyms = specified->synonyms;
       field.prefixLengthWeight = specified->prefixLengthWeight;
     }
-    return Binding{name, list({field}), qualifier->filter};
+    return Binding{name, list({field}), qualifier->filter || !canScore(target)};
   }
 
   // name:* as a query, or null (degrade to text).
@@ -1445,7 +1463,7 @@ private:
       warnPresence(name);
       return {};
     }
-    return {node(message(exists(name))), qualifier->filter};
+    return {node(message(exists(name))), qualifier->filter || !canScore(fieldFor(name, OpClass::SEARCH))};
   }
 
   Lowered hasValue(std::string_view name, const Binding& own) {
