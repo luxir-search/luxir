@@ -241,6 +241,9 @@ public:
     BM25Scorer(float boost, float k1, float b, float idf, float avgdl,
                bool hasNorms = true);
 
+    // No frequency and length score more.
+    float highestScore() const { return weight; }
+
     float score(float termFreq, int64_t encodedNorm) const {
       luxir::unused(boost,k1,b,idf,avgdl); // already folded in
       // Adapted from lucene, see BM25Similarity.java for more details.
@@ -275,6 +278,13 @@ public:
       for (int32_t i = 0; i < count; i++) {
         out[i] = bm25ScoreFromDenominator(
             weight, bm25Denominator((float) tf[i], factor[i]), boost);
+      }
+    }
+
+    // The same for each length code in order, with a frequency of its own.
+    void scoreCodes(const std::array<int32_t, 256>& tf, std::array<float, 256>& out) const {
+      for (size_t norm = 0; norm < out.size(); norm++) {
+        out[norm] = bm25ScoreFromDenominator(weight, bm25Denominator((float) tf[norm], invNorm[norm]), 1.0f);
       }
     }
 
@@ -444,7 +454,7 @@ inline const Similarity::FeatureScorer& Similarity::TermScorer::feature() const 
   return static_cast<const FeatureScorer&>(*this);
 }
 
-inline float Similarity::TermScorer::score(int32_t tf, int64_t norm, float boost) const {
+LUXIR_INLINE inline float Similarity::TermScorer::score(int32_t tf, int64_t norm, float boost) const {
   if (isFeature()) return feature().score(tf, boost);
   return boost * bm25().score((float) tf, norm);
 }

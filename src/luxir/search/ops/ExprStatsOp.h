@@ -95,7 +95,7 @@ class ExprStatsOp : public SearchOp {
       auto* field = infos.at((size_t)segment.ord);
       if (!field) return nullptr;
       const auto& info = *field;
-      if (info.docsWithField != segment.maxDoc()) return nullptr;
+      if (info.docsWithField != segment.maxDoc() || info.endValueRanks()) return nullptr;
     }
     return producer.resolved.denseFacetState;
   }
@@ -138,7 +138,7 @@ class ExprStatsOp : public SearchOp {
   void warnFailure(BucketScalar result, uint64_t outputFlags) const {
     if (nativeOutput(outputFlags)) result = integerAggregateOutput(result);
     if (result.failure == AggregateFailure::NONE) return;
-    req.warnOnce("aggregate_eval_failed", fmt::format(
+    record.warnOnce("aggregate_eval_failed", fmt::format(
         "aggregate op '{}' emitted null: {}", name,
         aggregateFailureReason(result.failure)));
   }
@@ -421,6 +421,39 @@ public:
     return producer.function->name == (root.opcode == ValueOpcode::MIN ? "min" : "max");
   }
 
+  // The numeric column whose min or max a producer is, bare or through a
+  // one-argument reducer (singleValueReducerRead), or null. Floating columns
+  // are left out: their least value is not always their first point (-0.0).
+  const ValueNode* extremeColumn(uint32_t index) const {
+    const AggregateProducer& producer = aggregate.producers[index];
+    if (producer.function == nullptr || producer.countsColumnValues()
+        || (producer.function->name != "min" && producer.function->name != "max")) return nullptr;
+    const ValueNode& root = producer.input->root();
+    uint32_t node = producer.input->rootNode;
+    if (root.kind != ValueNodeKind::COLUMN) {
+      if (!singleValueReducerRead(producer, node)) return nullptr;
+    } else if (root.source || root.columnMultiValued) return nullptr;
+    const ValueNode& column = producer.input->nodes[node];
+    if (!numericColumn(column) || column.columnType == FieldType::FLOAT
+        || column.columnType == FieldType::DOUBLE) return nullptr;
+    return &column;
+  }
+
+  // The record of `field` in a segment when every producer is the min or max
+  // of that column and its points answer for a range of it: one value per
+  // document that has the field. Null otherwise.
+  const DecodedFieldRecord* rangeExtremesInfo(size_t segment, std::string_view field) const {
+    if (inputDomain != nullptr || aggregate.producers.empty() || disableColumnSummaryAggregatesForTests) return nullptr;
+    const DecodedFieldRecord* found = nullptr;
+    for (uint32_t i = 0; i < aggregate.producers.size(); i++) {
+      const ValueNode* column = extremeColumn(i);
+      if (column == nullptr || column->text != field) return nullptr;
+      found = fields[i].values[(size_t)(column - aggregate.producers[i].input->nodes.data())].at(segment);
+      if (found == nullptr || !found->points() || found->numValues != found->docsWithField) return nullptr;
+    }
+    return found;
+  }
+
   // Try the field record first, then the column index. Only a contributing
   // partial leaf or inconclusive bound needs the value payload. A filtered
   // rank walk requires a dense scalar column, where ranks equal doc ids.
@@ -442,7 +475,8 @@ public:
     const auto* number = info ? info->numberColumn() : nullptr;
     if (!number || !info->numValues) return true;
     if (reducer && !foldsColumnValues(producer, column, *info, domain)) return false;
-    if (domain && (info->docsWithField != segment.maxDoc() || info->endValueRanks())) return false;
+    if (info->endValueRanks() && (domain || !reducer)) return false;
+    if (domain && info->docsWithField != segment.maxDoc()) return false;
     if (sparseIntColWalk(domain) && !arrayCoversLeaf(domain, segment.maxDoc())) return false;
 
     size_t summarized = 0;
@@ -636,7 +670,12 @@ public:
         if (bound.mapping != nullptr) return;
         if (node == nullptr) node = &bound;
       }
-      if (!values.empty()) node = &bind(values.front());
+      if (!values.empty()) {
+        const auto& first = values.front();
+        node = &bind(first);
+        if (node->column && node->column->multiValued()
+            && !op.aggregate.producers[first.producer].input->nodes[first.node].columnMultiValued) return;
+      }
       for (const ColumnWalk::Reader& reader : values) done[reader.producer] = 1;
       for (const ColumnWalk::Reader& reader : counts) done[reader.producer] = 1;
 
@@ -878,6 +917,30 @@ public:
           }
         } catch (const ValueEvaluationError&) {
           accumulator.fail(AggregateFailure::VALUE_EVALUATION);
+        }
+      };
+      if constexpr (Ordered) driver.contribute((size_t)segnum, accumulate);
+      else driver.contribute(accumulate);
+    }
+
+    // min and max of the column a range filters: the range's first and last
+    // points in a segment where each document holds one value.
+    bool takesColumnRange(int32_t segnum, const ColumnRange& range) override {
+      return thisOp().rangeExtremesInfo((size_t)segnum, range.field) != nullptr;
+    }
+
+    void calcColumnRange(int32_t segnum, const ColumnRange& range) override {
+      auto accumulate = [&](AggregateAccumulator& accumulator) {
+        auto& segment = thisOp().view->segments()[(size_t)segnum];
+        auto pool = MemPool::threadLocalPoolGuard();
+        PointsReader points(segment.postingsReader(), *thisOp().rangeExtremesInfo((size_t)segnum, range.field));
+        auto found = points.extremesIn(range.values, pool.pool().make_span<uint32_t>(points.maxPointsPerLeaf()),
+                                       pool.pool().make_span<int64_t>(points.maxPointsPerLeaf()));
+        skipCount(SkipStats::rangeExtremePointsArms);
+        if (!found) return;
+        std::array values{found->lo, found->hi};
+        for (uint32_t i = 0; i < thisOp().aggregate.producers.size(); i++) {
+          accumulator.addRawBatch(i, values, thisOp().extremeColumn(i)->columnType);
         }
       };
       if constexpr (Ordered) driver.contribute((size_t)segnum, accumulate);
@@ -1687,6 +1750,9 @@ public:
     api::Val* getTargetForSub(SearchResponse* resp, SearchOp& sub) override { return nullptr; }
     void calc(FanoutScope* tg, int32_t segnum, DomainHandle domain) override {}
     void calcAll(FanoutScope* tg, std::span<const DomainHandle> domains) override {}
+    // Reads nothing, so it leaves the choice to its leader, a sibling.
+    bool takesColumnRange(int32_t segnum, const ColumnRange& range) override { return true; }
+    void calcColumnRange(int32_t segnum, const ColumnRange& range) override {}
     size_t facetBucketObservedBytes() const override { return 0; }
   };
 

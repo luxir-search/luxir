@@ -51,6 +51,7 @@ public:
   ReadScope& operator=(ReadScope&&) = delete;
   std::optional<ReadView> tryPin(ReadRange range);
   ReadView pin(ReadRange range);
+  bool takeAdvice(uint64_t bytes) const noexcept;
   const char* protection() const; // Profile-only: none, headroom, recorded or mixed across cached engines.
   const ReadContextPtr& context() const noexcept { return readContext; }
 };

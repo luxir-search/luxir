@@ -482,18 +482,16 @@ TEST_F(ExecutionProfileTest, maxParallelMinusTwoRunsInlineOnCallingThread) {
 
 namespace {
 
-// dispatch() is asynchronous for max_parallel=1; record the replying thread
-// and its arena width, and use the promise as a completion latch (reply() runs
+// dispatch() is asynchronous for max_parallel=1; record the replying thread,
+// and use the promise as a completion latch (reply() runs
 // before set_value, so the future's readiness orders `responses` for the test
 // thread).
 class DispatchReq : public LocalReq {
 public:
   std::promise<std::thread::id> replied;
-  int replyArenaConcurrency = 0;
   using LocalReq::LocalReq;
   ReplyStatus reply(SearchResponse& response) override {
     ReplyStatus status = LocalReq::reply(response);
-    replyArenaConcurrency = oneapi::tbb::this_task_arena::max_concurrency();
     replied.set_value(std::this_thread::get_id());
     return status;
   }
@@ -516,8 +514,8 @@ TEST_F(ExecutionProfileTest, maxParallelOneDispatchesOffCallingThread) {
   ASSERT_OK(req);
 }
 
-// An offloading transport (gRPC) keeps every lane off its thread; -1 still
-// parallelizes, from a worker of the node arena.
+// An offloading transport (gRPC) keeps every lane off its thread, on a worker
+// of the node arena or, once the search is known to be cheap, a light thread.
 TEST_F(ExecutionProfileTest, offloadRunsEveryLaneOffCallingThread) {
   CollectionHelper helper("profile_offload");
   std::vector<Doc> docs;
@@ -529,13 +527,11 @@ TEST_F(ExecutionProfileTest, offloadRunsEveryLaneOffCallingThread) {
     auto* arena = createArena();
     auto req = LocalReqHandle(
         luxir::arenaCreate<DispatchReq>(*arena, helper.getSearchEngine(), *arena));
-    auto* dispatchReq = static_cast<DispatchReq*>(req.get());
-    auto repliedOn = dispatchReq->replied.get_future();
+    auto repliedOn = static_cast<DispatchReq*>(req.get())->replied.get_future();
     req->collection("profile_offload").facet("cats", "cat_s").limit(-1);
     helper.getSearchEngine().dispatch(*req.get(), maxParallel, SearchEngine::Receiver::OFFLOAD);
     ASSERT_EQ(std::future_status::ready, repliedOn.wait_for(std::chrono::seconds(60)));
     EXPECT_NE(std::this_thread::get_id(), repliedOn.get()) << maxParallel;
-    EXPECT_EQ(helper.getNode().getTaskArena().max_concurrency(), dispatchReq->replyArenaConcurrency);
     ASSERT_OK(req);
   }
 }

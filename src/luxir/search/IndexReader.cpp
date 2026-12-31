@@ -8,17 +8,23 @@
 #include "luxir/index/CommitSnapshot.h"
 #include "luxir/index/LiveDocsWriter.h"
 #include "luxir/reader/FieldMetadataMemory.h"
+#include "luxir/reader/FrequentTerms.h"
+#include "luxir/index/IndexSortEligibility.h"
+#include "luxir/schema/ValueEndsName.h"
 #include "luxir/reader/Postings.h"
 #include "luxir/reader/OwnershipMapper.h"
 #include "luxir/reader/ReaderErrors.h"
+#include "luxir/reader/TermsEnum.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/schema/SchemaCache.h"
 #include "luxir/store/OperationReadScope.h"
 #include "luxir/store/ReadAdvice.h"
 #include "luxir/store/ReadRound.h"
 #include "luxir/store/ReadScopeBinding.h"
+#include "luxir/store/RequestControl.h"
 #include "luxir/util/ApiError.h"
 #include "luxir/util/MemPool.h"
+#include "luxir/util/Signal.h"
 #include "luxir/util/log.h"
 
 #include "luxir/api/padded_input.h"
@@ -155,6 +161,9 @@ LiveDocs::LiveDocs(std::unique_ptr<uint64_t[]> words, int32_t maxDoc, int32_t nu
 LiveDocs::~LiveDocs() {
   if (memory) memory->remove(heapBytes());
   for (const auto& [name, view] : rankLiveViews) liveDocsMemory.views.remove(rankLiveBytes(name, *view));
+  if (!valueEndsCoverage.empty())
+    liveDocsMemory.views.remove(valueEndsCoverage.capacity() * sizeof(ValueEndsCoverageEntry));
+  for (const auto& entry : valueEndsCoverage) liveDocsMemory.views.remove(entry.first.capacity());
 }
 
 std::shared_ptr<LiveDocs> ChildLiveDocs::get() {
@@ -402,8 +411,21 @@ std::shared_ptr<LiveDocs> LiveDocs::decode(std::shared_ptr<InputFile> file, uint
 }
 
 
-IndexReader::IndexReader(OpenedSnapshot opened, std::shared_ptr<FilterCache> filterCache)
-  : snapshot(std::make_shared<Snapshot>(std::move(opened), std::move(filterCache))),
+namespace {
+
+ReaderCaches inherited(ReaderCaches caches, const ReaderCaches& previous) {
+  if (!caches.filters) caches.filters = previous.filters;
+  if (!caches.termHeads) caches.termHeads = previous.termHeads;
+  if (!caches.wordRows) caches.wordRows = previous.wordRows;
+  if (!caches.columnCodes) caches.columnCodes = previous.columnCodes;
+  return caches;
+}
+
+} // namespace
+
+IndexReader::IndexReader(OpenedSnapshot opened, const IndexReader* previous, ReaderCaches caches)
+  : snapshot(std::make_shared<Snapshot>(std::move(opened),
+                                        previous ? inherited(std::move(caches), previous->snapshot->caches) : std::move(caches))),
     space(snapshot->core->root) {}
 
 IndexReader::IndexReader(std::shared_ptr<Snapshot> snapshot, std::shared_ptr<SpaceState> space)
@@ -426,15 +448,12 @@ std::shared_ptr<IndexReader> IndexReader::view(std::string_view path) {
 }
 
 IndexReader::IndexReader(Directory& dir, const CommitSnapshot& snapshot, IndexReader* previousReader,
-                         std::shared_ptr<FilterCache> filterCache)
+                         ReaderCaches caches)
   : IndexReader(openSnapshot(dir, previousReader, snapshot.schema, snapshot.bytes, snapshot.openCores),
-                filterCache ? std::move(filterCache)
-                    : (previousReader ? previousReader->snapshot->filterCache : nullptr)) {}
+                previousReader, std::move(caches)) {}
 
-IndexReader::IndexReader(Directory& dir, IndexReader* previousReader, std::shared_ptr<FilterCache> filterCache)
-  : IndexReader(openSnapshot(dir, previousReader, nullptr, nullptr),
-                filterCache ? std::move(filterCache)
-                    : (previousReader ? previousReader->snapshot->filterCache : nullptr)) {}
+IndexReader::IndexReader(Directory& dir, IndexReader* previousReader, ReaderCaches caches)
+  : IndexReader(openSnapshot(dir, previousReader, nullptr, nullptr), previousReader, std::move(caches)) {}
 
 IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const IndexReader* previousReader,
                                                 std::shared_ptr<Schema> preferredSchema,
@@ -662,6 +681,7 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
         segmentInfo.seg_id = segId;
         segmentInfo.live_gen = liveGen;
         segmentInfo.source_gen = segment.source_gen;
+        segmentInfo.schema = segment.schema.version;
         segmentInfo.min_version = segment.min_version;
         segmentInfo.max_version = segment.max_version;
         segmentInfo.max_doc = nDocs;
@@ -879,7 +899,7 @@ Bm25Params IndexReader::bm25(std::string_view name) const {
   return type ? type->bm25 : Bm25Params{};
 }
 
-IndexReader::FieldLookup IndexReader::lookupField(std::string_view name) const {
+IndexReader::FieldSegments IndexReader::physicalField(std::string_view name) const {
   size_t hash = PackedTermHash{}(name);
   const FieldNameEntry* entry = space->fields->find(name, hash);
   if (!entry) {
@@ -892,8 +912,132 @@ IndexReader::FieldLookup IndexReader::lookupField(std::string_view name) const {
       break;
     }
   }
-  if (!entry) return {};
-  FieldSegments result(entry, space->segs.data());
+  return entry ? FieldSegments(entry, space->segs.data()) : FieldSegments{};
+}
+
+IndexReader::EndProjection::Record::~Record() {
+  if (auto* record = projected.load(std::memory_order_relaxed)) {
+    fieldMetadataMemory.nameBytes.fetch_sub(record->allocatedBytes(), std::memory_order_relaxed);
+    delete record;
+  }
+}
+
+IndexReader::EndProjection::EndProjection(std::string_view name, size_t segments, FieldType::flag_type flags)
+    : packedName(name.size() + 1, '\0'), records(std::make_unique<Record[]>(segments)),
+      numSegments(segments), flags(flags) {
+  PackedTerm::write(packedName.data(), name.data(), (uint32_t)name.size());
+  totals.type = FieldType::INT;
+}
+
+size_t IndexReader::EndProjection::allocatedBytes() const {
+  size_t bytes = sizeof(*this) + numSegments * sizeof(Record);
+  if (packedName.size() > std::string().capacity()) bytes += packedName.capacity() + 1;
+  return bytes;
+}
+
+const DecodedFieldRecord* IndexReader::EndProjection::at(size_t segment) const {
+  auto& entry = records[segment];
+  if (!entry.source) return nullptr;
+  auto* record = entry.projected.load(std::memory_order_acquire);
+  if (record) return record;
+  auto alias = PackedTerm(const_cast<char*>(packedName.data()));
+  auto created = FieldRecordCodec::projectValueEnds(alias, *entry.source, flags);
+  if (entry.projected.compare_exchange_strong(record, created.get(), std::memory_order_acq_rel)) {
+    record = created.release();
+    fieldMetadataMemory.nameBytes.fetch_add(record->allocatedBytes(), std::memory_order_relaxed);
+  }
+  return record;
+}
+
+namespace {
+
+void checkValueEndsCancellation() {
+  if (auto* caller = currentReadFrame.caller) caller->check();
+}
+
+// A scalar projection can keep the old rank map. Only the live rows must
+// have one value, so dead arrays need neither rewriting nor a new bitmap.
+bool hasLiveEndArray(const IndexReader::Segment& segment, const DecodedFieldRecord& field) {
+  if (field.numValues == field.docsWithField || segment.numLive() == 0) return false;
+  const auto* live = segment.liveDocs();
+  if (!live) return true;
+  OperationReadScope reads;
+  return withReadScope(&reads.scope, [&] {
+    auto& postings = segment.postingsReader();
+    auto ranks = MonoReader::openEndValueRanks(postings, field);
+    DocsReader docs(postings, field);
+    uint32_t checked = 0;
+    auto check = [&] {
+      if (!(checked++ & 127)) checkValueEndsCancellation();
+    };
+    auto multiple = [&](int32_t rank) {
+      auto [first, past] = ranks.valuesAt(rank);
+      return past - first > 1;
+    };
+    if (docs.allRows()) {
+      for (int32_t doc = live->bitset().nextSetBit(0, segment.maxDoc()); doc < segment.maxDoc();
+           doc = live->bitset().nextSetBit(doc + 1, segment.maxDoc())) {
+        check();
+        if (multiple(doc)) return true;
+      }
+    } else {
+      auto rows = docs.bitmapIterator();
+      for (int32_t doc = rows.next(); doc < segment.maxDoc(); doc = rows.next()) {
+        check();
+        if (live->bitset().get(doc) && multiple(rows.rank())) return true;
+      }
+    }
+    return false;
+  });
+}
+
+} // namespace
+
+IndexReader::FieldSegments IndexReader::projectValueEnds(std::string_view name, const ValueEndsFieldType& type) const {
+  {
+    std::lock_guard lock(valueEndsCoverage.mutex);
+    auto cached = valueEndsCoverage.projections.find(name);
+    if (cached != valueEndsCoverage.projections.end()) return {cached->second.get(), space->segs.data()};
+  }
+  std::string physical(name.substr(0, name.rfind("__")));
+  if (type.sourceLabel != "self") physical.append("__").append(type.sourceLabel);
+  auto source = requireValueEnds(physical);
+  if (!source.exists()) return {};
+
+  auto result = std::make_unique<EndProjection>(name, source.size(), type.flags_);
+  for (size_t i = 0; i < source.size(); ++i) {
+    result->totals.stats.maxDoc += space->segs[i].maxDoc();
+    const auto* record = source.at(i);
+    if (!record || !record->valueEnds()) continue;
+    if (!(type.flags_ & FieldType::MULTI_VALUED) && hasLiveEndArray(space->segs[i], *record)) {
+      throw ApiError(ErrorKind::INVALID_REQUEST, "field_type_mismatch",
+          std::format("Field '{}': segment '{}' has multiple ends per row",
+                      name, space->segs[i].segmentCore().segmentName()));
+    }
+    result->records[i].source = record;
+    result->totals.stats.docsWithField += record->docsWithField;
+  }
+  if (!result->totals.stats.docsWithField) return {};
+  std::lock_guard lock(valueEndsCoverage.mutex);
+  auto [entry, inserted] = valueEndsCoverage.projections.try_emplace(std::string(name), std::move(result));
+  if (inserted) {
+    auto bytes = entry->second->allocatedBytes() + sizeof(*entry) + 3 * sizeof(void*)
+        + (entry->first.size() > std::string().capacity() ? entry->first.capacity() + 1 : 0);
+    valueEndsCoverage.bytes += bytes;
+    fieldMetadataMemory.nameBytes.fetch_add(bytes, std::memory_order_relaxed);
+  }
+  return {entry->second.get(), space->segs.data()};
+}
+
+IndexReader::FieldLookup IndexReader::lookupField(std::string_view name) const {
+  if (snapshot->schema && name.find("__endpos") != std::string_view::npos) {
+    auto* type = snapshot->schema->getFieldTypePtr(name);
+    if (auto* ends = dynamic_cast<const ValueEndsFieldType*>(type)) return {projectValueEnds(name, *ends)};
+    auto label = name.substr(name.rfind("__") + 2);
+    if (!type && (label == "endpos" || label.starts_with("endpos_"))) return {};
+  }
+  auto result = physicalField(name);
+  if (!result.exists()) return {};
   if (snapshot->schema) {
     if (auto* expected = snapshot->schema->getFieldTypePtr(name)) {
       const auto& persisted = result.totals();
@@ -918,9 +1062,344 @@ IndexReader::FieldSegments IndexReader::field(std::string_view name) const {
   return segments;
 }
 
+IndexReader::ValueEndsCoverage::~ValueEndsCoverage() {
+  fieldMetadataMemory.nameBytes.fetch_sub(bytes, std::memory_order_relaxed);
+}
+
+namespace {
+
+bool hasLiveUnknownEnds(PostingsReader& postings, const DecodedFieldRecord& field, const LiveDocs& live) {
+  OperationReadScope reads;
+  return withReadScope(&reads.scope, [&] {
+    ColumnRange window;
+    const auto& descriptor = *field.valueEnds();
+    Signal::emit("inspectValueEndsCoverage", &postings, (void*)&field);
+    IntColReader column(postings, field, descriptor, &window);
+    auto* ends = column.getEndValueRankReader();
+    const auto& docs = column.docsReader();
+    std::vector<int32_t> prefix;
+    std::optional<screaming::BitSet::Selector> sparse;
+    if (auto* bits = docs.bitset()) {
+      prefix.resize((size_t)bits->nBuckets + 1);
+      sparse.emplace(*bits, prefix);
+    }
+    IntColReader::BlockValues cursor(column, false);
+    int64_t docRank = 0;
+    for (int64_t leaf = 0; leaf < column.numLeafZones(); ++leaf) {
+      checkValueEndsCancellation();
+      if (column.leafMeta().leafZone(leaf).min >= 0) continue;
+      int64_t start = leaf * NumColumnFormat::LEAF_ZONE_SIZE;
+      auto end = std::min<int64_t>(start + NumColumnFormat::LEAF_ZONE_SIZE, column.numValues());
+      int64_t frame[NumColumnFormat::BULK_SIZE];
+      for (int64_t first = start; first < end;) {
+        auto values = std::span(frame).first((size_t)std::min<int64_t>(end - first, std::size(frame)));
+        cursor.read(first, values);
+        for (auto value : values) {
+          int64_t rank = first++;
+          if (value >= 0) continue;
+          docRank = ends ? screaming::gallopLowerBound(docRank, docs.docsWithField(), rank + 1,
+                               [&](int64_t doc) { return ends->valueAt(doc); }) : rank;
+          if (value != field_parts::ValueEnds::UNKNOWN || docRank >= docs.docsWithField()
+              || (ends && ends->valuesAt(docRank) != std::pair{rank, rank + 1})) {
+            segmentReadContext(postings.core(), field, descriptor.number.location.filenum())
+                .invalid("unknown text end must be a singleton row");
+          }
+          auto doc = sparse ? sparse->select((int32_t)docRank) : (int32_t)docRank;
+          if (live.bitset().get(doc)) return true;
+        }
+      }
+    }
+    return false;
+  });
+}
+
+} // namespace
+
+IndexReader::FieldSegments IndexReader::requireValueEnds(std::string_view physicalName) const {
+  return valueEndsSource(physicalName, true);
+}
+
+IndexReader::FieldSegments IndexReader::valueEndsSource(std::string_view physicalName, bool required) const {
+  auto* type = snapshot->schema ? snapshot->schema->getFieldTypePtr(physicalName) : nullptr;
+  if (!type || type->type() != FieldType::TEXT || !type->hasPositions() || type->isPluginOutput()
+      || !static_cast<const TextFieldType&>(*type).endpos) {
+    if (!required) return {};
+    throw RequestError(std::format("Field '{}': value ends require positional TEXT with endpos enabled", physicalName),
+                       "value_ends_disabled");
+  }
+  auto source = physicalField(physicalName);
+  if (!source.exists()) return source;
+  using Missing = ValueEndsCoverage::Missing;
+  std::optional<Missing> uncovered;
+  bool cached;
+  {
+    std::lock_guard lock(valueEndsCoverage.mutex);
+    auto it = valueEndsCoverage.missing.find(physicalName);
+    cached = it != valueEndsCoverage.missing.end();
+    if (cached) uncovered = it->second;
+  }
+  if (!cached) {
+    for (size_t i = 0; i < space->segs.size(); ++i) {
+      checkValueEndsCancellation();
+      int32_t ordinal = source.ordinalAt(i);
+      if (ordinal < 0) continue;
+      const auto& seg = space->segs[i];
+      auto& postings = seg.postingsReader();
+      auto liveCount = seg.numLive();
+      if (liveCount == 0) continue;
+      const auto& field = *postings.fieldInfo(ordinal);
+      if (const auto* ends = field.valueEnds()) {
+        if (ends->bounds.min >= 0) continue;
+        if (liveCount != seg.maxDoc()) {
+          const auto& live = *seg.liveDocs();
+          if (!live.hasUncoveredValueEnds(physicalName, [&] {
+                auto missing = hasLiveUnknownEnds(postings, field, live);
+                checkValueEndsCancellation();
+                return missing;
+              })) continue;
+        }
+      } else {
+        if (!field.docsWithField) continue;
+        if (field.docsWithField <= seg.maxDoc() - liveCount) {
+          const auto& live = *seg.liveDocs();
+          if (!live.hasUncoveredValueEnds(physicalName, [&] {
+                uint32_t checked = 0;
+                auto missing = hasLiveFieldValue(postings, field, liveCount, [&](int32_t doc) {
+                  if (!(checked++ & 127)) checkValueEndsCancellation();
+                  return live.bitset().get(doc);
+                });
+                checkValueEndsCancellation();
+                return missing;
+              })) continue;
+        }
+      }
+      uncovered = Missing{i, !(field.flags & FieldType::INDEX_DOCS) || FieldType::hasPositions(field.flags)};
+      break;
+    }
+    checkValueEndsCancellation();
+    std::lock_guard lock(valueEndsCoverage.mutex);
+    auto [entry, inserted] = valueEndsCoverage.missing.emplace(physicalName, uncovered);
+    if (inserted) {
+      auto bytes = sizeof(*entry) + 3 * sizeof(void*)
+          + (entry->first.size() > std::string().capacity() ? entry->first.capacity() + 1 : 0);
+      valueEndsCoverage.bytes += bytes;
+      fieldMetadataMemory.nameBytes.fetch_add(bytes, std::memory_order_relaxed);
+    }
+  }
+  if (uncovered) {
+    if (!required) return {};
+    std::string_view advice = uncovered->positions ? "reindex the field"
+        : "reindex into a new collection because this segment lacks indexed positions";
+    // Coverage is a property of the reader. Expression parsers wrap
+    // RequestError as syntax errors, so report this through ApiError.
+    throw ApiError(ErrorKind::INVALID_REQUEST, "value_ends_incomplete",
+        std::format("Field '{}': segment '{}' has live rows without value ends; {}",
+            physicalName, space->segs[uncovered->segment].segmentCore().segmentName(), advice));
+  }
+  return source;
+}
+
+IndexReader::FrequentWords::~FrequentWords() {
+  fieldMetadataMemory.nameBytes.fetch_sub(bytes, std::memory_order_relaxed);
+}
+
+std::shared_ptr<const IndexReader::FrequentWords> IndexReader::requireFrequentWords(
+    std::string_view physicalName) const {
+  return frequentWords(physicalName, true);
+}
+
+std::shared_ptr<const IndexReader::FrequentWords> IndexReader::findFrequentWords(
+    std::string_view physicalName) const {
+  return frequentWords(physicalName, false);
+}
+
+std::shared_ptr<const IndexReader::FrequentWords> IndexReader::frequentWords(
+    std::string_view physicalName, bool required) const {
+  auto source = valueEndsSource(physicalName, required);
+  if (!source.exists()) return {};
+  const auto& totals = source.totals();
+  if (totals.missingFrequentWords >= 0) {
+    if (!required) return {};
+    const auto& segment = space->segs[(size_t)totals.missingFrequentWords];
+    throw ApiError(ErrorKind::INVALID_REQUEST, "value_ends_incomplete",
+        std::format("Field '{}': segment '{}' contributes statistics without a frequent-word summary; "
+                    "rewrite the segment or reindex the field",
+                    physicalName, segment.segmentCore().segmentName()));
+  }
+  checkValueEndsCancellation();
+  auto words = totals.frequentWords.getOrCreate([&] {
+    OperationReadScope operation;
+    return withReadScope(&operation.scope, [&] {
+      struct Lookup {
+        PostingsReader* postings = nullptr;
+        const DecodedFieldRecord* field = nullptr;
+        int32_t omittedMax = 0;
+        std::optional<TermsEnum> terms;
+        std::optional<OperationReadScope> pin;
+        int32_t block = -1;
+        ReadView view;
+
+        bool seek(MemPool& pool, std::string_view term) {
+          if (!terms) {
+            terms.emplace(pool, *postings, *field, TermsEnum::Exact{});
+            auto* descriptor = field->terms();
+            auto offsets = descriptor->blockOffsets(field->termBlockCount());
+            auto trie = field->termTrie();
+            terms->bindRouting(postings->core().slice(offsets, PartKind::TERM_OFFSETS),
+                               postings->core().slice(trie, PartKind::TERM_TRIE));
+          }
+          auto next = terms->routeBlock(term);
+          auto part = terms->blockPart(next);
+          if (next != block) {
+            terms->discardBlock();
+            view = pin.emplace().scope.pin(postings->core().part(part.slice, PartKind::TERM_BLOCKS).whole());
+            block = next;
+          }
+          terms->bindBlock(part, view);
+          bool found = false;
+          terms->probeSortedBlock(1, [&](size_t) { return term; },
+                                  [&](size_t, bool hit) { found = hit; });
+          return found;
+        }
+      };
+
+      auto result = std::make_shared<FrequentWords>();
+      ReadRequestPoll check;
+      for (size_t i = 0; i < source.size(); ++i) {
+        check();
+        auto* record = source.at(i);
+        if (record && record->valueEnds()) result->valueCount += record->numValues;
+      }
+      int64_t docs = totals.stats.docsWithField;
+      if (docs <= 1) {
+        result->bytes = sizeof(FrequentWords);
+        fieldMetadataMemory.nameBytes.fetch_add(result->bytes, std::memory_order_relaxed);
+        return result;
+      }
+      int64_t cutoff = (docs - 1) / 50 + 2;
+      MemPool pool;
+      std::map<std::string, std::vector<FrequentWords::Hit>, std::less<>> candidates;
+      std::unique_ptr<Lookup[]> lookups = std::make_unique<Lookup[]>(source.size());
+      int64_t omittedMax = 0;
+      std::vector<std::pair<int32_t, size_t>> bySize;
+      bySize.reserve(source.size());
+      for (size_t i = 0; i < source.size(); ++i) {
+        check();
+        auto* field = source.at(i);
+        if (!field || !field->terms()) continue;
+        auto& postings = space->segs[i].postingsReader();
+        auto& lookup = lookups[i];
+        lookup.postings = &postings;
+        lookup.field = field;
+        lookup.omittedMax = field_parts::frequentTermLocalCutoff(field->docsWithField) - 1;
+        omittedMax += lookup.omittedMax;
+        bySize.emplace_back(field->docsWithField, i);
+      }
+
+      // Leave enough listed evidence that every term which can reach the
+      // global cutoff has a name. A small unread segment can contribute at
+      // most its document count. Probe it for the names that can qualify.
+      std::ranges::sort(bySize, [&](const auto& a, const auto& b) {
+        check();
+        return a < b;
+      });
+      for (const auto& [size, index] : bySize) {
+        check();
+        auto& lookup = lookups[index];
+        if (omittedMax + size - lookup.omittedMax >= cutoff) break;
+        omittedMax += size - lookup.omittedMax;
+        lookup.omittedMax = size;
+      }
+      for (size_t i = 0; i < source.size(); ++i) {
+        check();
+        auto& lookup = lookups[i];
+        if (!lookup.field || lookup.omittedMax == lookup.field->docsWithField) continue;
+        TermsEnum terms(pool, *lookup.postings, *lookup.field, TermsEnum::Exact{});
+        TermsEnum::OrdinalCursor block;
+        forEachFrequentTerm(*lookup.postings, *lookup.field, [&](field_parts::FrequentTerm entry) {
+          check();
+          terms.seekOrd(entry.ordinal, block);
+          std::string_view key(terms.term());
+          auto found = candidates.lower_bound(key);
+          if (found == candidates.end() || found->first != key) {
+            found = candidates.emplace_hint(found, key, std::vector<FrequentWords::Hit>{});
+          }
+          found->second.push_back({(uint32_t)i, entry.ordinal, entry.df});
+        });
+      }
+
+      size_t bytes = sizeof(FrequentWords);
+      while (!candidates.empty()) {
+        check();
+        auto node = candidates.extract(candidates.begin());
+        auto& term = node.key();
+        auto& hits = node.mapped();
+        int64_t df = 0;
+        int64_t remaining = omittedMax;
+        for (const auto& hit : hits) {
+          check();
+          df += hit.df;
+          remaining -= lookups[hit.segment].omittedMax;
+        }
+        if (df + remaining < cutoff) continue;
+        size_t known = 0;
+        size_t listed = hits.size();
+        for (size_t i = 0; i < source.size(); ++i) {
+          check();
+          if (known < listed && hits[known].segment == i) {
+            ++known;
+            continue;
+          }
+          auto& lookup = lookups[i];
+          // Dense lists certify absence. Only a sparse list can have omitted this term.
+          if (lookup.omittedMax && lookup.seek(pool, term)) {
+            auto localDF = (uint32_t)lookup.terms->docFreq();
+            if (localDF > (uint32_t)lookup.omittedMax) {
+              auto& postings = *lookup.postings;
+              segmentReadContext(postings.core(), *lookup.field, lookup.field->frequentTerms().location.filenum())
+                  .invalid("frequent-term summary omitted a qualifying term");
+            }
+            df += localDF;
+            hits.push_back({(uint32_t)i, (uint32_t)lookup.terms->ord(), localDF});
+          }
+        }
+        if (df < cutoff) continue;
+        if (hits.size() > listed) std::ranges::sort(hits, {}, &FrequentWords::Hit::segment);
+        bytes += hits.capacity() * sizeof(FrequentWords::Hit);
+        if (term.capacity() > std::string().capacity()) bytes += term.capacity() + 1;
+        result->words.push_back({std::move(term), df, std::move(hits)});
+      }
+      bytes += result->words.capacity() * sizeof(FrequentWords::Word);
+      if (!result->words.empty()) {
+        result->bySegment.resize(source.size());
+        for (size_t w = 0; w < result->words.size(); ++w) {
+          for (const auto& hit : result->words[w].hits) {
+            check();
+            result->bySegment[hit.segment].push_back({hit.ordinal, w});
+          }
+        }
+        bytes += result->bySegment.capacity() * sizeof(std::vector<FrequentWords::LocalWord>);
+        for (auto& local : result->bySegment) {
+          checkValueEndsCancellation();
+          std::ranges::sort(local, [&](const auto& a, const auto& b) {
+            check();
+            return a.ordinal < b.ordinal;
+          });
+          bytes += local.capacity() * sizeof(FrequentWords::LocalWord);
+        }
+      }
+      result->bytes = bytes;
+      fieldMetadataMemory.nameBytes.fetch_add(bytes, std::memory_order_relaxed);
+      return result;
+    });
+  });
+  checkValueEndsCancellation();
+  return words;
+}
+
 std::shared_ptr<OrdMap> IndexReader::getOrdMap(std::string_view name) {
   auto fields = field(name);
-  if (!fields.exists()) return {};
+  if (!fields.entry) return {};
   return fields.entry->ordMap.getOrCreate([&] {
     OperationReadScope operation;
     ReadFrameBinding binding(ReadFrame::independent(&operation.scope));
@@ -929,6 +1408,7 @@ std::shared_ptr<OrdMap> IndexReader::getOrdMap(std::string_view name) {
 }
 
 std::string_view IndexReader::FieldSegments::name() const noexcept {
+  if (projection) return std::string_view(projection->packedName).substr(1);
   return entry ? std::string_view(entry->name) : std::string_view{};
 }
 
@@ -945,20 +1425,23 @@ int32_t IndexReader::FieldSegments::ordinalAt(size_t segment) const {
 }
 
 const DecodedFieldRecord* IndexReader::FieldSegments::at(size_t segment) const {
+  if (projection) return projection->at(segment);
   if (!entry) return nullptr;
   int32_t ordinal = ordinalAt(segment);
   return ordinal < 0 ? nullptr : segments[segment].postingsReader().fieldInfo(ordinal);
 }
 
 bool IndexReader::FieldSegments::exists() const noexcept {
-  return entry != nullptr;
+  return entry || projection;
 }
 
 size_t IndexReader::FieldSegments::size() const noexcept {
+  if (projection) return projection->numSegments;
   return entry ? entry->numSegments : 0;
 }
 
 const IndexReader::FieldTotals& IndexReader::FieldSegments::totals() const {
+  if (projection) return projection->totals;
   assert(entry);
   auto* totals = entry->totals.load(std::memory_order_acquire);
   if (!totals) {
@@ -976,6 +1459,10 @@ const IndexReader::FieldTotals& IndexReader::FieldSegments::totals() const {
         fresh->typeParameters = header.typeParameters;
       }
       fresh->stats.docsWithField += header.docsWithField;
+      if (fresh->missingFrequentWords < 0 && header.docsWithField
+          && !header.parts.has(FieldPart::FREQUENT_TERMS)) {
+        fresh->missingFrequentWords = (int32_t)i;
+      }
       fresh->stats.sumDocFreq += header.indexedTotals.sumDocFreq;
       fresh->stats.sumTotalTermFreq += header.indexedTotals.sumTotalTermFreq;
       fresh->segFlags |= header.segFlags;
@@ -1017,6 +1504,7 @@ void IndexReader::SpaceState::buildFieldNameLists() {
     std::map<std::string_view, ProjectableField> sources;
     auto addStored = [&](std::string_view physicalName, const StoredFieldsMetadata& metadata) {
       for (auto term : metadata.fieldNames()) {
+        if (term.empty()) continue;
         auto& resources = sources[std::string_view(term)].storedResources;
         if (std::ranges::find(resources, physicalName) == resources.end()) resources.push_back(physicalName);
       }
@@ -1098,14 +1586,8 @@ std::span<const IndexReader::RetrievableField> IndexReader::retrievableFields() 
       bool derived = split != std::string_view::npos;
       auto root = derived ? source.name.substr(0, split) : source.name;
       if (root.empty() || root[0] == '_') continue;
-      FieldType* type;
-      try {
-        type = snapshot->schema->getFieldTypePtr(source.name);  // physical primary or variant, never a binding
-      } catch (const RequestError&) {
-        // A template edit may make an old concrete root invalid for this schema.
-        continue;
-      }
-      if (!type) continue;
+      auto* type = snapshot->schema->getFieldTypePtr(source.name);
+      if (!type || dynamic_cast<ValueEndsFieldType*>(type)) continue;
       // A plugin type's output is listed only when public and retrievable.
       if (derived && type->isPluginOutput()
           && (type->hiddenOutput() || (type->flags_ & FieldType::NOT_RETRIEVABLE))) {
@@ -1132,6 +1614,26 @@ std::span<const IndexReader::RetrievableField> IndexReader::retrievableFields() 
       }
       if (retrievable) fields.push_back({source.name, type, derived});
     }
+    std::vector<std::unique_ptr<std::string>> aliasNames;
+    size_t aliasBytes = 0;
+    for (auto name : space->physicalFieldNames()) {
+      auto* type = snapshot->schema->getFieldTypePtr(name);
+      if (!type || type->type() != FieldType::TEXT || !static_cast<TextFieldType*>(type)->endpos || type->isPluginOutput()) continue;
+      auto alias = valueEndsName(name);
+      auto* projected = dynamic_cast<ValueEndsFieldType*>(snapshot->schema->getFieldTypePtr(alias));
+      if (!projected) continue;
+      auto& saved = aliasNames.emplace_back(std::make_unique<std::string>(std::move(alias)));
+      aliasBytes += sizeof(std::string) + (saved->size() > std::string().capacity() ? saved->capacity() + 1 : 0);
+      fields.push_back({*saved, projected, true});
+    }
+    aliasBytes += aliasNames.capacity() * sizeof(aliasNames.front());
+    if (aliasBytes) {
+      std::ranges::sort(fields, {}, &RetrievableField::name);
+      std::lock_guard lock(valueEndsCoverage.mutex);
+      valueEndsCoverage.bytes += aliasBytes;
+      fieldMetadataMemory.nameBytes.fetch_add(aliasBytes, std::memory_order_relaxed);
+    }
+    retrievableEnds = std::move(aliasNames);
     retrievable = std::move(fields);
   });
   return retrievable;

@@ -87,6 +87,45 @@ Multi-valued text fields place a position gap of 100 between values. This
 discourages accidental cross-value phrases but does not make values an
 absolute boundary: a phrase can cross adjacent values at slop 100 or more.
 
+### Phrases at value boundaries
+
+On a text field with [value ends enabled](schema.md#value-ends), put
+`\u0002` at the start of a JSON phrase string, `\u0003` at the end, or
+both. For example, with `title` using a whitespace analyzer:
+
+```json
+{"phrase":{"field":"title","text":"\u0002red fox\u0003"}}
+```
+
+| Phrase text in JSON | Which values can match |
+|---|---|
+| `"\u0002red fox\u0003"` | A whole value such as `red fox`. |
+| `"\u0002red fox"` | A value beginning with `red fox`, such as `red fox hardcover`. |
+| `"red fox\u0003"` | A value ending with `red fox`, such as `wild red fox`. |
+| `"\u0002\u0003"` | A value with zero positions, such as an empty string. |
+| `"\u0002"` or `"\u0003"` | Any supplied value, including an empty string. |
+
+The empty pair and a lone mark require zero slop and score zero. A missing
+field and an empty array supply no value. For a field with several values,
+the whole marked phrase must match within one value, even with high slop.
+
+With `{"phrase":{"field":"title","text":"red fox\u0003","slop":1}}`,
+one extra position may follow `fox`, as in `red fox hardcover`. A stop
+word removed at an edge still takes a position. If the analyzer removes
+`the`, `the red fox` does not match a phrase anchored at the beginning
+with `red fox`. Inside a phrase, a removed word leaves a hole that can
+match any word at that position. A marked phrase on a field without
+`endpos` fails with `value_ends_disabled`.
+
+Quoted text phrases in `expr` accept the same marks. In `phrase.words` or
+`phrase.terms`, each mark is a separate outer element. `terms_bin` treats
+every byte literally. In `match_phrase_prefix`, the last analyzed word
+expands within the marks, so `"\u0002red fo\u0003"` can match the whole
+value `red fox`. A `multi_match` in `per_field` phrase mode applies the
+marks to each selected TEXT field, all of which must have value ends.
+`simple_query` treats the controls as spaces. In `match` and non-phrase
+`multi_match`, the field's analyzer handles them as ordinary input.
+
 ## Exact values
 
 `:=` is exact membership, equivalent to structured `any_of`. It uses the value

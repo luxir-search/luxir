@@ -33,8 +33,14 @@ void TextFieldType::signatureProps(SignatureProps& out) const {
     out["norms"] = hasNorms() ? "true" : "false";
   }
   out["offsets"] = offsets ? "true" : "false";
+  if (endpos) out["endpos"] = "true";
   out["stored_phrases"] = storedPhrases ? "true" : "false";
   out["analyzer"] = analyzer_->canonical;
+}
+
+void ValueEndsFieldType::signatureProps(SignatureProps& out) const {
+  IntFieldType::signatureProps(out);
+  out["value_ends_source"] = "\"" + sourceLabel + "\"";
 }
 
 void StrFieldType::signatureProps(SignatureProps& out) const {
@@ -102,14 +108,12 @@ uint32_t FieldType::capabilities() const {
   }
 }
 
-void FieldType::requireCapability(uint32_t required, std::string_view operation,
-                                   std::string_view fieldName) const {
-  if (!supports(required)) {
-    auto message = std::format("{} is not supported on {} field '{}'", operation, typeLabel(), fieldName);
-    auto remedy = capabilityRemedy(required);
-    if (!remedy.empty()) message.append("; ").append(remedy);
-    throw RequestError(message);
-  }
+void FieldType::lacksCapability(uint32_t required, std::string_view operation,
+                                std::string_view fieldName) const {
+  auto message = std::format("{} is not supported on {} field '{}'", operation, typeLabel(), fieldName);
+  auto remedy = capabilityRemedy(required);
+  if (!remedy.empty()) message.append("; ").append(remedy);
+  throw RequestError(message);
 }
 
 const char* FieldType::typeParametersError(Type type, uint32_t parameters) noexcept {

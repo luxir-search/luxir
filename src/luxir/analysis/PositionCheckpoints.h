@@ -72,6 +72,10 @@ public:
   // the field changed between single and multi. The result borrows both arguments.
   static std::optional<PositionCheckpoints> open(std::string_view entry, std::span<const std::string_view> values,
       std::pmr::memory_resource& mr = *std::pmr::get_default_resource());
+  std::pair<int32_t, int32_t> valueSpan(uint32_t value) const {
+    const auto& entry = index[value];
+    return {(int32_t)entry.start, (int32_t)(entry.start + entry.length)};
+  }
   std::optional<uint32_t> valueAt(int32_t position) const;
   std::optional<Bucket> bucketAt(int32_t position) const;
 };

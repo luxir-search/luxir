@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/query/SimpleQueryInput.h"
+#include "luxir/query/PhraseAnchors.h"
 
 #include <algorithm>
 #include <charconv>
@@ -15,10 +16,25 @@
 namespace luxir {
 namespace {
 
-// Byte-oriented lexing over a bounds-checked Cursor: every metachar is ASCII
-// and UTF-8 is self-synchronizing, so multi-byte sequences pass through
-// opaquely.  Whitespace is space, tab, newline, return and U+3000
-// (ideographic space).
+// Byte length of a phrase delimiter, or zero. Any delimiter can open or close.
+size_t quoteLen(const Cursor& scan, char lead) {
+  if ((uint8_t)lead < 0x80) return lead == '"';
+  switch ((uint8_t)lead) {
+    case 0xC2: {  // U+00AB, U+00BB
+      uint8_t next = (uint8_t)scan.peekAt(1);
+      return next == 0xAB || next == 0xBB ? 2 : 0;
+    }
+    case 0xE2:  // U+201C through U+201F
+      return (uint8_t)scan.peekAt(1) == 0x80 && ((uint8_t)scan.peekAt(2) & 0xFC) == 0x9C ? 3 : 0;
+    case 0xEF:  // U+FF02
+      return (uint8_t)scan.peekAt(1) == 0xBC && (uint8_t)scan.peekAt(2) == 0x82 ? 3 : 0;
+    default:
+      return 0;
+  }
+}
+
+// Byte-oriented lexing over a bounds-checked Cursor. UTF-8 other than phrase
+// delimiters and U+3000 whitespace passes through opaquely.
 class InputParser {
   static constexpr size_t NPOS = (size_t)-1;
 
@@ -26,8 +42,10 @@ class InputParser {
   using Kind = Unit::Kind;
   using Sign = Unit::Sign;
 
+  SimpleQuerySyntax syntax;
   std::pmr::memory_resource& arena;
   Cursor cur;
+  size_t first;  // byte that is no space
 
   // What waits for the unit right after it: a sign, and the name: of a group.
   Sign sign = Sign::NONE;
@@ -48,14 +66,17 @@ class InputParser {
   std::vector<bool> ignored;  // by position: a '(' that nothing closes
 
 public:
-  InputParser(std::string_view q, std::pmr::memory_resource& arena) : arena(arena), cur(q) { units.reserve(8); }
+  InputParser(std::string_view q, std::pmr::memory_resource& arena, SimpleQuerySyntax syntax)
+      : syntax(syntax), arena(arena), cur(q) {
+    cur.skipWs();
+    first = cur.position();
+    units.reserve(8);
+  }
 
   std::vector<Unit> parse() {
     // Input that is exactly "*" (ignoring whitespace) selects everything
     // (Lucene SimpleQueryParser special case).
     Cursor scan = cur;
-    scan.skipWs();
-    size_t first = scan.position();
     bool star = scan.consume('*');
     scan.skipWs();
     if (star && scan.atEnd()) {
@@ -71,7 +92,7 @@ public:
       open.clear();
       units.clear();
       dropWaiting();
-      cur.seek(0);
+      cur.seek(first);
     }
   }
 
@@ -144,8 +165,8 @@ private:
         if (open.size() > outside) open.pop_back();
         else if (depth > 0) break;
         cur.advance();
-      } else if (c == '"' && quoteOpens) {
-        any |= readPhrase();
+      } else if (size_t quote = quoteOpens ? quoteLen(cur, c) : 0) {
+        any |= readPhrase(quote);
         atBoundary = false;
       } else if (size_t n = cur.wsLen()) {
         cur.advance(n);
@@ -192,9 +213,9 @@ private:
   }
 
   // At a quote that may open a phrase.
-  bool readPhrase() {
+  bool readPhrase(size_t opening) {
     size_t start = cur.position();
-    auto phrase = readQuoted();
+    auto phrase = readQuoted(opening);
     if (!phrase) return false;
     phrase->raw = {start, cur.position()};
     add(*phrase);
@@ -202,10 +223,10 @@ private:
   }
 
   // At an opening quote: the text up to the closing one, with a ~ suffix.  A
-  // quote without a partner is extraneous: the cursor then stands after it, and
-  // what follows reparses as tokens.
-  std::optional<Unit> readQuoted() {
-    cur.advance();
+  // quote without a partner has the rest of the input, or is extraneous: the
+  // cursor then stands after it, and what follows reparses as tokens.
+  std::optional<Unit> readQuoted(size_t opening) {
+    cur.advance(opening);
     size_t start = cur.position();
     buf.clear();
     bool escaped = false;
@@ -215,14 +236,17 @@ private:
         escaped = true;
         continue;
       }
-      if (!escaped && c == '"') {
+      if (size_t closing = escaped ? 0 : quoteLen(cur, c)) {
         Unit phrase{.kind = Kind::PHRASE, .value = {start, cur.position()}, .text = readSince(start)};
-        cur.advance();
+        cur.advance(closing);
         if (cur.consume('~')) readSlop(phrase);
         return phrase;
       }
       escaped = false;
       buf.push_back(c);
+    }
+    if (syntax.searchBox) {
+      return Unit{.kind = Kind::PHRASE, .openQuote = true, .value = {start, cur.position()}, .text = readSince(start)};
     }
     cur.seek(start);
     return std::nullopt;
@@ -284,6 +308,12 @@ private:
     return error == std::errc() ? edits : 0;
   }
 
+  // Whether the sign before the token in buf is a '-' of the token itself.
+  bool minusIsText() const {
+    if (!syntax.searchBox || sign != Sign::PROHIBITED) return false;
+    return waitingStart == first || (buf[0] >= '0' && buf[0] <= '9');
+  }
+
   // Returns whether the token says something.  The name: of a group does not
   // yet: it waits for the group.
   bool readToken(int depth) {
@@ -306,11 +336,11 @@ private:
           continue;
         }
         if (tokenFinished(cur)) break;
-        if (c == '"' && headSize > 0 && headSize == buf.size()) {
+        if (size_t quote = headSize > 0 && headSize == buf.size() ? quoteLen(cur, c) : 0) {
           // Right after the token's first ':' a quote delimits the value.
           // Anywhere else it is an ordinary term byte.
           std::string_view head = readSince(start);
-          if (auto phrase = readQuoted()) {
+          if (auto phrase = readQuoted(quote)) {
             phrase->raw = {start, cur.position()};
             phrase->head = head;
             add(*phrase);
@@ -341,12 +371,20 @@ private:
       return false;
     }
 
-    Unit unit{.kind = Kind::WORD, .value = {valueStart, cur.position()}, .token = readSince(start)};
     if (cur.slice(start, cur.position()) == "*:*") {
       // the traditional Lucene/Solr match-all spelling; escaped it is text
       add({.kind = Kind::ALL, .raw = {start, cur.position()}});
       return true;
     }
+    bool minus = !star && !fuzzy && minusIsText();
+    if (minus && headSize == 0) {
+      start = valueStart = waitingStart;
+      buf.insert(buf.begin(), '-');
+      dropWaiting();
+    }
+
+    Unit unit{.kind = Kind::WORD, .minusUnlessNamed = minus && headSize > 0,
+              .value = {valueStart, cur.position()}, .token = readSince(start)};
     if (fuzzy) {
       unit.kind = Kind::FUZZY;
       cur.advance();
@@ -365,19 +403,65 @@ private:
   }
 };
 
+std::optional<SimpleQueryInput::Caret> locateCaret(const SimpleQueryInput& input, std::string_view q, size_t caret) {
+  if (caret == 0 || caret > q.size()) return {};
+  Cursor before(q.substr(0, caret));
+  size_t last = caret - 1;
+  while (last > 0 && ((uint8_t)q[last] & 0xc0) == 0x80) last--;
+  before.seek(last);
+  if (before.wsLen()) return {};
+
+  using Kind = SimpleQueryUnit::Kind;
+  for (size_t i = 0; i < input.units.size(); i++) {
+    const auto& unit = input.units[i];
+    if (unit.kind != Kind::WORD && unit.kind != Kind::PHRASE) continue;
+    if (unit.sign == SimpleQueryUnit::Sign::PROHIBITED && !unit.minusUnlessNamed) continue;
+    bool phrase = unit.kind == Kind::PHRASE;
+    size_t start = phrase ? unit.value.start : unit.raw.start + (unit.sign != SimpleQueryUnit::Sign::NONE);
+    if (caret <= start || caret > unit.value.end) continue;
+    size_t offset = caret - start;
+    auto decoded = phrase ? unit.text : unit.token;
+    if (decoded.size() != unit.value.end - start) {
+      // An escape drops the backslash. An unmatched quote after name: also
+      // drops out of the word when open phrases are off.
+      Cursor scan(q);
+      scan.seek(start);
+      bool escaped = false;
+      for (; scan.position() < caret; scan.advance()) {
+        char c = scan.peek();
+        if (!escaped && c == '\\') {
+          offset--;
+        } else if (!escaped && !phrase && scan.position() == unit.value.start && !unit.head.empty()) {
+          offset -= std::min(quoteLen(scan, c), caret - scan.position());
+        }
+        escaped = !escaped && c == '\\';
+      }
+    }
+    if (offset != 0) return SimpleQueryInput::Caret{i, offset};
+  }
+  return {};
+}
+
 } // namespace
 
 bool typeableName(std::string_view name) {
   if (name.empty() || std::string_view("+-|").contains(name[0])) return false;
   Cursor scan(name);
   for (; !scan.atEnd(); scan.advance()) {
-    if (std::string_view("*:\"()\\").contains(scan.peek()) || scan.wsLen() > 0) return false;
+    char c = scan.peek();
+    if (std::string_view("*:()\\").contains(c) || quoteLen(scan, c) || scan.wsLen() > 0) return false;
   }
   return true;
 }
 
-SimpleQueryInput parseSimpleQueryInput(std::string_view q, std::pmr::memory_resource& arena) {
-  return {q, InputParser(q, arena).parse()};
+SimpleQueryInput parseSimpleQueryInput(std::string_view q, std::pmr::memory_resource& arena,
+                                       SimpleQuerySyntax syntax, std::optional<size_t> caret) {
+  std::string buffer;
+  auto text = separateValueMarks(q, buffer);  // of the same length, so offsets stay
+  if (!buffer.empty()) text = api::build::arenaStr(arena, text);
+  SimpleQueryInput input{q, InputParser(text, arena, syntax).parse(), {}};
+  if (caret) input.caret = locateCaret(input, text, *caret);
+  return input;
 }
 
 } // namespace luxir

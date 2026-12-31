@@ -239,6 +239,12 @@ public:
 #endif
 
 public:
+#if defined(__AVX2__)
+  static constexpr bool HAS_VECTOR_UNPACK32 = true;
+#else
+  static constexpr bool HAS_VECTOR_UNPACK32 = false;
+#endif
+
   static void unpack128(const char* base, uint64_t idx, uint32_t count,
                         uint8_t bits, uint32_t mask, uint32_t* values) {
     assert(count <= 128);

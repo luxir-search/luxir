@@ -12,6 +12,8 @@
 #include <string>
 #include <string_view>
 
+#include "luxir/util/luxir_util.h"
+
 namespace luxir {
 
 // Fuzzy distance counts edits over code-point units. A well-formed UTF-8
@@ -264,7 +266,7 @@ private:
   // f(unit) for each unit that keeps a narrow (not wideOpen) live state live:
   // a query unit at a cell already at k, or the second half of a swap.
   template <typename F>
-  void forEachLiveUnit(const State& s, F&& f) const {
+  LUXIR_INLINE void forEachLiveUnit(const State& s, F&& f) const {
     int lo = std::max(0, (int)s.j - k);
     int hi = std::min(n - 1, (int)s.j + k);
     for (int i = lo; i <= hi; i++) {
@@ -276,7 +278,7 @@ private:
     }
   }
 
-  int nextLiveSettled(const State& s, int b0) const {
+  LUXIR_INLINE int nextLiveSettled(const State& s, int b0) const {
     if (b0 > 255 || !canMatch(s)) return DEAD;
     if (wideOpen(s)) return b0;
     int answer = DEAD;
@@ -292,7 +294,7 @@ private:
   // The next byte either continues the waiting sequence toward a live unit,
   // or breaks it (the waiting bytes settle as invalid units) and begins a new
   // unit from there.
-  int nextLivePending(const State& s, int b0) const {
+  LUXIR_NOINLINE int nextLivePending(const State& s, int b0) const {
     uint8_t lo, hi;
     fuzzy_units::continuationRange(s.pending[0], (int)s.pendingLen, lo, hi);
     int answer = DEAD;
@@ -316,6 +318,26 @@ private:
     }
     if (other != DEAD && (answer == DEAD || other < answer)) answer = other;
     return answer;
+  }
+
+  // A byte that begins, continues or breaks a sequence.
+  LUXIR_NOINLINE State stepSequence(const State& s, uint8_t b) const {
+    if (s.pendingLen == 0) return begin(s, b);
+    uint8_t lead = s.pending[0];
+    uint8_t lo, hi;
+    fuzzy_units::continuationRange(lead, (int)s.pendingLen, lo, hi);
+    if (b >= lo && b <= hi) {
+      if ((int)s.pendingLen + 1 == fuzzy_units::sequenceLength(lead)) {
+        uint8_t bytes[4];
+        memcpy(bytes, s.pending, s.pendingLen);
+        bytes[s.pendingLen] = b;
+        return consume(s, fuzzy_units::decodeSequence(bytes, (int)s.pendingLen + 1));
+      }
+      State d = s;
+      d.pending[d.pendingLen++] = b;
+      return d;
+    }
+    return begin(flush(s), b);
   }
 
 public:
@@ -347,26 +369,10 @@ public:
     return s;
   }
 
-  State step(const State& s, uint8_t b) const {
-    if (s.pendingLen == 0) [[likely]] {
-      if (b < 0x80) [[likely]] return consume(s, b);
-      return begin(s, b);
-    }
-    uint8_t lead = s.pending[0];
-    uint8_t lo, hi;
-    fuzzy_units::continuationRange(lead, (int)s.pendingLen, lo, hi);
-    if (b >= lo && b <= hi) {
-      if ((int)s.pendingLen + 1 == fuzzy_units::sequenceLength(lead)) {
-        uint8_t bytes[4];
-        memcpy(bytes, s.pending, s.pendingLen);
-        bytes[s.pendingLen] = b;
-        return consume(s, fuzzy_units::decodeSequence(bytes, (int)s.pendingLen + 1));
-      }
-      State d = s;
-      d.pending[d.pendingLen++] = b;
-      return d;
-    }
-    return begin(flush(s), b);
+  // A walk over a dictionary steps and seeks once per byte of its terms.
+  LUXIR_INLINE State step(const State& s, uint8_t b) const {
+    if (s.pendingLen == 0 && b < 0x80) [[likely]] return consume(s, b);
+    return stepSequence(s, b);
   }
 
   // Waiting bytes do not move the rows, so this is a bound for them: the rows
@@ -393,7 +399,7 @@ public:
   // The smallest byte >= b0 from which some continuation can still match, or
   // DEAD. It may answer lower than that (never higher): a seek only skips
   // what it proves dead.
-  int nextLiveByte(const State& s, int b0) const {
+  LUXIR_INLINE int nextLiveByte(const State& s, int b0) const {
     if (b0 < 0) b0 = 0;
     if (b0 > 255 || !canMatch(s)) return DEAD;
     if (s.pendingLen == 0) [[likely]] return nextLiveSettled(s, b0);

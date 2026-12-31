@@ -83,8 +83,19 @@ locations, browse `src/luxir/<area>/`.
        Logical retrieval discovery is cached per reader and schema identity.
    - `SearchEngine`: Coordinates query parsing, execution, and result collection
      - Implements parallel segment searching using TBB
+     - Runs a request in rounds: a list whose query has a further step
+       (`ListStep`) and that has too few results runs again with it, once
+       nothing of the request runs any more. `SearchRequest::partEnded` decides
+       whether the request waits, goes on or ends
+     - Each operation at the root of a request has an `OpRecord`: its share of
+       the multi-term budget, its warnings and its profile. A list that runs
+       again starts a new one, and `SearchRequest::Round` plans anew. What its
+       steps hand on is in its `ListStep`, which has a record of its own
      - Ordinary preparation is shared with HTTP `?explain=resolved`;
        `?explain=request` only parses and serializes
+   - `SearchScheduler`: Places searches by what others of their shape
+     (`searchShape`) recently cost: cheap ones run at once, on the receiving
+     thread or a light thread; the rest queue for a worker, collections in turn
    - `EmitDocs`: `ReturnField` separates the requested output key from the physical
      read source. Wildcard discovery returns logical primaries only.
    - `Highlighter`: built-in hit decorator for TopDocs and Fusion. Binds query
@@ -123,6 +134,27 @@ locations, browse `src/luxir/<area>/`.
    - `PostingsReader` caches decoded field records. `FieldCursor` walks field ordinals
      in name order and lets merge decode temporary records without populating the cache.
    - `TermsEnum` enumerates or finds indexed terms for a field's record.
+   - `SimilarPattern` is a word or a beginning of one, with how many edits (over code
+     points) a term may be from it. `visitSimilar` (`SimilarRanges.h`) hands over one
+     dictionary's matches as ordinal ranges with their distance, from its `TermHeads`
+     table or, without one, by walking it with `FuzzySeekEnum`.
+     `query/SimilarTerms.h` merges them over a reader's segments, and `Spellings`
+     (`query/Spellings.h`) chooses with it the terms that may stand for typed words. `TypoQuery`
+     (`query/TypoQuery.h`) finds and scores the documents that have them.
+     `TextCeilingsKernel` tells it for 64 documents at a time which ones can still get into a
+     list (`TextCeilingsKernelBody.inl`, included once per instruction set).
+     Where some may lack a word (`ListStep::words`), `ListFront` (`search/ops/ListFront.h`)
+     keeps them behind those that were in the list in its first step.
+     `MatchCounts` (`query/MatchCounts.h`) tells for a document how many words are missing and
+     how much was changed, and `MatchKeys` (`search/MatchKeys.h`) gives a list's `sort` and
+     `fields` these numbers.
+   - `TermHeads` is that table: how a dictionary's terms begin, as columns of bytes that
+     `TermHeadsKernel` compares a vector register at a time (`TermHeadsKernelBody.inl` is
+     the scan, included once per instruction set). Its builder takes the terms in order.
+     The tables are only in memory. A collection's `TermHeadsFields` (`search/`) keeps them by
+     field and segment, with how much each field was searched lately. A reader hands it to
+     each request's `TermHeadsSearch`, as it does the filter cache. The node's `TermHeadsCache`
+     builds the tables and bounds their memory.
    - `DocsEnum` returns the documents for a term found with the `TermsEnum`. Optionally returns term positions for each document.
    - `IntColReader` reads the doc-order numeric column. Numeric field classes
      store an order-preserving encoded int64. End-value ranks in the record

@@ -239,6 +239,22 @@ TEST_F(TermMembershipTest, aWrongProofDropsHits) {
   EXPECT_EQ(2u, hits(term("mmpresent")));
 }
 
+// Typed text finds its words in the dictionaries, so it meets words that the
+// overlay rules out: as typed, corrected, in a split and finished at the caret.
+TEST_F(TermMembershipTest, aWrongProofDropsHitsOfTypedText) {
+  for (std::string_view typed : {"mmpresent ", "mmpresnt ", "aammpresent ", "aamm", "mmpre", "\\\"aa mmpre", "aa mmpresent "}) {
+    SCOPED_TRACE(typed);
+    auto found = [&] {
+      return hits(std::format(R"({{"instant_query":{{"q":"{}","fields":["t_w"],"relax":false,"typos":[3,6]}}}})", typed));
+    };
+    size_t some = found();
+    QueryPruning::disableForTests = true;
+    EXPECT_LE(some, found());
+    EXPECT_EQ(2u, found());
+    QueryPruning::disableForTests = false;
+  }
+}
+
 // An overlay that cannot open (invalid bytes, or a failed read) proves nothing:
 // the lying overlay is not consulted, so the hits come back.
 TEST_F(TermMembershipTest, anOverlayThatFailsToOpenPrunesNothing) {

@@ -892,6 +892,32 @@ TEST_F(DocsEnumAdvanceTest, trackedAndUntrackedSkipParityCrossesL1) {
   EXPECT_EQ(scoredProbe(false), scoredProbe(true));
 }
 
+// Each document of a list is checked against the segment, not against the
+// words that hold the bits: the last word has room for some past its end.
+TEST_F(DocsEnumAdvanceTest, shortListsStayWithinTheSegment) {
+  TestIndex testIndex;
+  TestField field(testIndex, "body_w");
+  field.startIndexing();
+  for (int32_t doc : {3, 50, 90}) field.add(doc, doc == 50 ? "one" : "two");
+  testIndex.flush();
+  field.startReading();
+
+  for (std::string_view term : {"one", "two"}) {
+    int32_t last = term == "one" ? 50 : 90;
+    for (int32_t maxDoc : {last, last + 1}) {
+      TermsEnum terms = field.createTermsEnum();
+      ASSERT_TRUE(terms.seek(term));
+      std::array<uint64_t, 2> bits{};
+      auto add = [&] { return terms.addShortLists(1, bits, maxDoc, [](const auto&) { FAIL(); }); };
+      if (maxDoc == last) {
+        EXPECT_THROW(add(), SegmentCorruptError);
+      } else {
+        EXPECT_EQ(term == "one" ? 1 : 2, add());
+      }
+    }
+  }
+}
+
 TEST_F(DocsEnumAdvanceTest, docsTierAdvanceProbesWordBlocksWithoutDecoding) {
   const std::vector<int32_t> docs = makeWordProbeDocs(3);
   RAMDir dir;

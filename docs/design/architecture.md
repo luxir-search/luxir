@@ -118,15 +118,27 @@ response paths keep connection handling separate from long-running engine work.
   shard with the fewest live connections and the connection stays pinned to
   that shard; an idle shard parks independently and does no per-request work
   for active shards. The gRPC server runs on completion queues.
+- Slow searches do not delay fast ones. The engine remembers what searches of
+  each shape (collection, operations, queries, fields and options, but not the
+  values) recently cost, and places the next one by that. A cheap one, at most
+  `--search.cheap-max-us`, runs at once: on the HTTP connection thread that
+  received it, or on a light thread, which are operating system threads apart
+  from the workers. All others, and shapes not seen before, wait for a worker of
+  the task arena, where collections take turns and at most one search per worker
+  runs. The cost is the time a search held its thread: running or blocked, for
+  example on a cold read, but not ready and waiting for a CPU. That last part
+  measures the load of the host, and with it cheap searches would look
+  expensive just when it matters. Cheap and expensive searches of one shape,
+  such as those for a rare and a very common word, share a cost.
 - HTTP searches with `max_parallel: 0` (the default) start inline on the
-  connection thread and adaptively publish work when credit and idle cores
-  permit. The task group and arena entry are lazy. `1` runs serially on an
-  arena worker to keep an expensive query off its connection thread. `-1`
+  connection thread if they are cheap, and adaptively publish work when credit
+  and idle cores permit. The task group and arena entry are lazy. `1` runs
+  serially and never on the connection thread. `-1`
   publishes every sibling regardless of credit and load; `-2` runs serially
   inline. The adaptive grain defaults to 50 us, with a 1000 us minimum share
   when only SMT siblings are idle. `--search.fanout-grain-us=-1` pins `0` to
-  serial execution. gRPC and continuations after `min_commit` waits start on
-  arena workers for every value.
+  serial execution. gRPC and continuations after `min_commit` waits leave the
+  receiving thread for every value.
 - Ingest is streaming and incremental: NDJSON bodies are framed as bytes
   arrive and each document enters the indexing pipeline immediately - a
   document can be getting inverted while the request that carried it is

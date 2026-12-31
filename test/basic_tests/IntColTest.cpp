@@ -393,6 +393,130 @@ TEST_F(IntColTest, linearRankBoundsProofs) {
   }
 }
 
+// Use the same fit and encoder, with full sorting and no cost bounds on
+// the dictionary or on any split of the patched frame.
+TEST_F(IntColTest, numericPlannerMatchesUnprunedCandidates) {
+  using Format = NumColumnFormat;
+  using Planner = NumBlockPlanner;
+  RAMDir dir;
+  auto encode = [&](const char* name, auto plan, auto& payload, auto values, auto& quotients) {
+    auto file = dir.createFile(name);
+    OutputStream out(file.get());
+    NumBlockCodec::write(out, 0, values, plan, quotients, &payload);
+    out.close();
+    dir.finishFile(*file);
+    auto in = dir.openFile(name);
+    OperationReadScope reads;
+    auto bytes = reads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::CONTROL).whole());
+    return std::pair{plan.info, std::string(bytes.begin(), bytes.end())};
+  };
+  SplitMix64 rng(2824);
+  for (int trial = 0; trial < 240; ++trial) {
+    SCOPED_TRACE(trial);
+    int n = std::array{127, 128, 129, 255, 256, 257}[trial % 6];
+    int family = trial / 6 % 4;
+    int64_t gcd = std::array{1, 3, 64}[trial / 24 % 3];
+    int64_t edge = 1 + trial / 6 % 3;
+    std::vector<int64_t> values(n);
+    for (int i = 0; i < n; ++i) {
+      int64_t v;
+      switch (family) {
+      case 0: v = i + (int64_t)(rng() % (n / 2 + edge)); break;
+      case 1: v = std::array<int64_t, 4>{0, 1, 2, 14 + edge}[rng() % 4]; break;
+      default: v = 25 + (int64_t)(rng() % (13 + edge)); break;
+      }
+      values[i] = -101 + gcd * v;
+    }
+    if (family >= 2) {
+      values[n / 3] = -101;
+      values[n / 2] = -101 + gcd * (62 + edge);
+      if (family == 3) {
+        for (int i = 0; i < n / 8 + edge - 2; ++i) values[i] = -101;
+        std::shuffle(values.begin(), values.end(), std::mt19937(trial));
+      }
+    }
+    // These distributions rule out RUNS, and the integer domain rules out ALP.
+    ASSERT_GT(BlockRuns::countRuns(std::span<const int64_t>(values)) * Planner::RUNS_MIN_LENGTH, (uint32_t)n);
+    std::vector<uint64_t> q;
+    Planner::Payload actualPayload, referencePayload;
+    auto actual = Format::planBlock(values, q);
+    auto reference = actual;
+    std::span<const uint64_t> quotients(q);
+    auto fit = *LinearFit::evaluate(quotients, 0, 0, Format::SLOPE_SHIFT);
+    auto linear = LinearFit::planLinearFit(quotients, Format::SLOPE_SHIFT);
+    if (linear && linear->bits + Format::MIN_LINEAR_BITS_SAVED <= fit.bits) fit = *linear;
+    reference.fit = fit;
+    reference.bits = fit.bits;
+    reference.info.scaledSlope = fit.scaledSlope;
+    reference.info.baseBits = (uint64_t)reference.zone.min + reference.info.gcd * (uint64_t)fit.intercept;
+    EXPECT_EQ(reference.bits, actual.bits);
+    EXPECT_EQ(reference.info.scaledSlope, actual.info.scaledSlope);
+    EXPECT_EQ(reference.info.baseBits, actual.info.baseBits);
+
+    if (n >= (int)Planner::MIN_CODEC_BLOCK) {
+      auto sorted = values;
+      std::ranges::sort(sorted);
+      auto& dict = referencePayload.dict;
+      std::ranges::unique_copy(sorted, std::back_inserter(dict));
+      uint64_t forCost = (uint64_t)n * fit.bits;
+      uint64_t best = forCost;
+      auto wins = [&](uint64_t cost, uint64_t savings) {
+        return cost < best && cost + n * savings <= forCost;
+      };
+      int dictBits = std::bit_width(dict.size() - 1);
+      uint64_t dictCost = (uint64_t)n * dictBits + 64 * dict.size();
+      if (dict.size() >= 2 && dict.size() <= Planner::MAX_DICT_SIZE &&
+          wins(dictCost, Planner::DICT_MIN_SAVED_BITS)) {
+        best = dictCost;
+        reference.kind = NumBlockKind::DICT;
+        reference.bits = (uint8_t)dictBits;
+        reference.info = {0, 0, dict.size(), 0};
+      }
+      auto step = actual.info.gcd;
+      int64_t lo = 0, hi = 0;
+      for (int patches = 1; patches <= std::min(n / 8, (int)Planner::MAX_PATCHES); ++patches) {
+        for (int left = 0; left <= patches; ++left) {
+          int64_t a = sorted[left], b = sorted[n - 1 - patches + left];
+          int bits = std::bit_width(((uint64_t)b - (uint64_t)a) / step);
+          uint64_t cost = (uint64_t)n * bits + patches * Planner::EXCEPTION_BITS;
+          if (!wins(cost, Planner::PATCHED_MIN_SAVED_BITS)) continue;
+          best = cost;
+          lo = a;
+          hi = b;
+          reference.kind = NumBlockKind::FOR_PATCHED;
+          reference.bits = (uint8_t)bits;
+        }
+      }
+      for (int i = 0; i < n; ++i) {
+        auto v = values[i];
+        if (reference.kind == NumBlockKind::DICT) {
+          referencePayload.slots.push_back(std::ranges::lower_bound(dict, v) - dict.begin());
+        } else if (reference.kind == NumBlockKind::FOR_PATCHED) {
+          bool exception = v < lo || v > hi;
+          referencePayload.slots.push_back(exception ? 0 : ((uint64_t)v - (uint64_t)lo) / step);
+          if (exception) {
+            referencePayload.positions.push_back((uint16_t)i);
+            referencePayload.exceptions.push_back(v);
+          }
+        }
+      }
+      if (reference.kind == NumBlockKind::FOR_PATCHED) {
+        reference.info = {0, (uint64_t)lo, step, (int64_t)referencePayload.positions.size()};
+      }
+    }
+    Planner::plan(values, actual, Format::ValueDomain::INT, actualPayload);
+    auto [got, bytes] = encode("actual", actual, actualPayload, std::span(values), q);
+    auto [want, expected] = encode("reference", reference, referencePayload, std::span(values), q);
+    EXPECT_EQ(want.offsetAndBits, got.offsetAndBits);
+    EXPECT_EQ(want.baseBits, got.baseBits);
+    EXPECT_EQ(want.gcd, got.gcd);
+    EXPECT_EQ(want.scaledSlope, got.scaledSlope);
+    EXPECT_TRUE(bytes == expected);
+    dir.deleteFile("actual");
+    dir.deleteFile("reference");
+  }
+}
+
 TEST_F(IntColTest, residualBoundsProofs) {
   constexpr int64_t MIN = std::numeric_limits<int64_t>::min();
   constexpr int64_t MAX = std::numeric_limits<int64_t>::max();
@@ -913,7 +1037,7 @@ struct CodecColumn {
 };
 
 static NumColumnFormat::BlockCodecs codecsFor(NumColumnFormat::ValueDomain domain) {
-  return {true, domain};
+  return {.enabled = true, .domain = domain};
 }
 
 // Each block kind is chosen on the data shape it targets, only when it is
@@ -1477,64 +1601,69 @@ TEST_F(IntColTest, leafVisitOrdersAfterMerge) {
 }
 
 TEST_F(IntColTest, shiftedNumericMergeMatchesFreshColumnBytes) {
-  TestIndex source, fresh;
-  TestField dense(source, "dense_i"), sparse(source, "sparse_is");
-  TestField freshDense(fresh, "dense_i"), freshSparse(fresh, "sparse_is");
-  freshDense.startIndexing();
-  freshSparse.startIndexing();
+  CollectionHelper source("shifted_numeric"), fresh("fresh_numeric");
+  auto writer = source.getIndexWriter();
+  writer->setMergeFactor(1000);
+  CollectionHelper::UpdateBuilder survivors, deletions;
   SplitMix64 random(2147);
-  int32_t dest = 0;
   constexpr int block = IntColWriter::BLOCK_SIZE;
   for (int seg = 0; seg < 3; ++seg) {
-    dense.startIndexing();
-    sparse.startIndexing();
-    int32_t docs = (seg == 0 ? 2 : 1) * block + 77 + seg * 29;
-    for (int32_t doc = 0; doc < docs; ++doc) {
+    CollectionHelper::UpdateBuilder input;
+    int docs = (seg == 0 ? 2 : 1) * block + 77 + seg * 29;
+    for (int doc = 0; doc < docs; ++doc) {
       auto bits = random();
       int64_t value = seg == 0 ? (int64_t)(bits % 17) : seg == 1 ? doc / 31 : (int64_t)bits;
-      std::array<int64_t, 2> pair = {value, value / 2};
-      auto array = std::span<const int64_t>(pair.data(), seg == 0 ? 1 : 2);
-      bool missing = bits % 5 == 0;
-      dense.add(doc, value);
-      if (!missing) sparse.add(doc, array);
-      if (seg == 2 && bits % 11 == 0) {
-        source.deleteDoc(doc);
-        continue;
+      double price = (double)(value % 1048576) / 8;
+      auto id = fmt::format("{}-{}", seg, doc);
+      auto json = fmt::format(R"({{"id":"{}","dense_i":{},"items_nested":[{{"price_d":{}}},{{"price_d":{}}}])",
+                              id, value, price, -price);
+      if (bits % 5 != 0) {
+        if (seg == 0) json += fmt::format(R"(,"sparse_is":[{}])", value);
+        else json += fmt::format(R"(,"sparse_is":[{},{}])", value, value / 2);
       }
-      freshDense.add(dest, value);
-      if (!missing) freshSparse.add(dest, array);
-      ++dest;
+      json += '}';
+      auto add = [&](auto& out) { out.addRaw([&](auto& map, auto& arena) {
+        ASSERT_TRUE(api::read_json(map, json, arena));
+      }); };
+      add(input);
+      if (seg == 2 && (doc & 1) != 0) deletions.remove(id);
+      else add(survivors);
     }
-    source.flush();
+    ASSERT_TRUE(source.submit(input.commit()).success);
   }
-  fresh.flush();
-  source.iw->mergeSegments();
-  source.initReader();
-  fresh.initReader();
-  ASSERT_EQ(1u, source.reader->segments().size());
-  EXPECT_EQ(dest, source.reader->maxDoc());
-  auto& merged = source.reader->segments()[0].postingsReader();
-  auto& indexed = fresh.reader->segments()[0].postingsReader();
+  ASSERT_TRUE(fresh.submit(survivors.commit()).success);
+  ASSERT_TRUE(source.submit(deletions.commit(true, 1)).success);
+  auto merged = writer->snapshots.readers.getReader();
+  auto indexed = fresh.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, merged->segments().size());
   OperationReadScope reads;
   auto bytes = [&](PostingsReader& reader, field_parts::Slice part, PartKind kind) {
     if (!part) return std::string{};
     auto data = reads.scope.pin(reader.core().part(part, kind).whole());
     return std::string(data.data(), data.size());
   };
-  for (auto name : {"dense_i", "sparse_is"}) {
+  for (auto [path, name] : std::array{
+           std::pair{"", "dense_i"}, std::pair{"", "sparse_is"},
+           std::pair{"items_nested", "items_nested.price_d"}}) {
     SCOPED_TRACE(name);
-    const auto& a = *merged.fieldInfo(name);
-    const auto& b = *indexed.fieldInfo(name);
-    EXPECT_EQ(a.docsWithField, b.docsWithField);
-    EXPECT_EQ(a.numValues, b.numValues);
-    EXPECT_EQ(*a.scalarBounds(), *b.scalarBounds());
-    EXPECT_TRUE(bytes(merged, a.numberColumn()->blocks(), PartKind::COLUMN)
-             == bytes(indexed, b.numberColumn()->blocks(), PartKind::COLUMN));
-    EXPECT_TRUE(bytes(merged, a.numberColumn()->index(), PartKind::COLUMN_INDEX)
-             == bytes(indexed, b.numberColumn()->index(), PartKind::COLUMN_INDEX));
-    EXPECT_TRUE(bytes(merged, a.docsBitmap(), PartKind::DOCS_BITMAP)
-             == bytes(indexed, b.docsBitmap(), PartKind::DOCS_BITMAP));
-    EXPECT_TRUE(bytes(merged, a.endValueRanks(), PartKind::COLUMN) == bytes(indexed, b.endValueRanks(), PartKind::COLUMN));
+    auto& a = *merged->segments()[0].segmentCore().spaceReader(path);
+    auto& b = *indexed->segments()[0].segmentCore().spaceReader(path);
+    ASSERT_EQ(b.maxDoc(), a.maxDoc());
+    auto* actual = a.fieldInfo(name);
+    auto* expected = b.fieldInfo(name);
+    ASSERT_NE(nullptr, actual);
+    ASSERT_NE(nullptr, expected);
+    EXPECT_EQ(expected->docsWithField, actual->docsWithField);
+    EXPECT_EQ(expected->numValues, actual->numValues);
+    EXPECT_EQ(*expected->scalarBounds(), *actual->scalarBounds());
+    EXPECT_TRUE(bytes(a, actual->numberColumn()->blocks(), PartKind::COLUMN)
+             == bytes(b, expected->numberColumn()->blocks(), PartKind::COLUMN));
+    EXPECT_TRUE(bytes(a, actual->numberColumn()->index(), PartKind::COLUMN_INDEX)
+             == bytes(b, expected->numberColumn()->index(), PartKind::COLUMN_INDEX));
+    EXPECT_TRUE(bytes(a, actual->docsBitmap(), PartKind::DOCS_BITMAP)
+             == bytes(b, expected->docsBitmap(), PartKind::DOCS_BITMAP));
+    EXPECT_TRUE(bytes(a, actual->endValueRanks(), PartKind::COLUMN)
+             == bytes(b, expected->endValueRanks(), PartKind::COLUMN));
   }
 }
 

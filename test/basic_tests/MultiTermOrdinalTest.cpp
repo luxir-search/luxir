@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
@@ -109,7 +110,7 @@ protected:
     auto context = supplier.makePlanContext(Query::Demand::fromCandidatesAndSpan(
         candidates, DOCS, Query::ExecutionUse::COUNT_WINDOWS));
     context.membershipConsumption = consumption;
-    context.multiTermScorerModeForTests = mode;
+    context.multiTermScorerMode = mode;
     return context;
   }
 
@@ -162,9 +163,11 @@ TEST_F(MultiTermOrdinalTest, matchesTheUnion) {
         if (accepts(term(doc)) && !(gaps && missing(doc))) expected.push_back(doc);
       }
       MemPool pool;
-      Query::Context context(pool, *reader);
-      auto* supplier = query->createWeight(context, 0)->scorerSupplier(pool, reader->segments()[0]);
+      std::deque<Query::Context> contexts;
       auto build = [&](ScorerMode mode) {
+        // A union that one plan of a request builds serves its later ones.
+        auto& context = contexts.emplace_back(pool, *reader);
+        auto* supplier = query->createWeight(context, 0)->scorerSupplier(pool, reader->segments()[0]);
         return supplier->resolve(pool, planContext(*supplier, Consumption::CANDIDATES, 100, mode))->build(pool);
       };
       EXPECT_EQ(expected, pullAll(*build(ScorerMode::FORCE_EAGER)));
@@ -189,10 +192,17 @@ TEST_F(MultiTermOrdinalTest, verifiesFewCandidatesOnly) {
   auto* supplier = range.createWeight(context, 0)->scorerSupplier(pool, segment);
   for (auto consumption : {Consumption::EITHER, Consumption::CANDIDATES}) {
     EXPECT_TRUE(verifies(pool, *supplier, planContext(*supplier, consumption, 100)));
-    EXPECT_FALSE(verifies(pool, *supplier, planContext(*supplier, consumption, DOCS)));
     auto survivors = planContext(*supplier, consumption, DOCS);
     survivors.demand.expectedCandidates = 100;
     EXPECT_TRUE(verifies(pool, *supplier, survivors));
+    // A plan that comes before does not know about the few candidates.
+    Query::Context other(pool, *reader);
+    auto* filled = range.createWeight(other, 0)->scorerSupplier(pool, segment);
+    filled->fillExpansionMemo(planContext(*filled, Consumption::WINDOWS, DOCS));
+    EXPECT_TRUE(verifies(pool, *filled, planContext(*filled, consumption, 100)));
+    // With many the union is built, and is there then for a few as well.
+    EXPECT_FALSE(verifies(pool, *filled, planContext(*filled, consumption, DOCS)));
+    EXPECT_FALSE(verifies(pool, *filled, planContext(*filled, consumption, 100)));
     // A spilled expansion already has its bitset.
     auto spilled = planContext(*supplier, consumption, 100);
     spilled.multiTermMaxLazyStateBytes = 0;

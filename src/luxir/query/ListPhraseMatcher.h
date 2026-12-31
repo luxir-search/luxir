@@ -54,7 +54,9 @@ class ListPhraseMatcher {
 
   public:
     explicit SlotCursor(size_t termCount) { heap.reserve(termCount); }
-    bool start(std::span<const size_t> terms, const std::vector<std::vector<int32_t>>& lists);
+    bool start(std::span<const size_t> terms, const std::vector<std::vector<int32_t>>& lists,
+               int32_t lower, int32_t upper);
+    void singleton(std::span<const int32_t> point);
     int32_t nextPosition();
     int32_t advancePosition(int32_t target);
   };
@@ -76,20 +78,22 @@ class ListPhraseMatcher {
   bool isSloppy;
   std::vector<int32_t> actual;
   std::vector<int64_t> rebased;
+  PhraseAnchors anchors;
+  int32_t boundaries[2];
   std::vector<int32_t> matchPositions;  // Saved before the walk advances beyond a match.
 
   int32_t repeatSlotFirst(int32_t slot) { return repeatSlotNext(slot); }
   int32_t repeatSlotNext(int32_t slot) { return cursors[(size_t)slot].nextPosition(); }
-  bool start();
+  bool start(int32_t lower, int32_t upper);
 
 public:
   ListPhraseMatcher(PhrasePositionLists& lists,
                     std::span<const std::span<const std::string_view>> slots,
-                    std::span<const int32_t> positions, int32_t slop);
+                    std::span<const int32_t> positions, int32_t slop, PhraseAnchors anchors = {});
   ListPhraseMatcher(const ListPhraseMatcher&) = delete;
   ListPhraseMatcher& operator=(const ListPhraseMatcher&) = delete;
 
-  bool matches();
+  bool matches(int32_t lower = 0, int32_t upper = PostingsReader::END);
 
   // The list must come from this matcher's shared position lists.
   bool takesTerm(size_t slot, const std::vector<int32_t>* list) const {
@@ -99,7 +103,8 @@ public:
   // Each callback receives positions in query order, valid during the call,
   // and the match length. Each slot advances monotonically within this call.
   // Exact matches have length zero.
-  void forEachMatch(std::function_ref<void(std::span<const int32_t>, int32_t)> report);
+  void forEachMatch(std::function_ref<void(std::span<const int32_t>, int32_t)> report,
+                    int32_t lower = 0, int32_t upper = PostingsReader::END);
 };
 
 } // namespace luxir

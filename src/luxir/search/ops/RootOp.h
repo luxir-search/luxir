@@ -34,13 +34,23 @@ public:
     std::vector<DomainHandle> domains;
 
   public:
+    // The calculators of earlier rounds, whose results are in the response.
+    std::shared_ptr<void> earlier;
+
     Calc(RootOp& op, SearchOp::Calculator* parent, int64_t slot, int64_t numSlots,
         const StructuralConstraint* structural = nullptr)
       : SearchOp::Calculator(op, parent, slot, numSlots, structural) {}
 
     luxir::api::Val* getTargetForSub(SearchResponse* resp, SearchOp& sub) override {
-      // Top-level ops map: slot array sized to the root op's subOps; one Val per sub.
-      return build::opsSlot(resp->proto.ops, op.subOps.size(), sub.name, resp->mr);
+      // Top-level ops map: one Val per op of the request, whatever this round runs.
+      return build::opsSlot(resp->proto.ops, op.req.proto.ops.size(), sub.name, resp->mr);
+    }
+
+    // The list runs again in the next round, without what it holds from this one.
+    void drop(std::string_view name) {
+      for (auto& calc : subCalcs) {
+        if (calc && calc->getOp().name == name) calc.reset();
+      }
     }
 
     void calc(
@@ -101,7 +111,7 @@ public:
       std::vector<DocSet*> liveViews;
       liveViews.reserve(domains.size());
       for (const auto& domain : domains) liveViews.push_back(domain.get());
-      Query::Weight::PrepareContext prepareContext{*op.view, liveViews, tg, &op.req};
+      Query::Weight::PrepareContext prepareContext{*op.view, liveViews, tg, &op.record};
       auto prepared = plan.preparePredicates(prepareContext);
       auto release = scope_guard([&]() noexcept {
         for (auto& segment : op.view->segments()) {
@@ -112,7 +122,7 @@ public:
         return plan.reserveVariantPreparation(op.req.memoryTracker, segment.maxDoc(),
             "root domain source segment " + std::to_string(segment.ord));
       };
-      DomainVariantPlan::ScopedSources scoped(plan, *op.view, tg, &op.req, op.req.memoryTracker, reserve, false);
+      DomainVariantPlan::ScopedSources scoped(plan, *op.view, tg, &op.record, op.req.memoryTracker, reserve, false);
       std::vector<std::span<const DomainHandle>> consumingExtras(plan.sourceCount());
       std::vector<size_t> resetExtraSources;
       for (size_t source = 0; source < plan.sourceCount(); source++) {

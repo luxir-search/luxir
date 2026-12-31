@@ -32,15 +32,28 @@ int32_t ListPhraseMatcher::ListPositionCursor::advancePosition(int32_t target) {
 }
 
 bool ListPhraseMatcher::SlotCursor::start(std::span<const size_t> terms,
-                                         const std::vector<std::vector<int32_t>>& lists) {
+                                         const std::vector<std::vector<int32_t>>& lists,
+                                         int32_t lower, int32_t upper) {
   current = -1;
   heap.clear();
   for (size_t term : terms) {
-    const auto& values = lists[term];
-    if (!values.empty()) heap.push_back({values, values.front()});
+    std::span<const int32_t> values = lists[term];
+    auto find = [&](int64_t first, int32_t key) {
+      return screaming::gallopLowerBound(first, (int64_t)values.size(), key,
+                                       [&](int64_t i) { return values[(size_t)i]; });
+    };
+    auto start = lower == 0 ? 0 : find(0, lower);
+    auto end = upper == PostingsReader::END ? (int64_t)values.size() : find(start, upper);
+    if (start < end) heap.push_back({values.subspan((size_t)start, (size_t)(end - start)), values[(size_t)start]});
   }
   std::make_heap(heap.begin(), heap.end(), later);
   return !heap.empty();
+}
+
+void ListPhraseMatcher::SlotCursor::singleton(std::span<const int32_t> point) {
+  current = -1;
+  heap.clear();
+  heap.push_back({point, point.front()});
 }
 
 int32_t ListPhraseMatcher::SlotCursor::nextPosition() {
@@ -63,15 +76,21 @@ int32_t ListPhraseMatcher::SlotCursor::advancePosition(int32_t target) {
 
 ListPhraseMatcher::ListPhraseMatcher(PhrasePositionLists& lists,
                                      std::span<const std::span<const std::string_view>> slots,
-                                     std::span<const int32_t> positions, int32_t slop)
-    : lists(lists), positions(positions.begin(), positions.end()), ordinals(slots.size()),
-      slotTerms(slots.size()), slotGroup(slots.size(), -1), exact(0), sloppy(slop),
-      isSloppy(slop > 0 && slots.size() > 1), matchPositions(slots.size()) {
+                                     std::span<const int32_t> positions, int32_t slop, PhraseAnchors anchors)
+    : lists(lists), positions(positions.begin(), positions.end()),
+      slotTerms(slots.size()), exact(0), sloppy(slop), anchors(anchors) {
   assert(!slots.empty() && slots.size() == positions.size());
   assert(slop >= 0);
+  if (anchors.hasStart()) this->positions.push_back(anchors.start);
+  if (anchors.hasEnd()) this->positions.push_back(anchors.end);
+  size_t count = this->positions.size();
+  isSloppy = slop > 0 && count > 1;
+  matchPositions.resize(count);
+  ordinals.resize(count);
+  slotGroup.resize(count, -1);
   std::iota(ordinals.begin(), ordinals.end(), 0);
-  cursors.reserve(slots.size());
-  slotPosEnums.reserve(slots.size());
+  cursors.reserve(count);
+  slotPosEnums.reserve(count);
   for (size_t slot = 0; slot < slots.size(); slot++) {
     assert(!slots[slot].empty());
     for (auto term : slots[slot]) slotTerms[slot].push_back(lists.addTerm(term));
@@ -79,8 +98,10 @@ ListPhraseMatcher::ListPhraseMatcher(PhrasePositionLists& lists,
     slotPosEnums.push_back(&cursors.emplace_back(slots[slot].size()));
   }
 
+  while (slotPosEnums.size() < count) slotPosEnums.push_back(&cursors.emplace_back(1));
+
   if (!isSloppy) {
-    if (slots.size() == 1) this->positions[0] = 0;
+    if (count == 1) this->positions[0] = 0;
     exact.init(*this);
     return;
   }
@@ -100,8 +121,8 @@ ListPhraseMatcher::ListPhraseMatcher(PhrasePositionLists& lists,
   }
 
   if (std::ranges::any_of(slots, [](auto slot) { return slot.size() > 1; })) {
-    overlapGroup.resize(slots.size());
-    if (PhraseQuery::computeOverlapClasses(slots, overlapGroup)) {
+    overlapGroup.resize(count, -1);
+    if (PhraseQuery::computeOverlapClasses(slots, std::span(overlapGroup).first(slots.size()))) {
       overlaps.resize(slots.size());
       for (size_t slot = 0; slot < slots.size(); slot++) {
         int32_t group = overlapGroup[slot];
@@ -111,35 +132,42 @@ ListPhraseMatcher::ListPhraseMatcher(PhrasePositionLists& lists,
       overlapGroup.clear();
     }
   }
-  actual.resize(slots.size());
-  rebased.resize(slots.size());
+  actual.resize(count);
+  rebased.resize(count);
   sloppy.init(actual, rebased);
 }
 
-bool ListPhraseMatcher::start() {
-  for (size_t slot = 0; slot < cursors.size(); slot++) {
-    if (!cursors[slot].start(slotTerms[slot], lists.lists)) return false;
+bool ListPhraseMatcher::start(int32_t lower, int32_t upper) {
+  for (size_t slot = 0; slot < slotTerms.size(); slot++) {
+    if (!cursors[slot].start(slotTerms[slot], lists.lists, lower, upper)) return false;
   }
+  boundaries[0] = lower;
+  boundaries[1] = upper;
+  size_t slot = slotTerms.size();
+  if (anchors.hasStart()) cursors[slot++].singleton(std::span(boundaries).first(1));
+  if (anchors.hasEnd()) cursors[slot].singleton(std::span(boundaries).last(1));
   return true;
 }
 
-bool ListPhraseMatcher::matches() {
-  if (!start()) return false;
+bool ListPhraseMatcher::matches(int32_t lower, int32_t upper) {
+  if (!start(lower, upper)) return false;
   return isSloppy ? sloppy.firstPositionMatch(*this) : exact.firstPositionMatch(*this);
 }
 
-void ListPhraseMatcher::forEachMatch(std::function_ref<void(std::span<const int32_t>, int32_t)> report) {
-  if (!start()) return;
+void ListPhraseMatcher::forEachMatch(std::function_ref<void(std::span<const int32_t>, int32_t)> report,
+                                     int32_t lower, int32_t upper) {
+  if (!start(lower, upper)) return;
+  auto words = std::span<int32_t>(matchPositions).first(slotTerms.size());
   if (isSloppy) {
     if (!sloppy.firstPositionMatch<true>(*this)) return;
     do {
-      report(matchPositions, sloppy.positionMatchLength());
+      report(words, sloppy.positionMatchLength());
     } while (sloppy.nextMatch<true>(*this));
   } else {
     if (!exact.firstPositionMatch(*this)) return;
     do {
-      for (size_t i = 0; i < positions.size(); i++) matchPositions[i] = exact.matchPosition() + positions[i];
-      report(matchPositions, 0);
+      for (size_t i = 0; i < words.size(); i++) words[i] = exact.matchPosition() + positions[i];
+      report(words, 0);
     } while (exact.nextPositionMatch(*this));
   }
 }

@@ -36,7 +36,7 @@ class PausingReq : public LocalReq {
 public:
   std::function<void()> resume;
   std::latch parked{1};
-  bool paused = false;
+  ReplyStatus answer = ReplyStatus::PAUSE;  // to the first batch
   using LocalReq::LocalReq;
 
   ReplyStatus reply(SearchResponse& response) override {
@@ -45,11 +45,7 @@ public:
       EXPECT_NE(&control, currentReadFrame.caller);
     }
     LocalReq::reply(response);
-    if (!response.last && !paused) {
-      paused = true;
-      return ReplyStatus::PAUSE;
-    }
-    return ReplyStatus::OK;
+    return response.last ? ReplyStatus::OK : std::exchange(answer, ReplyStatus::OK);
   }
 
   void resumeWhenDrained(std::function<void()> callback) override {
@@ -144,7 +140,7 @@ protected:
       if ((std::this_thread::get_id() == caller) == onCaller) return nullptr;
       loadersPublished.wait();
       // Cancel before releasing the held wait so queued loaders cannot race
-      // the sibling's cancellation. The exception still follows submitBody.
+      // the sibling's cancellation. The exception still ends the request body.
       req->tg->cancel();
       failed.count_down();
       throw RequestError("sibling failure", "invalid_request");
@@ -463,6 +459,23 @@ TEST_F(EmitDocsTest, resumedBatchesBindTheRequestAndRestoreTheResumer) {
   EXPECT_GT(loads, before);
   ASSERT_EQ(3u, req->responses.size());
   EXPECT_TRUE(req->responses.back()->last);
+}
+
+TEST_F(EmitDocsTest, aStreamWithoutAClientStopsTheRequest) {
+  CollectionHelper helper;
+  indexDocs(helper, 5);
+  auto* arena = createArena();
+  auto* gone = arenaCreate<PausingReq>(*arena, helper.getSearchEngine(), *arena);
+  auto req = LocalReqHandle(gone);
+  gone->answer = SearchRequest::ReplyStatus::CANCEL;
+  req->collection(helper.collection().getId().name);
+  addDocsOp(*req.get(), "q", 5);
+  req->execute(-2);
+  ASSERT_EQ(2u, req->responses.size());
+  const auto& final = req->responses.back()->proto;
+  ASSERT_TRUE(final.error);
+  EXPECT_EQ("request_cancelled", final.error->code);
+  EXPECT_TRUE(final.ops.empty());
 }
 
 TEST_F(EmitDocsTest, inlineResumeCanDestroyTheRequestWithNoBoundPointer) {

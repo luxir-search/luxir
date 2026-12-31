@@ -49,6 +49,8 @@
 #include "luxir/search/DomainVariantPlan.h"
 #include "luxir/search/FilterCache.h"
 #include "luxir/search/SearchOverrides.h"
+#include "luxir/search/ops/RootOp.h"
+#include "luxir/server/JsonRequest.h"
 #include "luxir/server/LuxirNode.h"
 #include "luxir/server/Stats.h"
 #include "luxir/store/Directory.h"
@@ -619,6 +621,29 @@ TEST(FilterCacheTest, admissionIsOncePerDistinctKeyPerRequest) {
   EXPECT_EQ(1u, cache.counters().admissions);
   EXPECT_EQ(0u, cache.counters().builds)
       << "a claim is not a completed cache build";
+}
+
+// A new key has nothing to look up. An entry, or a reader of another lane in the
+// request, makes it known.
+TEST(FilterCacheTest, newKeysAreNotKnown) {
+  using Lane = FilterCache::AdmissionLane;
+  constexpr auto SCOPE = FilterKeyScope::SEGMENT_STABLE;
+  FilterCache cache(testConfig());
+  std::array segments{FilterCache::SegmentIdentity{1, 100}};
+  ASSERT_TRUE(cache.onReaderPublished(1, segments));
+  FilterKey key("typed");
+
+  FilterCache::UseRegistry first(cache, 1, segments);
+  auto* use = first.get(key, SCOPE, Lane::EXPANSION);
+  EXPECT_EQ(use, first.get(key, SCOPE, Lane::EXPANSION));
+  EXPECT_FALSE(use->known(Lane::EXPANSION));
+  EXPECT_EQ(use, first.get(key, SCOPE, Lane::CLAUSE));
+  EXPECT_TRUE(use->known(Lane::EXPANSION));
+  EXPECT_EQ(0u, cache.entryCountForTest());
+
+  FilterCache::UseRegistry second(cache, 1, segments);
+  EXPECT_TRUE(second.get(key, SCOPE, Lane::EXPANSION)->known(Lane::EXPANSION));
+  EXPECT_EQ(1u, cache.counters().admissions);
 }
 
 // The two flush postures are distinct measurement scenarios: clear() alone
@@ -1536,6 +1561,10 @@ TEST(FilterCacheTest, admissionLanesIsolateScanTraffic) {
          FilterCache::AdmissionLane::WHOLE);
   verify(FilterCache::AdmissionLane::WHOLE,
          FilterCache::AdmissionLane::CLAUSE);
+  verify(FilterCache::AdmissionLane::CLAUSE,
+         FilterCache::AdmissionLane::EXPANSION);
+  verify(FilterCache::AdmissionLane::EXPANSION,
+         FilterCache::AdmissionLane::CLAUSE);
 }
 
 TEST(FilterCacheTest, admissionLanePromotionDeduplicatesEachRequest) {
@@ -2247,14 +2276,15 @@ TEST(FilterCacheTest, metadataOnlySweepKeepsFittingPayloads) {
   std::array segments{FilterCache::SegmentIdentity{1, 1024}};
   cache.onReaderPublished(1, segments);
   publishWork(cache, segments, FilterKey("resident"), 0);
-  {
+  for (std::string_view key : {"older", "newer"}) {
     FilterCache::UseRegistry request(cache, 1, segments);
-    request.get(FilterKey("metadata-only"));
+    request.get(FilterKey(key));
   }
   cache.sweep();
   EXPECT_EQ(0u, cache.counters().evictions);
   EXPECT_EQ(charge, cache.bytesUsed());
-  EXPECT_EQ(1u, cache.entryCountForTest());
+  EXPECT_EQ(2u, cache.entryCountForTest());
+  EXPECT_EQ(nullptr, cache.entryIdentityForTest(FilterKey("older")));
   cache.validateForTest();
 }
 
@@ -4540,7 +4570,7 @@ TEST(FilterCacheTest, purgeAndMetadataSweepDiscardLedgerGhosts) {
   config.maxEntryBytes = charge + 1;
   config.maxBytes = charge * 2 - 1;
 
-  config.maxMetadataEntries = 2;
+  config.maxMetadataEntries = 1;
   FilterCache cache(config);
   std::array oldSegments{FilterCache::SegmentIdentity{1, 4096}};
   ASSERT_TRUE(cache.onReaderPublished(1, oldSegments));
@@ -4687,6 +4717,152 @@ TEST(FilterCacheTest, metadataEntriesHaveSeparateBound) {
   }
   cache.sweep();
   EXPECT_LE(cache.entryCountForTest(), 2u);
+}
+
+struct Number final : FilterCache::Fact {
+  int64_t number;
+  explicit Number(int64_t number) : number(number) {}
+  size_t ramBytesUsed() const override { return 1000; }
+};
+
+// A fact is as old as its key allows, and part of the metadata.
+TEST(FilterCacheTest, factsStayWithTheirReader) {
+  FilterCache cache(testConfig());
+  std::array segments{FilterCache::SegmentIdentity{1, 100}};
+  cache.onReaderPublished(1, 1, segments);
+  const std::pair<FilterKey, FilterKeyScope> keys[] = {{FilterKey("postings"), FilterKeyScope::SEGMENT_STABLE},
+                                                      {FilterKey("living"), FilterKeyScope::READER_STABLE}};
+  // By a reader with these versions: 0 if it is not there, and then it is stored.
+  auto ask = [&](size_t key, uint64_t coreGen, uint64_t version) -> int64_t {
+    FilterCache::UseRegistry request(cache, coreGen, version, segments);
+    auto* use = request.get(keys[key].first, keys[key].second);
+    if (auto* fact = use->loadFact()) return static_cast<const Number*>(fact)->number;
+    if (use->takesFact()) use->storeFact(std::make_shared<Number>(10 * coreGen + version));
+    return 0;
+  };
+  for (size_t key : {0u, 1u}) {
+    for (int64_t known : {0, 0, 11, 11}) EXPECT_EQ(known, ask(key, 1, 1));
+  }
+  cache.validateForTest();
+  size_t bytes = cache.metadataBytesUsed();
+  EXPECT_GT(bytes, 2000u);
+  // Only documents were deleted.
+  cache.onReaderPublished(1, 2, segments);
+  EXPECT_EQ(bytes - 1000, cache.metadataBytesUsed());
+  EXPECT_EQ(11, ask(0, 1, 2));
+  EXPECT_EQ(0, ask(1, 1, 1));
+  EXPECT_EQ(bytes - 1000, cache.metadataBytesUsed());  // The older reader has nobody to keep it for.
+  EXPECT_EQ(0, ask(1, 1, 2));
+  EXPECT_EQ(12, ask(1, 1, 2));
+  EXPECT_EQ(0, ask(1, 1, 1));
+  EXPECT_EQ(12, ask(1, 1, 2));
+  cache.onReaderPublished(3, 3, segments);
+  EXPECT_EQ(0, ask(0, 3, 3));
+  EXPECT_EQ(33, ask(0, 3, 3));
+  cache.validateForTest();
+  cache.clear();
+  EXPECT_EQ(0u, cache.metadataBytesUsed());
+}
+
+// A set is not given up for facts, however long nobody has asked for it.
+TEST(FilterCacheTest, factsGoBeforeSets) {
+  FilterCacheConfig config = testConfig();
+  config.admissionThreshold = 1;
+  config.maxMetadataBytes = 16 * 1024;
+  FilterCache cache(config);
+  std::array segments{FilterCache::SegmentIdentity{1, 100}};
+  cache.onReaderPublished(1, 1, segments);
+  auto withSet = [](int i) { return FilterKey("set-" + std::to_string(i)); };
+  for (int i = 0; i < 8; i++) publishWork(cache, segments, withSet(i), 0);
+  auto ask = [&](int i) {
+    FilterCache::UseRegistry request(cache, 1, 1, segments);
+    auto* use = request.get(FilterKey("fact-" + std::to_string(i)), FilterKeyScope::READER_STABLE);
+    if (use->loadFact() != nullptr) return true;
+    if (use->takesFact()) use->storeFact(std::make_shared<Number>(i));
+    return false;
+  };
+  for (int i = 0; i < 100; i++) {
+    EXPECT_FALSE(ask(i));
+    EXPECT_TRUE(ask(i));
+    EXPECT_LE(cache.metadataBytesUsed(), config.maxMetadataBytes);
+  }
+  EXPECT_FALSE(ask(0));
+  FilterCache::UseRegistry request(cache, 1, 1, segments);
+  for (int i = 0; i < 8; i++) EXPECT_EQ(FilterCache::Probe::Kind::HIT, request.get(withSet(i))->probe(0).kind());
+  cache.validateForTest();
+}
+
+// A set the caller keeps is shared, not copied. One the cache refuses leaves
+// nothing in the request, and an execution that cannot switch to a set that
+// came meanwhile does not credit it.
+TEST(FilterCacheTest, sharedOffersAndUnfinishedProbesClaimNothingExtra) {
+  FilterCacheConfig config = testConfig();
+  config.admissionThreshold = 1;
+  FilterCache cache(config);
+  std::array segments{FilterCache::SegmentIdentity{1, 100}};
+  cache.onReaderPublished(1, segments);
+  FilterKey key("shared");
+  std::shared_ptr<DocSet> all = capacityDocs(100, 100);
+  std::shared_ptr<DocSet> some = capacityDocs(100, 50);
+
+  FilterCache::UseRegistry late(cache, 1, segments);
+  auto* lateUse = late.get(key);
+  {
+    FilterCache::UseRegistry request(cache, 1, segments);
+    auto* use = request.get(key);
+    use->offerShared(0, all, 1000);  // The cache keeps no set of every doc.
+    EXPECT_EQ(nullptr, use->rawDocSet(0));
+    EXPECT_EQ(1, all.use_count());
+    EXPECT_EQ(100, use->cardinality(0));
+    use->offerShared(0, some, 1000);
+    EXPECT_EQ(some.get(), use->rawDocSet(0));
+  }
+  auto before = cache.counters();
+  EXPECT_EQ(FilterCache::Probe::Kind::BYPASS,
+            lateUse->probeUnfinished(0, FilterCache::Work::nanoseconds(500), 1).kind());
+  EXPECT_EQ(before.hits, cache.counters().hits);
+  EXPECT_EQ(before.observedCredits, cache.counters().observedCredits);
+  EXPECT_EQ(some.get(), lateUse->look(0)->docSet());
+  cache.validateForTest();
+}
+
+// The bound on entries is one for those without a set. The others keep their set
+// however many there are, and leave a new filter its entry.
+TEST(FilterCacheTest, entryBoundCountsEntriesWithoutSets) {
+  FilterCacheConfig config = testConfig();
+  config.admissionThreshold = 1;
+  config.maxMetadataEntries = 20;
+  FilterCache cache(config);
+  std::array segments{FilterCache::SegmentIdentity{1, 100}};
+  cache.onReaderPublished(1, segments);
+  auto withSet = [](int i) { return FilterKey("set-" + std::to_string(i)); };
+  FilterCache::UseRegistry first(cache, 1, segments);
+  for (int i = 0; i < 20; i++) first.get(FilterKey("first-" + std::to_string(i)));
+  int sweeps = 0;
+  Signal::listen("filterCacheSweepStarted", [&](void*, void*, void*) -> void* { sweeps++; return nullptr; });
+  for (int i = 0; i < 100; i++) publishWork(cache, segments, withSet(i), 0);
+  Signal::unlisten("filterCacheSweepStarted");
+  EXPECT_EQ(1, sweeps);  // It leaves room, which entries that get a set do not use up.
+  for (int i = 0; i < 100; i++) {
+    FilterKey added("empty-" + std::to_string(i));
+    FilterCache::UseRegistry request(cache, 1, segments);
+    request.get(added);
+    EXPECT_NE(nullptr, cache.entryIdentityForTest(added));
+    EXPECT_LE(cache.entryCountForTest(), 120u);
+  }
+  for (int i = 0; i < 100; i++) {
+    FilterCache::UseRegistry request(cache, 1, segments);
+    EXPECT_EQ(FilterCache::Probe::Kind::HIT, request.get(withSet(i))->probe(0).kind());
+  }
+  cache.validateForTest();
+
+  // A merge takes the sets, so the bound holds for all entries.
+  std::array merged{FilterCache::SegmentIdentity{2, 100}};
+  cache.onReaderPublished(2, merged);
+  EXPECT_LE(cache.entryCountForTest(), 20u);
+  cache.validateForTest();
+  cache.clear();
+  cache.validateForTest();
 }
 
 TEST(FilterCacheTest, metadataBytesAreAccountedAndSweepNonemptyEntries) {
@@ -6047,6 +6223,7 @@ TEST(FilterCacheTest, failedLocalWholeCountReleasesTheClaimWithoutInvestment) {
   EXPECT_EQ(nullptr, result.docs.get());
   EXPECT_EQ(nullptr, use->rawDocSet(0));
   EXPECT_EQ(0u, use->ownedBytesForTest());
+  raw->releaseSegmentState(segment);
   EXPECT_EQ(0u, memory.bytes());
   EXPECT_EQ(before.builds, cache->counters().builds);
   EXPECT_EQ(before.outstandingDebtNanos, cache->counters().outstandingDebtNanos);
@@ -6290,6 +6467,7 @@ TEST(FilterCacheIntegrationTest,
     int64_t multiTermEngagements = 0;
     int64_t postingsFeedEngagements = 0;
     int64_t termFeedEngagements = 0;
+    int64_t termPostingsWindows = 0;
   };
   enum class QueryShape {
     ONE_TERM,
@@ -6398,6 +6576,7 @@ TEST(FilterCacheIntegrationTest,
         SkipStats::filteredConjBatchPostingsFeedEngagements;
     result.termFeedEngagements =
         SkipStats::candidateTermFeedEngagements;
+    result.termPostingsWindows = SkipStats::termPostingsLeadWindows;
     return result;
   };
 
@@ -6453,9 +6632,8 @@ TEST(FilterCacheIntegrationTest,
   EXPECT_EQ(maskPruned.ids, postingsPruned.ids);
   EXPECT_EQ(maskPruned.scores, postingsPruned.scores);
 
-  // A rare scoring term reverses ownership: its docs-only postings feed is
-  // cheaper than the filter, while an independent cursor scores the lead
-  // survivors and the original scoring cursors retain whole-window bounds.
+  // A rare term can own the docs-only feed of a multi-clause body. A lone
+  // scoring term uses its own competitive windows with either filter source.
   auto verifyTermLead = [&](QueryShape shape, bool multiTerm) {
     run(cachedNode, "semidense", true, false, false, shape);
     run(cachedNode, "semidense", true, false, false, shape);
@@ -6467,13 +6645,15 @@ TEST(FilterCacheIntegrationTest,
         uncachedNode, "semidense", true, false, true, shape);
 
     EXPECT_EQ(100u, cachedTermLead.ids.size());
-    EXPECT_GT(cachedTermLead.batchEngagements, 0);
+    EXPECT_EQ(multiTerm, cachedTermLead.batchEngagements > 0);
     EXPECT_EQ(multiTerm, cachedTermLead.multiTermEngagements > 0);
-    EXPECT_GT(cachedTermLead.termFeedEngagements, 0);
+    EXPECT_EQ(multiTerm, cachedTermLead.termFeedEngagements > 0);
+    EXPECT_EQ(!multiTerm, cachedTermLead.termPostingsWindows > 0);
     EXPECT_EQ(0, cachedTermLead.postingsFeedEngagements);
-    EXPECT_GT(postingsTermLead.batchEngagements, 0);
+    EXPECT_EQ(multiTerm, postingsTermLead.batchEngagements > 0);
     EXPECT_EQ(multiTerm, postingsTermLead.multiTermEngagements > 0);
-    EXPECT_GT(postingsTermLead.termFeedEngagements, 0);
+    EXPECT_EQ(multiTerm, postingsTermLead.termFeedEngagements > 0);
+    EXPECT_EQ(!multiTerm, postingsTermLead.termPostingsWindows > 0);
     EXPECT_EQ(0, postingsTermLead.postingsFeedEngagements);
     EXPECT_EQ(0, maskTermLead.batchEngagements);
     EXPECT_EQ(0, maskTermLead.multiTermEngagements);
@@ -8062,9 +8242,10 @@ TEST(DocSetScorerTest, windowFilterSupportsBitsetAndArray) {
     QueryPrep::DocSetScorer scorer(&docs, 192);
     std::array<Query::Scorer*, 1> scorers{&scorer};
     WindowFilter filter(pool, scorers);
-    EXPECT_EQ(1, filter.prepare(1, 64));
+    EXPECT_TRUE(filter.prepare(1, 64));
     EXPECT_TRUE(filter.accepts(3));
-    EXPECT_EQ(2, filter.prepare(64, 130));
+    EXPECT_TRUE(filter.prepare(64, 130));
+    EXPECT_FALSE(filter.accepts(64));
     EXPECT_TRUE(filter.accepts(65));
     EXPECT_TRUE(filter.accepts(129));
   };
@@ -8089,6 +8270,35 @@ TEST(DocSetScorerTest, bitsetAndArrayAdvanceVisitOnlyMembers) {
   };
   check(bitset);
   check(array);
+}
+
+TEST(DocSetScorerTest, onlyAScoredSetEndsWhenItCannotCompete) {
+  constexpr int32_t maxDoc = 300;
+  RAMBitDocSet bits(maxDoc);
+  std::vector<int32_t> members;
+  for (int32_t doc = 0; doc < maxDoc; doc += 7) {
+    bits.mutableBits().set(doc);
+    members.push_back(doc);
+  }
+  ArrDocSet array(std::move(members));
+  for (DocSet* docs : {(DocSet*) &bits, (DocSet*) &array}) {
+    for (float score : {0.0f, 2.0f}) {
+      QueryPrep::DocSetScorer scorer(docs, maxDoc, score);
+      EXPECT_EQ(0, scorer.next());
+      scorer.setMinCompetitiveScore(2.0f);
+      EXPECT_EQ(7, scorer.next());
+      scorer.setMinCompetitiveScore(2.5f);
+      EXPECT_EQ(7, scorer.docId());
+      EXPECT_EQ(score == 0.0f ? 14 : PostingsReader::END, scorer.next());
+      scorer.reset();
+      EXPECT_EQ(21, scorer.advance(20));
+      scorer.setMinCompetitiveScore(2.5f);
+      EXPECT_EQ(score == 0.0f ? 105 : PostingsReader::END, scorer.advance(100));
+      std::array<uint64_t, 2> window{};
+      scorer.fillWindowBits(window, 128, 256);
+      EXPECT_EQ(score == 0.0f, (window[0] | window[1]) != 0);
+    }
+  }
 }
 
 TEST(DocSetScorerTest, bulkScorerCountsAndEmitsBitsetAndArray) {
@@ -8132,6 +8342,33 @@ TEST(DocSetScorerTest, bulkScorerCountsAndEmitsBitsetAndArray) {
 
   check(bitset);
   check(array);
+}
+
+TEST(DocSetScorerTest, bulkWindowsOfABitsetStartAnywhere) {
+  constexpr int32_t windowSize = DocsEnumMeta::L1_DOCS;
+  constexpr int32_t maxDoc = 2 * windowSize + 37;
+  RAMBitDocSet source(maxDoc);
+  for (int32_t doc = 0; doc < maxDoc; doc += 1 + doc % 7) source.mutableBits().set(doc);
+  source.mutableBits().set(maxDoc - 1);
+  for (int32_t min : {0, 1, 63, 64, windowSize - 1, windowSize, windowSize + 70, maxDoc - 38, maxDoc - 1}) {
+    SCOPED_TRACE(min);
+    std::vector<int32_t> expected, docs;
+    for (int32_t doc = min; doc < maxDoc; doc++) if (source.get(doc)) expected.push_back(doc);
+    MemPool pool;
+    DocSetBulkScorer scorer(pool, &source, maxDoc);
+    for (int32_t cursor = min; cursor != PostingsReader::END;) {
+      ScoreWindow window;
+      cursor = scorer.matchNextWindow(window, nullptr, cursor, maxDoc);
+      docs.insert(docs.end(), window.docs.begin(), window.docs.begin() + window.size);
+    }
+    EXPECT_EQ(expected, docs);
+    DocSetBuilder builder(maxDoc);
+    int64_t count = 0;
+    for (int32_t cursor = min; cursor != PostingsReader::END;) {
+      cursor = scorer.countNextWindow(count, &builder, nullptr, cursor, maxDoc);
+    }
+    EXPECT_EQ((int64_t) expected.size(), count);
+  }
 }
 
 TEST(DocSetScorerTest, bulkScorerPreservesSparseWindowsAndDomains) {
@@ -8650,6 +8887,76 @@ TEST(FilterCacheIntegrationTest, membershipProjectionCachesScoreOnlyAndMembershi
   EXPECT_EQ(uncachedDisjunction, run(false));
   EXPECT_GT(cache->counters().readerStableHits,
             afterReaderBuild.readerStableHits);
+}
+
+// A filter prepared in a group that a failed sibling has cancelled loses the
+// segments whose tasks never start. The partial value must not be cached.
+TEST(FilterCacheIntegrationTest, filterCutShortByFailedSiblingIsNotCached) {
+  using namespace luxir::test;
+  LuxirNode node;
+  constexpr std::string_view collection = "filter_cache_cut_short";
+  CollectionHelper helper(node, collection);
+  installVectorSchema(helper.collection());
+  auto cacheConfig = testConfig();
+  cacheConfig.admissionThreshold = 1;
+  helper.getIndexWriter()->snapshots.readers.filterCache = std::make_shared<FilterCache>(cacheConfig);
+  helper.getIndexWriter()->setMergeFactor(100);
+  // Each of the six segments holds one of the six nearest documents.
+  for (int segment = 0; segment < 6; segment++) {
+    std::vector<Doc> docs;
+    for (int n = segment; n < 60; n += 6) {
+      docs.push_back(flatdoc("id", "d" + std::to_string(n), "cat_s", n % 2 ? "odd" : "even",
+                             "embedding_v", std::vector<float>{(float)n, 0}));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+
+  std::atomic<bool> armed{false}, preparing{false}, cancelled{false};
+  auto waitFor = [](auto&& done) {
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!done() && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+    return done();
+  };
+  Signal::listen("searchRootChildStart", [&](void* calc, void*, void*) -> void* {
+    if (!armed) return nullptr;
+    if (static_cast<SearchOp::Calculator*>(calc)->getOp().name == "bad") {
+      waitFor([&] { return preparing.load(); });
+      throw RequestError("sibling failed");
+    }
+    preparing = true;
+    cancelled = waitFor([] { return oneapi::tbb::is_current_task_group_canceling(); });
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("searchRootChildStart"); });
+  auto run = [&](const std::string& ops, int32_t maxParallel) {
+    auto request = localReq(node.getSearchEngine());
+    parseQueryRequest("{\"ops\":{" + ops + "}}", request->rawRequest(), request->mr);
+    request->collection(collection);
+    request->execute(maxParallel);
+    std::vector<std::string> ids;
+    if (!request->ok()) return std::vector<std::string>{request->errorMsg()};
+    for (const auto& doc : request->getDocs("q")) ids.push_back(std::get<std::string>(*find(doc, "id")));
+    std::sort(ids.begin(), ids.end());
+    return ids;
+  };
+
+  const std::string knn = R"({"knn":{"field":"embedding_v","query":[0,0],"k":6,"exact":true}})";
+  const std::string both = R"({"boolean":{"required":[)" + knn
+      + R"(],"filter":[{"match":{"field":"cat_s","val":"even"}}]}})";
+  for (const auto& [filter, expected] : {
+           std::pair{knn, std::vector<std::string>{"d0", "d1", "d2", "d3", "d4", "d5"}},
+           std::pair{both, std::vector<std::string>{"d0", "d10", "d2", "d4", "d6", "d8"}}}) {
+    SCOPED_TRACE(filter);
+    armed = true;
+    preparing = cancelled = false;
+    std::string q = R"("q":{"top_docs":{"query":{"all":true},"limit":-1,"fields":["id"],"filter":[)" + filter + "]}}";
+    auto failed = run(q + R"(,"bad":{"top_docs":{"query":{"all":true}}})", -1);
+    ASSERT_EQ(1u, failed.size());
+    EXPECT_NE(std::string::npos, failed[0].find("sibling failed")) << failed[0];
+    EXPECT_TRUE(cancelled);
+    armed = false;
+    EXPECT_EQ(expected, run(q, 1));
+  }
 }
 
 TEST(FilterCacheIntegrationTest, minMatchFilterCachesDistinctDuplicatePatterns) {

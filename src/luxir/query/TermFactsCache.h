@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <new>
 #include <span>
@@ -106,6 +107,13 @@ struct CachedTermInfo {
       return nullptr;
     }
     return targetPool.make<BasicDocsEnum<Tier>>(*state);
+  }
+
+  // The docs of a segment, null if it lacks the term. Throws if they are not bound.
+  const TermsEnum::PostingsState* docsState(size_t segment) const {
+    auto* state = postingsStates[segment];
+    if (state == nullptr) checkAbsent(segment, DocsEnumTier::DOCS);
+    return state;
   }
 
   // Metadata only: a returned state may have no usable streams yet.
@@ -289,6 +297,7 @@ class TermFactsCache {
   MemPool& pool;
   IndexReader& reader;
   FieldInfoMap fieldInfoMap;
+  std::map<std::pair<const DecodedFieldRecord*, int64_t>, bool> livePostingWitnesses;
   RequestMemTracker* memoryTracker;
   TermReadResolver::Checkpoint checkpoint;
   // Borrowed request slot, armed only during serial materialization.
@@ -304,8 +313,7 @@ class TermFactsCache {
   std::vector<std::unique_ptr<ArrDocSet>> windowSets;
   FailedOverlays failedOverlays;
 #ifndef NDEBUG
-  // Thread affinity for today's single-thread planning, set at first binding.
-  // Resumable planning will need serial-stage ownership instead.
+  // The planning thread of the request's round, set at first binding.
   std::thread::id owningThread;
 #endif
 
@@ -348,6 +356,12 @@ public:
   }
   TermFactsCache(const TermFactsCache&) = delete;
   ~TermFactsCache();
+  // This thread plans the next round.
+  void adopt() {
+#ifndef NDEBUG
+    owningThread = std::this_thread::get_id();
+#endif
+  }
 
 #ifndef NDEBUG
   void assertOwner() const {
@@ -478,6 +492,9 @@ public:
     }
     return true;
   }
+
+  bool hasLivePosting(const IndexReader::Segment& segment, const DecodedFieldRecord& field,
+                      TermsEnum& terms, int32_t deletes);
 
   // A shared staged bind can retain request-pool allocations for sibling weights.
   // Callers must not rewind the request pool across any staged bind.

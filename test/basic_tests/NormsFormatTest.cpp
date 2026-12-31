@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <format>
 #include <limits>
@@ -9,6 +10,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -181,6 +183,51 @@ size_t checkScoresFollowLengths(CollectionHelper& helper) {
 
 class NormsFormatTest : public LuxirTest {
 };
+
+TEST_F(NormsFormatTest, minimumUnderDocMask) {
+  constexpr int32_t maxDoc = 138;
+  for (auto [layout, width, sparse] : {
+           std::tuple{Mode::FLAT, 20, false}, std::tuple{Mode::SPARSE, 20, true},
+           std::tuple{Mode::CONSTANT, 1, false}, std::tuple{Mode::CONSTANT, 1, true},
+           std::tuple{Mode::PACKED, 2, false}, std::tuple{Mode::PACKED, 4, false},
+           std::tuple{Mode::PACKED, 8, false}, std::tuple{Mode::PACKED, 4, true}}) {
+    SCOPED_TRACE(std::format("layout={} width={} sparse={}", (int)layout, width, sparse));
+    TestIndex index;
+    TestField field(index, "body_w");
+    TestField anchor(index, "title_w");
+    field.startIndexing();
+    anchor.startIndexing();
+    std::array<int32_t, maxDoc> lengths{};
+    for (int32_t doc = 0; doc < maxDoc; doc++) {
+      anchor.add(doc, "row");
+      if (sparse && doc % 4 != 1) continue;
+      int32_t length = 1 + (sparse ? doc / 4 : doc) % width;
+      lengths[(size_t)doc] = length;
+      std::string text;
+      for (int32_t n = 0; n < length; n++) text += "word ";
+      field.add(doc, text);
+    }
+    index.flush();
+    index.initReader();
+    auto& postings = index.reader->segments()[0].postingsReader();
+    const auto& info = readFieldInfo(index, "body_w");
+    ASSERT_TRUE(info.norms());
+    ASSERT_EQ(layout, info.norms()->mode);
+    NormsReader norms(postings, info);
+    EXPECT_EQ(!sparse, norms.isByDoc());
+    for (int32_t doc = 0; doc < maxDoc; doc += 64) {
+      for (uint64_t mask : {0ULL, ~0ULL, 0xAAAAAAAAAAAAAAAAULL, 0x81018001000100C0ULL, 1ULL, 2ULL, 1ULL << 63}) {
+        int32_t expected = 256;
+        for (int32_t bit = 0; bit < 64 && doc + bit < maxDoc; bit++) {
+          if (!(mask & (1ULL << bit))) continue;
+          int32_t length = lengths[(size_t)(doc + bit)];
+          if (length || !sparse) expected = std::min(expected, (int32_t)SmallFloat::intToByte4(length));
+        }
+        EXPECT_EQ(expected, norms.minimum(doc, mask)) << "doc=" << doc << " mask=" << mask;
+      }
+    }
+  }
+}
 
 TEST_F(NormsFormatTest, denseFieldUsesFlatNoBitset) {
   TestIndex testIndex;

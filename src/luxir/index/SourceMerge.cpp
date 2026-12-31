@@ -234,7 +234,7 @@ public:
       // partial one (a flush's last block), or one in another codec or
       // dictionary, is repacked record by record so that small blocks fold
       // together and old blocks move to the current dictionary.
-      if (raw && ord == ref.firstOrdinal && end >= blockEnd && copyable(*raw) && full(*raw)) {
+      if (raw && ord == ref.firstOrdinal && end >= blockEnd && copyable(*reader, *raw) && full(*raw)) {
         writer->addRawBlock(raw->codec, raw->dictId, raw->nDocs, raw->rawLen, raw->payload);
       } else if (source::DecodedBlock decoded; raw && reader->decodeBlock((size_t)block, *raw, codecs, decoded)) {
         for (uint32_t o = ord; o < stop; o++) writer->add(decoded.record(o - ref.firstOrdinal));
@@ -283,9 +283,13 @@ private:
   source::Codecs codecs;
 
   // A block an output block would match: compressed with the output's codec and
-  // dictionary, or stored uncompressed because compression did not help.
-  bool copyable(const source::FileReader::RawBlock& raw) const {
+  // dictionary at the level merges use, or stored uncompressed because
+  // compression did not help. A block does not record its level, but its
+  // file's header tells what a merge wrote from what a flush did.
+  bool copyable(const source::FileReader& reader, const source::FileReader::RawBlock& raw) const {
     if (raw.codec == source::Codec::NONE) return raw.dictId == 0;
+    if (raw.codec == source::Codec::ZSTD && settings.mergeZstdLevel != settings.zstdLevel
+        && reader.header().origin != SOURCE_MERGE_ORIGIN) return false;
     return raw.codec == settings.codec && raw.dictId == writer->activeDictionary();
   }
 
@@ -353,7 +357,9 @@ private:
     sink = std::make_unique<SourceFileSink>(dir, name);
     auto now = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
-    writer = std::make_unique<source::FileWriter>(*sink, settings.writerOptions(), "merge", now);
+    auto options = settings.writerOptions();
+    options.zstdLevel = settings.mergeZstdLevel;
+    writer = std::make_unique<source::FileWriter>(*sink, options, SOURCE_MERGE_ORIGIN, now);
     // Verification has sized the output: one that will pay for the dictionary
     // uses it from its first block.
     if (settings.codec == source::Codec::ZSTD) {

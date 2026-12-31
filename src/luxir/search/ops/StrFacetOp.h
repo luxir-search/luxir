@@ -2106,14 +2106,26 @@ public:
                     })) {
               return;
             }
+            // Whether a doc has a selected owner is hard to predict, so those
+            // that have one are first put together without a branch.
+            constexpr int32_t BLOCK = 256;
+            int32_t docs[BLOCK];
+            int32_t owners[BLOCK];
+            int32_t size = 0;
+            auto flush = [&]() {
+              for (int32_t i = 0; i < size; i++) builders[(size_t)owners[i]].add(docs[i]);
+              size = 0;
+            };
             forEachOrdDocument(
                 domain, ordColReader, OrdMap::SegToGlobal::identity(), maxDoc,
                 missing_num, thisOp().req.memoryTracker, thisOp().facetName,
                 [&](int32_t docid, int64_t localOrd) LUXIR_INLINE {
-                  int32_t owner = StrFacetSelectedOrdMap::owner(
-                      ownerOfOrd, localOrd);
-                  if (owner >= 0) builders[(size_t)owner].add(docid);
+                  docs[size] = docid;
+                  owners[size] = StrFacetSelectedOrdMap::owner(ownerOfOrd, localOrd);
+                  size += owners[size] >= 0;
+                  if (size == BLOCK) flush();
                 });
+            flush();
           });
         }
 
@@ -2363,7 +2375,7 @@ public:
       if (childIterator.docId() < docid) childIterator.advance(docid);
       if (childIterator.docId() != docid) return false;
       if constexpr (!ChildMulti) {
-        int32_t storedOrd = childIterator.value();
+        int32_t storedOrd = childIterator.value<false>();
         if (storedOrd == 0) return false;
         visit(childMapping.globalOrd((int64_t)storedOrd - 1));
         return true;

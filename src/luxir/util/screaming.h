@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 #include <span>
@@ -15,7 +16,7 @@
 #include <utility>
 #include <assert.h>
 
-#if defined(__BMI2__)
+#if defined(__BMI2__) || defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
@@ -75,6 +76,46 @@ int64_t gallopLowerBound(int64_t lo, int64_t hi, const T& key,
     else end = mid;
   }
   return first;
+}
+
+// Which of the count words from words on, at most 8, are not zero, as a mask.
+// Reads no other word, and costs the same wherever the array starts.
+inline uint32_t nonzeroWords(const uint64_t* words, int32_t count) {
+  assert(count > 0 && count <= 8);
+#if defined(__AVX512F__)
+  auto valid = (__mmask8)(0xffu >> (8 - count));
+  __m512i group = _mm512_maskz_loadu_epi64(valid, words);
+  return _mm512_test_epi64_mask(group, group);
+#else
+#if defined(__AVX2__)
+  if (count == 8) {
+    auto zeros = [&](int32_t at) {
+      __m256i half = _mm256_loadu_si256((const __m256i*)(words + at));
+      return (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(
+          _mm256_cmpeq_epi64(half, _mm256_setzero_si256())));
+    };
+    return 0xffu ^ (zeros(0) | zeros(4) << 4);
+  }
+#endif
+  uint32_t found = 0;
+  for (int32_t i = 0; i < count; i++) found |= (uint32_t)(words[i] != 0) << i;
+  return found;
+#endif
+}
+
+// The first of words [from, to) that is not zero, or to. A near one is found by
+// branches, which the CPU mostly predicts, a far one by groups.
+inline int32_t nextNonzeroWord(const uint64_t* words, int32_t from, int32_t to) {
+  for (int32_t near = std::min(from + 4, to); from < near; from++) {
+    if (words[from] != 0) return from;
+  }
+  for (; to - from >= 8; from += 8) {
+    uint32_t found = nonzeroWords(words + from, 8);
+    if (found != 0) return from + std::countr_zero(found);
+  }
+  if (from == to) return to;
+  uint32_t found = nonzeroWords(words + from, to - from);
+  return found != 0 ? from + std::countr_zero(found) : to;
 }
 
 // Design:
@@ -1047,6 +1088,17 @@ public:
 #else
     uint64_t out = 0;
     for (; mask != 0; mask &= mask - 1, bits >>= 1) out |= (mask & -mask) & -(bits & 1);
+    return out;
+#endif
+  }
+
+  // The bits at the set positions of mask, moved to the lowest ones in order.
+  static uint64_t extractBits(uint64_t bits, uint64_t mask) {
+#if defined(__BMI2__)
+    return _pext_u64(bits, mask);
+#else
+    uint64_t out = 0;
+    for (int at = 0; mask != 0; mask &= mask - 1, at++) out |= (uint64_t)((bits & mask & -mask) != 0) << at;
     return out;
 #endif
   }

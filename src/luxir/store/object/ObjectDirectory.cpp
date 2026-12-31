@@ -47,9 +47,11 @@ std::string ObjectDirectory::key(std::string_view name) const {
   return prefix + std::string(name);
 }
 
-void ObjectDirectory::listFiles(std::vector<FileInfo>& target) {
+void ObjectDirectory::listFiles(std::vector<FileInfo>& target) { listPrefix({}, target); }
+
+void ObjectDirectory::listPrefix(std::string_view namePrefix, std::vector<FileInfo>& target) {
   auto first = target.size();
-  listPages(*store, prefix, stop, [&](const ObjectStore::Page& page) {
+  listPages(*store, prefix + std::string(namePrefix), stop, [&](const ObjectStore::Page& page) {
     for (const auto& entry : page.objects) {
       if (entry.key != prefix) target.push_back({entry.key.substr(prefix.size()), entry.size});
     }
@@ -205,8 +207,8 @@ void ObjectDirectory::deleteDurably(std::span<const std::string> names) {
 void ObjectDirectory::deletePrefix(std::string_view namePrefix) {
   requireWriter();
   std::vector<FileInfo> files;
-  listFiles(files);
-  for (const auto& file : files) if (file.name.starts_with(namePrefix)) store->remove(key(file.name), stop);
+  listPrefix(namePrefix, files);
+  for (const auto& file : files) store->remove(key(file.name), stop);
 }
 
 void ObjectDirectory::reject() { throw ReadOnlyError("object store is read-only"); }

@@ -264,7 +264,7 @@ void forEachIntColValue(DocSet* domain, IntColReader& intColReader,
           iter.advance(docid);
         }
         if (iter.docId() == docid) {
-          callback(docid, iter.value());
+          callback(docid, iter.value<false>());
         } else {
           missing_num++;
         }
@@ -304,7 +304,7 @@ void forEachIntColValue(DocSet* domain, IntColReader& intColReader,
       if (intColIter.docId() != docid) {
         missing_num++;
       } else if constexpr (!Multi) {
-        callback(docid, intColIter.value());
+        callback(docid, intColIter.value<false>());
       } else {
         auto [start, end] = intColReader.getStartEndValueRank(intColIter.rank());
         auto n = end - start;

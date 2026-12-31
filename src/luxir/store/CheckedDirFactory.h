@@ -70,6 +70,9 @@ public:
   }
 
   void listFiles(std::vector<FileInfo>& target) override { delegate->listFiles(target); }
+  void listPrefix(std::string_view namePrefix, std::vector<FileInfo>& target) override {
+    delegate->listPrefix(namePrefix, target);
+  }
   Directory& underlying() override { return delegate->underlying(); }
   Capabilities capabilities() const override { return delegate->capabilities(); }
   std::optional<uint64_t> availableBytes() const override { return delegate->availableBytes(); }

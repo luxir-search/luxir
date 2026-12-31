@@ -506,6 +506,11 @@ template<class Output>
   bool cached = core.isCached(info.terms()->dictionaryBlocks()) || core.isCached(info.ordColumn()->values()) ||
       (metadata.bytes && core.isCached(metadata)) || (bitmap.bytes && core.isCached(bitmap));
   if (ends) {
+    if (multiple.empty()) {
+      retrieval.loadOrdinalArrays(postings, info, rows, segDocs,
+                                  retrieval::ordinalDestination<Output>(fieldType, single, multiple, present, mr));
+      return;
+    }
     if (!cached && !core.isCached(ends)) {
       retrieval::loadMappedOrdinalArrays(req, postings, info, rows, segDocs, multiple, mr, output);
     } else if (!retrieval::tryOrdinalArrays(req, postings, info, rows, segDocs, multiple, mr, output)) {

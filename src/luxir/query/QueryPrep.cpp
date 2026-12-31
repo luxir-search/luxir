@@ -16,16 +16,16 @@ int64_t countSegment(MemPool& pool, Query::ScorerSupplier* supplier,
 }
 
 int64_t countSegment(MemPool& pool, Query::ScorerSupplier& supplier, const Query::ScorerSupplier::BulkPlan& plan,
-                     DocSet* domain, int32_t maxDoc) {
+                     DocSet* domain, int32_t maxDoc, DocSetBuilder* builder) {
   if (plan.available == Query::ScorerSupplier::BulkAnswer::YES) {
     if (plan.hasConstantCount()) {
-      if (domain == nullptr) {
+      if (domain == nullptr && builder == nullptr) {
         skipCount(SkipStats::scalarCountConstants);
         return plan.constantCount;
       }
     } else if (auto* bulk = supplier.buildBulk(pool, plan)) {
       skipCount(SkipStats::scalarCountWindows);
-      return countMatchesWindowed(bulk, domain, nullptr, maxDoc);
+      return countMatchesWindowed(bulk, domain, builder, maxDoc);
     }
   } else {
     supplier.recordBulkPlanCommitment(Query::ExecutionUse::COUNT_WINDOWS, {}, plan);
@@ -34,7 +34,13 @@ int64_t countSegment(MemPool& pool, Query::ScorerSupplier& supplier, const Query
   auto demand = Query::Demand::fromLeadCost(std::numeric_limits<int64_t>::max());
   auto* pull = supplier.resolve(pool, supplier.makePlanContext(demand));
   auto* scorer = pull->build(pool);
-  return scorer ? countMatchesInRange(scorer, domain, 0, maxDoc) : 0;
+  if (scorer == nullptr) return 0;
+  if (builder == nullptr) return countMatchesInRange(scorer, domain, 0, maxDoc);
+  visitMatchesInRange(scorer, domain, 0, maxDoc, [&](int32_t doc) {
+    builder->add(doc);
+    return true;
+  });
+  return builder->card();
 }
 
 DocSet* populateRawFilter(Query::Weight& weight, Query::Weight::PreparedWeight* prepared,

@@ -641,7 +641,7 @@ TEST_F(TaskWorkTest, groupedTasksAndCallerStopOnCancellation) {
       if (i >= 6) taskClockNsForTests.fetch_add(30'000);
       if (i == (cancelOnCaller ? 5u : 3u)) tg->cancel();
     }; }));
-    runner.join();
+    EXPECT_THROW(runner.join(), RequestInterrupted);
     EXPECT_EQ((cancelOnCaller ? std::array<int, 8>{0, 0, 0, 0, 0, 1, 1, 1}
                              : std::array<int, 8>{0, 0, 0, 1, 1, 1, 1, 1}), completed);
   });

@@ -660,6 +660,109 @@ TEST_F(ExprParserTest, functionVarArgs) {
   EXPECT_EQ("+dune -messiah", sq->q);
 }
 
+TEST_F(ExprParserTest, typosArgument) {
+  api::Val list, text, flag;
+  const int64_t numbers[] = {4, 8};
+  list.kind = api::ArrInt{numbers};
+  text.kind = std::string_view("4,8");
+  flag.kind = false;
+  bindVar("list", list);
+  bindVar("text", text);
+  bindVar("flag", flag);
+  std::string expr;
+  auto typos = [&](std::string_view value) {
+    expr = fmt::format("simple_query(dune, fields=[title], typos={})", value);  // the query points into it
+    const auto& query = *parse(expr);
+    return *std::get<api::SimpleQuery>(query.kind).typos;
+  };
+  EXPECT_TRUE(!typos("true").off && !typos("true").lengths);
+  EXPECT_TRUE(typos("false").off && typos("$flag").off);
+  for (auto value : {"[4,8]", "\"4,8\"", "$list", "$text", "{lengths: [4,8]}"}) {
+    EXPECT_TRUE(std::ranges::equal(numbers, typos(value).lengths->v)) << value;
+  }
+  const std::array<std::string_view, 2> protections{"digits", "first_letter"};
+  EXPECT_TRUE(std::ranges::equal(protections, typos("{no_edits: [digits, first_letter]}").no_edits->v));
+  EXPECT_EQ("first_letter", typos("{no_edits: first_letter}").no_edits->v.front());
+  for (auto value : {"[]", "maybe", "\"4,\"", "\"\""}) {
+    expectContains(parseErr(fmt::format("simple_query(dune, fields=[title], typos={})", value)),
+                   "argument 'typos' expects true, false, or one or two lengths, like [4,8]");
+  }
+}
+
+TEST_F(ExprParserTest, instantQuery) {
+  api::Val typed;
+  typed.kind = std::string_view("dune (mess");
+  bindVar("input", typed);
+  const auto& query = std::get<api::InstantQuery>(parse(
+      "instant_query($input, fields=[title^2, {field: body, spacing: true}], qualifiers=[title], "
+      "typos=[4,8], spacing=false, optional_between=[and], tie=0.1, proximity={missing: false}, "
+      "popularity={field: count, reference: 100}, recency={field: released_dt, half_life: 365d})")->kind);
+  EXPECT_EQ("dune (mess", query.q);
+  EXPECT_EQ(2u, query.fields.size());
+  EXPECT_EQ(2u, query.typos->lengths->v.size());
+  EXPECT_EQ(0.1f, query.tie);
+  EXPECT_EQ(2.0f, query.fields[0].weight);
+  EXPECT_FALSE(query.fields[1].weight);
+  EXPECT_EQ(false, query.spacing);
+  ASSERT_TRUE(query.proximity);
+  EXPECT_EQ(false, query.proximity->missing);
+  EXPECT_EQ("and", query.optional_between->v.front());
+  EXPECT_EQ(true, query.fields[1].spacing);
+  EXPECT_TRUE(query.qualifiers.contains("title"));
+  ASSERT_EQ(1u, query.popularity.size());
+  EXPECT_EQ("count", query.popularity[0].field);
+  EXPECT_EQ(100, query.popularity[0].reference);
+  EXPECT_FALSE(query.popularity[0].strength);
+  ASSERT_EQ(1u, query.recency.size());
+  EXPECT_EQ("released_dt", query.recency[0].field);
+  EXPECT_EQ("365d", query.recency[0].half_life);
+  EXPECT_FALSE(query.recency[0].strength);
+  for (auto [list, entries] : std::initializer_list<std::pair<std::string_view, size_t>>{
+      {"[]", 0}, {"[ ]", 0}, {"[{field: count, reference: 9}]", 1}, {"[{field: count, reference: 9}, {field: rating, reference: 5}]", 2}}) {
+    auto text = fmt::format("instant_query(x, fields=[title], popularity={})", list);
+    EXPECT_EQ(entries, std::get<api::InstantQuery>(parse(text)->kind).popularity.size()) << text;
+  }
+  const auto& prefix = std::get<api::InstantQuery>(
+      parse("instant_query(x, fields=[title], prefix={typos: whole})")->kind).prefix;
+  ASSERT_TRUE(prefix);
+  EXPECT_EQ(api::InstantPrefix::CaretTypos::WHOLE, prefix->typos);
+  auto lengthWeight = [&](std::string_view value) {
+    auto text = fmt::format("instant_query(x, fields=[{{field: title, prefix: {{length_weight: {}}}}}])", value);
+    return std::get<api::InstantQuery>(parse(text)->kind).fields.front().prefix->length_weight->kind;
+  };
+  EXPECT_EQ(true, std::get<bool>(lengthWeight("adaptive")));
+  EXPECT_EQ(0.3, std::get<double>(lengthWeight("0.3")));
+  const auto& listed = std::get<api::InstantQuery>(parse("instant_query(x, fields=[title], "
+      "recency=[{field: released_dt, half_life: 365d}, {field: released_dt, half_life: 7d, strength: 1}])")->kind);
+  ASSERT_EQ(2u, listed.recency.size());
+  EXPECT_EQ("365d", listed.recency[0].half_life);
+  EXPECT_EQ("7d", listed.recency[1].half_life);
+  EXPECT_EQ(1.0, listed.recency[1].strength);
+  auto relax = [&](std::string_view value) {
+    return *std::get<api::InstantQuery>(parse(fmt::format("instant_query(x, fields=[title], relax={}, tie=0)", value))->kind).relax;
+  };
+  EXPECT_FALSE(relax("true").off);
+  EXPECT_TRUE(relax("false").off);
+  EXPECT_FALSE(relax("{typos_below: 5}").missing_below);
+  auto settings = relax("{max_missing: 1, typos_below: 5, missing_below: always, drop: last}");
+  EXPECT_EQ(5, std::get<int64_t>(settings.typos_below->kind));
+  EXPECT_TRUE(std::get<bool>(settings.missing_below->kind));
+  EXPECT_EQ(1, settings.max_missing);
+  EXPECT_EQ(api::Relax::Drop::LAST, settings.drop);
+  expectContains(parseErr("instant_query(dune, fields=[title], relax=20)"), "expects true or false");
+  expectContains(parseErr("instant_query(dune, fields=[title], relax={above: 2})"), "Use typos_below, missing_below, max_missing, or drop");
+  const auto& factors = std::get<api::InstantQuery>(parse(
+      "instant_query(x, fields=[title], factors={whole_word: 20, spacing: 0.25})")->kind).factors;
+  ASSERT_TRUE(factors);
+  EXPECT_EQ(20.0, factors->whole_word);
+  EXPECT_EQ(0.25, factors->spacing);
+  const auto& completion = std::get<api::InstantQuery>(
+      parse("instant_query(dune, fields=[title], prefix=false, caret=2)")->kind);
+  ASSERT_TRUE(completion.prefix);
+  EXPECT_TRUE(completion.prefix->off);
+  EXPECT_EQ(2, completion.caret);
+}
+
 TEST_F(ExprParserTest, functionErrors) {
   expectContains(parseErr("bogus(x)"), "unknown query function 'bogus'");
   expectContains(parseErr("match(x, bogus=1)"), "unknown argument 'bogus' for match()");

@@ -130,8 +130,15 @@ public:
   // The schema type name in errors; a class sharing a physical type can differ.
   virtual std::string_view typeLabel() const { return typeName(type_); }
   bool supports(uint32_t required) const { return (capabilities() & required) == required; }
-  void requireCapability(uint32_t required, std::string_view operation,
-                         std::string_view fieldName) const;
+  // `operation` names what needs the capability, or makes the name for an error.
+  template <typename Operation>
+  void requireCapability(uint32_t required, const Operation& operation, std::string_view fieldName) const {
+    if (supports(required)) return;
+    if constexpr (std::is_invocable_v<const Operation&>) lacksCapability(required, operation(), fieldName);
+    else lacksCapability(required, operation, fieldName);
+  }
+  [[noreturn]] void lacksCapability(uint32_t required, std::string_view operation,
+                                    std::string_view fieldName) const;
 
   // Physical projection available to index sorting under this configuration.
   enum class KeyProjection { NONE, NUMBER, TERM, HILBERT };
@@ -224,7 +231,7 @@ public:
   virtual ~FieldType() = default;
 
   // Return the basic type of the field.
-  FieldType::Type type() { return type_; }
+  FieldType::Type type() const { return type_; }
 
 
   // The name of the field type (which is not necessarily the name of the field)
@@ -247,7 +254,7 @@ public:
   virtual uint32_t segmentTypeParameters() const { return 0; }
 
   // TODO: check standard on cast of int to bool (check generated code too)
-  bool indexed() { return (bool) (flags_ & INDEX_DOCS); }
+  bool indexed() const { return (bool) (flags_ & INDEX_DOCS); }
 
   bool rangeIndexed() const { return (bool) (flags_ & INDEX_RANGE); }
 
@@ -363,6 +370,7 @@ public:
   // Whether the field can tell a phrase from its words.
   bool matchesPhrases() { return hasPositions() || storedPhrases; }
   bool offsets = true;  // Record position checkpoints beside stored text.
+  bool endpos = false;  // Store exclusive value ends.
 
   // Positions jump by this between values of a multi-valued text field. The
   // gap discourages ordinary phrase matches but does not isolate values:
@@ -378,6 +386,17 @@ public:
   TextFieldType(std::string_view name, int flags = INDEX_DOCS_FREQS_POSITIONS,
                 std::string_view tokenizer = "whitespace", std::vector<std::string> filters = {});
   void signatureProps(SignatureProps& out) const override;
+  uint64_t analysisFingerprint() const {
+    return indexed() && !isPluginOutput() ? analyzer_->fingerprint(longTerms) : 0;
+  }
+  bool matchesAnalysisFingerprint(uint64_t fingerprint) const {
+    return fingerprint && fingerprint == analysisFingerprint();
+  }
+
+  // Whether a text has the same terms in a field of the other type.
+  bool analyzesLike(const TextFieldType& other) const {
+    return analyzer_->sameDefinitionAs(*other.analyzer_) && longTerms == other.longTerms;
+  }
 
   std::string_view capabilityRemedy(uint32_t required) const override {
     return (required & (SORT | VALUE_EXPR | COLLAPSE | RANGE_FACET)) ? "use a string variant" : "";
@@ -407,6 +426,13 @@ public:
                std::shared_ptr<const Analyzer> normalizer = {})
     : FieldType(name, FieldType::STRING, flags, true), normalizer(std::move(normalizer)) {}
   void signatureProps(SignatureProps& out) const override;
+
+  // Whether a value is the same term in a field of the other type, apart from its
+  // length limit.
+  bool normalizesLike(const StrFieldType& other) const {
+    if (!normalizer || !other.normalizer) return normalizer == other.normalizer;
+    return normalizer->sameDefinitionAs(*other.normalizer);
+  }
 
   // Hot paths (ingest and query literals) must retain a chain from normalizer->createChain().
   void normalize(std::string& value) const;
@@ -494,6 +520,16 @@ public:
   std::optional<int64_t> tryCoerceColInt64(
       const api::Val& val, std::string_view fieldName,
       const CoerceContext& context = {}) const override;
+};
+
+class ValueEndsFieldType final : public IntFieldType {
+public:
+  const std::string sourceLabel;
+
+  ValueEndsFieldType(std::string_view name, flag_type flags, std::string_view source)
+      : IntFieldType(name, flags), sourceLabel(source) {}
+  KeyProjection keyProjection() const override { return KeyProjection::NONE; }
+  void signatureProps(SignatureProps& out) const override;
 };
 
 class DecimalFieldType : public FieldType {

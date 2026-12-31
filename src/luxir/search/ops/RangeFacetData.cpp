@@ -76,7 +76,7 @@ struct IntFacetRangeReq::GrowingStorage {
     for (size_t i = 0; i < window.size(); i++) layout.push_back(window.lowerFence(i));
     if (!window.empty()) layout.push_back(range.grid->next(range.grid->floor(layout.back())).key);
     if (!layout.empty()) for (int64_t civil : range.grid->skippedCalendarCells(layout.front(), layout.back())) {
-      range.req.warnOnce("calendar_bucket_skipped",
+      range.record.warnOnce("calendar_bucket_skipped",
           "facet '" + std::string(range.name) + "': calendar bucket "
           + formatEpochMillisIso8601(civil).substr(0, 10)
           + " skipped: no such local day in " + range.grid->timeZone().name());

@@ -11,4 +11,8 @@ namespace luxir {
 // Process-wide dictionary refills after segment-state release.
 inline std::atomic<uint64_t> multitermExpansionRefills{0};
 
+// Process-wide typed words that a multi-term limit left without corrections or
+// completions.
+inline std::atomic<uint64_t> uncorrectedWords{0};
+
 } // namespace luxir

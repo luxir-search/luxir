@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "luxir/api/luxir_types.hpp"
+#include "luxir/query/ListStep.h"
 #include "luxir/util/ParamReader.h"
 
 namespace luxir {
@@ -28,10 +29,11 @@ public:
   ParseContext& parse;
   const std::string_view name;  // view of the registry's stable key
   ParamReader params;
+  const StepSlot steps;
 
   PluginQueryContext(ParseContext& parse, std::string_view name, ParamReader params,
-                     std::function<Query*(const api::Query&)> parseApi)
-    : parseApi(std::move(parseApi)), parse(parse), name(name), params(std::move(params)) {}
+                     std::function<Query*(const api::Query&)> parseApi, StepSlot steps = {})
+    : parseApi(std::move(parseApi)), parse(parse), name(name), params(std::move(params)), steps(steps) {}
 
   // Null for offline parsing without a node.
   LuxirNode* node() const;

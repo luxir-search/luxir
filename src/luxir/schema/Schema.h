@@ -8,6 +8,7 @@
 #include <memory>
 #include <memory_resource>
 #include <map>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include "luxir/api/luxir_types.hpp"
@@ -22,6 +23,8 @@
 #include "luxir/store/OutputStream.h"
 
 namespace luxir {
+
+class SynonymSet;
 
 class MergePolicySpec;
 class SegmentOverlaySpec;
@@ -71,6 +74,7 @@ struct LogicalField {
   Shape shape = Shape::SCALAR;
   bool multi = false;
   size_t maxRootLength = 127;
+  size_t maxPhysicalRootLength = 127;
   // Null unless the field names a plugin field type.
   std::shared_ptr<const PluginField> plugin;
 
@@ -120,7 +124,8 @@ public:
   // SchemaDef.index_sort: the order merges write their documents in (see
   // SegmentMerger). Null keeps arrival order.
   IndexSortPtr indexSort;
-  // Introduction generations for declared concrete and template representations.
+  // Introduction generations for declared concrete and template representations, and for names
+  // that are no longer declared and have a template's definition since another version.
   std::map<std::string, api::SchemaVersion, std::less<>> introducedGen;
   // SchemaDef.id_mode: what a document without an id does.
   api::SchemaDef::IdMode idMode = api::SchemaDef::IdMode::ALLOW_MISSING;
@@ -130,6 +135,7 @@ public:
   // SchemaDef.segment_overlays whose kind is registered, by name. Merges build
   // them for their outputs.
   std::vector<std::shared_ptr<const SegmentOverlaySpec>> segmentOverlays;
+  std::map<std::string, std::shared_ptr<const SynonymSet>, std::less<>> synonymSets;
   // Manifest names ("<kind>.<name>") of stored overlays whose kind is not
   // registered: nothing builds them, and commits keep the ones already built.
   std::vector<std::string> unavailableOverlays;
@@ -169,7 +175,8 @@ public:
 
   // Ingest accepts logical document keys only. The returned primary handle
   // exposes the owner and its variants for the later ingest dispatcher.
-  ResolvedFieldHandle resolveInput(std::string_view docKey) const;
+  ResolvedFieldHandle resolveInput(std::string_view docKey,
+      std::function_ref<bool(std::string_view)> existing = [](std::string_view) { return false; }) const;
   ResolvedFieldHandle resolveFor(std::string_view name, OpClass op) const;
   // A key path inside a FLATTENED field ("field.key.path"), else nullopt.
   std::optional<ResolvedFieldHandle> resolveKeyPath(std::string_view name, OpClass op) const;
@@ -249,7 +256,7 @@ public:
   static bool validVariantLabel(std::string_view label);
 
   // Create the default schema with built-in fields.
-  static std::shared_ptr<Schema> createDefaultSchema();
+  static std::shared_ptr<Schema> createDefaultSchema(bool newCollection = false);
 
   // Legacy alias
   static std::shared_ptr<Schema> createSchema() {

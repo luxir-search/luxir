@@ -275,6 +275,13 @@ public:
   // scanned, with open().
   static std::optional<FileReader> openIndex(uint64_t size, const ReadRange& read, std::string* error = nullptr);
 
+  // The (offset, length) ranges openIndex reads after the header and `suffix`,
+  // the last bytes of a file of `size` bytes, so a caller can fetch those of
+  // several files together: the footer when `suffix` does not hold all of it,
+  // else the dictionaries.  Empty when nothing is left or the footer does not
+  // verify.
+  static std::vector<std::pair<uint64_t, uint64_t>> indexRangesAfter(uint64_t size, std::string_view suffix);
+
   // Offset and length of block `i` in the file, from the block's start up to
   // whatever follows it.  Only a reader from openIndex knows them; {0, 0} otherwise.
   std::pair<uint64_t, uint64_t> blockExtent(size_t i) const;
@@ -347,6 +354,7 @@ private:
   // it does not verify, with `footerLen` set when the footer is longer than `tail`.
   bool parseFooter(std::string_view tail, uint64_t size, std::vector<std::pair<uint32_t, uint64_t>>& dictAt,
                    uint64_t& footerLen);
+  std::vector<uint64_t> bodyStarts(std::span<const std::pair<uint32_t, uint64_t>> dictAt, uint64_t footerStart) const;
   void prepareDictionaries();
 };
 

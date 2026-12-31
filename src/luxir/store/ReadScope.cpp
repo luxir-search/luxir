@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ReadScopeAccess.h"
 #include "ReadScopeBinding.h"
+#include "RequestControl.h"
 #include "CacheRound.h"
 #include "InputFile.h"
 #include "StorageReadError.h"
@@ -11,8 +12,18 @@
 #include <algorithm>
 #include <functional>
 #include <string_view>
+#include <oneapi/tbb/task_group.h>
 
 namespace luxir {
+
+void pollReadRequest() {
+  auto* control = currentReadFrame.caller;
+  if (control) control->check();
+  if (oneapi::tbb::is_current_task_group_canceling()) {
+    if (control) control->taskCancelled();
+    throw RequestInterrupted(RequestControl::StopReason::SCHEDULER_CANCELLED);
+  }
+}
 
 ReadScopeAccess::Entry& ReadScopeAccess::create(ReadScope& scope, const std::shared_ptr<cache::CacheCore>& core) {
   using Impl = cache::ScopeOwner;
@@ -58,6 +69,15 @@ ReadScope::~ReadScope() noexcept {
   auto* owned = impl.load(std::memory_order_relaxed);
   if (ownerStorage && (void*)owned == ownerStorage->bytes) owned->~ScopeOwner();
   else delete owned;
+}
+
+bool ReadScope::takeAdvice(uint64_t bytes) const noexcept {
+  auto* budget = adviceBudget;
+  // An operation opened under a request charges that request's budget.
+  if (!budget) {
+    if (auto* ambient = currentReadScope()) budget = ambient->adviceBudget;
+  }
+  return !budget || budget->take(bytes);
 }
 
 const char* ReadScope::protection() const {

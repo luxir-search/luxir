@@ -30,7 +30,7 @@ void readOutput(IndexReader& reader, IndexReader::Segment& segment, std::string_
       if (iter.docId() != docids[k]) continue;
       auto& out = values[k * stride + c];
       if (!column.multiValued()) {
-        out.kind = iter.value();
+        out.kind = iter.value<false>();
         continue;
       }
       auto [start, end] = column.getStartEndValueRank(iter.rank());

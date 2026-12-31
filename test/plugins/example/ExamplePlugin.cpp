@@ -420,6 +420,40 @@ std::shared_ptr<AuxReader> openAbsentPrefix(std::span<const std::shared_ptr<Inpu
 
 }  // namespace
 
+class RejectBadToken : public TokenFilter {
+public:
+  using TokenFilter::TokenFilter;
+
+  bool incrementToken() override {
+    if (!source().incrementToken()) return false;
+    if (token.text == "bad") throw std::runtime_error("example filter rejected bad");
+    return true;
+  }
+};
+
+class StackXFilter final : public TokenFilter {
+  bool pending = false;
+
+public:
+  using TokenFilter::TokenFilter;
+
+  void reset() override {
+    pending = false;
+    TokenFilter::reset();
+  }
+
+  bool incrementToken() override {
+    if (std::exchange(pending, false)) {
+      token.text = "y";
+      token.positionIncrement = 0;
+      return true;
+    }
+    if (!source().incrementToken()) return false;
+    pending = token.text == "x";
+    return true;
+  }
+};
+
 // Test-only plugin that exercises the plugin framework: analysis components,
 // query types, search ops, HTTP routes, the node lifecycle, and storage
 // backends and layers.
@@ -428,8 +462,9 @@ public:
   static inline std::atomic<bool> throwOnNodeStateCreation{false};
 
   static void registerFilter(Registries& r, std::string name,
-                             std::unique_ptr<TokenStream> (*make)(std::unique_ptr<TokenStream>)) {
-    r.analysis.addFilter(name, [name, make](const api::AnalyzerComponent& def) {
+                             std::unique_ptr<TokenStream> (*make)(std::unique_ptr<TokenStream>),
+                             std::string_view version = {}) {
+    r.analysis.addFilter(name, [name, make, version = std::string(version)](const api::AnalyzerComponent& def) {
       noParams(def);
       struct Factory : TokenFilterFactory {
         std::unique_ptr<TokenStream> (*make)(std::unique_ptr<TokenStream>);
@@ -439,6 +474,7 @@ public:
       };
       auto factory = std::make_unique<Factory>();
       factory->name = name;
+      factory->version = version;
       factory->make = make;
       return std::unique_ptr<TokenFilterFactory>(std::move(factory));
     });
@@ -447,6 +483,9 @@ public:
   PluginInfo info() const override { return {"example", "1.0", "exercises the plugin framework"}; }
 
   void registerComponents(Registries& r) override {
+    registerFilter(r, "example_stack_x", [](std::unique_ptr<TokenStream> source) -> std::unique_ptr<TokenStream> {
+      return std::make_unique<StackXFilter>(std::move(source));
+    }, "1");
     r.analysis.addFilter("example_reverse", [](const api::AnalyzerComponent& def) {
       noParams(def);
       struct Factory : TokenFilterFactory {
@@ -483,6 +522,9 @@ public:
     example.filters = filters;
     r.analysis.addAnalyzer("example", example);
 
+    registerFilter(r, "example_reject_bad", [](std::unique_ptr<TokenStream> source) -> std::unique_ptr<TokenStream> {
+      return std::make_unique<RejectBadToken>(std::move(source));
+    });
     registerFilter(r, "span2", [](std::unique_ptr<TokenStream> source) -> std::unique_ptr<TokenStream> {
       return std::make_unique<Span2Filter>(std::move(source));
     });

@@ -2,11 +2,9 @@
 
 Luxir runs as one process on one machine and hosts many isolated
 collections. Each query runs on one node.
-[Replication](replication.md) keeps followers that serve searches, with manual
-failover. Sharding across nodes, automatic failover, and scheduled backups are
-not built in yet; the
+[Replication](replication.md) keeps followers that serve searches. The
 [production boundary](#current-production-boundary) at the end of this page
-lists what is missing.
+lists what a deployment has to supply itself.
 
 The defaults are good for evaluation. Before you keep real data, decide on
 persistence and network isolation. The other settings on this page can stay
@@ -340,6 +338,12 @@ with `--store.option s3.write=true` and a stable `--node.id`. Use a fresh bucket
 prefix and the same node id when reopening it. Keep bucket sync and followers
 on separate storage. `--store.data-dir` holds disposable node-private scratch.
 The index and its authoritative metadata live in the bucket.
+
+The writer can exit after a commit, and the next one with the same node id
+continues from there. Starting one while another still runs is safe: the new
+one takes over, and the old one's commits fail from then on. Updates that the
+old one had accepted but not committed are lost, so count an update as stored
+only when its commit succeeds.
 
 An ordinary commit returns after the conditional STATE update. Search the
 prefix from an independent read-only node after it refreshes. Set
@@ -736,6 +740,9 @@ private roots containing `replication.json`. It excludes `fs` writers on the sam
 root and refuses a second writer with the same node id. Run one `shared_fs` node
 per process: NFS locks are process-scoped.
 
+A writer can exit after a commit, and the next one with the same node id
+continues from there, on any machine that mounts the root.
+
 NFS requires NFSv4 with working server-side locks: no `nolock` or
 `local_lock=flock|all`. A node stalled past its NFSv4 lease between compare and
 rename can lose its lock and overwrite a newer STATE. Files stay intact, but
@@ -991,7 +998,8 @@ continue.
 
 ## Network ports and security
 
-Luxir listens on four ports: a data and an admin listener per protocol.
+By default Luxir listens on four ports, with a data and an admin listener per
+protocol. Search-only listeners are opt-in.
 
 | Surface | Port | Binds | Control |
 |---|---:|---|---|
@@ -999,14 +1007,80 @@ Luxir listens on four ports: a data and an admin listener per protocol.
 | gRPC data | 9401 | `--server.host` | `--server.grpc.port` (HTTP port plus one) |
 | HTTP/JSON admin | 9402 | `--server.admin.host` | `--server.admin.http.port` (HTTP port plus two) |
 | gRPC admin | 9403 | `--server.admin.host` | `--server.admin.grpc.port` (gRPC port plus two) |
+| HTTP/JSON search | disabled | `--server.search.host` | `--server.search.http.port` |
+| gRPC search | disabled | `--server.search.host` | `--server.search.grpc.port` |
 
-Both hosts default to `127.0.0.1`. The data listeners serve search, update,
+The gRPC data listener can listen on a
+[Unix domain socket](#unix-domain-socket) instead of its port.
+
+All bind addresses default to `127.0.0.1`. The data listeners serve search, update,
 and the read-only views clients need (collection lists, schema reads, health).
 The admin listeners serve collection lifecycle, schema changes, cache control,
 `_stats` and `/metrics`, and the replication and snapshot routes followers
 use; the data listeners answer those with 404 `wrong_listener` (gRPC:
 `UNIMPLEMENTED`). Disable HTTP with `--no-http`. `--server.admin.combined`
 serves both halves on the data listeners, for single-host development only.
+
+Set a search port to enable that transport. A port of `0` requests an
+OS-assigned port, which Luxir logs at startup. `--no-http` disables the HTTP
+search listener along with the other HTTP listeners. Enabled search listeners
+use the same TLS settings and transport thread settings as the data listeners.
+Each gRPC listener has its own transport memory quota.
+
+Point your proxy or gateway at the search-only ports. They allow searches and
+health probes. Clients that reach them can run any search on any collection.
+See [Security](security.md). With the gRPC data listener on a
+[Unix domain socket](#unix-domain-socket), a client on the same host can write
+while the network can only search.
+
+### gRPC only
+
+`--grpc-only` (the same as `--no-http`) starts no HTTP/JSON listener. gRPC
+serves indexing, search, schema and collection administration, statistics,
+cache control and the standard health service, on the same data and admin
+listeners as before. A gRPC-only node does without the things only HTTP offers:
+
+- Prometheus `/metrics`, collection listing and tenant administration.
+- Serving as a replication source or peer. A follower can still run with
+  `--grpc-only`, since it connects out to its source over HTTP. With a Unix
+  socket and no gRPC port, set `--replication.follower-id` so that a restarted
+  follower keeps its name.
+
+### Unix domain socket
+
+For a client on the same host, or a sidecar container sharing a volume with
+Luxir (for example a Kubernetes `emptyDir`):
+
+```bash
+./luxir --grpc-only --server.admin.combined \
+  --server.grpc.unix-socket=/run/luxir/luxir.sock
+```
+
+The option takes a path or a `unix:///path` address, and clients connect to
+`unix:///run/luxir/luxir.sock`. The socket belongs to the gRPC data listener:
+it serves what that listener serves, with TLS when `--tls.cert` is set. A
+socket path is not a certificate name, so a TLS client must say which name to
+verify (in gRPC C++, `ChannelArguments::SetSslTargetNameOverride`). With a
+socket configured, the data listener opens no TCP port unless
+`--server.grpc.port` is also given, in which case it listens on both.
+
+The socket does not affect the other listeners. The command above has no
+network listener at all: `--grpc-only` drops HTTP, and
+`--server.admin.combined` serves administration on the data listener, so anyone
+who can open the socket can also create and delete collections. Without
+`--server.admin.combined`, the admin gRPC listener stays on TCP (port 9403 by
+default).
+
+- The parent directory must already exist and be writable.
+- A socket file left by a process that did not shut down cleanly is removed at
+  startup. Startup fails if the path holds anything else, or a socket that
+  still accepts connections. A graceful shutdown removes the socket.
+- The socket's mode is `0660`; change it with
+  `--server.grpc.unix-socket-mode`. A client needs write permission on the
+  socket, so it must run as the same user or group. In a Kubernetes Pod, set
+  `securityContext.fsGroup` so that containers running as different users
+  share the group of the files on the volume.
+- Linux limits socket paths to 107 bytes.
 
 ### HTTP connection limits
 
@@ -1078,10 +1152,11 @@ a deep read/write check of every collection or storage device.
 
 ### Readiness and load balancers
 
-`GET /ready` says whether a load balancer should send this node traffic: 200
-when ready, 503 with a `reason` when not. Point load balancers and Kubernetes
-readiness probes at it, and keep liveness probes on `/health`: restarting a
-follower that is catching up only delays it.
+`GET /ready` returns 200 when a load balancer can send this node traffic and
+503 otherwise. The data and admin listeners include a `reason` with the 503.
+Point load balancers and Kubernetes readiness probes at `/ready` and send
+liveness probes to `/health`. Restarting a follower that is catching up only
+delays it.
 
 A writer opens its collections before it listens, so it is ready as soon as it
 answers. A [follower](replication.md) is ready once it has read its source's
@@ -1122,7 +1197,9 @@ eligible for removal after their retention window and any follower pins expire.
 The first sweep after startup (a writer's at open, a follower's after its first
 advance) holds older manifests and their files for one full retention window;
 later sweeps do not extend it. Writer startup sweeps unreferenced index files
-from fenced, older epochs; it leaves files of newer epochs alone. While older
+from fenced, older epochs; it leaves files of newer epochs alone. On a bucket
+that sweep runs after the writer accepts updates, since listing a large index
+takes many requests; closing the collection waits for it. While older
 manifests exist it holds all of these files for that window, including output
 a crash left before any commit referenced it. Each restart begins a new window,
 so a writer that keeps restarting sooner than that frees none of them.
@@ -1349,7 +1426,7 @@ Two byte counts measure different things and will disagree:
 
 `service` counters are process-wide and reset on restart. Each activity
 (`operations` per transport, `search`, `index_batches`, `flush`, `commit`,
-`merge_publish`, `delete_pass`, `merge`, `vector_build`, `reader_refresh`, `reader_wait`) reports `in_flight`, completions by outcome
+`merge_publish`, `delete_pass`, `merge`, `vector_build`, `fuzzy_table_build`, `reader_refresh`, `reader_wait`) reports `in_flight`, completions by outcome
 (`ok`, `error`, `cancelled`) and a `duration` histogram. `search_execution`,
 `search_queue_wait` and `update_wait` are histograms alone. Histogram `counts` are
 cumulative, aligned with `service.request_duration_bounds` (requests, search
@@ -1526,7 +1603,10 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_request_body_bytes_total`, `luxir_response_body_bytes_total` | Application payload throughput; excludes transport framing. Response bytes are counted when submitted for sending, even if delivery subsequently fails. |
 | `luxir_searches_total`, `luxir_searches_in_flight`, `luxir_search_duration_seconds` | Searches the engine accepted, by `outcome`, from submission to the final response. A gRPC `Search` call can carry many searches, so this is its per-search view; `cancelled` means the search ended without a final response. |
 | `luxir_search_execution_duration_seconds` | Search-body execution, excluding scheduler/visibility waits and later streaming drains. |
-| `luxir_search_queue_wait_seconds` | Searches waiting to execute: from submission, or the end of a `min_commit` wait, to the start of execution. Near zero on the lanes that run on the receiving thread; grows when the search arena is saturated. |
+| `luxir_search_queue_wait_seconds` | Searches waiting to execute: from submission, or the end of a `min_commit` wait, to the start of execution. Near zero for searches that run on the receiving thread; grows when all workers are busy. |
+| `luxir_search_placed_total`, `luxir_search_waiting`, `luxir_search_place_wait_seconds` | HTTP and gRPC searches by `place`: `receiver` (the HTTP connection thread), `light` (a light thread) or `queue` (a worker, in turn). How many wait now, and how long they waited. See [Threads and streaming backpressure](#threads-and-streaming-backpressure). |
+| `luxir_search_receiver_held_seconds` | How long searches kept the HTTP connection thread that received them, while its other connections waited. |
+| `luxir_search_queue_running`, `luxir_search_light_threads` | Searches from the queue running on workers, and light threads started. Both are at most `--server.workers`. |
 | `luxir_search_resource_exhausted_total`, `luxir_search_warnings_total` | Resource-limit failures (including the request memory breaker), and searches that reported at least one warning. |
 | `luxir_search_read_rounds_total`, `luxir_search_read_ranges_total`, `luxir_search_read_bytes_total` | Cache rounds finished searches waited for, and the ranges and bytes those rounds required; see the profile's `read_*` fields above. Zero on RAM and mmap storage. |
 | `luxir_search_source_requests_total`, `luxir_search_source_bytes_total` | Preads and object GETs sent for reads finished searches started, and the bytes they returned. |
@@ -1547,7 +1627,7 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_http_timeouts_total` | HTTP connections closed waiting on the client, by `kind`: `header` (a new connection's first bytes or a request's headers), `body`, `idle` (between keep-alive requests). |
 | `luxir_http_buffered_body_bytes`, `luxir_http_buffered_body_rejections_total` | Bytes reserved by buffered HTTP request bodies, and requests refused with 503 at `--server.http.max-buffered-body-bytes`. |
 | `luxir_control_threads`, `luxir_control_busy`, `luxir_control_queued`, `luxir_control_tasks_total` | Control executor thread count, tasks running, tasks queued, and tasks completed. |
-| `luxir_background_total`, `luxir_background_in_flight`, `luxir_background_duration_seconds` | Flush, commit, merge-publish, delete-pass, merge, vector-build, reader-refresh (reader opens, normally on the publishing thread) and reader-wait (searches waiting for another thread's reader open) stages by `kind`. `commit` counts whole commits (client, deferred, and merge-triggered) once each; publishing a merged layout, including a forced merge's, counts as `merge_publish`. Commit, merge-publish and delete-pass share one serial stage per collection. |
+| `luxir_background_total`, `luxir_background_in_flight`, `luxir_background_duration_seconds` | Flush, commit, merge-publish, delete-pass, merge, vector-build, fuzzy-table-build ([tables for fuzzy queries](#tables-for-fuzzy-queries); refused ones count as cancelled), reader-refresh (reader opens, normally on the publishing thread) and reader-wait (searches waiting for another thread's reader open) stages by `kind`. `commit` counts whole commits (client, deferred, and merge-triggered) once each; publishing a merged layout, including a forced merge's, counts as `merge_publish`. Commit, merge-publish and delete-pass share one serial stage per collection. |
 | `luxir_node_memory_budget_bytes`, `luxir_search_request_memory_limit_bytes` | Configured managed-memory budget and tracked per-search ceiling. Neither is a process RSS limit. |
 | `luxir_search_node_request_memory_bytes`, `luxir_search_node_request_memory_limit_bytes` | Query memory tracked across all running searches, and its node-wide ceiling (zero is unlimited). |
 | `luxir_memory_pressure_state`, `luxir_memory_pressure_used_bytes`, `luxir_memory_pressure_limit_bytes`, `luxir_memory_pressure_threshold_ratio`, `luxir_memory_pressure_transitions_total` | Memory pressure admission: the current `state` (1 for normal, soft or hard), the measure and its limit, the thresholds by `level`, and state changes. See [Memory pressure admission](#memory-pressure-admission). |
@@ -1555,9 +1635,17 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_index_ram_*_bytes` | Indexing reservations, budget, draining reservations, pending merge demand, and retained delete packets (part of the reservations, never freed by a flush). The budget is soft; pending demand is capped at that budget when limited. |
 | `luxir_storage_ram_bytes`, `luxir_storage_ram_limit_bytes` | RAM storage consumption and its cap, separate from filesystem usage. |
 | `luxir_field_metadata_objects`, `luxir_field_metadata_bytes` | Cached field metadata by `part` (directory, page, entry, opened_page, opened_entry, name, live_view). The `live_view` count includes materialized child live-doc views and cached vector rank-liveness views. A dense single-valued rank view borrows the live-doc words and contributes only its metadata to the byte count. |
+| `luxir_fuzzy_tables`, `luxir_fuzzy_tables_bytes`, `luxir_fuzzy_tables_max_bytes` | [Tables for fuzzy queries](#tables-for-fuzzy-queries): how many, their memory including builds under way, and its limit (absent when unlimited). |
+| `luxir_fuzzy_tables_refusals_total`, `luxir_fuzzy_tables_evictions_total` | Builds refused for want of room, and tables evicted for others. `luxir_background_*` has the builds, as `fuzzy_table_build`. |
+| `luxir_fuzzy_tables_lookups_total` | Searches of one segment's terms for similar ones, by whether a `table` was there (`yes`, `no`). |
+| `luxir_word_rows`, `luxir_word_rows_bytes`, `luxir_word_rows_max_bytes` | Positional row tables, charged memory including builds, and the budget. |
+| `luxir_word_rows_ready_bytes`, `luxir_word_rows_peak_bytes` | Memory in completed row tables and peak charged memory. |
+| `luxir_word_rows_refusals_total`, `luxir_word_rows_evictions_total`, `luxir_word_rows_lookups_total` | Build refusals, evictions, and lookups by table availability. |
+| `luxir_column_codes`, `luxir_column_codes_*` | The same for the codes of numeric columns that rank typed text by popularity or recency. `luxir_background_*` has the builds, as `column_codes_build`. |
 | `luxir_allocator_bytes`, `luxir_allocator_arena_*_bytes` | Jemalloc allocated, active, resident, mapped, retained, dirty, and metadata memory, plus indexing/big-buffer arenas. Resident is an allocator estimate, not process RSS. Absent without jemalloc; check `luxir_allocator_stats_available`. |
 | `luxir_scrub_*_total`, `luxir_scrub_last_pass_end_timestamp_seconds` | Checksum scrub passes, files, read bytes, mismatches, and other check errors, and when the last pass ended. Present only while scrubbing is enabled; the timestamp is absent before the first pass. |
 | `luxir_multiterm_expansion_refills_total` | Process-wide multi-term expansion refills. |
+| `luxir_uncorrected_words_total` | Process-wide times that the corrections or completions of a typed word were given up because the search reached one of the [expansion limits](query-reference.md#expansion-limits). Without completions, the word at the caret is searched as finished. `simple_query` also reports it as a warning; `instant_query` does not. |
 | `luxir_build_info`, `luxir_node_read_only` | Build version, CPU target, source commit, and the FAISS SIMD level and BLAS core selected at startup; read-only configuration. |
 | `luxir_stats_duration_seconds` | Time gathering the response, excluding serialization. |
 
@@ -1584,6 +1672,7 @@ With `collections=true`:
 | `luxir_collection_commits_total`, `luxir_collection_commit_seconds_total` | The collection's whole commits by `outcome`, and their summed duration. Kept across writer reopens; reset when the collection is recreated or the node restarts. |
 | `luxir_collection_documents_total`, `luxir_collection_delete_ids_total` | Documents the collection accepted or rejected, and its accepted delete IDs. |
 | `luxir_inverters`, `luxir_merge_tasks` | Busy, idle, and flushing inverters; outstanding merge work includes queued tasks. |
+| `luxir_vector_overlay_builds` | Writer only: 1 while a commit that was asked to build vector overlays runs, through its publication, else 0 (`vector_overlay_builds_running` in stats). |
 | `luxir_filter_cache_*` | Resident/ordinary uses, build attempts, builds, estimated savings, unrepaid evictions and time, ledger deferrals and outstanding debt, assumed/quoted ledger events, admissions, rejections, evictions, purges, bypasses, reader-stable counters, payload/metadata memory, and payload budget. |
 | `luxir_snapshot_pins`, `luxir_snapshot_retained_bytes`, `luxir_snapshot_pin_drops_total` | Current pins, retired files held only by pins, and pins dropped by `reason` (idle, budget). A stats request never expires pins or removes files. |
 
@@ -1766,13 +1855,36 @@ build time for search latency.
 ./luxir --indexing.background-threads=2
 ```
 
+Slow searches do not hold up fast ones. The node remembers how long searches
+recently kept a thread, for each combination of collection, operations,
+queries, fields and options; the values searched for do not count. Searches that
+took at most `--search.cheap-max-us` (default 2000) run at once: over HTTP on the
+connection thread that received them, else on a light thread (up to
+`--server.workers` of these, named `luxir_lite_*`). All others, and those of a
+kind not seen before, wait for a worker, and collections take turns, so one
+collection with many expensive searches does not make another one wait for all
+of them. A search blocked on cold storage counts as keeping its thread. A higher
+value lets more searches skip the queue, but each can hold up the other
+connections of its thread for that long. `0` turns this off: HTTP searches then
+all run on their connection's thread, and the rest on workers in order of
+arrival.
+
 HTTP searches with `max_parallel: 0` (the default) start on the receiving
-connection thread and adaptively use idle cores after earning work credit.
-`1` runs serially on an arena worker, keeping an expensive query off its
-connection thread. `-1` publishes every sibling regardless of credit and load.
-`-2` runs serially inline on the receiving thread. Other values are rejected.
-The receiving thread stays occupied for the duration of requests with `0`,
-`-1`, or `-2`.
+connection thread if they are cheap, else on a worker, and adaptively use idle
+cores after earning work credit. `1` runs serially and never on the connection
+thread. `-1` publishes every sibling regardless of credit and load. `-2` runs
+serially inline on the receiving thread. Other values are rejected. Requests
+with `-1` or `-2` always occupy the receiving thread for their duration.
+
+`service.search_scheduling` in `/_stats` shows where searches ran. If fast
+searches are slow, compare these Prometheus series:
+
+- `luxir_search_place_wait_seconds{place="queue"}`: waits for a worker. Long
+  ones are normal for expensive searches on a busy node.
+- `luxir_search_place_wait_seconds{place="light"}`: should stay near zero.
+- `luxir_search_receiver_held_seconds`: how long searches kept a connection
+  thread. High values mean that clients send `max_parallel` `-1` or `-2`, or
+  that searches of one kind differ much in cost.
 
 `--search.fanout-grain-us` sets adaptive work credit and the minimum share in
 microseconds (default 50). It accepts `-1` or values from 1 through 60000000.
@@ -1819,9 +1931,9 @@ rate(luxir_search_fanout_parallel_searches_total[5m])
 It is an estimate: the numerator is counted when a search body finishes and
 the denominator at its final response.
 
-A request with `min_commit` continues on an arena worker once its commit wait
-ends, whatever the setting. gRPC searches always start on arena workers, so
-`1` and `-2` are serial there, `0` is adaptive, and `-1` publishes every sibling.
+A request with `min_commit` leaves the receiving thread once its commit wait
+ends, whatever the setting, and gRPC searches always do. For these `1` and `-2`
+are serial, `0` is adaptive, and `-1` publishes every sibling.
 gRPC keeps searches off completion-queue threads so calls multiplexed on one
 HTTP/2 connection can execute concurrently.
 
@@ -2161,7 +2273,8 @@ Search has its own limits:
 ```
 
 - `search.request-memory-max-bytes` is a per-request breaker for query memory
-  such as facet aggregate state and prefix top-term selection; `0` (the default) is unlimited.
+  such as facet aggregate state, prefix top-term selection and the set of docs
+  a prefix, pattern or string range matches; `0` (the default) is unlimited.
 - `search.read-ahead-max-bytes` caps the bytes one request may declare for
   read-ahead (advisory reads) across all its rounds; the default is 256 MiB and
   `0` is unlimited. Once the cap is reached the request stops declaring and
@@ -2173,6 +2286,31 @@ Search has its own limits:
   with the retryable `node_request_memory_exceeded` (HTTP `429` with
   `Retry-After`). It defaults to half of `--max-ram-mb`, the share indexing
   leaves, and is unlimited when that is; `0` is unlimited.
+- `search.fuzzy-tables-max-bytes` bounds the memory of the tables that make
+  fuzzy queries fast. It defaults to a sixteenth of `--max-ram-mb`, and is
+  unlimited when that is; `0` builds no tables. See
+  [Tables for fuzzy queries](#tables-for-fuzzy-queries).
+- `search.word-rows-max-bytes` bounds memory for positional word rows, including
+  builds and tables pinned by older readers. It defaults to an eighth of
+  `--max-ram-mb`, but at least 256 MiB, or half of `--max-ram-mb` if that is
+  less. It is 256 MiB when the node has no RAM limit. Set it to `0`
+  to disable builds. Without a table, scoring reads the positions of an
+  unfinished word from the stored text of the few documents that need them, or
+  from postings: if the text has no copy of its own (`"stored": false` or
+  `"stored_copy": false`), is not in a local file, or was indexed before the
+  field got its present analysis, or if many documents need them.
+- `search.column-codes-max-bytes` bounds memory for the codes of numeric
+  columns: a byte for each document of a segment that says which values its
+  column can have. An `instant_query` or `simple_query` whose score is
+  multiplied by `popularity`, `recency` or another factor over a column passes
+  over most matches with them. Codes are built in the background once searches
+  ask for a column. The limit defaults to a sixteenth of `--max-ram-mb`, and is
+  unlimited when that is; `0` builds none. A segment whose codes do not fit is
+  searched without them, which gives the same hits but takes many times as long
+  for the first letters of a word. The log names a segment that needs more than
+  the whole limit, and `luxir_column_codes_refusals_total` counts every refusal.
+  The codes of a column that searches no longer ask for stay until others need
+  their room or a merge replaces the segment.
 - `search.max-op-depth` bounds how deeply operations may nest in one request.
 - Multi-term expansion limits are operator opt-ins, all off by default (`0`).
   With limits off, broad patterns on high-cardinality fields simply run. Operators
@@ -2193,16 +2331,19 @@ Search has its own limits:
     Finite languages are exempt. It never consults the index or cache. Default `0`
     disables the rule.
 
-  For a search box, use the minimum prefix length: `simple_query` searches a
-  shorter prefix as a word, and the request does not fail. The other three also
+  For a search box, use the minimum prefix length: `simple_query` and
+  `instant_query` search a shorter prefix as a word, and the request does not fail. The other three also
   hold for what a user types, and fail the request: a typed prefix such as `r*`
   can exceed any of them, and a fuzzy word such as `roc~` the one on examined terms.
 - `multi_match` field lists containing patterns may resolve to at most `64`
   distinct physical targets after resolving search bindings and deduplicating,
   including explicit fields. See [Multi-match](query-reference.md#field-patterns).
-- `query-cache-bytes` caps each collection's filter cache (default `64MB`; `0`
-  disables it). Eviction ranks filters by recent charged and credited work
-  per effective residency byte, lowest first; ties evict older publications.
+- `query-cache-bytes` caps each collection's filter cache. It defaults to a 32nd
+  of `--max-ram-mb`, but at least 64 MiB and at most 256 MiB, and is 256 MiB when
+  the node has no RAM limit; `0` disables it. With many busy collections the
+  caches add up, so set it lower there. A set larger than a fifth of the limit is
+  not kept. Eviction ranks filters by recent charged and credited work per
+  effective residency byte, lowest first; ties evict older publications.
   A lazy refresh under capacity pressure covers at least 4,096 cache activity
   epochs, including ordinary uses and shared serves over the same interval.
   Payload sweeps stop when values fit the budget; only metadata retains a low
@@ -2250,6 +2391,13 @@ Search has its own limits:
   the set its filter spelling would use, under the same timed rule; a term or
   phrase that is constant only because the request asked for no scores does
   not.
+  A prefix, wildcard, regexp or string range clause uses the set of its filter
+  spelling whatever part it plays: scored, optional, or the whole query. When a
+  request gathers all the lists of such a clause, the set is offered to the
+  cache as a byproduct. A clause that reads some lists through cursors charges
+  the time before that, for the dictionary and the short lists, and gathers the
+  rest once the charges cover its price. These clauses are remembered apart from
+  filters, so typed prefixes do not make the cache forget a filter it saw once.
   `build_us` counts claimed production, including rejected publications and
   excluding byproducts. `estimated_saved_us` sums credits; assumed and observed
   credits are estimates of savings. `unrepaid_evictions` counts capacity
@@ -2293,6 +2441,44 @@ Search has its own limits:
   selected. The setting is kept when a collection is replaced (for example by
   a follower's re-download), dropped when the collection is deleted, and not
   persisted: a restart returns to `query-cache-bytes`.
+
+## Tables for fuzzy queries
+
+To find the terms within some edits of a word, a fuzzy query or a `match` with
+`fuzziness` walks the field's term dictionary in each segment, or the part of it
+whose terms begin with the same `prefix_length` characters. The server keeps
+tables of how a field's terms begin, and with one it goes to the few places
+where similar terms can be. That is many times faster with `prefix_length` 0,
+where they can begin with any character, and several times with the default
+of 1. The gain gets smaller with each character more, and above 3 tables are not
+used. They change how long a search takes, and not what it finds or its scores,
+except that one near a limit on the
+[terms examined](query-reference.md#expansion-limits) may pass or fail with a
+table where it would not without.
+
+There is nothing to turn on. Tables are only in memory. The server builds those
+of a field in the background once enough requests searched it within some
+minutes: two with two edits and `prefix_length` 0, or about 15 with one edit, and
+more behind a prefix. From then on new segments get theirs after a refresh or a
+merge. A collection that is idle keeps its tables. Those of a field go with
+the first commit after an hour in which it was not searched. No search waits for
+a build. Fewer than 256 terms, in a dictionary or behind a prefix, need no table.
+Other requests are not affected.
+
+A table of words takes one to two bytes for each distinct term of a dictionary
+with many millions of them, and three to four for one with some ten or hundred
+thousand. For small dictionaries, and for short words in scripts with many
+characters, it can be ten. Terms that begin alike take much less. A build needs
+no more memory than its table. `search.fuzzy-tables-max-bytes` bounds both
+together. When a new table finds no room, others are evicted for it if all of
+them together lately saved clearly less time than it would have. If not, it is
+refused and searches go on walking until it fits or the field is searched more
+than others.
+
+`memory.fuzzy_tables` in `GET /_stats` has the tables, their bytes, refusals and
+evictions, and how many lookups had a table. `service.fuzzy_table_build` has the
+builds. Many lookups without a table, together with refusals or evictions, mean
+that the limit is too low.
 
 ## Time-zone data
 
@@ -2532,15 +2718,15 @@ reopen of the same collection meanwhile fails with "changing".
 
 ## Current production boundary
 
-Before treating Luxir as a production service, account explicitly for the
-features it does not yet supply:
+Before treating Luxir as a production service, account explicitly for what it
+does not supply:
 
-- no automatic failover, leader election, or distributed query execution;
+- no leader election: nothing starts a new writer when one dies. On a
+  [shared filesystem](#shared-filesystem) or [S3](#direct-s3-writer-experimental),
+  start another with the same node id, and it continues from the last commit.
+  With followers, [promote one](replication.md#copy-restore-or-promote);
 - no built-in authentication or authorization (TLS and mutual TLS are built in; see [Security](security.md));
 - no scheduled backups or automatic restore (use `luxir pull` and `luxir promote`);
 - pre-1.0 wire and schema interfaces that may change.
 
-None of these can be enabled by configuration. The pieces those layers will
-build on are already in place: immutable commits, isolated collections,
-transport-independent request messages, and a node-wide scheduler and memory
-model.
+None of these can be enabled by configuration.

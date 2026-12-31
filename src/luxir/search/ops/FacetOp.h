@@ -3314,7 +3314,7 @@ public:
       Query::Weight::PrepareContext context{
         *queryOp().view,
         std::span<DocSet* const>(domains.data(), domains.size()),
-        tg, &queryOp().req};
+        tg, &queryOp().record};
       preparedSources = QueryPrep::prepareSources(
           queryOp().bucketWeights, context);
       assert(preparedSources.size() == queryOp().bucketCount());

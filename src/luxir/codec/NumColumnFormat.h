@@ -292,6 +292,7 @@ struct NumColumnFormat {
   // global columns) stay FOR, and field value columns opt in.
   struct BlockCodecs {
     bool enabled = false;
+    bool linear = true;
     ValueDomain domain = ValueDomain::INT;
   };
 
@@ -322,8 +323,8 @@ struct NumColumnFormat {
   // leafZones == false skips the per-leaf extrema pass for writers that never
   // persist zones (monotonic sidecars), whose finish() drops them anyway.
   template<class Values>
-  static BlockPlan planBlock(const Values& values, std::vector<uint64_t>& quotients,
-                            bool useGcd = true, bool leafZones = true) {
+  static LUXIR_INLINE BlockPlan planBlock(const Values& values, std::vector<uint64_t>& quotients,
+                            bool useGcd = true, bool leafZones = true, bool fitLinear = true) {
     assert(!values.empty() && values.size() <= BLOCK_SIZE);
 
     auto extrema = [](auto first, auto last) {
@@ -386,7 +387,7 @@ struct NumColumnFormat {
     plan.fit = {0, 0, bits};
     std::span<const uint64_t> q(quotients);
     auto edge = std::max(q.front(), q.back()) - std::min(q.front(), q.back());
-    if (bits >= MIN_LINEAR_BITS_SAVED && edge != 0
+    if (fitLinear && bits >= MIN_LINEAR_BITS_SAVED && edge != 0
         && range < (uint64_t(1) << (bits - MIN_LINEAR_BITS_SAVED)) + edge + 1) {
       if (auto linear = LinearFit::planLinearFit(q, SLOPE_SHIFT);
           linear && bits >= linear->bits + MIN_LINEAR_BITS_SAVED) {
@@ -495,7 +496,7 @@ struct NumColumnFormat {
     int64_t threshold = 0;
     bool trimmed = false;
 
-    void trim() {
+    LUXIR_NOINLINE void trim() {
       std::nth_element(candidates.begin(),
                        candidates.begin() + (ptrdiff_t)(depth - 1),
                        candidates.end(), Before());
@@ -507,7 +508,7 @@ struct NumColumnFormat {
   public:
     explicit TailBuffer(int64_t depth) : depth(depth) {}
 
-    void add(int64_t value) {
+    LUXIR_INLINE void add(int64_t value) {
       if (trimmed && Before()(threshold, value)) return;
       candidates.push_back(value);
       if ((int64_t)candidates.size() == 2 * depth) {
@@ -588,7 +589,7 @@ struct NumColumnFormat {
     int64_t count = 0;
     SplitMix64 random{0};
 
-    void addSample(std::span<const int64_t> values) {
+    LUXIR_INLINE void addSample(std::span<const int64_t> values) {
       while (next < (int64_t)values.size()) {
         sample.push_back(values[(size_t)next]);
         if ((int64_t)sample.size() == 2 * SKETCH_SAMPLES) {
@@ -609,8 +610,29 @@ struct NumColumnFormat {
     }
 
   public:
+    static size_t workspaceBytes(int64_t count) {
+      if (count == 0) return 0;
+      size_t tail = std::bit_ceil((size_t)std::min(count, 2 * SKETCH_TAIL));
+      size_t sample = std::bit_ceil((size_t)std::min(count, 2 * SKETCH_SAMPLES));
+      size_t depth = (size_t)std::min(count, SKETCH_TAIL);
+      size_t tailRanks = std::bit_ceil(std::min(depth, (size_t)SKETCH_DENSE
+          + 32 * (std::max(std::bit_width(depth), 6) - 6) + 1));
+      size_t retained = (2 * tail + sample) * sizeof(int64_t);
+      size_t collect = std::max(tail, sample) / 2 * sizeof(int64_t);
+      // Finalization still holds the two tail candidate buffers and the
+      // sample. The merged ranks and points grow separately from the tails.
+      size_t ranks = 2 * tailRanks * sizeof(int64_t);
+      size_t points = 2 * tailRanks * sizeof(SketchPoint);
+      size_t finish = std::max(ranks + ranks / 2, ranks + points + points / 2);
+      if (count > 2 * SKETCH_TAIL) {
+        size_t bulk = sample * sizeof(SketchPoint);
+        finish = std::max(finish, ranks + points + bulk + points + std::max(points, bulk));
+      }
+      return retained + std::max(collect, finish);
+    }
+
     // Continues the value stream with `values`.
-    void add(std::span<const int64_t> values) {
+    LUXIR_INLINE void add(std::span<const int64_t> values) {
       for (int64_t value : values) {
         low.add(value);
         high.add(value);

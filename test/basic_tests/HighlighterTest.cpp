@@ -137,6 +137,30 @@ TEST_F(HighlighterTest, collectsPositiveQueryUnits) {
             tagged(*filtered->docList()));
 }
 
+TEST_F(HighlighterTest, curlyApostrophePrefixKeepsSourceSpelling) {
+  ASSERT_TRUE(helper.index(flatdoc("id", "one", "body_un", "Please d\u00f6n\u2019t go"), UpdateMessage::COMMIT).success);
+  auto req = run(top(R"({"prefix":{"field":"body_un","prefix":"d\u00f6n\u2018"}})"));
+  ASSERT_OK(req);
+  ASSERT_EQ(1, req->docList()->row_count);
+  EXPECT_EQ((std::vector<std::string_view>{"Please <em>d\u00f6n\u2019t</em> go"}), tagged(*req->docList(), 0, "body_un"));
+}
+
+TEST_F(HighlighterTest, curlyApostropheExactTermMatchesWholeText) {
+  std::string text;
+  for (int i = 0; i < 3000; ++i) text += "filler ";
+  text += "Please d\u00f6n\u2019t go";
+  ASSERT_TRUE(helper.index(flatdoc("id", "one", "body_un", text), UpdateMessage::COMMIT).success);
+  auto json = top(R"({"match":{"body_un":"d\u00f6n\u2018t"}})", R"({"fragment_size":20,"max_fragments":1})");
+  HighlightPathStats stats;
+  auto req = run(json, stats);
+  ASSERT_OK(req);
+  EXPECT_EQ(1u, stats.count(HighlightPath::POSTINGS));
+  auto fragments = tagged(*req->docList(), 0, "body_un");
+  ASSERT_EQ(1u, fragments.size());
+  EXPECT_TRUE(fragments.front().contains("<em>d\u00f6n\u2019t</em>"));
+  expectWhole(json, *req->docList());
+}
+
 TEST_F(HighlighterTest, variantsAndStoredStringPrimary) {
   SchemaBuilder b;
   using Type = api::FieldDef::FieldClass;
@@ -704,6 +728,45 @@ TEST_F(HighlighterTest, postingsWindowsMatchWholeText) {
   }
 }
 
+TEST_F(HighlighterTest, instantSynonymTargetsHighlightOnBothPaths) {
+  api::SchemaDef schema;
+  std::pmr::monotonic_buffer_resource arena;
+  ASSERT_TRUE(api::read_json(schema, R"({"fields":{"body_w":{"type":"text","stored":true,
+    "analyzer":{"tokenizer":"unicode_word","filters":["nfkc_cf",{"name":"stop","params":{"words":["of"]}}]}}}})", arena));
+  helper.collection().updateSchema(schema, api::SchemaRequest_::Mode::SET);
+  std::string filler;
+  for (int i = 0; i < 3000; ++i) filler += "filler ";
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "body_w", filler + "sofa"),
+      flatdoc("id", "2", "body_w", filler + "new york city"),
+      flatdoc("id", "3", "body_w", filler + "united states of america"),
+      flatdoc("id", "4", "body_w", filler + "wrong states united of america"),
+      flatdoc("id", "5", "body_w", filler + "united states america")}, UpdateMessage::COMMIT).success);
+  for (auto [text, target, marks] : {
+      std::tuple{"couch", "sofa", "<em>sofa</em>"},
+      {"nyc", "new york city", "<em>new</em> <em>york</em> <em>city</em>"},
+      {"usa", "united states of america", "<em>united</em> <em>states</em> of <em>america</em>"},
+      {"wrong", "united states of america", "<em>wrong</em> states united of america"}}) {
+    SCOPED_TRACE(text);
+    auto query = std::format(R"({{"instant_query":{{"q":"{}","fields":["body_w"],"prefix":false,
+        "typos":false,"spacing":false,"proximity":false,"relax":false,"synonyms":[{{"from":"{}","to":"{}"}}]}}}})",
+        text, text, target);
+    auto json = top(query, R"({"fragment_size":80,"max_fragments":1})");
+    HighlightPathStats stats;
+    auto fast = run(json, stats);
+    ASSERT_OK(fast);
+    ASSERT_EQ(std::string_view(text) == "wrong" ? 2 : 1, fast->docList()->row_count);
+    EXPECT_EQ((size_t)fast->docList()->row_count, stats.count(HighlightPath::POSTINGS));
+    bool marked = false;
+    for (int32_t row = 0; row < fast->docList()->row_count; ++row) {
+      auto fragments = tagged(*fast->docList(), (size_t)row);
+      ASSERT_EQ(1u, fragments.size());
+      marked |= fragments.front().contains(marks);
+    }
+    EXPECT_TRUE(marked);
+    expectWhole(json, *fast->docList());
+  }
+}
+
 TEST_F(HighlighterTest, contextMarksInAdjacentBuckets) {
   std::string text;
   for (int i = 0; i < 255; ++i) text += "filler ";
@@ -719,7 +782,7 @@ TEST_F(HighlighterTest, contextMarksInAdjacentBuckets) {
   expectWhole(json, *fast->docList());
 }
 
-TEST_F(HighlighterTest, stalePostingsDiscardFirstPickOnLaterMismatch) {
+TEST_F(HighlighterTest, stalePostingsSkipCheckpointAnalysis) {
   auto schema = [&](bool lower) {
     SchemaBuilder builder;
     auto& body = builder.field("body");
@@ -740,7 +803,7 @@ TEST_F(HighlighterTest, stalePostingsDiscardFirstPickOnLaterMismatch) {
   auto fast = run(json, stats);
   ASSERT_OK(fast);
   EXPECT_EQ(1u, stats.count(HighlightPath::MISMATCH));
-  EXPECT_EQ(2u, stats.buckets.load());
+  EXPECT_EQ(0u, stats.buckets.load());
   expectWhole(json, *fast->docList());
   EXPECT_EQ(2u, tagged(*fast->docList(), 0, "body").size());
 }
@@ -764,6 +827,35 @@ TEST_F(HighlighterTest, postingsAvailabilityFallbacks) {
     auto fast = run(json, stats);
     ASSERT_OK(fast);
     EXPECT_EQ(1u, stats.count(path));
+    expectWhole(json, *fast->docList());
+  }
+}
+
+TEST_F(HighlighterTest, markedPhrasesHighlightTheAcceptedValueOnBothPaths) {
+  std::pmr::monotonic_buffer_resource mr;
+  api::SchemaDef schema;
+  ASSERT_TRUE(api::read_json(schema, R"({"fields":{"body_w":{"type":"text","endpos":true,"multi":"array",
+    "analyzer":{"tokenizer":"whitespace","filters":[{"name":"stop","params":{"words":["the"]}}]}}}})", mr));
+  helper.collection().updateSchema(schema, api::SchemaRequest_::Mode::SET);
+  std::string longValue = "red fox ";
+  for (int i = 0; i < 3000; ++i) longValue += "padding ";
+  longValue += "red fox the";
+  ASSERT_TRUE(helper.index(flatdoc("id", "x", "body_w",
+      std::vector<std::string>{"red fox", longValue, "red fox the"}),
+      UpdateMessage::COMMIT).success);
+  for (auto query : {
+      R"({"phrase":{"field":"body_w","text":"red fox the\u0003"}})",
+      R"({"match_phrase_prefix":{"field":"body_w","text":"red fo the\u0003"}})"}) {
+    auto json = top(query, R"({"max_fragments":3,"fragment_size":54})");
+    HighlightPathStats stats;
+    auto fast = run(json, stats);
+    ASSERT_OK(fast);
+    ASSERT_EQ(1, stats.rows[(size_t)HighlightPath::POSTINGS].load());
+    const auto excerpts = tagged(*fast->docList());
+    ASSERT_EQ(2, excerpts.size());
+    for (auto excerpt : excerpts) {
+      EXPECT_TRUE(excerpt.contains("<em>red</em> <em>fox</em> the")) << excerpt;
+    }
     expectWhole(json, *fast->docList());
   }
 }

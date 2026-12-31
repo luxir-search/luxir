@@ -13,6 +13,28 @@
 #include "luxir/util/ApiError.h"
 
 namespace luxir {
+bool TermFactsCache::hasLivePosting(const IndexReader::Segment& segment, const DecodedFieldRecord& field,
+                                   TermsEnum& terms, int32_t deletes) {
+  int32_t count = terms.docFreq();
+  if (count > deletes) return true;
+  if (deletes == segment.maxDoc()) return false;
+  auto key = std::pair(&field, terms.ord());
+  auto known = livePostingWitnesses.find(key);
+  if (known != livePostingWitnesses.end()) return known->second;
+  const auto& live = *segment.liveDocSet();
+  DocsOnlyEnum docs(terms.docsState());
+  int32_t examined = 0;
+  for (int32_t doc; (doc = docs.nextDoc()) != PostingsReader::END;) {
+    if (live.get(doc)) {
+      livePostingWitnesses.emplace(key, true);
+      return true;
+    }
+    if ((++examined & 4095) == 0) pollReadRequest();
+  }
+  livePostingWitnesses.emplace(key, false);
+  return false;
+}
+
 namespace {
 
 bool cachedParts(PostingsReader& reader, const DecodedFieldRecord& field) {

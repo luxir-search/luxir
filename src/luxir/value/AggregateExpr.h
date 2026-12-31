@@ -448,7 +448,7 @@ struct BoundAggregateInput {
   bool readRawPoint(int32_t docid, int64_t& raw) {
     assert(bareColumn && (scalar() || valueCounts != nullptr));
     if (columnIterator == nullptr) {
-      if (valueCounts == nullptr) return false;
+      if (valueCounts == nullptr) return values->readColumnSequential(columnNode, docid, raw);
       // A document without values counts 0: the state still sees it.
       raw = valueCounts->count(docid);
       return true;
@@ -456,7 +456,7 @@ struct BoundAggregateInput {
     IntColReader::BulkIterator& iterator = *columnIterator;
     if (iterator.docId() < docid) iterator.advance(docid);
     if (iterator.docId() != docid) return false;
-    raw = iterator.value();
+    raw = iterator.value<false>();
     return true;
   }
 

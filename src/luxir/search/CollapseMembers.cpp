@@ -3,6 +3,7 @@
 
 #include "CollapseMembers.h"
 #include "luxir/search/EmitDocs.h"
+#include "luxir/search/MatchKeys.h"
 #include "luxir/reader/StrColReader.h"
 #include "luxir/value/ValueExpr.h"
 #include "luxir/util/NumericUtils.h"
@@ -19,11 +20,11 @@ void renderSortRanks(std::span<const api::ArrVal> ranks, const SortPlan& sort,
     if (clause.getKind() == SortClause::COLUMN) return clause.getSortField().getFieldType().valueNature();
     return ValueNature::NUMBER;
   };
-  if (std::ranges::all_of(sort.clauses, [&](const auto& clause) {
+  if (std::ranges::all_of(sort.returned(), [&](const auto& clause) {
         return nativeValueOutput(natureOf(clause), flags);
       })) return;
-  for (size_t i = 0; i < sort.clauses.size(); i++) {
-    const auto& clause = sort.clauses[i];
+  for (size_t i = 0; i < sort.returned().size(); i++) {
+    const auto& clause = sort.returned()[i];
     auto nature = natureOf(clause);
     withNatureOutput(nature, flags, mr, [&] {
       return clause.getKind() == SortClause::EXPR
@@ -44,7 +45,7 @@ void sortValues(const SortPlan* sort, IndexReader& reader, std::span<const segdo
                 std::span<api::ArrVal> out, std::pmr::memory_resource& mr) {
   using namespace luxir::api;
   if (rows.empty()) return;
-  size_t clauses = sort ? sort->clauses.size() : 0;
+  size_t clauses = sort ? sort->returned().size() : 0;
   for (size_t k = 0; k < rows.size(); k++) {
     auto* values = build::allocArray(out[k].v, std::max<size_t>(1, clauses), mr);
     if (clauses == 0) values[0].kind = scores[rows[k]];
@@ -64,7 +65,7 @@ void sortValues(const SortPlan* sort, IndexReader& reader, std::span<const segdo
   std::vector<float> runScores;
   std::vector<ValueResult> results;
   for (size_t i = 0; i < clauses; i++) {
-    const auto& clause = sort->clauses[i];
+    const auto& clause = sort->returned()[i];
     switch (clause.getKind()) {
       case SortClause::SCORE:
         for (size_t k = 0; k < rows.size(); k++) value(k, i).kind = scores[rows[k]];
@@ -72,6 +73,13 @@ void sortValues(const SortPlan* sort, IndexReader& reader, std::span<const segdo
       case SortClause::DOC:
         for (size_t k = 0; k < rows.size(); k++) value(k, i).kind = segment.base + docids[k];
         break;
+      case SortClause::MATCH: {
+        const auto& by = clause.getMatchOrder();
+        std::vector<int64_t> numbers(rows.size());
+        by.keys->read(by.finest, segment, docids, numbers);
+        for (size_t k = 0; k < rows.size(); k++) value(k, i).kind = numbers[k];
+        break;
+      }
       case SortClause::EXPR: {
         const auto& program = clause.getValueProgram();
         if (runScores.empty()) {
@@ -108,7 +116,7 @@ void sortValues(const SortPlan* sort, IndexReader& reader, std::span<const segdo
             if (iter.advance(docids[k]) != docids[k]) continue;
             int64_t raw = column.multiValued()
                 ? column.selectedValue(iter.rank(), maximum, iter.values())
-                : iter.value();
+                : iter.value<false>();
             auto& v = value(k, i);
             if (type == FieldType::FLOAT) v.kind = sortableInt32ToFloat((int32_t)raw);
             else if (type == FieldType::DOUBLE) v.kind = sortableInt64ToDouble(raw);
@@ -159,6 +167,6 @@ ExtraColumn sortValuesColumn(const SortPlan* sort, IndexReader& reader, uint64_t
     sortValues(sort, reader, docs, rows, scores, run, mr);
     if (sort) renderSortRanks(run, *sort, flags, mr);
     for (size_t k = 0; k < rows.size(); k++) values[rows[k]].kind = run[k];
-  }};
+  }, true};
 }
 } // namespace luxir

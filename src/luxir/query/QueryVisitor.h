@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "PhraseAnchors.h"
+
 #include <cstdint>
 #include <span>
 #include <string_view>
@@ -38,6 +40,10 @@ public:
     for (auto slot : slots) {
       for (auto text : slot) term(field, text, boost);
     }
+  }
+  virtual void markedPhrase(std::string_view field, std::span<const std::span<const std::string_view>> slots,
+                            std::span<const int32_t> positions, int32_t slop, PhraseAnchors, float boost) {
+    phrase(field, slots, positions, slop, boost);
   }
   // Indexed terms the query accepts by a pattern rather than by name.
   virtual void pattern(std::string_view /*field*/, const TermPredicate& /*accepts*/,

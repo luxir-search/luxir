@@ -52,8 +52,8 @@ enum class ValueOpcode : uint8_t {
   DECAY,
 };
 
-// Decays take a value, origin, scale, offset, and decay.
-inline constexpr size_t VALUE_MAX_ARITY = 5;
+// Decays take a value, origin, scale, offset, decay, and the score of a missing value.
+inline constexpr size_t VALUE_MAX_ARITY = 6;
 
 struct ValueFunction {
   enum class DateUnit : uint8_t { UNSET, SHARED, RAW };

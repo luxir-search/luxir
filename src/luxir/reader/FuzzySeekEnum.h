@@ -3,40 +3,25 @@
 
 #pragma once
 
-#include <span>
-
 #include "AutomatonSeekEnum.h"
 #include "LevenshteinAutomaton.h"
+#include "SimilarPattern.h"
 
 namespace luxir {
 
-// Fuzzy-specific policy over the shared automaton seek driver: exact-prefix
-// bound, matchability guard, and edit-distance score.  Lengths in the score
-// are code-point units, like the distance.
+// Walks the dictionary for a SimilarPattern, which must outlive the walk:
+// steps the pattern's automaton over each term's bytes and seeks past the
+// terms it proves out of reach.
 class FuzzySeekEnum final : public AutomatonSeekEnum<LevenshteinAutomaton> {
   using Base = AutomatonSeekEnum<LevenshteinAutomaton>;
-  int n;            // query suffix units
-  int prefixUnits;
-  bool prefixMode;
   bool matchable;
-  float score = 1.0f;
+  int edits = 0;
 
-  static std::span<const uint32_t> decodeUnits(MemPool& pool, std::string_view s) {
-    if (s.empty()) return {};
-    auto* units = (uint32_t*)pool.alloc(s.size() * sizeof(uint32_t), alignof(uint32_t));
-    return {units, (size_t)fuzzy_units::decode(s, units)};
+  static LevenshteinAutomaton::State after(const LevenshteinAutomaton& automaton, std::string_view bytes) {
+    auto state = automaton.start();
+    for (char c : bytes) state = automaton.step(state, (uint8_t)c);
+    return state;
   }
-
-  FuzzySeekEnum(MemPool& pool, TermsEnum& te, std::string_view prefix,
-                std::span<const uint32_t> units, int maxEdits, bool prefixMode,
-                bool transpositions)
-      : Base(pool, te, prefix,
-             LevenshteinAutomaton(units, maxEdits, prefixMode, transpositions)),
-        n((int)units.size()), prefixUnits(fuzzy_units::count(prefix)),
-        prefixMode(prefixMode),
-        // A term suffix has at most as many units as bytes.
-        matchable(prefix.size() <= PackedTerm::MAX_LEN
-            && n <= ((int)PackedTerm::MAX_LEN - (int)prefix.size()) + maxEdits) {}
 
 protected:
   bool seekStart() override {
@@ -45,23 +30,30 @@ protected:
   }
 
   // An accepted term was stepped to its end, so its final state is the top of
-  // the stack and the score denominator measures the whole term.
+  // the stack.
   void scoreCurrent() override {
-    const auto& last = stack[termView().size() - prefix.size()];
-    int distance = automaton.matchDistance(last);
-    int denominator = prefixMode ? prefixUnits + n
-        : prefixUnits + std::min(n, automaton.units(last));
-    score = denominator != 0 ? 1.0f - (float)distance / (float)denominator : 1.0f;
+    edits = automaton.matchDistance(stack[termView().size() - prefix.size()]);
   }
 
 public:
-  FuzzySeekEnum(MemPool& pool, TermsEnum& te, std::string_view prefix,
-                std::string_view suffix, int maxEdits, bool prefixMode = false,
-                bool transpositions = true)
-      : FuzzySeekEnum(pool, te, prefix, decodeUnits(pool, suffix), maxEdits, prefixMode,
-                      transpositions) {}
+  FuzzySeekEnum(MemPool& pool, TermsEnum& te, const SimilarPattern& pattern)
+      : Base(pool, te, pattern.exactLead(), pattern.automaton()),
+        // A term has at most as many units after the lead as bytes.
+        matchable(prefix.size() <= PackedTerm::MAX_LEN
+            && (int)pattern.units().size()
+                <= ((int)PackedTerm::MAX_LEN - (int)prefix.size()) + pattern.maxEdits()) {}
 
-  float currentScore() const override { return score; }
+  // Walks only the terms that begin with `run`, which must outlive the walk and
+  // has at least as many units as the pattern's exact lead.
+  FuzzySeekEnum(MemPool& pool, TermsEnum& te, const SimilarPattern& pattern, std::string_view run)
+      : Base(pool, te, run, pattern.automaton(),
+             after(pattern.automaton(), run.substr(std::min(run.size(), pattern.exactLead().size())))),
+        matchable(run.starts_with(pattern.exactLead()) && automaton.canMatch(initialState)) {
+    assert(run.size() <= PackedTerm::MAX_LEN);
+  }
+
+  // Distance of the current term.
+  int currentEdits() const { return edits; }
 };
 
 } // namespace luxir

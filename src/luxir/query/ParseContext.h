@@ -39,6 +39,14 @@ struct NamedClause {
 };
 using NamedClauses = std::unordered_map<std::string_view, NamedClause>;
 
+// A simple_query or an instant_query of a list, as its match keys see it (see MatchKeys).
+struct TypedBox {
+  Query* query = nullptr;  // null if what was typed says nothing
+  bool instant = false;
+  bool relaxes = false;    // the steps of the list are its own
+  bool required = false;   // every result of the list matches it
+};
+
 // Request-scoped context threaded through query parsing and building: the
 // pool the query tree is built into, the schema, the warnings sink (declared
 // degradations, surfaced as SearchResponse.warnings), and the shared nesting
@@ -51,6 +59,9 @@ struct ParseContext {
   bool fusionFilter = false;  // parsing a Fusion's own filters
   bool inFilter = false;      // parsing a list's filters
   bool prohibited = false;
+  // Gets the boxes that say something about the results of a list: those in its query, but
+  // not in a filter, an exclusion or another path.
+  std::vector<TypedBox>* boxes = nullptr;
   const CollapsePlan* collapse = nullptr;
   // Null for offline parsing; request parsers pass their engine's node.
   LuxirNode* node = nullptr;
@@ -70,7 +81,7 @@ struct ParseContext {
   // re-entrant parses mid-walk) debit the same counter, so nesting one
   // parser inside another cannot reset the available depth.  Request-shape
   // limit: deterministic for a given request, so exceeding it errors freely.
-  // Only what a simple_query expands to has an allowance of its own.
+  // Only what is typed into a simple_query has an allowance of its own.
   // The value is a generous default until the limits-config snapshot exists.
   int nestingBudget = 128;
   // Operator rule for unbounded prefix, wildcard, and regex queries; zero is off.

@@ -40,7 +40,19 @@ class FilterCache;
 class OrdMap;
 class ReadRound;
 class Schema;
+class TermHeadsFields;
+class WordRowsFields;
+class ColumnCodesFields;
 struct CommitSnapshot;
+
+// The caches that a snapshot's readers use. Without one of them the work it
+// would save is done each time.
+struct ReaderCaches {
+  std::shared_ptr<FilterCache> filters = {};
+  std::shared_ptr<TermHeadsFields> termHeads = {};
+  std::shared_ptr<WordRowsFields> wordRows = {};
+  std::shared_ptr<ColumnCodesFields> columnCodes = {};
+};
 
 /// LiveDocs holds the live document bitmap for a segment
 class LiveDocs {
@@ -53,6 +65,8 @@ private:
   LiveDocsMemory::Counter* memory = nullptr;
   mutable std::mutex rankLiveMutex;
   mutable std::vector<std::pair<std::string, std::unique_ptr<const RankLiveBitmap>>> rankLiveViews;
+  using ValueEndsCoverageEntry = std::pair<std::string, bool>;
+  mutable std::vector<ValueEndsCoverageEntry> valueEndsCoverage;
 
 public:
   LiveDocs() : docSet(FixedBitSet(nullptr, 0)) {}
@@ -93,6 +107,27 @@ public:
     const auto& [name, view] = rankLiveViews.back();
     liveDocsMemory.views.add(rankLiveBytes(name, *view));
     return *view;
+  }
+
+  // This bitmap is shared by readers of the same segment and live generation.
+  // Run the scan without the lock. Failed or cancelled scans publish nothing.
+  template <typename Scan>
+  bool hasUncoveredValueEnds(std::string_view field, Scan&& scan) const {
+    auto find = [&] { return std::ranges::find(valueEndsCoverage, field, &ValueEndsCoverageEntry::first); };
+    {
+      std::lock_guard lock(rankLiveMutex);
+      auto i = find();
+      if (i != valueEndsCoverage.end()) return i->second;
+    }
+    bool uncovered = scan();
+    std::lock_guard lock(rankLiveMutex);
+    auto i = find();
+    if (i != valueEndsCoverage.end()) return i->second;
+    auto capacity = valueEndsCoverage.capacity();
+    auto& entry = valueEndsCoverage.emplace_back(field, uncovered);
+    liveDocsMemory.views.add(entry.first.capacity() +
+        (valueEndsCoverage.capacity() - capacity) * sizeof(entry));
+    return uncovered;
   }
 
   static size_t rankLiveBytes(const std::string& name, const RankLiveBitmap& view) {
@@ -261,6 +296,7 @@ public:
       uint64_t seg_id;          // Unique identifier for the segment
       uint64_t live_gen;        // What deletes version to use for the segment (0 if no deletes)
       uint64_t source_gen = 0;  // Generation of the segment's source map (0 if its docs keep no source)
+      api::SchemaVersion schema{};  // The oldest one its documents were indexed with
       uint64_t min_version;     // Minimum update version in this segment
       uint64_t max_version;     // Maximum update version in this segment
       uint64_t commit_time;     // first time this segment was committed as part of the index
@@ -399,6 +435,7 @@ public:
 class IndexReader : public std::enable_shared_from_this<IndexReader> {
   struct FieldNameEntry;
   struct FieldTotals;
+  struct EndProjection;
 
 public:
   using Segment = ::luxir::Segment;
@@ -411,8 +448,11 @@ public:
     friend class IndexReader;
     const FieldNameEntry* entry = nullptr;
     const Segment* segments = nullptr;
+    const EndProjection* projection = nullptr;
     FieldSegments(const FieldNameEntry* entry, const Segment* segments)
         : entry(entry), segments(segments) {}
+    FieldSegments(const EndProjection* projection, const Segment* segments)
+        : segments(segments), projection(projection) {}
     int32_t ordinalAt(size_t segment) const;
     const FieldTotals& totals() const;
 
@@ -420,7 +460,7 @@ public:
     FieldSegments() = default;
     const DecodedFieldRecord* at(size_t segment) const;
     const DecodedFieldRecord* at(const Segment& segment) const {
-      assert(!entry || (segment.ord >= 0 && (size_t)segment.ord < size()
+      assert(!exists() || (segment.ord >= 0 && (size_t)segment.ord < size()
                          && &segments[segment.ord] == &segment));
       return at((size_t)segment.ord);
     }
@@ -451,6 +491,42 @@ public:
     bool derived;
   };
 
+  struct FrequentWords {
+    struct Hit {
+      uint32_t segment;
+      uint32_t ordinal;
+      uint32_t df;
+      bool operator==(const Hit&) const = default;
+    };
+    struct Word {
+      std::string term;
+      int64_t df;
+      std::vector<Hit> hits;
+    };
+    struct LocalWord {
+      uint32_t ordinal;
+      size_t word;  // Index in words.
+    };
+
+    std::vector<Word> words;
+    int64_t valueCount = 0;
+
+    FrequentWords() = default;
+    FrequentWords(const FrequentWords&) = delete;
+    FrequentWords& operator=(const FrequentWords&) = delete;
+    ~FrequentWords();
+    size_t allocatedBytes() const noexcept { return bytes; }
+    std::span<const LocalWord> inSegment(size_t segment) const {
+      return segment < bySegment.size() ? std::span<const LocalWord>(bySegment[segment])
+                                        : std::span<const LocalWord>{};
+    }
+
+  private:
+    std::vector<std::vector<LocalWord>> bySegment;
+    friend class IndexReader;
+    size_t bytes = 0;
+  };
+
 private:
   friend class ReaderManager;
   friend class FilterCache;
@@ -461,6 +537,8 @@ private:
     bool normFreeText = false;
     FieldType::Type type = FieldType::NONE;
     uint32_t typeParameters = 0;
+    int32_t missingFrequentWords = -1;
+    mutable SharedLazyCell<FrequentWords> frequentWords;
   };
 
   // Positive names, field totals and OrdMaps shared by segment sets on one path
@@ -598,20 +676,57 @@ private:
   struct Snapshot {
     std::shared_ptr<PhysicalCore> core;
     std::shared_ptr<Schema> schema;
-    std::shared_ptr<FilterCache> filterCache;
+    ReaderCaches caches;
     uint64_t commitTime;
     uint64_t indexGen;
     std::mutex viewsMutex;
     std::map<std::string, std::weak_ptr<IndexReader>, std::less<>> views;
 
-    Snapshot(OpenedSnapshot opened, std::shared_ptr<FilterCache> filterCache)
+    Snapshot(OpenedSnapshot opened, ReaderCaches caches)
         : core(std::move(opened.core)), schema(std::move(opened.schema)),
-          filterCache(std::move(filterCache)), commitTime(opened.commitTime), indexGen(opened.indexGen) {}
+          caches(std::move(caches)), commitTime(opened.commitTime), indexGen(opened.indexGen) {}
   };
   const std::shared_ptr<Snapshot> snapshot;
   const std::shared_ptr<SpaceState> space;
+  // This cache belongs to the scoped reader. The shared space can outlive
+  // the schema and a child's coverage depends on its own live rows.
+  FieldSegments physicalField(std::string_view name) const;
+  FieldSegments projectValueEnds(std::string_view name, const ValueEndsFieldType& type) const;
+
+  struct EndProjection {
+    std::string packedName;
+    struct Record {
+      const DecodedFieldRecord* source = nullptr;
+      std::atomic<const DecodedFieldRecord*> projected{nullptr};
+      ~Record();
+    };
+    std::unique_ptr<Record[]> records;
+    size_t numSegments;
+    FieldType::flag_type flags;
+    FieldTotals totals;
+
+    EndProjection(std::string_view name, size_t segments, FieldType::flag_type flags);
+    size_t allocatedBytes() const;
+    const DecodedFieldRecord* at(size_t segment) const;
+  };
+
+  struct ValueEndsCoverage {
+    struct Missing {
+      size_t segment;
+      bool positions;
+    };
+    std::mutex mutex;
+    std::map<std::string, std::optional<Missing>, std::less<>> missing;
+    std::map<std::string, std::unique_ptr<EndProjection>, std::less<>> projections;
+    size_t bytes = 0;
+    ~ValueEndsCoverage();
+  };
+  mutable ValueEndsCoverage valueEndsCoverage;
+  FieldSegments valueEndsSource(std::string_view physicalName, bool required) const;
+  std::shared_ptr<const FrequentWords> frequentWords(std::string_view physicalName, bool required) const;
   OnceFlag retrievableOnce;
   std::vector<RetrievableField> retrievable;
+  std::vector<std::unique_ptr<std::string>> retrievableEnds;
   OnceFlag searchableOnce;
   std::vector<std::string> searchable;
 
@@ -625,7 +740,7 @@ private:
                                std::shared_ptr<const std::vector<std::byte>> manifest,
                                std::span<const std::weak_ptr<SegmentCore>> published = {});
 
-  IndexReader(OpenedSnapshot opened, std::shared_ptr<FilterCache> filterCache);
+  IndexReader(OpenedSnapshot opened, const IndexReader* previous, ReaderCaches caches);
   IndexReader(std::shared_ptr<Snapshot> snapshot, std::shared_ptr<SpaceState> space);
 
 public:
@@ -712,6 +827,17 @@ public:
   // Validate this schema's type against the field's persisted segment types
   // on access. Unused fields never prevent opening or using a reader.
   FieldSegments field(std::string_view name) const;
+  bool hasPhysicalField(std::string_view name) const { return physicalField(name).exists(); }
+
+  // Entry point for operations that require complete TEXT value ends. The
+  // returned physical field can be absent when no segment has the source.
+  FieldSegments requireValueEnds(std::string_view physicalName) const;
+
+  // Frequent words use the field's raw statistics, including unmerged deletes.
+  // Missing summaries for any contributor make this form of value ends incomplete.
+  std::shared_ptr<const FrequentWords> requireFrequentWords(std::string_view physicalName) const;
+  // Null if the field or its coverage is absent. Read errors still propagate.
+  std::shared_ptr<const FrequentWords> findFrequentWords(std::string_view physicalName) const;
 
   // BM25 parameters of a physical field in this reader's schema; the defaults
   // when the schema does not list it.
@@ -754,8 +880,12 @@ public:
   }
 
   FilterCache* filterCache() const noexcept {
-    return snapshot->filterCache.get();
+    return snapshot->caches.filters.get();
   }
+
+  TermHeadsFields* termHeads() const noexcept { return snapshot->caches.termHeads.get(); }
+  WordRowsFields* wordRows() const noexcept { return snapshot->caches.wordRows.get(); }
+  ColumnCodesFields* columnCodes() const noexcept { return snapshot->caches.columnCodes.get(); }
 
   // Fields some segment of this reader can project into a
   // DocList: column-backed fields (COLUMN_STORED, any non-BIN type) and the
@@ -786,12 +916,13 @@ public:
   std::span<const std::string> searchableFields();
 
   // Opens a published snapshot, reusing what it shares with previousReader
-  // and the cores its publisher holds open (CommitSnapshot::openCores).
+  // and the cores its publisher holds open (CommitSnapshot::openCores). A
+  // cache that is not given is the one of previousReader.
   IndexReader(Directory& dir, const CommitSnapshot& snapshot, IndexReader* previousReader = nullptr,
-              std::shared_ptr<FilterCache> filterCache = nullptr);
+              ReaderCaches caches = {});
   // Direct tools/tests: the newest durable root, or an empty index.
   explicit IndexReader(Directory& dir, IndexReader* previousReader = nullptr,
-                       std::shared_ptr<FilterCache> filterCache = nullptr);
+                       ReaderCaches caches = {});
 };
 
 }

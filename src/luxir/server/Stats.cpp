@@ -1,6 +1,8 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/search/ColumnCodes.h"
+#include "luxir/search/WordRows.h"
 #include "luxir/store/object/ObjectDirectory.h"
 #include "luxir/store/object/ObjectUpload.h"
 #include "luxir/store/object/S3ObjectStore.h"
@@ -138,6 +140,31 @@ void fillMemoryStats(LuxirNode& node, api::MemoryStats& memory) {
     out.passes = stats.passes;
     out.discarded_chunks = stats.discardedChunks;
   }
+  auto tables = node.getTermHeads().stats();
+  memory.fuzzy_tables = {
+      .tables = tables.tables,
+      .bytes = tables.bytes,
+      .max_bytes = tables.maxBytes == TermHeadsCache::UNLIMITED ? std::nullopt : std::optional(tables.maxBytes),
+      .refused = tables.refused,
+      .evicted = tables.evicted,
+      .lookups_with_table = tables.lookupsWith,
+      .lookups_without_table = tables.lookupsWithout,
+  };
+  auto segmentTables = [](const auto& stats) {
+    return api::SegmentTableStats{
+        .tables = stats.tables,
+        .bytes = stats.bytes,
+        .max_bytes = stats.maxBytes,
+        .ready_bytes = stats.readyBytes,
+        .peak_bytes = stats.peakBytes,
+        .refused = stats.refused,
+        .evicted = stats.evicted,
+        .lookups_with_table = stats.lookupsWith,
+        .lookups_without_table = stats.lookupsWithout,
+    };
+  };
+  memory.word_rows = segmentTables(node.getWordRows().stats());
+  memory.column_codes = segmentTables(node.getColumnCodes().stats());
   auto& fields = memory.field_metadata;
   // Keep the exported API names for the field-cache page-pointer arrays.
   fields.directories = fieldMetadataMemory.pagePointerArrays.load(std::memory_order_relaxed);
@@ -295,6 +322,9 @@ void fillServiceStats(LuxirNode& node, api::ServiceStats& dst, std::pmr::memory_
   fillActivity(dst.delete_pass, counts, metricActivity(MetricStage::DELETE_PASS), resource);
   fillActivity(dst.merge, counts, metricActivity(MetricStage::MERGE), resource);
   fillActivity(dst.vector_build, counts, metricActivity(MetricStage::VECTOR_BUILD), resource);
+  fillActivity(dst.fuzzy_table_build, counts, metricActivity(MetricStage::FUZZY_TABLE_BUILD), resource);
+  fillActivity(dst.word_rows_build, counts, metricActivity(MetricStage::WORD_ROWS_BUILD), resource);
+  fillActivity(dst.column_codes_build, counts, metricActivity(MetricStage::COLUMN_CODES_BUILD), resource);
   fillActivity(dst.reader_refresh, counts, metricActivity(MetricStage::READER_REFRESH), resource);
   fillActivity(dst.reader_wait, counts, metricActivity(MetricStage::READER_WAIT), resource);
   auto control = node.getControlExecutor().stats();
@@ -313,6 +343,14 @@ void fillServiceStats(LuxirNode& node, api::ServiceStats& dst, std::pmr::memory_
   fanout.capped = outcome(FanoutOutcome::CAPPED);
   fanout.siblings_only = outcome(FanoutOutcome::SIBLINGS_ONLY);
   fanout.saturated = outcome(FanoutOutcome::SATURATED);
+  auto scheduler = node.getSearchEngine().schedulerStats();
+  auto& scheduling = dst.search_scheduling;
+  scheduling = {scheduler.receiver, scheduler.light, scheduler.queued, scheduler.lightWaiting, scheduler.queueWaiting,
+                scheduler.queueRunning, scheduler.lightThreads, {}, {}, {}};
+  for (auto [histogram, stage] : {std::pair{&scheduling.light_wait, MetricStage::SEARCH_LIGHT_WAIT},
+                                  {&scheduling.queue_wait, MetricStage::SEARCH_FAIR_WAIT},
+                                  {&scheduling.receiver_held, MetricStage::SEARCH_RECEIVER_HELD}})
+    fillHistogram(*histogram, counts.activities[metricActivity(stage)], requestBounds, resource);
 }
 
 void fillOutcomes(api::OutcomeStats& dst, const std::array<uint64_t, (size_t)MetricOutcome::COUNT>& outcomes,
@@ -426,6 +464,7 @@ void fillIndexStats(api::IndexStats& dst, const Stats& src, const IndexReader* c
   dst.schema_gen = src.schemaGen;
   if constexpr (requires { src.activeMerges; }) {
     dst.active_merges = src.activeMerges;
+    dst.vector_overlay_builds_running = src.vectorOverlayBuilds;
     dst.inverters_busy = src.indexing;
     dst.inverters_idle = src.idle;
     dst.inverters_flushing = src.flushing;
@@ -646,6 +685,7 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
   }
   response.multiterm_expansion_refills =
       multitermExpansionRefills.load(std::memory_order_relaxed);
+  response.uncorrected_words = uncorrectedWords.load(std::memory_order_relaxed);
 
   if (!nodeScope || request.collections || files) {
     std::vector<LuxirNode::CollectionEntry> entries;

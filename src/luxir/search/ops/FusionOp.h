@@ -575,7 +575,7 @@ public:
       Query::Weight::PrepareContext baseCtx{
         *op.view,
         std::span<DocSet* const>(baseDomainViews.data(), baseDomainViews.size()),
-        tg, &op.req};
+        tg, &op.record};
       baseCtx.keepSelections = true;  // named kNN fusion filters
       preparedFilterSources = QueryPrep::prepareFilterSources(
           op.filterWeights, op.filterUses, baseCtx);
@@ -791,7 +791,7 @@ public:
       auto getDocList = [this](SearchResponse* resp) -> luxir::api::DocList& {
         return *slotArm<luxir::api::DocList>(resp);
       };
-      DocEmission emission = underBucketSlot()
+      DocEmission emission = onlyInFinalResponse()
           ? DocEmission::FINAL_RESPONSE : DocEmission::STREAM;
 
       emitDocsResponse(op.req, *op.view, op.flags, getDocList,

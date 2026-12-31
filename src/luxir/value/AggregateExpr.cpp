@@ -442,11 +442,12 @@ BoundAggregateInput bindAggregateInput(const AggregateProducer& producer, uint32
     bareColumn = true;
   }
   BoundValueNode& columnBinding = values->nodes[columnNode];
+  bool rankedScalar = bareColumn && columnBinding.column && columnBinding.column->multiValued();
   return {
       .values = values,
       .producer = &producer,
       .ordMapping = ordMapping,
-      .columnIterator = bareColumn && !valueCounts && columnBinding.bulkIterator
+      .columnIterator = bareColumn && !valueCounts && !rankedScalar && columnBinding.bulkIterator
           ? &*columnBinding.bulkIterator : nullptr,
       .valueCounts = valueCounts,
       .accumulateRawPoint = producer.resolved.state.accumulateRawPoint,
@@ -456,7 +457,7 @@ BoundAggregateInput bindAggregateInput(const AggregateProducer& producer, uint32
       .producerIndex = index,
       .columnNode = columnNode,
       .columnType = columnType,
-      .columnScan = columnScan,
+      .columnScan = columnScan && !rankedScalar,
       .bareColumn = bareColumn
   };
 }

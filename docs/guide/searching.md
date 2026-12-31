@@ -122,8 +122,9 @@ reuses the accepted terms' document frequencies computed during ranking.
 Otherwise each segment that ranking pruned counts a sample spread across its
 documents and scales it up, within the bounds index statistics prove, and
 `found_estimated: true` marks the result, which can be above or below the exact
-count. Where a sample is too thin to scale, `found` counts the matches seen and
-`found_gte: true` marks it as a lower bound.
+count. When a sample is too thin to scale, a small filter lets the segment count
+its matches exactly. Otherwise the segment reports the lower bound it knows.
+`found_gte: true` marks a lower bound.
 
 ```http
 POST /collections/books/_search
@@ -166,7 +167,8 @@ POST /collections/books/_search
 
 Lists with `ops`, `collapse`, or `diversify`, field sorts, nested lists, and
 `limit: 0` count-only requests retain exact counting for any nonzero
-`count_limit`. Fusion also always supplies an exact count when requested.
+`count_limit`, except that a list with only facets can stop early for an
+[open quote](query-reference.md#instant-query). Fusion also always supplies an exact count when requested.
 Values below -2 are rejected.
 
 For a count plus analytics with no documents at all, set `limit: 0`. No
@@ -237,6 +239,73 @@ Scores depend on the corpus, so calibrate thresholds per collection. A
 fusion. Any query can carry its own cut-off through
 [`rescore`](query-reference.md#rescore) `min_score`, and `knn` has a
 similarity threshold of its own ([Vector search](vector-search.md#similarity-threshold)).
+
+## Pinned results
+
+Use `pins` on a `top_docs` list to promote documents by `id`. Pins belong to
+the request. The index stores no pin settings. This example pins `42` in the
+first available position and reserves position 2 for `7`.
+
+```json
+{
+  "ops": {
+    "q": {
+      "domain": {"filter": ["tenant_s:shop", "stock_i:>0"]},
+      "top_docs": {
+        "query": "title_t:headphones",
+        "pins": ["42", {"id": "7", "at": 2, "ignore": "selections"}],
+        "count_limit": -1
+      }
+    }
+  }
+}
+```
+
+`at` starts at 1 and refers to the whole list. IDs can be strings or numbers.
+Pins keep their places under any `sort`. Pins without `at` take the first
+free positions in request order. A pin positioned past the end goes at the end.
+The same ID or explicit position may appear only once in the request's list of
+pins. Missing, deleted, and ineligible IDs leave their places free.
+
+- By default a pin must pass the list's filters and facet selections.
+- `ignore: "selections"` bypasses facet selections and list filters excluded
+  from any facet by `except_ops`.
+- `ignore: "filters"` bypasses all of the list's filters and selections.
+
+The incoming `domain` and deletion state apply at every level. Put tenant and
+stock constraints in `domain` so every returned pin satisfies them. Each facet
+applies its own domain rules, including any `domain.query` that replaces the
+inherited matches.
+
+The list promotes each eligible document once, then applies `offset` and
+`limit`. Pins can qualify even when they fall below `min_score`. A promoted
+row has `_pinned_: true` and has score, sort, and match
+values only if it matches the query. Pinning leaves query relaxation thresholds
+based on organic matches. Counts and facets include eligible pins once. When
+you request `found`, `found_pinned` counts only what the pins add to `found`,
+including when `limit` is zero. Three pins that already match add zero.
+Pins work with [field collapse](#collapsing-results).
+Diversify, fusion sources, per-row lists, and lists inside buckets reject pins.
+
+Set `explain_pins` to include a `pins` array in the first batch of the list,
+including an empty page. With NDJSON it appears in the list's header.
+
+```json
+{"query":"title_t:jacket","filter":["color_s:blue"],"pins":[{"id":"42","at":17},7],"explain_pins":true}
+```
+
+If `42` is blue and `7` fails the filter, a response might include
+`"pins":[{"id":"42","reserved":17},{"id":"7","dropped":"filter"}]`.
+Results follow the order in which the pins were written. `at` gives the
+actual one-based place before paging. `reserved` gives the planned place
+for qualifying pins beyond the page or with `limit: 0`. A short list may
+move the pin up.
+Dropped pins report one of four reasons.
+
+- `unavailable` means the ID is missing, deleted, or outside the incoming domain.
+- `filter` means a list filter excluded the pin.
+- `selection` means a facet selection or a filter with `except_ops` excluded it.
+- `group` means another pin leads its group or collapse drops its missing key.
 
 ## Diversifying a document list
 
@@ -325,6 +394,23 @@ documents, both before paging. `limit: 0` returns totals without documents;
 keys. Returning all groups or paging deeply also requires keeping more group
 heads in memory. Without totals, Luxir can skip documents whose ranking
 cannot reach the requested page.
+
+With `pins`, the first eligible pin in request order leads its group and takes
+one position in the collapsed list. The group's organic head gives up that
+position, and later pins for the same key are dropped. A missing key follows
+the collapse policy. `expand` gives the pin a singleton group, `group` uses the
+shared missing-key group, and `drop` omits the pin. With `explain_pins`, a pin
+dropped by collapse reports `"dropped":"group"`.
+
+Counts are over the union of organic matches and the leading pinned documents,
+before paging and after applying the missing policy. `found` counts distinct
+groups. `found_docs` counts distinct documents. `found_pinned` counts only
+groups the pins add to `found`. A pin can add a document to `found_docs`
+while leaving `found` unchanged if its group already has a match. List facets
+include these pinned documents on their inherited routes and use their usual
+count unit. Pinned collapse supports the list sort and ordinary facet ops.
+`collapse.head_sort`, `collapse.sort`, `collapse.get_count`, and `collapse.ops`
+are rejected on a pinned list.
 
 To order groups by their metrics, use `collapse.sort`. Its clauses name
 metric operations in `collapse.ops`, in priority order:
@@ -647,6 +733,7 @@ clauses, filters, fusion sources, or another query wrapper.
 | Constant score | `{"constant_score":{"query":...,"score":1.0}}` | Replaces child scores without changing its match set. |
 | Boost | `{"boost":{"query":...,"boost":2.0}}` | Multiplies child scores. A numeric `boost` sibling is input sugar. |
 | Simple query | `{"simple_query":{"q":"dune | messiah","fields":["title_t"]}}` | Never-failing syntax for raw search-box input. |
+| Instant query | `{"instant_query":{"q":"blaed runer","fields":["title_t","cast_t"]}}` | The same syntax for results while someone types: needs every word, and tolerates typos. See [Instant query](query-reference.md#instant-query). |
 | Multi-match | `{"multi_match":{"text":"dune","fields":["title_t^2","description_t"]}}` | `combined` (default) uses BM25F within TEXT analyzer groups; non-TEXT matches form singleton groups. `per_field` weights each match or phrase score. `tie` defaults to `1` (sum); field patterns expand to at most `64` physical targets. |
 | Disjunction max | `{"dis_max":{"queries":[{"match":{"title_t":"dune"}},{"match":{"description_t":"dune"}}],"tie":0.3}}` | Best matching query score plus `tie` times the other scores. Default `tie: 0` keeps the best; `tie: 1` is a boolean disjunction. Duplicates contribute separately. |
 | Expression | `"title_t:dune AND year_i:>=1965"` | Strict developer syntax with exact parse errors and safe `$vars`. |
@@ -662,7 +749,8 @@ produces several terms. Boolean `optional` clauses rank but do not constrain a
 query that already has `required` or `filter` clauses unless `min_match` is set.
 
 There are two syntaxes for text queries. Text a person typed goes through
-[`simple_query`](query-reference.md#simple-query), which never fails to
+[`simple_query`](query-reference.md#simple-query) or
+[`instant_query`](query-reference.md#instant-query), which never fail to
 parse. Text your application authored uses the strict
 [query language](query-language.md), which reports parse errors with a byte
 offset; its `$vars` are substituted as values rather than syntax, so user
@@ -790,7 +878,11 @@ expression is a bare field name or a numeric value expression:
 An omitted direction is descending for `score` (also spelled `_score_`) and
 ascending for everything else. `_docid_` sorts by reader-local
 `(segment, docid)` order, and after all explicit keys tie, that order is the
-final deterministic tiebreak. Documents missing the sort value sort last under
+final deterministic tiebreak. `_missing_`, `_typos_` and `_spacing_` say
+[how closely](#match-keys) a document has the text of an `instant_query` or
+`simple_query`. An `instant_query` puts the first two in front of
+[most sorts](#match-keys) that name none.
+Documents missing the sort value sort last under
 both directions unless the clause sets `missing`. Responses and
 `?explain=request` show the canonical list-of-objects form.
 
@@ -818,8 +910,8 @@ count is the mean of the two middle values, and `avg` and `median` sort as
 doubles. A missing or empty array is missing for every mode. A mode applies to
 a single-valued field as a no-op, and an array-valued expression such as
 `sizes_is * 2` takes a mode the way a bare field does; a scalar expression
-ignores it. `score` and `_docid_` have one value per document and reject both
-options. A `min` or `max` mode keeps the direct column sort; `sum`, `avg`, and
+ignores it. `score`, `_docid_` and the [match keys](#match-keys) have one value
+per document and reject both options. A `min` or `max` mode keeps the direct column sort; `sum`, `avg`, and
 `median` over a multi-valued field sort through the expression path, exactly
 as `sum(sizes_is)` would. A STRING literal is compared as written, without the
 field's normalizer. Facet bucket sorts and `collapse.sort` metric orders reject
@@ -945,12 +1037,13 @@ and `ts.year`.
 
 `gauss_decay`, `exp_decay`, and `linear_decay` follow Elasticsearch's
 `function_score` decay functions. Each takes a value, an `origin`, a `scale`,
-and optionally an `offset` (default 0) and a `decay` (default 0.5):
+and optionally an `offset` (default 0), a `decay` (default 0.5), and the score of
+a `missing` value (default 1):
 
 ```
-gauss_decay(value, origin, scale, offset, decay)
-exp_decay(value, origin, scale, offset, decay)
-linear_decay(value, origin, scale, offset, decay)
+gauss_decay(value, origin, scale, offset, decay, missing)
+exp_decay(value, origin, scale, offset, decay, missing)
+linear_decay(value, origin, scale, offset, decay, missing)
 ```
 
 With `d = max(0, |value - origin| - offset)`, the score is `decay` at
@@ -969,10 +1062,11 @@ operands uses ns. Geo distances use meters.
 
 Only closest-value reduction is supported (Elasticsearch's default
 `multi_value_mode` of `min`). Missing inputs, empty arrays, and arrays with
-only missing values score 1. NaN is missing; an infinite distance scores 0.
-Origin, scale, offset, and decay must be finite constant expressions, including
-literals and `$name` values. Scale is positive, offset non-negative, and decay
-strictly between 0 and 1. `exp(x)` is the mathematical exponential function.
+only missing values score `missing`: 1 as in Elasticsearch, or 0 where a document
+without a value should get no boost. NaN is missing; an infinite distance scores 0.
+The parameters must be finite constant expressions, including literals and `$name`
+values. Scale is positive, offset non-negative, decay strictly between 0 and 1, and
+`missing` from 0 to 1. `exp(x)` is the mathematical exponential function.
 
 Combine decays with the query score in a [rescore](query-reference.md#rescore)
 expression. This is the Elasticsearch request
@@ -1029,7 +1123,7 @@ and matched by a pattern is returned once, so `"fields": ["id", "*"]` returns
 and is a column except under `rows`. `_sort_`, returned only when named in
 `fields`, is each document's values under the list's `sort`: an array with
 one value per clause (the score alone for a list ranked by score, a fused
-list included), so a client can inspect or page by the keys. A document
+list included) and per [match key](#match-keys) that was put in front, so a client can inspect or page by the keys. A document
 without a value for a clause has `null` there, even when the clause sets a
 `missing` literal (the literal only places the document in the order). A
 multi-valued field gives the value the document ranked by: the clause's
@@ -1044,6 +1138,8 @@ selectors (`../_sort_`, `items._sort_`) are rejected.
 requested with `matched_queries`: a list of clause names (with
 `"scores": true`, a name-to-score map), placed like any other
 field and without a value for a document matching no named clause.
+`_missing_`, `_typos_` and `_spacing_`, returned only when named, say how the
+document has the [text that was typed](#match-keys).
 
 With [field variants](schema.md#field-variants): bare names return the
 primary's stored source or its own column, independently of the search and
@@ -1068,6 +1164,85 @@ or geo point, is a `col_val` column. BOOLEAN collapse components carry a boolean
 value in the `b` arm of `GroupComponent`. DECIMAL components use the `d`
 arm for doubles, or the `i` arm under `decimal_scaled`. IP components carry
 canonical address text in the `s` arm.
+
+### Match keys
+
+Three numbers say how a result has the text of an
+[`instant_query`](query-reference.md#instant-query) or a
+[`simple_query`](query-reference.md#simple-query):
+
+| Name | What it counts |
+|---|---|
+| `_missing_` | Words that the document lacks, where a list with [few results](query-reference.md#few-results) went on to documents without them. A `simple_query` leaves out none, so it has the number only where a document need not match it, as under `optional`. |
+| `_typos_` | Letters that were changed, also in words that no document has as they were typed. |
+| `_spacing_` | Words with other spaces or marks, as in `bladerunner` for *Blade Runner* or `wi-fi` for *wifi*. A word counts once, also if several differ, as in `jrr` for *J. R. R.* So does a word that is [optional between its neighbors](query-reference.md#optional-between-its-neighbors) and not there. |
+
+Name them in `fields` to return them:
+
+```json
+{
+  "query": {"instant_query": {"q": "martian chronicels", "fields": ["title_t"]}},
+  "fields": ["title_t", "_missing_", "_typos_", "_spacing_"]
+}
+```
+
+```json
+{
+  "docs": [
+    {"title_t": "The Martian Chronicles", "_missing_": 0, "_typos_": 1, "_spacing_": 0}
+  ]
+}
+```
+
+They are whole numbers, and fewer is closer. All three describe one way to find the
+text in the document: the one with the fewest missing words, then with the fewest
+changed letters, then with the fewest changes of spacing. The score can come from another
+way, for example in a field with more weight.
+
+- The rest of an unfinished word counts nothing. Neither do parts that match exactly
+  or not at all, such as quotes, `mess*` and qualifiers.
+- Where the text leaves a choice, only the closest way to satisfy it counts. With
+  `"operator": "or"`, `the martian` gives *The Martin Chronicles* 0 letters, as `the`
+  satisfies it. The words after that are not missing either: with `or` and `min_match` a
+  document only lacks words if it has fewer than are required.
+- The query can stand anywhere in the `query` of the list except in filters, exclusions and
+  [nested paths](nested.md). If there are several, the numbers are about the one that
+  [relaxes](query-reference.md#few-results), or else the only `instant_query`,
+  or else the only `simple_query`. Without such a query they are an error.
+- A document that only another clause of the query matches lacks all the words.
+- They are not available in a fusion and in `row_ops`, and `*` does not match them.
+
+`sort` takes them too, alone or in a [value expression](value-expressions.md):
+
+```json
+"sort": ["_missing_", "_typos_", "price_i"]
+```
+
+This puts the closest results first, and the cheapest first among those that are equally
+close.
+
+- With an `instant_query` a sort that names none of the three gets `_missing_` and
+  `_typos_` in front, or [`_missing_` alone](query-reference.md#few-results) if its first
+  clause reads the score. `score desc` stays as it is, by itself or before `_docid_`. Nothing
+  is put in front if the list has several `instant_query`, unless exactly one of them relaxes.
+- An `instant_query` under `optional` puts them in front too: in a list by price the documents
+  without its words come last. If you do not want that, name a key behind the price, as in
+  `["price_i", "_missing_"]`.
+- So a key at the end takes the ones in front away. To break ties, do not write
+  `["price_i", "_typos_"]`, where a cheap result that lacks a word comes first, but
+  `["_missing_", "price_i", "_typos_"]`.
+- With `collapse.sort` nothing is put in front. The metrics order the groups, and
+  `"sort": "price_i"` picks the cheapest document of each, even if it lacks a word. To have
+  the closest one, name the key: `["_missing_", "price_i"]`.
+- A sort by `_typos_` or `_spacing_` that does not name `_missing_` gets it directly before
+  them, if a document can lack words. Otherwise such a document could come first
+  because its other words are as typed.
+- What is still equal after a last match key is sorted by score, and `_sort_` returns that
+  score too.
+- A number that is the same for all results is not compared. If this leaves only a field,
+  the list is sorted as fast as by that field alone.
+- [`?explain=resolved`](http-api.md#explain-modes) shows the sort that the list gets and what
+  was not compared, and [`_sort_`](#field-retrieval-and-result-shape) returns the values of all its keys.
 
 ## Highlighting matches
 
@@ -1295,13 +1470,13 @@ beside `ops` in the full form:
   native. `date_iso` emits UTC strings, and `date_ms`/`date_ns` normalize numeric
   output. Numeric constants in value expressions retain the operand's unit.
 - `max_parallel` chooses where and how the request runs. `0`, the default,
-  starts on the receiving HTTP thread and adaptively uses idle cores after
-  earning work credit. `1` runs serially on an arena worker, so an expensive
-  query does not occupy its connection thread. `-1` publishes every sibling
-  regardless of work credit and load. `-2` runs serially inline. Values `0`,
-  `-1`, and `-2` occupy the receiving HTTP thread for the request's duration.
-  gRPC and requests continuing after a `min_commit` wait start on arena workers
-  for every value. The server-wide serial pin is `--search.fanout-grain-us=-1`;
+  adaptively uses idle cores after earning work credit. It starts on the
+  receiving HTTP thread if searches like it were cheap recently, else on a
+  worker once it has its turn. `1` runs serially and never on the receiving
+  thread. `-1` publishes every sibling regardless of work credit and load. `-2`
+  runs serially inline. Values `-1` and `-2` occupy the receiving HTTP thread for
+  the request's duration. gRPC and requests continuing after a `min_commit` wait
+  leave the receiving thread for every value. The server-wide serial pin is `--search.fanout-grain-us=-1`;
   it disables adaptive publication for `0`. The default grain is 50 us, and
   `--search.fanout-sibling-grain-us` defaults to 1000 us when only SMT siblings
   are idle. See [execution settings](operations.md#threads-and-streaming-backpressure).
@@ -1427,7 +1602,8 @@ POST /collections/books/_search?format=docs
 
 Each line is one bare document. If a count was requested or warnings are present, a
 leading `_header_` record carries them. Multi-operation document streams use
-header markers to name the following operation. The output pipes directly into
+header markers to name the following operation, the first of which carries its
+count and warnings. The output pipes directly into
 the [NDJSON update endpoint](indexing.md#unbounded-ndjson-ingest), which
 recognizes and skips header lines.
 

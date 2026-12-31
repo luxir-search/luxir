@@ -12,6 +12,7 @@
 #include <span>
 #include <stdexcept>
 #include "StrColReader.h"
+#include "luxir/store/ReadScopeAccess.h"
 #include "luxir/store/ShortReadScope.h"
 #include "luxir/util/ApiError.h"
 #include "luxir/codec/VectorCodec.h"
@@ -159,6 +160,20 @@ public:
     return column.valuesPart().subrange((uint64_t)from * stride, (uint64_t)(to - from) * stride);
   }
 
+  /// Deferred columns: the vectors [from, to) a pin of valueRank's row holds
+  /// whole in the cache's chunks, slack included: pinning them all fills and
+  /// charges no more. Only valueRank when the chunks are not known.
+  std::pair<int64_t, int64_t> rowsPinnedWith(int64_t valueRank) const {
+    auto held = ReadScopeAccess::protectedRange(rowRange(valueRank, valueRank + 1));
+    if (!held || held->chunks == 0) return {valueRank, valueRank + 1};
+    auto stride = (uint64_t)valueBytes(), start = (uint64_t)column.valuesOffset();
+    uint64_t past = held->past - kReadViewSlack;
+    int64_t from = held->first <= start ? 0 : (int64_t)((held->first - start + stride - 1) / stride);
+    int64_t to = past <= start ? 0 : (int64_t)((past - start) / stride);
+    // The slack ends with the file, so the file's last row can lack it.
+    return {std::min(from, valueRank), std::max(std::min(to, numVectors()), valueRank + 1)};
+  }
+
   /// The values part a DEFERRED reader of this field leaves unpinned (its
   /// values are on a cached image), or nullopt when the reader would map them.
   /// Opens nothing, so a caller can plan its reads before it opens readers.
@@ -184,7 +199,12 @@ public:
 
   int64_t numVectors() const { return column.numValues(); }
 
-  bool multiValued() const { return column.multiValued(); }
+  /// Some document of this segment holds several vectors. A column declared
+  /// multi keeps its end-value ranks and its reverse map even when no document
+  /// does. Every document with the field has at least one vector, so equal
+  /// counts mean exactly one each: value rank equals doc rank, and the segment
+  /// reads as single-valued. Holds per segment, never for the field.
+  bool multiValued() const { return column.multiValued() && numVectors() != docsWithField(); }
 
   /// Stored value (in this segment's encoding) at a global value rank
   /// (0..numVectors()-1).
@@ -249,7 +269,8 @@ public:
   }
 
   /// Whether this segment carries the per-vector-rank -> docId reverse map.
-  /// Single-valued fields use the identity map or the docs bitmap.
+  /// Segments that are not multiValued() use the identity map or the docs
+  /// bitmap, whether or not their column carries one.
   bool hasOwners() { return column.ownerIndex() != nullptr; }
 
   /// Multi-valued: map a global vector rank (0..numVectors()-1) to the segment-local

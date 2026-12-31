@@ -31,6 +31,7 @@ class FuzzyTermsEnum final : public ScanTermsEnum {
   int* prev;
   int* cur;
   float score = 1.0f;            // similarity of the last accepted term
+  int edits = 0;                 // its distance
   int bestPrefixDist = 0;
 
   // Bounded distance between the query suffix and t[0..m).
@@ -78,6 +79,7 @@ protected:
     int m = fuzzy_units::decode(t.substr(prefix.size()), term);
     int dist = editDistance(term, m);
     if (dist > maxEdits) return Status::REJECT;
+    edits = dist;
     // Closer terms score higher; one edit matters more on shorter terms.
     int denom = prefixMode ? prefixUnits + n : prefixUnits + std::min(n, m);
     score = denom > 0 ? 1.0f - (float)dist / (float)denom : 1.0f;
@@ -102,6 +104,7 @@ public:
   }
 
   float currentScore() const override { return score; }
+  int currentEdits() const { return edits; }
 };
 
 } // namespace luxir

@@ -8,6 +8,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "luxir/reader/StoredChunkCodec.h"
@@ -68,14 +69,17 @@ int64_t sourceMapWorkspace(size_t maxPieces, std::span<const SourceMap* const> i
 SourceMergeResult mergeSources(const SourceSettings& settings, std::span<const SourceMap* const> inputs,
                                SourceDocMap docMap, SourceRelocation& relocation, size_t maxPieces = 0);
 
+// The origin a file written by a merge records in its header.
+inline constexpr std::string_view SOURCE_MERGE_ORIGIN = "merge";
+
 // The relocation for the source file format: verifies block checksums, copies
 // a full block as it is and repacks the records of a partial one (a flush's
 // last block) so small blocks fold together.  newName() names the output file
 // when it is first needed.
-// With `dictionary` (prepared for settings.dictionaryFormat()) the output file
-// carries it and compresses with it: a full block is copied as it is only when
-// it was compressed with the same codec and dictionary, and is recompressed
-// otherwise.
+// With `dictionary` (prepared for settings.mergeDictionaryFormat()) the output
+// file carries it and compresses with it: a full block is copied as it is only
+// when it was compressed with the same codec and dictionary, by a merge or at
+// the level merges use, and is recompressed otherwise.
 std::unique_ptr<SourceRelocation> sourceFormatRelocation(
     Directory& dir, const SourceSettings& settings, std::function<std::string()> newName,
     std::shared_ptr<const StoredCompressionDictionary> dictionary = {});

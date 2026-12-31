@@ -302,6 +302,77 @@ TEST_F(SourceStoreTest, lazyStorageReadsOnlyTheReturnedRecords) {
   }
 }
 
+// A page of hits spread over segments reads every source map in one round, the
+// index of every source file in the next and then the blocks, not three rounds
+// for each segment.
+// A stored field served from the source reads the same way.
+TEST_F(SourceStoreTest, hitsOfSeveralSegmentsAreReadInSharedRounds) {
+  CollectionHelper helper;
+  auto iw = helper.getIndexWriter();
+  iw->setMergeFactor(100);
+  SchemaBuilder b;
+  auto& resource = b.storedResource(Postings::SOURCE_RESOURCE);
+  resource.min_file_bytes = 0;
+  resource.max_files = 100;
+  resource.chunk_size_bytes = 1024;
+  b.storedResource(Postings::STORED_DEFAULT_RESOURCE).stored_copy = false;
+  b.set(helper.collection());
+  constexpr int kSegments = 4, kDocs = 600, kEvery = 200;
+  uint64_t seed = 5;
+  std::vector<std::string> sources, bodies;
+  for (int s = 0; s < kSegments; s++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < kDocs; i++) {
+      auto id = std::to_string(s * kDocs + i);
+      bool pick = i % kEvery == 7;
+      auto body = noise(seed);
+      docs.push_back(flatdoc("id", id, "pick_s", pick ? "yes" : "no", "body_t", body));
+      if (!pick) continue;
+      bodies.push_back(body);
+      sources.push_back(R"({"body_t":")" + body + R"(","id":")" + id + R"(","pick_s":"yes"})");
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  std::ranges::sort(sources);
+  std::ranges::sort(bodies);
+
+  for (std::string field : {"_source", "body_t"}) {
+    SCOPED_TRACE(field);
+    auto counters = std::make_shared<StrictStorageCounters>();
+    StrictDirectory dir(std::shared_ptr<Directory>(iw, &iw->dir), counters, StrictWholeFiles::COUNT);
+    auto reader = std::make_shared<IndexReader>(dir);
+    ASSERT_EQ((size_t)kSegments, reader->segments().size());
+    // The maps and the heads of source files each round asks for, and the
+    // rounds of blocks that follow the first of the heads.
+    std::vector<int64_t> maps, heads;
+    int blockRounds = 0;
+    counters->observeRounds([&](std::span<const cache::CacheRead> reads) {
+      auto n = std::ranges::count_if(reads, [](const auto& read) {
+        return read.kind == PartKind::HEADER && read.extent.offset() == 0
+            && read.extent.length() == source::FileReader::kIndexHeadBytes;
+      });
+      if (auto m = std::ranges::count(reads, PartKind::CONTROL, &cache::CacheRead::kind)) maps.push_back(m);
+      if (n) heads.push_back(n);
+      else if (!heads.empty()) blockRounds += std::ranges::contains(reads, PartKind::STORED, &cache::CacheRead::kind);
+    });
+    auto clear = scope_guard([&] { counters->observeRounds({}); });
+    auto req = localReq(helper.getSearchEngine());
+    req->collection("main").topDocs("q").matchQuery("pick_s", "yes").fields({field}).limit(-1);
+    req->execute(reader);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    std::vector<std::string> got;
+    for (const auto& doc : req->getDocs()) {
+      const auto* value = find(doc, field);
+      got.push_back(value && std::get_if<std::string>(value) ? std::get<std::string>(*value) : "");
+    }
+    std::ranges::sort(got);
+    EXPECT_EQ(field == "_source" ? sources : bodies, got);
+    EXPECT_EQ(std::vector<int64_t>{kSegments}, maps);
+    EXPECT_EQ(std::vector<int64_t>{kSegments}, heads);
+    EXPECT_EQ(1, blockRounds);
+  }
+}
+
 // On lazy storage a source file whose footer does not verify is read whole and
 // scanned, as on local storage, and still serves every record.
 TEST_F(SourceStoreTest, lazyStorageReadsAFileWithADamagedFooterWhole) {
@@ -441,6 +512,54 @@ TEST_F(SourceStoreTest, dictionaryTrainingSamplesLazyStorageByRange) {
     for (auto [offset, length] : stats.parts) read += length;
   }
   EXPECT_LT(read * 2, fileBytes);
+}
+
+// A merge recompresses what a flush wrote, at a higher level, once: blocks of a
+// file a merge wrote are copied. An explicit zstd_level applies to both.
+TEST_F(SourceStoreTest, mergeRecompressesFlushedBlocksOnce) {
+  for (bool explicitLevel : {false, true}) {
+    CollectionHelper helper;
+    helper.clear();
+    enableSource(helper, [&](Resource& r) {
+      r.zstd_dictionary = false;
+      if (explicitLevel) r.zstd_level = 3;
+    });
+    auto iw = helper.getIndexWriter();
+    auto firstPayload = [&](std::string& origin) {
+      auto names = sourceFileNames(*readDurableIndexInfo(iw->dir));
+      EXPECT_EQ(1u, names.size());
+      auto bytes = iw->dir.readAll(names[0]);
+      auto file = source::FileReader::open(*bytes);
+      origin = file->header().origin;
+      source::FileReader::RawBlock raw;
+      EXPECT_TRUE(file->rawBlock(0, raw));
+      return std::string(raw.payload);
+    };
+    std::vector<Doc> docs;
+    for (int i = 0; i < 60; i++) docs.push_back(flatdoc("id", std::to_string(i), "body_t", scientificText(800, i)));
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    std::string origins[4];
+    auto flushed = firstPayload(origins[0]);
+    auto merged = [&](const char* id, std::string& origin) {
+      EXPECT_TRUE(helper.index(flatdoc("id", id), UpdateMessage::COMMIT).success);
+      EXPECT_TRUE(forceMerge(helper).success);
+      return firstPayload(origin);
+    };
+    auto once = merged("a", origins[1]);
+    auto twice = merged("b", origins[2]);
+    EXPECT_NE(SOURCE_MERGE_ORIGIN, origins[0]);
+    EXPECT_EQ(SOURCE_MERGE_ORIGIN, origins[1]);
+    EXPECT_EQ(explicitLevel, flushed == once);
+    if (!explicitLevel) { EXPECT_LT(once.size(), flushed.size()); }
+    EXPECT_EQ(once, twice);
+    if (explicitLevel) {
+      // Back at the default levels, merges compress at 7 but keep the level 3
+      // blocks a merge wrote. Recompressing them would change their bytes.
+      enableSource(helper, [](Resource& r) { r.zstd_dictionary = false; });
+      EXPECT_NE(iw->getSchema()->source.zstdLevel, iw->getSchema()->source.mergeZstdLevel);
+      EXPECT_EQ(flushed, merged("c", origins[3]));
+    }
+  }
 }
 
 TEST_F(SourceStoreTest, mergeReferencesFilesWorthKeeping) {
