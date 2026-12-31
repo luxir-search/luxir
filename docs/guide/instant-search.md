@@ -174,6 +174,9 @@ type, with the same request:
 | `genre:thriller -blade har` | *Harry Brown*, *The Fugitive* |
 | `year:(1982 \| 2017) blaed` | *Blade Runner*, *Blade Runner 2049* |
 
+- **Groups work before you close them.** `(blade | fug` looks for `blade` or a
+  word that begins with `fug`. `-(blade | fug` excludes `blade` and the word
+  `fug` as typed. A closing `)` finishes the last word when the caret follows it.
 - **Only names need a setting.** `qualifiers` lists the names that people can type, and what
   each one searches. Without it, `actor:ford` is ordinary text, so no field is open to the
   box by accident. Everything else works in every `instant_query`.
@@ -468,8 +471,10 @@ the one for the results page.
 
 When few documents have every word, the list goes on with documents that lack
 one, and then two. A plain word can be missing, including the unfinished one.
-Each result still needs a scoring match. A required phrase or group can supply
-it, so `"blade runner" paperback` can show films with that phrase alone.
+Each result still needs a scoring match. A required phrase or a group such as
+`+(blade runner)` can supply it, so `"blade runner" paperback` can show films
+with that phrase alone. `(blade runner) paperback` can give up words just like
+`blade runner paperback`.
 
 ```http
 POST /collections/films/_search

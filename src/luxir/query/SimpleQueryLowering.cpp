@@ -85,6 +85,8 @@ class SimpleQueryLowering {
     bool pipe = false;     // a '|' that does stands before the next unit
     bool tied = false;     // the last operand is what follows a name that is text
     int32_t at = 0;        // of the next operand
+
+    void endRun() { reaches = pipe = tied = false; }
   };
 
   using Entry = std::pair<std::string_view, api::Qualifier>;
@@ -111,7 +113,7 @@ class SimpleQueryLowering {
   bool overridesProximity = false;
   bool gatheredQuote = false;
   boost::unordered_flat_map<std::string, Binding> ownNames;  // by the name in small letters
-  size_t inputUnitCount = 0;
+  bool singleWordAtCaret = false;  // the whole input is one word after joining bare groups
   const Unit* last = nullptr;  // the last unit of a search box, which may be a name waiting for a value
   const Unit* caretUnit = nullptr;
   size_t caretOffset = 0;
@@ -159,19 +161,20 @@ public:
 
   SimpleQueryResult run(std::string_view q, std::optional<size_t> caret) {
     auto input = parseSimpleQueryInput(q, arena, {opts.searchBox}, caret);
-    inputUnitCount = input.units.size();
+    const Unit* single = onlyUnit(input.units);
     if (opts.searchBox && !input.units.empty()) last = &input.units.back();
     // Beside the only unit there is nothing that could stand without it.  With a
     // name, which may be text, it is two.
-    dropsSilent = opts.searchBox || opts.words || input.units.size() != 1 || !input.units[0].head.empty();
+    dropsSilent = opts.searchBox || opts.words || !single || !single->head.empty();
     if (input.caret) {
       caretUnit = &input.units[input.caret->unit];
       caretOffset = input.caret->offset;
+      singleWordAtCaret = single == caretUnit && caretUnit->kind == Kind::WORD;
     }
     // min_match applies over the top-level USER clauses (never to a leaf's
     // per-field expansion, which is also a BooleanQuery - the shapes are
     // indistinguishable downstream, so the decision lives here).
-    Lowered root = lower(input.units, request, opts.min_match);
+    Lowered root = lower(input.units, request, defaultAnd ? 0 : opts.min_match);
     if (captureLayout && resolver().explains()) noteLayout(root.q);
     return {root.filter ? withoutScore(root.q) : root.q, root.silent, warnings.finish()};
   }
@@ -339,11 +342,32 @@ private:
 
   // ---- clause structure ----
 
+  static bool bareGroup(const Unit& unit) {
+    return unit.kind == Kind::GROUP && unit.sign == Sign::NONE && unit.head.empty();
+  }
+
+  const Unit* onlyUnit(std::span<const Unit> units) const {
+    const Unit* single = nullptr;
+    for (const Unit& unit : units) {
+      // A pipe already counts as a unit, even where it keeps a bare group intact.
+      if (defaultAnd && bareGroup(unit)) continue;
+      if (single) return nullptr;
+      single = &unit;
+    }
+    return single;
+  }
+
   // A range of units as one query.
   Lowered lower(std::span<const Unit> units, const Scope& scope, int32_t minMatch) {
     Level level;
-    for (size_t i = 0; i < units.size(); i++) {
+    addUnits(level, units, scope);
+    return finish(level, minMatch, &scope == &request);
+  }
+
+  void addUnits(Level& level, std::span<const Unit> units, const Scope& scope) {
+    for (size_t i = 0; i < units.size();) {
       const Unit& unit = units[i];
+      i++;
       switch (unit.kind) {
         case Kind::PIPE:
           level.pipe = level.reaches;
@@ -355,14 +379,22 @@ private:
                "parenthesis nesting exceeds the supported depth; deeper parentheses are ignored");
           break;
         case Kind::GROUP: {
+          auto members = units.subspan(i, unit.members);
+          i += unit.members;
+          if (defaultAnd && bareGroup(unit) && !level.pipe && (i == units.size() || units[i].kind != Kind::PIPE)) {
+            // A pipe inside this group cannot join its members to outside clauses.
+            level.endRun();
+            addUnits(level, members, scope);
+            level.endRun();
+            break;
+          }
           std::optional<Binding> named;
           if (!unit.head.empty()) named = bindingOf(unit.name());
           Scope inside = named ? Scope{*named, &scope} : scope;
           inside.excluded = scope.excluded || unit.sign == Sign::PROHIBITED;
-          auto group = [&] { return lower(units.subspan(i + 1, unit.members), inside, 0); };
+          auto group = [&] { return lower(members, inside, 0); };
           if (named || unit.head.empty()) add(level, unit.sign, group());
           else addWithTextName(level, unit, scope, group);
-          i += unit.members;
           break;
         }
         case Kind::ALL: add(level, unit.sign, {matchAll()}); break;
@@ -372,7 +404,6 @@ private:
           break;
       }
     }
-    return finish(level, minMatch, &scope == &request);
   }
 
   // Add a unit to its level.  '-' always excludes.  An exclusion is no
@@ -670,8 +701,7 @@ private:
     typed.rules = *opts.words;
     if (quoted && units.size() == 1) typed.rules.loosest = Reading::TYPED;
     // A longer input can give the caret word a leaf of its own.
-    if (opts.hasPopularity && inputUnitCount == 1 && caretUnit && caretUnit->kind == Kind::WORD
-        && typed.places.size() == 1) {
+    if (opts.hasPopularity && singleWordAtCaret && typed.places.size() == 1) {
       TypedWords::Field* fields = nullptr;
       for (size_t f = 0; f < typed.fields.size(); ++f) {
         const auto& field = words.fields()[f];
@@ -824,8 +854,8 @@ private:
   // number of clauses first, so that a unit of several places asks for no more
   // than one word does.
   //
-  // Only what the whole input requires of the document itself can relax: a word
-  // in parentheses or beside a '|' belongs to them.
+  // Only what the whole input requires of the document itself can relax. A word
+  // in a separate group or beside a '|' belongs to that clause.
   //
   // Words that have to be as they are typed gain nothing by it but closeness, and
   // that one of them may be missing between its neighbors. Without either they stay

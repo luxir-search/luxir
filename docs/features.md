@@ -295,8 +295,9 @@ Anywhere a query goes, it can be a structured object or an expression string.
   matching scores. Default `tie: 0` keeps the best; `tie: 1` adds scores like
   a boolean disjunction. Duplicate queries contribute separately.
 - `simple_query`: a syntax for end-user input that never fails to parse (`+`/`-`, `|`,
-  quoted phrases with `~N` slop, grouping, trailing-`*` prefix, `~N` fuzzy
-  terms). Fields take weights. [Qualifiers](guide/query-reference.md#qualifiers)
+  quoted phrases with `~N` slop, groups that can stay open to the end,
+  trailing-`*` prefix, `~N` fuzzy terms). Fields take weights.
+  [Qualifiers](guide/query-reference.md#qualifiers)
   allow `name:value` terms: listed fields, patterns such as `*_attr`, or names of
   your own such as `year:1965`, which can search several fields or filter without
   scoring.

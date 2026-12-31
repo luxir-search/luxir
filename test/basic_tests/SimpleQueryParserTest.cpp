@@ -206,7 +206,8 @@ TEST_F(SimpleQueryParserTest, wordsThatMayBeMissing) {
   for (const auto& [q, all, any] : std::initializer_list<Case>{
            {"+red title:blue green large", "green large +2", ""}, {"red large", "red large +0", ""}, {"red", "red +0", ""},
            {"+red +blue", "", ""}, {"title:red title:blue", "", ""}, {"b:red green", "green +0", ""}, {"red -green", "red +0", ""},
-           {"\"red blue\" green", "green +0", ""}, {"(red blue) green", "green +0", ""}, {"((red blue))", "", ""},
+           {"\"red blue\" green", "green +0", ""}, {"(red blue) green", "red blue green +0", ""},
+           {"((red blue))", "red blue +0", ""}, {"(+red blue) green", "blue green +1", ""},
            {"red | blue green", "green +0", ""}, {"red | +blue green", "green +0", ""}, {"red | blue", "", ""},
            {"title:(red blue) green", "green +0", ""}, {"+title:red blue", "blue +1", ""}}) {
     op = Operator::AND;
@@ -352,17 +353,10 @@ TEST_F(SimpleQueryParserTest, stackedLeadingSignsFirstWins) {
   EXPECT_EQ("|foo", matchVal(b3.prohibited[0]));
 }
 
-TEST_F(SimpleQueryParserTest, extraneousParenNeutralForBoundary) {
-  // an unmatched '(' is extraneous and leaves the clause boundary untouched,
-  // so a following sign is still a modifier (as it is in a matched group)
-  const auto& b = asBool(*parse("(-foo").root);
-  ASSERT_EQ(1u, b.prohibited.size());
-  EXPECT_EQ("foo", matchVal(b.prohibited[0]));
-
-  const auto& openRequired = asBool(*parse("(+foo").root);
-  EXPECT_EQ("foo", matchVal(openRequired.required[0]));
-  const auto& closeRequired = asBool(*parse(")+foo").root);
-  EXPECT_EQ("foo", matchVal(closeRequired.required[0]));
+TEST_F(SimpleQueryParserTest, signsAroundParentheses) {
+  EXPECT_EQ(show(parse("(-foo bar)").root), show(parse("(-foo bar").root));
+  EXPECT_EQ(show(parse("(+foo)").root), show(parse("(+foo").root));
+  EXPECT_EQ(show(parse("+foo").root), show(parse(")+foo").root));
 }
 
 TEST_F(SimpleQueryParserTest, whitespaceBreaksNegation) {
@@ -389,7 +383,7 @@ TEST_F(SimpleQueryParserTest, neverFailsEdges) {
   EXPECT_EQ(nullptr, parse("+ | -").root);
   EXPECT_EQ(nullptr, parse("()").root);
 
-  // unbalanced constructs are extraneous characters, not errors
+  // Groups may end with the input. Stray closing parentheses and quotes are harmless.
   EXPECT_EQ("foo", matchVal(*parse("((foo").root));
   EXPECT_EQ("foo", matchVal(*parse("foo)").root));
   EXPECT_EQ("foo", matchVal(*parse("\"foo").root));  // unterminated quote reparses
@@ -793,6 +787,9 @@ TEST_F(SimpleQueryParserTest, minMatchOnRequiredClausesIsSilentlyInapplicable) {
   ASSERT_EQ(1u, b.required.size());  // +bar; foo is optional
   EXPECT_EQ(0, b.min_match);         // a required clause is present: inapplicable
   EXPECT_TRUE(r.warnings.empty());
+  op = Operator::AND;
+  EXPECT_EQ("(body:foo body:bar)", show(parse("foo | bar").root));
+  EXPECT_EQ("(body:foo body:bar)", show(parse("(foo | bar").root));
 }
 
 // ---- quote-aware grouping ----
@@ -820,6 +817,8 @@ TEST_F(SimpleQueryParserTest, unmatchedParenFloodStaysWellBehaved) {
   auto r = parse(q);
   ASSERT_NE(nullptr, r.root);
   EXPECT_EQ("foo", matchVal(*r.root));
+  ASSERT_EQ(1u, r.warnings.size());
+  EXPECT_TRUE(hasWarning(r, "depth_clamped"));
 }
 
 TEST_F(SimpleQueryParserTest, unmatchedQuoteDoesNotPoisonLaterGroups) {
@@ -845,11 +844,60 @@ TEST_F(SimpleQueryParserTest, escapedQuoteDoesNotProtectParens) {
 
 TEST_F(SimpleQueryParserTest, minMatchCountsGroupsAsClauses) {
   minMatch = 2;
-  auto r = parse("(a b) (c d)");
+  auto r = parse("(a b) (c d");
   const auto& b = asBool(*r.root);
   EXPECT_EQ(2, b.min_match);
   ASSERT_EQ(2u, b.optional.size());
   EXPECT_TRUE(r.warnings.empty());
+}
+
+TEST_F(SimpleQueryParserTest, bareAndGroupsShareTheContainingLevel) {
+  op = Operator::AND;
+  struct Case { std::string_view grouped, flat; };
+  for (bool lookUpWords : {false, true}) {
+    if (lookUpWords) words.emplace();
+    for (auto [grouped, flat] : std::initializer_list<Case>{
+             {"a (b (c d)) e", "a b c d e"}, {"a (b (c d", "a b c d"},
+             {"a (b | c) d", "a b | c d"}, {"a (b | (c d))", "a b | (c d)"},
+             {"(a -b) (+c d)", "a -b +c d"}, {"a (\"b c\" d)", "a \"b c\" d"},
+             {"(()) (&)", "&"}, {"f(x", "f x"}, {":(", ":"}, {":)", ":"},
+             {"(500) days of summer", "500 days of summer"}, {"iphone (red)", "iphone red"},
+             {"8 pack)", "8 pack"}}) {
+      SCOPED_TRACE(grouped);
+      EXPECT_EQ(show(parse(flat).root), show(parse(grouped).root));
+    }
+  }
+  std::vector<std::string> flatNotes, groupedNotes;
+  lower("a b c", {}, &flatNotes);
+  lower("a (b (c", {}, &groupedNotes);
+  EXPECT_TRUE(std::ranges::any_of(flatNotes, [](const auto& note) { return note.contains("positions for group"); }));
+  EXPECT_EQ(flatNotes, groupedNotes);
+}
+
+TEST_F(SimpleQueryParserTest, closingWhatWasTypedInAGroup) {
+  for (bool instant : {false, true}) {
+    searchBox = instant;
+    op = instant ? Operator::AND : Operator::OR;
+    for (std::string_view q : {"(blade (title:\"runner story\" fugi))", "-(blade | \"fugitive story\")",
+                               "title:((\"blade runner\") | fugitve)"}) {
+      size_t groups = 0;
+      bool quote = false;
+      for (size_t n = 0; n <= q.size(); n++) {
+        if (n > 0) {
+          char c = q[n - 1];
+          if (c == '"') quote = !quote;
+          if (c == '(') groups++;
+          if (c == ')') groups--;
+        }
+        auto typed = q.substr(0, n);
+        SCOPED_TRACE(typed);
+        std::string closed(typed);
+        if (quote && instant) closed += '"';
+        closed.append(groups, ')');
+        EXPECT_EQ(show(parse(typed).root), show(parse(closed).root));
+      }
+    }
+  }
 }
 
 TEST_F(SimpleQueryParserTest, minMatchAfterEmptyGroupIsSilentlyInapplicable) {
@@ -938,9 +986,15 @@ TEST_F(SimpleQueryParserTest, corners) {
   for (const auto& c : {
       // under AND '|' joins the units beside it, even after an explicit '+'
       Case{"a | +b c", "(+body:b body:a body:c)", "(+(body:a body:b) +body:c)"},
+      {"a |+b c", "(+body:b body:a body:c)", "(+(body:a body:b) +body:c)"},
+      {"a |-b | c", "(body:a body:c -body:b)", "(body:a body:c -body:b)"},
+      {"a ||+-b", "(+body:-b body:a)", "(body:a body:-b)"},
       {"a | b | c d", "(body:a body:b body:c body:d)", "(+(body:a body:b body:c) +body:d)"},
       {"a | b c | d", "(body:a body:b body:c body:d)", "(+(body:a body:b) +(body:c body:d))"},
-      {"(a | b c) d", "((body:a body:b body:c) body:d)", "(+(+(body:a body:b) +body:c) +body:d)"},
+      {"(a | b c) d", "((body:a body:b body:c) body:d)", "(+(body:a body:b) +body:c +body:d)"},
+      {"a (| b) c", "(body:a body:b body:c)", "(+body:a +body:b +body:c)"},
+      {"a (b |) c", "(body:a body:b body:c)", "(+body:a +body:b +body:c)"},
+      {"a (| (b) |) c", "(body:a body:b body:c)", "(+body:a +body:b +body:c)"},
       {"a | b -c", "(body:a body:b -body:c)", "(body:a body:b -body:c)"},
       {"site:\"a b\" | c", "(body:site: body:\"a b\"~0 body:c)", "((+body:site: +body:\"a b\"~0) body:c)"},
       {"title:a | b c", "(title:a body:b body:c)", "(+(title:a body:b) +body:c)"},
@@ -965,10 +1019,10 @@ TEST_F(SimpleQueryParserTest, corners) {
       {"a | \"\" b", "(body:a body:b)", "(+body:a +body:b)"},
       {"a | () b", "(body:a body:b)", "(+body:a +body:b)"},
       {"a -\"\"b", "(body:a body:b)", "(+body:a +body:b)"},
-      // an unpaired quote or parenthesis takes only the sign
+      // An unpaired quote takes the sign. An open group keeps it.
       {"-\"a", "body:a", "body:a"},
       {"a | \"b", "(body:a body:b)", "(body:a body:b)"},
-      {"+(a", "body:a", "body:a"},
+      {"+(a", "(+body:a)", "(+body:a)"},
       {"\"-a", "body:-a", "body:-a"},
       {"(-a", "(+*:* -body:a)", "(+*:* -body:a)"},
       // only a unit ends the boundary a sign needs
@@ -1016,7 +1070,7 @@ TEST_F(SimpleQueryParserTest, nameBeforeGroup) {
       {"title:(a b) | c", "((title:a title:b) body:c)", "((+title:a +title:b) body:c)"},
       // a name inside wins, for what it stands before
       {"title:(a status:x (b status:(y z)) c)", "(title:a status:x (title:b (status:y status:z)) title:c)",
-       "(+title:a +status:x +(+title:b +(+status:y +status:z)) +title:c)"},
+       "(+title:a +status:x +title:b +(+status:y +status:z) +title:c)"},
       {"title:(a *:*)", "(title:a *:*)", "(+title:a +*:*)"},
       // text that looks like a name is text of the field
       {"title:(site:a)", "title:site:a", "title:site:a"},
@@ -1039,9 +1093,9 @@ TEST_F(SimpleQueryParserTest, nameBeforeGroup) {
       {"-site:() a", "(body:a -body:site:)", "(+body:a -body:site:)"},
       {"site:()-a", "(body:site: body:-a)", "(+body:site: +body:-a)"},
       {"title:(-site:(a))", "(+*:* -(title:site: title:a))", "(+*:* -(+title:site: +title:a))"},
-      // the name has to touch, and the group has to be one
+      // The name has to touch the opening parenthesis.
       {"title: (a)", "(body:title: body:a)", "(+body:title: +body:a)"},
-      {"title:(a", "(body:title: body:a)", "(+body:title: +body:a)"},
+      {"title:(a", "title:a", "title:a"},
       {"title:\"(a)", "(body:title: body:a)", "(+body:title: +body:a)"},
       {"title\\:(a)", "(body:title: body:a)", "(+body:title: +body:a)"},
       {"rating:(1)", "(body:rating: body:1)", "(+body:rating: +body:1)"}}) {
@@ -1143,14 +1197,14 @@ TEST_F(SimpleQueryParserTest, qualifiersWithFieldsAreOwnNames) {
       {"n:1 -a", "(#count:1 -body:a)", "(#count:1 -body:a)"},
       {"a n:*", "(#count:* body:a @1)", "(#count:* +body:a)"},
       {"a \"\" n:1", "(#count:1 body:a @1)", "(#count:1 +body:a)"},
-      // parentheses around filters change nothing
+      // Bare AND groups put filters and exclusions in the containing list.
       {"a (n:1)", "(#count:1 body:a @1)", "(#count:1 +body:a)"},
-      {"a (b n:1)", "(body:a (#count:1 body:b @1))", "(+body:a +(#count:1 +body:b))"},
+      {"a (b n:1)", "(body:a (#count:1 body:b @1))", "(#count:1 +body:a +body:b)"},
       // and so does a group that only excludes, if a filter is among that
       {"-n:1", "(#*:* -count:1)", "(#*:* -count:1)"},
       {"a n:(-1)", "(#(#*:* -count:1) body:a @1)", "(#(#*:* -count:1) +body:a)"},
-      {"a (-n:1 -b)", "(#(#*:* -count:1 -body:b) body:a @1)", "(#(#*:* -count:1 -body:b) +body:a)"},
-      {"a (-b)", "(body:a (+*:* -body:b))", "(+body:a +(+*:* -body:b))"},
+      {"a (-n:1 -b)", "(#(#*:* -count:1 -body:b) body:a @1)", "(+body:a -count:1 -body:b)"},
+      {"a (-b)", "(body:a (+*:* -body:b))", "(+body:a -body:b)"},
       // beside '|' it is an alternative without a score
       {"a | n:1", "(body:a (#count:1))", "(body:a (#count:1))"},
       {"n:1 | a b", "(((#count:1) body:a) body:b)", "(+((#count:1) body:a) +body:b)"},
@@ -1338,13 +1392,15 @@ TEST_F(SimpleQueryParserTest, caretInTheInput) {
   };
   for (auto [q, caret, value, offset] : std::initializer_list<Case>{
            {"ultra", 5, "ultra", 5}, {"ultra ", 6, ""}, {"(ultra)", 7, ""}, {"(ultra)", 6, "ultra", 5},
+           {"(ultra", 6, "ultra", 5}, {"f(x", 3, "x", 1}, {"(500", 4, "500", 3}, {"8 pack)", 7, ""},
+           {"(\"new yor", 9, "new yor", 7}, {"iphone (red)", 12, ""}, {"-(blade | fug", 13, "fug", 3},
            {"\"ultra\"", 7, ""}, {"\"new yor", 8, "new yor", 7}, {"\"new yor ", 9, ""},
            {"\u00BBnew yor", 9, "new yor", 7}, {"\u201Cnew y\\or", 10, "new yor", 6},
            {"\u201Cnew yor\u201D", 13, ""}, {"\u00ABred fox\u201D drill", 16, "drill", 3},
            {"\"new yor today", 8, "new yor today", 7}, {"red ultr", 3, "red", 3}, {"red ultr", 4, ""},
            {"red\xe3\x80\x80ultr", 6, ""}, {"\xc3\xa9" "clair noir", 2, "\xc3\xa9" "clair", 2},
            {"name:ultr", 9, "name:ultr", 9}, {"ultr*", 4, ""}, {"ultr~", 4, ""},
-           {"-ultr", 5, "-ultr", 5}, {"red -ultr", 9, ""},
+           {"-ultr", 5, "-ultr", 5}, {"red -ultr", 9, ""}, {"a |-5", 5, "-5", 2},
            {"na\\me:ultr", 8, "name:ultr", 7}, {"\"new y\\or", 8, "new yor", 6}}) {
     SCOPED_TRACE(q);
     auto input = parseSimpleQueryInput(q, arena, {.searchBox = true}, caret);

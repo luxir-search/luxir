@@ -912,6 +912,8 @@ TEST_F(InstantQueryTest, shortenedProximityShares) {
   check("the blade runner ", R"("title_stop","body_keep")", "pair", 2.0f);
   check("blade the runner ", R"("title_stop","body_keep")", "middle_stop", 2.5f);
   check("blade the runner ", R"("title_stop","body_keep")", "pair", 1.25f);
+  check("blade (the) runner ", R"("title_stop","body_keep")", "middle_stop", 2.5f);
+  check("blade (the) runner ", R"("title_stop","body_keep")", "pair", 1.25f);
   check("blade movie season t", R"("title_wide")", "begun", 1.0f);
   check("blade movie season t", R"("title_wide")", "no_beginning", 2.5f);
   // The joined word is a single literal slot, with only the start and whole shares.
@@ -1715,7 +1717,8 @@ TEST_F(InstantQueryTest, fewResultsGoOn) {
            {"bladed", "3", "31", "31", "31"}, {"blade", "13", "13", "13", "13"}, {"nosuch blade", "", "", "13", "13"},
            // A required part can supply the scoring match when every free word is omitted.
            {"+blade story wifi", "1", "1", "13", "13"}, {"by:blade story wifi", "1", "1", "13", "13"},
-           {"+blade +wifi", "1", "1", "1", "1"}, {"by:blade by:wifi", "1", "1", "1", "1"}, {"(blade wifi)", "1", "1", "1", "1"},
+           {"+blade +wifi", "1", "1", "1", "1"}, {"by:blade by:wifi", "1", "1", "1", "1"},
+           {"+(blade wifi)", "1", "1", "1", "1"}, {"(blade wifi)", "1", "1", "134", "134"},
            {"\"blade runner\" wifi", "1", "1", "1", "1"}, {"weapons | man blade wifi", "", "", "3", "23"},
            {"blade wifi -runner", "", "", "34", "34"}}) {
     auto sorted = [](std::string ids) { std::ranges::sort(ids); return ids; };
@@ -1813,6 +1816,50 @@ TEST_F(InstantQueryTest, minusOfAWord) {
   // It belongs to the value of a string.
   EXPECT_EQ("4", scores(run(R"({"instant_query":{"fields":["sku_s"]}})", "-10an")).begin()->first);
   EXPECT_TRUE(scores(run(R"({"instant_query":{"fields":["sku_s"]}})", "10an")).empty());
+}
+
+TEST_F(InstantQueryTest, anOpenExclusionGroupExcludesBothAlternatives) {
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "4", "title_un", "fug"),
+                             flatdoc("id", "5", "title_un", "fugitive")}, UpdateMessage::COMMIT).success);
+  auto simple = run(R"({"simple_query":{"q":"-(blade | fug","fields":["title_un","body_un"],"operator":"and"}})");
+  auto instant = scores(type("-(blade | fug", "", true));
+  auto asTyped = scores(std::move(simple));
+  for (const auto* found : {&asTyped, &instant}) {
+    EXPECT_EQ(2u, found->size());
+    EXPECT_TRUE(found->contains("2"));
+    EXPECT_TRUE(found->contains("5"));
+  }
+  EXPECT_EQ(instant, scores(type("-(blade | fug)", "", true)));
+}
+
+TEST_F(InstantQueryTest, typingTheGuideQuery) {
+  helper.clear();
+  helper.collection().setSchema(Schema::createDefaultSchema(true));
+  ASSERT_TRUE(helper.indexAll({
+      flatdoc("id", "blade", "title_name", "Blade Runner", "cast_names", "Harrison Ford", "genre_s", "thriller"),
+      flatdoc("id", "fugitive", "title_name", "The Fugitive", "cast_names", "Harrison Ford", "genre_s", "thriller"),
+      flatdoc("id", "drama", "title_name", "The Fugitive", "cast_names", "Harrison Ford", "genre_s", "drama"),
+      flatdoc("id", "other", "title_name", "Blade Runner", "cast_names", "Ryan Gosling", "genre_s", "thriller")},
+      UpdateMessage::COMMIT).success);
+  constexpr std::string_view settings = R"({"instant_query":{"fields":["title_name","cast_names"],
+      "qualifiers":{"genre":{"fields":["genre_s"],"filter":true},"actor":{"fields":["cast_names"]}},
+      "relax":{"max_missing":2}}})";
+  constexpr std::string_view q = R"((blaed | fugitve) -genre:drama actor:"harrison fo)";
+  for (size_t n = 0; n <= q.size(); n++) {
+    auto typed = q.substr(0, n);
+    SCOPED_TRACE(typed);
+    auto hits = scores(run(settings, typed, true));
+    if (typed == "(blaed | fugitve" || typed == q) {
+      EXPECT_TRUE(hits.contains("blade"));
+      EXPECT_TRUE(hits.contains("fugitive"));
+    }
+    if (typed.ends_with("-genre:drama") || typed == q) {
+      EXPECT_FALSE(hits.contains("drama"));
+    }
+    if (typed == q) {
+      EXPECT_EQ(2u, hits.size());
+    }
+  }
 }
 
 TEST_F(InstantQueryTest, pointInsideAWord) {
@@ -1965,6 +2012,11 @@ TEST_F(InstantQueryTest, openQuoteIsAPhraseToTheEnd) {
   EXPECT_EQ("23", ids("-\"blade runner"));
   EXPECT_EQ("3", ids("(weapons \"the story of) a"));
   EXPECT_EQ("1", ids("runner\" blade"));  // as in simple_query no quote can open there
+  constexpr auto exactLetters = R"(,"typos":false,"spacing":false,"relax":false)";
+  EXPECT_TRUE(scores(type("((blade run", exactLetters, true)).contains("1"));
+  EXPECT_TRUE(scores(type("((blade run))", exactLetters, true)).empty());
+  EXPECT_TRUE(scores(type("(\"blade run", exactLetters, true)).contains("1"));
+  EXPECT_TRUE(scores(type("(\"blade run\")", exactLetters, true)).empty());
 }
 
 TEST_F(InstantQueryTest, unicodePhraseDelimiters) {
@@ -3309,6 +3361,9 @@ TEST_F(InstantQueryTest, adaptivePrefixLengthWithPopularity) {
   ASSERT_GT(adaptive->docList()->row_count, 0);
   EXPECT_NE("potter", rankedIds(*half).front());
   EXPECT_EQ("potter", rankedIds(*adaptive).front());
+  auto grouped = search("((har", adaptivePrefix);
+  ASSERT_OK(grouped);
+  expectSameRows(*adaptive->docList(), *grouped->docList(), "unused");
   TypoQuery::exhaustiveProximityForTests = true;
   auto exhaustive = search("har", adaptivePrefix);
   ASSERT_OK(exhaustive);

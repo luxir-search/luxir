@@ -15,13 +15,12 @@ namespace luxir {
 // Forgiving end-user query syntax: Lucene SimpleQueryParser's operators plus
 // Gmail-style fielded terms (field:value, field:"a phrase", field:(a group)).
 //
-// Every input reads as something: unbalanced parentheses, and quotes unless the
-// syntax says otherwise, are extraneous characters, mangled decorations are
-// literal text.  Specials are POSITIONAL: '+' '-' '|' act only at a clause
-// boundary, '*' and '~' only as clean trailing suffixes, and a quote opens a
-// phrase only where a value can
-// begin (a boundary, after one leading sign, or right after name:) - so can't,
-// say"hi, c++, and a|b are single terms.
+// An open group extends to the end of the input. Stray closing parentheses and
+// unclosed quotes (unless the syntax says otherwise) are extraneous. Mangled
+// decorations are literal text. Specials are POSITIONAL: '+' '-' '|' act at
+// a clause boundary, and a boundary '|' can be followed by one sign. '*' and
+// '~' act as clean trailing suffixes. A quote opens a phrase where a value can
+// begin, so can't, say"hi, c++, and a|b are single terms.
 //
 // The result says what was typed and where, not what it means: which names are
 // fields, what a value may be, and what deserves a warning are for the

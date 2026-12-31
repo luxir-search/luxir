@@ -55,16 +55,6 @@ class InputParser {
   std::string buf;  // the token or phrase being read, without escapes
   std::vector<Unit> units;
 
-  // Whether a '(' is closed depends on the quotes behind it (a ')' inside "..."
-  // closes nothing), and what a quote does depends on whether that '(' opens a
-  // group.  So each '(' is taken for a group until the end of the input proves
-  // that nothing closes it; the input then reads again with it as an extraneous
-  // character.  Two or three reads are enough for almost everything.  Input that
-  // is made to need more than MAX_READS loses all its groups.
-  static constexpr int MAX_READS = 8;
-  std::vector<size_t> open;   // the '(' read and not closed so far
-  std::vector<bool> ignored;  // by position: a '(' that nothing closes
-
 public:
   InputParser(std::string_view q, std::pmr::memory_resource& arena, SimpleQuerySyntax syntax)
       : syntax(syntax), arena(arena), cur(q) {
@@ -83,17 +73,8 @@ public:
       add({.kind = Kind::ALL, .raw = {first, first + 1}});
       return std::move(units);
     }
-    for (int reads = 1;; reads++) {
-      readRange(0);
-      if (open.empty()) return std::move(units);
-      ignored.resize(cur.size());
-      for (size_t paren : open) ignored[paren] = true;
-      if (reads + 1 == MAX_READS) ignored.assign(cur.size(), true);
-      open.clear();
-      units.clear();
-      dropWaiting();
-      cur.seek(first);
-    }
+    readRange(0);
+    return std::move(units);
   }
 
 private:
@@ -119,50 +100,57 @@ private:
                                                 : api::build::arenaStr(arena, buf);
   }
 
-  // Reads the whole input, or a group up to its ')'.  Returns whether it holds a
-  // unit that says something, as anything with a name: does.
+  // Reads the whole input, or a group up to its ')' or the end of the input.
+  // Returns whether it holds a unit that says something, as anything with a name: does.
   //
   // '+' '-' '|' are operators only at a clause boundary: the start of the
   // range, just after whitespace, or just after an opening '('.  Anywhere
   // else they are ordinary term bytes (see tokenFinished), so `+foo`/`-foo`
   // is a modifier but `a+b`/`c++`/`a|b` is one literal token, and only the
-  // FIRST leading sign is a modifier (`+-foo` = require the term "-foo").
-  // A quote opens a phrase at a boundary OR right after that one sign
-  // (-"a b" prohibits the phrase); anywhere else it is a term byte.
+  // FIRST leading sign is a modifier (`+-foo` = require the term "-foo"). One
+  // sign can also follow a boundary '|'. A quote opens a phrase at a boundary
+  // or after either operator (-"a b" prohibits the phrase).
   // Several '|' in a row are one.
   // Whitespace re-opens a boundary and drops a sign that never reached a unit.
   bool readRange(int depth) {
-    size_t outside = open.size();
+    size_t open = 0;  // excess '(' take their own ')' before the containing group can close
     bool any = false;
     bool atBoundary = true;
-    bool afterOp = false;  // one operator consumed; a value may follow
+    bool afterPipe = false;
+    bool afterSign = false;
     while (!cur.atEnd()) {
       size_t pos = cur.position();
       char c = cur.peek();
-      bool quoteOpens = std::exchange(afterOp, false) || atBoundary;
-      if (atBoundary && (c == '+' || c == '-' || c == '|')) {
+      bool signOpens = std::exchange(afterPipe, false) || atBoundary;
+      bool quoteOpens = std::exchange(afterSign, false) || signOpens;
+      if ((atBoundary && c == '|') || (signOpens && (c == '+' || c == '-'))) {
         if (c == '|') {
           while (cur.peekAt(1) == '|') cur.advance();
           add({.kind = Kind::PIPE, .raw = {pos, cur.position() + 1}});
+          afterPipe = true;
         } else {
           sign = c == '+' ? Sign::REQUIRED : Sign::PROHIBITED;
           waitingStart = pos;
+          afterSign = true;
         }
         cur.advance();
         atBoundary = false;
-        afterOp = true;
         continue;
       }
       if (c == '(') {
         // An extraneous '(' and a group without content leave the boundary
         // as it was.
-        if (readGroup(depth)) {
+        if (!canOpenGroup(depth)) {
+          open++;
+          cur.advance();
+          add({.kind = Kind::TOO_DEEP, .raw = {pos, cur.position()}});
+        } else if (readGroup(depth)) {
           any = true;
           atBoundary = false;
         }
       } else if (c == ')') {
         // Extraneous, or of a '(' beyond the depth limit: neutral for the boundary
-        if (open.size() > outside) open.pop_back();
+        if (open > 0) open--;
         else if (depth > 0) break;
         cur.advance();
       } else if (size_t quote = quoteOpens ? quoteLen(cur, c) : 0) {
@@ -184,33 +172,18 @@ private:
   // At '('.  Returns whether a group with content was read.
   bool readGroup(int depth) {
     size_t start = cur.position();
-    bool group = atGroup(depth);
     cur.advance();
-    if (isIgnored(start)) return false;
-    open.push_back(start);
-    if (!group) {
-      add({.kind = Kind::TOO_DEEP, .raw = {start, start + 1}});
-      return false;
-    }
     size_t at = units.size();
     add({.kind = Kind::GROUP, .raw = {start, start}, .head = groupHead});
     bool any = readRange(depth + 1) || !units[at].head.empty();
-    if (cur.atEnd()) return any;  // not closed: the input reads again
     units[at].value = {start + 1, cur.position()};
     units[at].members = units.size() - at - 1;
-    cur.advance();
+    cur.consume(')');
     units[at].raw.end = cur.position();
-    open.pop_back();
     return any;
   }
 
-  bool isIgnored(size_t paren) const { return !ignored.empty() && ignored[paren]; }
-
-  // Whether readGroup() will find a group at the cursor.
-  bool atGroup(int depth) const {
-    if (cur.atEnd() || cur.peek() != '(' || isIgnored(cur.position())) return false;
-    return depth + 1 < SIMPLE_QUERY_LEVELS || cur.peekAt(1) == ')';
-  }
+  static bool canOpenGroup(int depth) { return depth + 1 < SIMPLE_QUERY_LEVELS; }
 
   // At a quote that may open a phrase.
   bool readPhrase(size_t opening) {
@@ -365,7 +338,7 @@ private:
       cur.advance();
     }
     if (buf.empty()) return false;
-    if (headSize == buf.size() && !quoteDropped && atGroup(depth)) {
+    if (headSize == buf.size() && !quoteDropped && cur.peek() == '(' && canOpenGroup(depth)) {
       groupHead = readSince(start);
       waitingStart = std::min(waitingStart, start);
       return false;

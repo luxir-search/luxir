@@ -718,7 +718,7 @@ What can be typed:
 | `-dune` | only documents without it |
 | `dune \| messiah` | either one, whatever the `operator` |
 | `"dune messiah"`, `"dune messiah"~2` | the phrase, exactly or with up to two positions of slop |
-| `( ... )` | a group, which counts as one clause |
+| `( ... )` | a group. An opening `(` without a closing `)` groups everything to the end. |
 | `mess*` | words that begin so |
 | `mesiah~`, `mesiah~1` | similar words, by default with edits for the length of the word, `2` at most |
 | `title_t:dune`, `title_t:"dune messiah"`, `title_t:( ... )` | a value, a phrase or a group in one field, if `qualifiers` has the name |
@@ -727,8 +727,9 @@ What can be typed:
 
 `+`, `-` and `|` mean something only at the beginning of the input, after a space
 or after `(`, so `rock-n-roll`, `c++` and `dune|messiah` are words, and `|` needs
-a space before it. A quote opens a phrase only there too, or after a sign or a
-name. `*` and `~` count at the end of a word. A `\` makes the next character text;
+a space before it. One sign can touch the `|`, as in `dune |-messiah`. A quote
+opens a phrase at those same boundaries, or after a `|`, a sign, or a name.
+`*` and `~` count at the end of a word. A `\` makes the next character text;
 the characters that can need one are `+ - | ( ) * ~ :`, the quote delimiters and
 `\` itself. Input with every one of them escaped is searched as words: `\*:\*`
 is not every document.
@@ -749,8 +750,14 @@ the space. With `"operator": "and"`, `dune | messiah herbert` therefore means
 dune | (messiah herbert)
 ```
 
-A `-` clause beside a `|` stays an exclusion, and the `|` reaches through it:
+A `-` clause beside a `|` still excludes, and the `|` reaches through it:
 `dune | -messiah | herbert` needs `dune` or `herbert`, and excludes `messiah`.
+
+With `"operator": "and"`, an unsigned group without a name or an adjacent `|`
+counts the same as its members. `(dune messiah) herbert` needs all three words,
+and `dune (| herbert)` needs both words. `min_match` has no effect under `and`,
+including on `dune | messiah` by itself. With `"operator": "or"`, a group counts
+as one clause even before its closing `)` is typed.
 
 Such a name right before parentheses searches the group in that field. A name
 inside wins, and a sign before the name is for the whole group:
@@ -841,7 +848,7 @@ the filters beside that say nothing: `+dune | year:1965` needs `dune`.
 
 A filter has no vote of its own in `min_match`, but it can give the vote of the
 alternatives that it is one of. They are together one clause, whatever the
-`operator`. With `"min_match": 2`:
+`operator`. With the default `"operator": "or"` and `"min_match": 2`:
 
 | Input | Needs |
 |---|---|
@@ -1130,7 +1137,7 @@ in `simple_query`, by the operator's [expansion limits](#expansion-limits). Wron
 settings fail it.
 
 Inside or directly after a word, the caret makes that whole word unfinished, so
-`ultra` finds `ultrasonic`. Behind a space or a closing quote or parenthesis there
+`ultra` and `(ultra` find `ultrasonic`. Behind a space or a closing quote or parenthesis there
 is no unfinished word. A word after the caret is finished. Filter qualifiers
 match exact values. Given `typos.lengths` apply as written to the word at the
 caret too. With default lengths a corrected beginning needs one more letter

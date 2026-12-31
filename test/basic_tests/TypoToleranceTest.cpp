@@ -7165,12 +7165,18 @@ TEST_F(TypoToleranceTest, typedTextInSteps) {
             break;
           }
           case 8: {
-            q += std::format("({} {})", a, b);
+            q += std::format("+({} {})", a, b);
             auto& both = leaves.emplace_back(plain);
             place(both, a);
             place(both, b, false, true);
             break;
           }
+          case 9:
+            q += std::format("({} {})", a, b);
+            place(words, a, false, followed);
+            place(words, b, false, true);
+            follows = true;
+            break;
           default: q += a; place(words, a, false, followed); follows = true;
         }
         q += " ";

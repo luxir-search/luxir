@@ -191,6 +191,14 @@ TEST_F(SimpleQueryTest, operatorAndMinMatch) {
                 [](luxir::api::SimpleQuery& sq) { sq.min_match = 2; });
   ASSERT_EQ(1u, docs.size());
   EXPECT_TRUE(hasId(docs, "d1"));
+
+  docs = search("replicant | arnold", {"title_un", "body_un"}, [](api::SimpleQuery& sq) {
+    sq.operator_ = Operator::AND;
+    sq.min_match = 2;
+  });
+  EXPECT_EQ(2u, docs.size());
+  EXPECT_TRUE(hasId(docs, "d1"));
+  EXPECT_TRUE(hasId(docs, "d2"));
 }
 
 TEST_F(SimpleQueryTest, pipeBindsTighterThanAnd) {
@@ -964,7 +972,7 @@ protected:
              bool excluded = false) const {
     bool first = true;
     for (Unit& u : units) {
-      if (!first) out += u.pipe ? " | " : " ";
+      if (!first) out += u.pipe ? " |" : " ";
       first = false;
       if (u.sign != ' ') out += u.sign;
       if (!u.name.empty()) out += typed(u.name) + ":";
@@ -1064,19 +1072,29 @@ protected:
   Says eval(const Book& book, std::vector<std::string>& names, const std::vector<Unit>& units, int least) const {
     std::vector<Part> parts;
     bool excluded = false, excludesValue = false, reaches = false;
-    for (const Unit& u : units) {
-      if (u.sign != '-') {
-        add(book, names, u, u.pipe && reaches, parts);
-        reaches = true;
-        continue;
+    auto collect = [&](this auto&& self, const std::vector<Unit>& list) -> void {
+      for (size_t i = 0; i < list.size(); i++) {
+        const Unit& u = list[i];
+        bool pipe = u.pipe && reaches;
+        bool nextPipe = i + 1 < list.size() && list[i + 1].pipe;
+        if (all && u.sign == ' ' && u.name.empty() && !u.members.empty() && !pipe && !nextPipe) {
+          reaches = false;
+          self(u.members);
+          reaches = false;
+        } else if (u.sign != '-') {
+          add(book, names, u, pipe, parts);
+          reaches = true;
+        } else {
+          std::vector<Part> one;
+          add(book, names, u, false, one);
+          excluded |= one[0].holds;
+          excludesValue |= one[0].filter;
+          reaches = pipe;
+        }
       }
-      std::vector<Part> one;
-      add(book, names, u, false, one);
-      excluded |= one[0].holds;
-      excludesValue |= one[0].filter;
-      reaches &= u.pipe;  // '|' on both sides reaches through
-    }
-    return judge(parts, excluded, excludesValue, least);
+    };
+    collect(units);
+    return judge(parts, excluded, excludesValue, all ? 0 : least);
   }
 
   // '|' binds tighter than the space.  A filter restricts, except beside another
