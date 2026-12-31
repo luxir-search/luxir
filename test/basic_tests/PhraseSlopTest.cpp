@@ -42,8 +42,8 @@ std::vector<PhraseHit> runPhrase(TestIndex& index, Query::Context& context,
                                  std::string_view field = "body_w",
                                  float minCompetitiveScore = 0.0f) {
   PhraseQuery query(field, terms, positions, slop);
-  auto* weight = query.createWeight(context, Query::NEED_SCORES);
-  auto* scorer = weight->createScorer(index.pool, context.topReader.segments()[0]);
+  auto* weight = query.createPositionalWeight(context, Query::NEED_SCORES);
+  auto* scorer = weight->createWordScorer(index.pool, context.topReader.segments()[0]);
   std::vector<PhraseHit> hits;
   if (scorer == nullptr) return hits;
   auto phraseFreq = [&]() {

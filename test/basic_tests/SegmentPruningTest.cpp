@@ -12,11 +12,12 @@
 #include "luxir/query/CatalogSummaryView.h"
 #include "luxir/query/ForcePrepareQuery.h"
 #include "luxir/query/NumericPredicateQuery.h"
+#include "luxir/query/PhrasePrefixQuery.h"
 #include "luxir/query/PhraseQuery.h"
 #include "luxir/query/PrefixQuery.h"
 #include "luxir/query/QueryPrep.h"
 #include "luxir/query/QueryPruning.h"
-#include "luxir/query/PhraseQuery.h"
+#include "luxir/query/ReadDeclarer.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/search/FilterCache.h"
 #include "luxir/search/IndexReader.h"
@@ -25,10 +26,13 @@
 #include "luxir/store/FSDirectory.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/Uuid.h"
+#include "test/CacheTestUtils.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
 #include "test/SchemaBuilder.h"
+#include "test/StrictStorage.h"
+#include "test/TestReadScope.h"
 #include "test/TestUtils.h"
 
 using namespace luxir;
@@ -1013,7 +1017,12 @@ TEST_F(SegmentPruningTest, mismatchedFieldOffersNoProof) {
     schema.set(helper->collection());
   };
   setValueType(api::FieldDef::FieldClass::INT);
-  ASSERT_TRUE(helper->index(flatdoc("id", "one", "value", 7, "tag_s", "a"), UpdateMessage::COMMIT).success);
+  auto coldTerm = [](int i) { return std::format("t{:04}{}", i, std::string(170, (char)('a' + i % 26))); };
+  std::string coldField;
+  for (int i = 0; i < 640; ++i) coldField.append(coldTerm(i)).push_back(' ');
+  ASSERT_TRUE(helper->indexAll(std::array{flatdoc("id", "one", "value", 7, "tag_s", "a"),
+                                         flatdoc("id", "two", "tag_s", "z", "cold_w", coldField)},
+                               UpdateMessage::COMMIT).success);
   setValueType(api::FieldDef::FieldClass::DATE);
 
   std::string range = R"({"range":{"field":"value","gte":100}})";
@@ -1048,6 +1057,50 @@ TEST_F(SegmentPruningTest, mismatchedFieldOffersNoProof) {
   QueryPruning pruning;
   NumericPredicateQuery disjoint("value", 100, 200);
   EXPECT_EQ(Query::MatchState::UNKNOWN, disjoint.mayMatch(CatalogSummaryView(pruning, planning, 0)));
+
+  setValueType(api::FieldDef::FieldClass::TEXT);
+  auto writer = helper->getIndexWriter();
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  for (std::string_view tag : {"m", "a"}) {
+    SCOPED_TRACE(tag);
+    auto counts = std::make_shared<StrictStorageCounters>(minCacheChunk());
+    StrictDirectory dir(std::shared_ptr<Directory>(writer, &writer->dir), counts, StrictWholeFiles::DENY);
+    auto req = localReq(helper->getSearchEngine());
+    req->reader = std::make_shared<IndexReader>(dir, snapshot);
+    ASSERT_TRUE(req->reader->lookupField("value").mismatchedSchemaType);
+    auto json = std::format(R"({{"ops":{{"cold":{{"top_docs":{{"query":{{"match":{{"cold_w":"{}"}}}},
+                                                             "count_limit":-1,"limit":0}}}},
+         "q":{{"top_docs":{{"query":{{"boolean":{{"required":[{{"match":{{"tag_s":"{}"}}}},
+                  {{"phrase":{{"field":"value","terms":["a","b"]}}}}]}}}},
+                           "get_scores":true,"count_limit":-1,"limit":1}}}}}}}})", coldTerm(320), tag);
+    parseQueryRequest(json, req->rawRequest(), req->mr);
+    SkipStatsScope stats;
+    req->collection("prune").execute(-2);
+    EXPECT_GE(SkipStats::termReadProjections, 2);
+    if (tag == "m") {
+      ASSERT_OK(req);
+      EXPECT_EQ(0, req->getMatchCount("q"));
+    } else {
+      EXPECT_EQ("field_type_mismatch", req->errorCode());
+    }
+
+    // Declare the open quote directly, independent of schema-aware instant parsing.
+    TestReadScope scope;
+    MemPool pool;
+    Query::PlanningContext planning(pool, *req->reader);
+    std::optional<TermFactsCache> facts;
+    planning.sharedTermFacts = &facts;
+    std::string_view words[] = {"a", "b"};
+    int32_t positions[] = {0, 1, 2};
+    for (std::string_view field : {"value", "missing_w"}) {
+      TermQuery fallback(field, "c");
+      PhrasePrefixQuery quote(field, words, positions, "c", 0, 1, {}, {}, &fallback);
+      ReadDeclarer projection(std::pmr::new_delete_resource());
+      quote.validateLogical(planning);
+      EXPECT_NO_THROW(projection.root(quote, planning, Query::NEED_SCORES));
+    }
+  }
 }
 
 // Dictionary bounds cut long endpoints: a ROUNDED lower is a strict prefix of

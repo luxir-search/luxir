@@ -473,6 +473,8 @@ public:
     uint8_t segFlags() const;
     // Some segment holds the field as text written without length norms.
     bool hasNormFreeText() const;
+    // Some segment holds the common word pairs of this field.
+    bool hasCommonGrams() const;
     bool operator==(const FieldSegments&) const = default;
   };
 
@@ -535,6 +537,7 @@ private:
     Similarity::FieldStats stats;
     uint8_t segFlags = 0;  // See FieldSegmentFlags.
     bool normFreeText = false;
+    bool commonGrams = false;
     FieldType::Type type = FieldType::NONE;
     uint32_t typeParameters = 0;
     int32_t missingFrequentWords = -1;

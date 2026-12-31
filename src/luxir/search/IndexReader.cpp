@@ -1464,6 +1464,9 @@ const IndexReader::FieldTotals& IndexReader::FieldSegments::totals() const {
       fresh->segFlags |= header.segFlags;
       fresh->normFreeText |= header.type == FieldType::TEXT
           && (header.flags & FieldType::INDEX_DOCS) && !header.parts.has(FieldPart::NORMS);
+      if (!fresh->commonGrams && header.type == FieldType::TEXT && FieldType::hasPositions(header.flags)) {
+        fresh->commonGrams = segments[i].postingsReader().findOrdinal(commonGramName(name())) >= 0;
+      }
     }
     if (entry->totals.compare_exchange_strong(totals, fresh.get(),
                                                std::memory_order_release,
@@ -1489,6 +1492,10 @@ uint8_t IndexReader::FieldSegments::segFlags() const {
 
 bool IndexReader::FieldSegments::hasNormFreeText() const {
   return entry && totals().normFreeText;
+}
+
+bool IndexReader::FieldSegments::hasCommonGrams() const {
+  return entry && totals().commonGrams;
 }
 
 void IndexReader::SpaceState::buildFieldNameLists() {

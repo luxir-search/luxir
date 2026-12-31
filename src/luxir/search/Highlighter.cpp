@@ -351,6 +351,8 @@ public:
       control.check();
       std::optional<const TermsEnum::PostingsState*> state;
       for (auto* info : term.infos) if ((state = info->boundPostings(segment))) break;
+      // A cached phrase can leave its original words unbound after using pairs.
+      // Analyze the returned rows to avoid fetching the full word lists.
       if (!state) return HighlightPath::UNBOUND;
       if (!*state) continue;
       if (!(*state)->hasPositions) return HighlightPath::NO_POSITIONS;

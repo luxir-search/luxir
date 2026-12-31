@@ -32,6 +32,7 @@
 #include "luxir/query/MatchCounts.h"
 #include "luxir/query/MultiTermQuery.h"
 #include "luxir/query/ParseContext.h"
+#include "luxir/query/PhraseQuery.h"
 #include "luxir/query/PrefixPair.h"
 #include "luxir/query/ProtobufQueryParser.h"
 #include "luxir/query/QueryRegistry.h"
@@ -625,10 +626,10 @@ std::vector<int64_t> docFreqOf(Query::Context& context, const TypedWords& typed,
   if (s.kind != Spelling::Kind::SPLIT || s.begun) return docFreq;
   for (size_t f = 0; f < docFreq.size(); f++) {
     if (docFreq[f] == 0) continue;
-    auto& phrase = s.phrase(context, typed.fields[f].name);
+    auto* phrase = s.query(context, typed.fields[f].name).createWeight(context, 0);
     bool found = false;
     for (auto& segment : context.topReader.segments()) {
-      auto* scorer = phrase.createScorer(context.pool, segment);
+      auto* scorer = phrase->createScorer(context.pool, segment);
       auto* live = segment.liveDocSet();
       if (!scorer) continue;
       for (int32_t doc; !found && (doc = scorer->next()) != PostingsReader::END;) found = !live || live->get(doc);

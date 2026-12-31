@@ -25,6 +25,21 @@
 
 namespace luxir {
 
+namespace {
+
+bool catalogHasCommonGrams(const IndexReader& reader, std::string_view field) {
+  try {
+    auto lookup = reader.lookupField(field);
+    return !lookup.mismatchedSchemaType && lookup.segments.hasCommonGrams();
+  } catch (const std::runtime_error&) {
+    // Unavailable catalog evidence leaves the ordinary declaration in place.
+    // The demand reports a field error if an enclosing proof still needs it.
+    return false;
+  }
+}
+
+} // namespace
+
 void TermQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags, float) const {
   reads.term(planning, field, term, TERM_STATS | TERM_DOCS | ((flags & NEED_SCORES) ? FIELD_NORMS : 0));
 }
@@ -39,6 +54,12 @@ void TermInSetQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning
 
 void PhraseQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags, float multiplier) const {
   uint8_t products = TERM_STATS | TERM_DOCS | TERM_POSITIONS | ((flags & NEED_SCORES) ? FIELD_NORMS : 0);
+  bool residentOnly = flags & TERM_STATS_ONLY;
+  if (residentOnly || (maySelectCachedPhraseStreams(planning) && catalogHasCommonGrams(planning.topReader, field))) {
+    uint8_t pairs = planning.commonGrams && canUseCommonGrams()
+        ? TERM_STATS | TERM_DOCS | (terms.size() == 2 ? 0 : TERM_POSITIONS) : 0;
+    return reads.positional(planning, field, terms, positions, products, pairs);
+  }
   if (anchors.any()) {
     auto source = planning.topReader.requireValueEnds(field);
     if (singletonPlan(source)) products &= ~TERM_POSITIONS;
@@ -85,15 +106,27 @@ void FuzzyQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, in
 // Which terms the prefix reaches is known only after the dictionary scan.
 void PhrasePrefixQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
                                     float multiplier) const {
+  auto fallback = [&] {
+    if (planning.topReader.hasCachedBaseImages()) {
+      reads.conditionalChild(*limitFallback, planning, flags, multiplier, {ReadEdge::Role::CHILD, 1});
+    } else {
+      reads.child(*limitFallback, planning, flags, multiplier, {ReadEdge::Role::CHILD, 1});
+    }
+  };
   if (openWord) {
     openWord->declareReads(reads, planning, flags, multiplier);
-    limitFallback->declareReads(reads, planning, flags, multiplier);
+    fallback();
     return;
   }
   reads.field(planning, field, TERM_DICTIONARY | (limitFallback && (flags & NEED_SCORES) ? FIELD_NORMS : 0));
   if (!limitFallback) return;
-  limitFallback->declareReads(reads, planning, flags, multiplier);
-  for (auto term : terms) reads.term(planning, field, term, TERM_STATS | TERM_DOCS | TERM_POSITIONS);
+  fallback();
+  uint8_t products = TERM_STATS | TERM_DOCS | TERM_POSITIONS | ((flags & NEED_SCORES) ? FIELD_NORMS : 0);
+  if (planning.topReader.hasCachedBaseImages() && planning.commonGrams
+      && catalogHasCommonGrams(planning.topReader, field)) {
+    return reads.positional(planning, field, terms, positions, products, TERM_STATS | TERM_DOCS | TERM_POSITIONS);
+  }
+  for (auto term : terms) reads.term(planning, field, term, products);
 }
 
 // A range reads its parts whole where the column's bounds leave it open: the

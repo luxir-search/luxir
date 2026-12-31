@@ -20,6 +20,7 @@ namespace luxir {
 
 struct SpellingChoice;
 class MultiTermQuery;
+class PhraseQuery;
 struct CountedSplit;
 
 struct TypedSynonym {
@@ -303,10 +304,8 @@ struct Spelling {
     std::span<const int32_t> positions;
   };
   Slots slots(MemPool& pool) const;
-  // SPLIT, NEIGHBORS: finds the documents, if it is not begun. The scorers of its weight are of
-  // the class PhraseQuery::AnyScorer.
-  Query& query(Query::Context& context, std::string_view field) const;
-  Query::Weight& phrase(Query::Context& context, std::string_view field) const;
+  // SPLIT, NEIGHBORS: finds the documents, if it is not begun.
+  PhraseQuery& query(Query::Context& context, std::string_view field) const;
 };
 
 // The spellings of typed words, chosen once for a whole reader: every segment,

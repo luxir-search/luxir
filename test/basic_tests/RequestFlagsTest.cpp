@@ -188,9 +188,10 @@ TEST_F(RequestFlagsTest, explicitAndDataFacetGridsConvertGapAndOriginAtTheEdge) 
 TEST_F(RequestFlagsTest, binaryValidationRejectsUnknownPartialAndOpOnlyOverrides) {
   CollectionHelper helper;
   for (bool opLevel : {false, true}) for (auto [flags, set] : {
-      std::pair<uint64_t, uint64_t>{1, 1}, {2, 2}, {32, 0}, {0, 32},
+      std::pair<uint64_t, uint64_t>{1, 1}, {2, 2},
+      {RequestFlags::DISABLE_COMMON_GRAMS, 0}, {0, RequestFlags::DISABLE_COMMON_GRAMS},
       {uint64_t{1} << 63, 0}, {4, 0}, {0, 4}}) {
-    if (!opLevel && ((flags | set) & RequestFlags::INT64_STR)) continue;
+    if (!opLevel && ((flags | set) & (RequestFlags::INT64_STR | RequestFlags::DISABLE_COMMON_GRAMS))) continue;
     auto req = localReq(helper.getSearchEngine());
     req->topDocs("q").allQuery().limit(0);
     if (opLevel) {

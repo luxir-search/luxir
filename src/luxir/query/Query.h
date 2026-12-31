@@ -519,6 +519,8 @@ public:
   /// expensive exact-fill scorers expose the window contract only to
   /// exclusion consumers, without changing positive-side execution.
   static constexpr int32_t EXCLUSION_WINDOW_FILL = 1 << 2;
+  // An optional open-quote lead can use the term facts the request already has.
+  static constexpr int32_t TERM_STATS_ONLY = 1 << 3;
 
   static int32_t membershipWeightFlags(int32_t flags) {
     return flags & ~(NEED_SCORES | ALLOW_PRUNING);
@@ -1500,6 +1502,7 @@ public:
     FilterKeyContext filterKeyContext;
     Limits limits;
     std::vector<api::Warning>* warnings = nullptr;
+    bool commonGrams = true;
     bool quiet = false;  // see QuietScope
     std::shared_ptr<QueryPruning> pruning;
     std::shared_ptr<TermHeadsSearch> ownTermHeads;  // for planning without a request
@@ -2020,6 +2023,45 @@ public:
 #endif
                                          );
     }
+
+    CachedFieldInfo* commonGramFacts(const CachedFieldInfo& parent, bool residentOnly = false) {
+      assertTermPlanning();
+      return termFacts.commonGramFacts(parent, residentOnly);
+    }
+
+    SegmentSet commonGramSegments(const CachedFieldInfo& field, std::span<const int32_t> upper = {}) {
+      return SegmentSet::select(retainedReadMemory(), numSegments(), [&](size_t i) {
+        if (!(i % 256)) planning.termReadCheckpoint();
+        if (!consumerSegments.test(i) || (!upper.empty() && upper[i] == 0)) return false;
+        const auto* record = field.segInfos.at(i);
+        return record && record->commonGrams();
+      });
+    }
+
+    TermFactsCache::RetainedWords retainedReadMemory() { return {termFacts}; }
+    bool hasTermStats(std::string_view field, std::string_view term) const {
+      auto* facts = termFacts.findTerm(field, term);
+      return facts && !facts->unresolved;
+    }
+
+    CommonGramLookup prepareCommonGram(CachedFieldInfo& field,
+        std::string_view first, const CachedTermInfo& firstFacts,
+        std::string_view second, const CachedTermInfo& secondFacts, SegmentSet segments, bool residentOnly = false) {
+      assertTermPlanning();
+      auto pair = termFacts.lookupCommonGramPair(field, first, firstFacts, second, secondFacts, segments, residentOnly);
+#ifndef NDEBUG
+      if (verifyReadDeclarationsForTests && pair.field && pair.field->staged())
+        checkRead(field.segInfos.name(), pair.key, TERM_STATS);
+#endif
+      return pair;
+    }
+
+    void readCommonGramStats(std::span<const StreamUse> products) {
+      assertTermPlanning();
+      termFacts.bindReadBatch(products);
+    }
+
+    void bindSelectedStreams(const Query& owner, std::span<StreamUse> products);
 
     bool lookupTermStats(CachedFieldInfo& field, std::string_view term, Similarity::TermStats& result) {
       assertTermPlanning();

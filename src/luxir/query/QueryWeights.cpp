@@ -33,6 +33,7 @@
 #include "luxir/query/PrefixFrequency.h"
 #include "luxir/query/PrefixPair.h"
 #include "luxir/query/QueryStats.h"
+#include "luxir/query/ReadDeclarer.h"
 #include "luxir/query/TypoQuery.h"
 #include "luxir/query/RangeFieldQuery.h"
 #include "luxir/query/RescoreQuery.h"
@@ -402,9 +403,52 @@ Query::Weight* NumericPredicateQuery::createWeight(Context& context, int32_t fla
   }
 }
 
-Query::Weight* PhraseQuery::createWeight(Context& context, int32_t flags,
-                                         float multiplier) {
+PhraseQuery::Weight* PhraseQuery::createWeight(Context& context, int32_t flags, float multiplier) {
+  bool selectStreams = !(flags & TERM_STATS_ONLY) && maySelectCachedPhraseStreams(context.planningContext())
+      && context.topReader.field(field).hasCommonGrams();
+  auto* weight = context.pool.make<PhraseQuery::Weight>(context, *this, flags, multiplier,
+                                                        selectStreams || (flags & TERM_STATS_ONLY));
+  weight->bindCommonGrams(selectStreams);
+  return weight;
+}
+
+PhraseQuery::Weight* PhraseQuery::createPositionalWeight(Context& context, int32_t flags, float multiplier) {
   return context.pool.make<PhraseQuery::Weight>(context, *this, flags, multiplier);
+}
+
+void PhraseQuery::Weight::bindCommonGrams(bool selectStreams) {
+  if (!cachedFieldInfo || !context.planningContext().commonGrams || !query.canUseCommonGrams()) return;
+  bool residentOnly = inputFlags & TERM_STATS_ONLY;
+  if (cachedFieldInfo->staged() && !selectStreams && !residentOnly) return;
+  auto* grams = context.commonGramFacts(*cachedFieldInfo, residentOnly);
+  if (!grams || (grams->staged() && !selectStreams && !residentOnly)) return;
+  if (query.terms.size() > 2) {
+    if (words.facts.empty()) {
+      // A phrase built from term sets can still have a single term in each slot.
+      auto facts = context.retainedReadMemory().make_span<CachedTermInfo*>(query.terms.size());
+      for (size_t i = 0; i < facts.size(); ++i) facts[i] = wordFacts(i);
+      cover.plan(context, *cachedFieldInfo, {facts, words.keys, words.positions}, grams);
+    } else {
+      cover.plan(context, *cachedFieldInfo, words, grams, residentOnly, selectStreams ? &query : nullptr, needsScores());
+    }
+    return;
+  }
+  auto pair = context.prepareCommonGram(*grams, query.terms[0], *wordFacts(0),
+                                        query.terms[1], *wordFacts(1), context.consumers().entry, residentOnly);
+  if (pair.term && pair.field->staged()) {
+    if (!residentOnly) {
+      const StreamUse stats{pair.field, pair.term, pair.key, nullptr, TERM_STATS};
+      context.readCommonGramStats(std::span(&stats, 1));
+    }
+    if (!pair.term->termStats.docFreq) pair.term = nullptr;
+  }
+  commonGramSegments = pair.covered;
+  if (context.planningContext().profiles) cover.profilePair(context, *cachedFieldInfo, query.terms, pair);
+  if (selectStreams) cover.bindPairStreams(context, query, *cachedFieldInfo, words, needsScores(), pair);
+  if (pair.term) {
+    commonGramWeight = context.pool.make<TermQuery::Weight>(
+        context, query, inputFlags, *cachedFieldInfo, *pair.term, FieldBm25{simScorer, normFreeScorer});
+  }
 }
 
 std::vector<PhrasePrefixQuery::Expansion> PhrasePrefixQuery::expand(
@@ -584,10 +628,13 @@ Query::Weight* PhrasePrefixQuery::createWeight(
     Context& context, int32_t flags, float multiplier) {
   const auto& plan = logicalRewrite(context);
   if (auto* rewritten = plan.query) {
+    ReadEdge edge{ReadEdge::Role::CHILD, rewritten == limitFallback ? 1u : 0u};
 #ifndef NDEBUG
     if (context.logicalValidationActive()) rewritten->validateLogical(context.planningContext(), multiplier);
+    if (auto* verification = ReadVerification::active(); verification && rewritten != limitFallback && rewritten != openWord)
+      verification->declareGeneratedChild(*rewritten, context.planningContext(), flags, multiplier, edge);
 #endif
-    return context.buildChildWeight(*this, *rewritten, flags, multiplier);
+    return context.buildChildWeight(*this, *rewritten, flags, multiplier, edge);
   }
   auto* info = context.getCachedFieldInfo(field);
   if (!info) {

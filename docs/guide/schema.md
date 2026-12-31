@@ -1175,11 +1175,12 @@ into it.
 
 ### Common word pairs
 
-Set `"common_grams": 1500` on a text field with indexed positions to store
-the pairs of everyday words that stand next to each other, such as `of the`.
-`1500` targets words that occur roughly once per 1,500 indexed words in the
-segment. A larger number covers more words. The setting must be a positive
-integer, inherits from the parent when omitted, and defaults to off.
+Set `"common_grams": 1500` on a text field with indexed positions to speed up
+exact phrases made of everyday words, such as `"of the"`, and the finished
+words in an open quote while someone is typing. `1500` targets words that
+occur roughly once per 1,500 indexed words in the segment. A larger number
+covers more words. The setting must be a positive integer, inherits from the
+parent when omitted, and defaults to off.
 
 On articles, `1500` added about 6% to index size and 10 to 15% to indexing
 CPU. At `3000` those costs were about 10% and 17 to 22%. On millions of titles,
@@ -1187,7 +1188,11 @@ CPU. At `3000` those costs were about 10% and 17 to 22%. On millions of titles,
 change in load time.
 
 New segments get pairs at flush. Existing segments pick them up as ordinary
-merges rewrite them with the option enabled.
+merges rewrite them with the option enabled. Searches use regular word
+positions where pairs are unavailable. Matches, exact counts, and phrase and
+open quote scores stay the same. A count requested as an estimate may become
+exact. Adding three or more clause scores can round differently in the last
+bit, which can affect hits right at a `min_score` cutoff.
 
 Inspect the stored pairs by naming `title__cgram_` explicitly, or
 `title__en__cgram_` for `title__en`. Each pair is one term, such as `of the`,
@@ -1196,7 +1201,11 @@ merge. Use a phrase on `title` to find all occurrences. The pair field shares
 its parent's document presence in segments that have a pair record.
 
 Check `_stats?field_bytes=true` for the pair field's storage and coverage. See
-[Per-field storage](operations.md#per-field-storage) for the counters.
+[Per-field storage](operations.md#per-field-storage) for the counters. Set
+`"profile": true` on a search to see the selected word and pair slots under
+`common_grams` for each segment. An `absent` note gives the pair that proved
+there were no phrase matches. Use the search flag `disable_common_grams` to
+compare timings on the same index.
 
 ### BM25 parameters
 

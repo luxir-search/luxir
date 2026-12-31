@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "TermFactsCache.h"
 #include "SegmentMask.h"
+#include "luxir/schema/GeneratedFieldName.h"
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
@@ -68,6 +69,53 @@ bool TermFactsCache::hasCachedParts(const CachedFieldInfo& field) {
     if (auto* info = field.segInfos.at(i); info && cachedParts(reader.segments()[i].postingsReader(), *info)) return true;
   }
   return false;
+}
+
+CachedFieldInfo* TermFactsCache::commonGramFacts(const CachedFieldInfo& parent, bool residentOnly) {
+  if (!parent.segInfos.hasCommonGrams()) return nullptr;
+  auto name = commonGramName(parent.segInfos.name());
+  if (residentOnly) {
+    auto it = fieldInfoMap.find(name);
+    return it != fieldInfoMap.end() && !it->second.unresolved() && it->second.segInfos.exists()
+        ? &it->second : nullptr;
+  }
+  auto segments = reader.field(name);
+  return segments.exists() ? getCachedFieldInfo(segments.name()) : nullptr;
+}
+
+CommonGramLookup TermFactsCache::lookupCommonGramPair(CachedFieldInfo& field,
+    std::string_view first, const CachedTermInfo& firstFacts,
+    std::string_view second, const CachedTermInfo& secondFacts, SegmentSet consumers, bool residentOnly) {
+  using Grams = field_parts::CommonGrams;
+  if (!Grams::eligible(first) || !Grams::eligible(second)) return {};
+  auto covered = SegmentSet::select(RetainedWords{*this}, numSegments(), [&](size_t i) {
+    if (!(i % 256)) checkpoint();
+    if (!consumers.test(i)) return false;
+    auto* record = field.segInfos.at(i);
+    auto* part = record ? record->commonGrams() : nullptr;
+    if (!part) return false;
+    auto* left = firstFacts.statsState(i);
+    auto* right = secondFacts.statsState(i);
+    return left && right && Grams::covers(part, left->totalTermFreq, first)
+        && Grams::covers(part, right->totalTermFreq, second);
+  });
+  if (covered.none()) return {};
+  char buffer[PackedTerm::MAX_BYTES];
+  auto key = (std::string_view)Grams::key(buffer, first, second);
+  auto found = field.termInfos.find(key);
+  if (residentOnly && (found == field.termInfos.end() || found->second.unresolved)) return {};
+  if (found != field.termInfos.end()) {
+    key = found->first;
+  } else {
+    auto* owned = allocRetained(key.size(), alignof(char), "common gram key");
+    std::memcpy(owned, key.data(), key.size());
+    key = {owned, key.size()};
+  }
+  // A direct query on the pair field can have declared the pair without looking it up yet.
+  if (!field.staged()) return {covered, getCachedTerminfo(field, key, TERM_STATS), &field, key};
+  auto [node, inserted] = field.termInfos.try_emplace(key);
+  if (inserted) node->second.unresolved = true;
+  return {covered, &node->second, &field, key};
 }
 
 TermFactsCache::~TermFactsCache() {
@@ -167,6 +215,7 @@ CachedTermInfo* TermFactsCache::bindStaged(CachedFieldInfo& field, std::string_v
       root->phraseTermMissing |= info.termStats.docFreq == 0;
     }
   }
+  if (products == TERM_STATS) return info.termStats.docFreq ? &info : nullptr;
   if (defer) {
     if (use->settled() && !collect) {
       auto effective = use->consumers(pool);
@@ -224,7 +273,7 @@ void TermFactsCache::bindProducts(TermReadUse& root) {
   auto products = std::span(root.products.data(), root.products.size());
 #ifndef NDEBUG
   for (const auto& product : products) {
-    if (product.declaration) product.declaration->checkProducts(product.wanted, product.membership->consumers(pool));
+    if (product.declaration) product.declaration->checkProducts(product.wanted, product.consumers(pool));
   }
 #endif
   std::span<DocSet*> windows;
@@ -244,13 +293,36 @@ void TermFactsCache::bindProducts(TermReadUse& root) {
     }
   }
   size_t resident = windows.empty() ? TermReadResolver::tryProducts(*scope, *this, root) : 0;
+  if (windows.empty()) return bindReadBatch(products.subspan(resident));
   for (auto& product : products.subspan(resident)) {
-    auto segments = product.membership->consumers(pool);
+    auto segments = product.consumers(pool);
     if (product.term && product.term != lead && !windows.empty()) {
       segments = SegmentSet::select(pool, numSegments(), [&](size_t i) { return segments.test(i) && !windows[i]; });
     }
     if (product.term) bindKnown(*product.field, product.key, *product.term, product.wanted, segments);
     else bindNorms(*product.field, segments);
+  }
+}
+
+void TermFactsCache::bindReadBatch(std::span<const StreamUse> products) {
+  if (products.empty()) return;
+  const auto& first = products.front();
+  if (products.size() == 1) {
+    auto segments = first.consumers(pool);
+    if (first.term) bindKnown(*first.field, first.key, *first.term, first.wanted, segments);
+    else bindNorms(*first.field, segments);
+    return;
+  }
+  auto* scope = currentReadScope();
+  if (!scope) throw std::logic_error("cached products require a bound ReadScope");
+  while (TermReadResolver::bindTerm(*scope, *this, products) == TermReadResolver::BindResult::NeedsBatch) {
+    // The shared first miss reads all of them, and not only the one that names it.
+    for (const auto& product : products) {
+      if (product.term) extendDemand(product.term->coldState(pool), product.wanted, product.consumers(pool));
+      else extendDemand(product.field->coldState(pool), product.wanted, product.consumers(pool));
+    }
+    auto onMiss = std::exchange(batch->onMiss, nullptr);
+    onMiss(batch->owner, {*this, *first.field, first.term, first.consumers(pool), first.wanted});
   }
 }
 

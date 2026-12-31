@@ -243,14 +243,14 @@ Query::Scorer* PhraseQuery::Weight::buildMarkedScorer(
   }
   if (omitPositions) {
     if (!needsScores()) return build.template operator()<DocsOnlyEnum, false>([&](int32_t slot) {
-      return cachedTermInfos[slot]->useDocsEnum<DocsEnumTier::DOCS>(targetPool, segment);
+      return words.facts[slot]->useDocsEnum<DocsEnumTier::DOCS>(targetPool, segment);
     });
     return build.template operator()<DocsFreqEnum, false>([&](int32_t slot) {
-      return cachedTermInfos[slot]->useDocsEnum<DocsEnumTier::FREQS>(targetPool, segment);
+      return words.facts[slot]->useDocsEnum<DocsEnumTier::FREQS>(targetPool, segment);
     });
   }
   auto open = [&](int32_t slot) {
-    auto* docs = cachedTermInfos[slot]->useDocsEnum<DocsEnumTier::POSITIONS>(targetPool, segment);
+    auto* docs = words.facts[slot]->useDocsEnum<DocsEnumTier::POSITIONS>(targetPool, segment);
     if (docs) addPositions(query.terms[slot], *docs);
     return docs;
   };
