@@ -800,11 +800,11 @@ public:
         [this](int64_t i) { return fusedList[i].second; },
         totalHits,
         op.fusionProto.fields,
-        op.fusionProto.batch_size,
-        op.fusionProto.offset,
+        op.fusionProto.batch_size.value_or(0),
+        op.fusionProto.offset.value_or(0),
         op.needsCount(),
-        op.fusionProto.get_scores,
-        op.fusionProto.document_format,
+        op.fusionProto.get_scores.value_or(false),
+        op.fusionProto.document_format.value_or(api::DocFormat::DEFAULT),
         // Ranked by the fused score: _sort_ is that score.
         emission, {}, false, false, rowColumns(), op.decorators, nullptr);
     }
@@ -813,7 +813,7 @@ public:
     // requested.
     std::vector<ExtraColumn> rowColumns() {
       auto columns = op.rowColumns();
-      if (thisOp().fusionProto.explain_sources) {
+      if (thisOp().fusionProto.explain_sources.value_or(false)) {
         columns.push_back({SOURCES_COLUMN, {},
             [this](SearchResponse&, std::span<const segdoc> docs, std::span<const uint32_t> rows,
                    std::span<const float>, std::span<api::Val> values, RequestMemResource& mr) {

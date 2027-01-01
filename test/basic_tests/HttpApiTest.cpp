@@ -3434,6 +3434,8 @@ TEST_F(HttpApiTest, searchUrlOverlayScalarGrammars) {
   EXPECT_EQ(7, *td["limit"].get_if<int64_t>());
   EXPECT_EQ(-2, *td["offset"].get_if<int64_t>());
   EXPECT_EQ(5, *td["batch_size"].get_if<int64_t>());
+  ASSERT_NE(nullptr, td["get_scores"].get_if<bool>());
+  EXPECT_FALSE(*td["get_scores"].get_if<bool>());
   EXPECT_EQ("columns", *td["document_format"].get_if<std::string>());
   EXPECT_EQ(-1, *td["count_limit"].get_if<int64_t>());
   auto* sorts = td["sort"].get_if<glz::generic_i64::array_t>();

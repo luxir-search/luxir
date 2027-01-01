@@ -643,7 +643,7 @@ TEST_F(ExprParserTest, functionBooleanAndLists) {
   const auto* sq = std::get_if<api::SimpleQuery>(
       &parse("simple_query(dune messiah, fields=[title^3, body], operator=AND)")->kind);
   ASSERT_NE(nullptr, sq);
-  EXPECT_EQ("dune messiah", sq->q);
+  EXPECT_EQ("dune messiah", sq->q.value_or(std::string_view{}));
   ASSERT_EQ(2u, sq->fields.size());
   EXPECT_EQ("title", sq->fields[0].field);
   EXPECT_EQ(3.0f, sq->fields[0].weight);
@@ -660,12 +660,12 @@ TEST_F(ExprParserTest, qualifiersAreAListOfNames) {
                  "simple_query(title:dune, fields=[body], qualifiers=$names)"}) {
     const auto* sq = std::get_if<api::SimpleQuery>(&parse(q)->kind);
     ASSERT_NE(nullptr, sq) << q;
-    EXPECT_EQ("title:dune", sq->q);
+    EXPECT_EQ("title:dune", sq->q.value_or(std::string_view{}));
     ASSERT_EQ(std::size(NAMES), sq->qualifiers.size()) << q;
     for (size_t i = 0; i < std::size(NAMES); i++) {
       EXPECT_EQ(NAMES[i], sq->qualifiers[i].first);
       EXPECT_TRUE(sq->qualifiers[i].second.fields.empty());
-      EXPECT_FALSE(sq->qualifiers[i].second.filter);
+      EXPECT_FALSE(sq->qualifiers[i].second.filter.value_or(false));
     }
   }
   expectContains(parseErr("simple_query(x, fields=[body], qualifiers={title: {filter: true}})"), "use the structured form");
@@ -680,7 +680,7 @@ TEST_F(ExprParserTest, functionVarArgs) {
   const auto* sq =
       std::get_if<api::SimpleQuery>(&parse("simple_query($input, fields=[title])")->kind);
   ASSERT_NE(nullptr, sq);
-  EXPECT_EQ("+dune -messiah", sq->q);
+  EXPECT_EQ("+dune -messiah", sq->q.value_or(std::string_view{}));
 }
 
 TEST_F(ExprParserTest, typosArgument) {
@@ -720,7 +720,7 @@ TEST_F(ExprParserTest, instantQuery) {
       "instant_query($input, fields=[title^2, {field: body, spacing: true}], qualifiers=[title], "
       "typos=[4,8], spacing=false, optional_between=[and], tie=0.1, proximity={missing: false}, "
       "popularity={field: count, reference: 100}, recency={field: released_dt, half_life: 365d})")->kind);
-  EXPECT_EQ("dune (mess", query.q);
+  EXPECT_EQ("dune (mess", query.q.value_or(std::string_view{}));
   EXPECT_EQ(2u, query.fields.size());
   EXPECT_EQ(2u, query.typos->lengths->v.size());
   EXPECT_EQ(0.1f, query.tie);

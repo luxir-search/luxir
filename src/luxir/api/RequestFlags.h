@@ -37,6 +37,20 @@ struct RequestFlags {
   static constexpr std::array<std::string_view, 4> DATE_NAMES{
       "date_native", "date_iso", "date_ms", "date_ns"};
 
+  // An operation inherits a flag and can clear it with `off`. Without `off` the
+  // flag is for the whole request.
+  struct BooleanFlag {
+    uint64_t bit;
+    std::string_view on;
+    std::string_view off;
+  };
+  static constexpr std::array<BooleanFlag, 4> BOOLEAN_FLAGS{{
+      {INT64_STR, "int64_str", {}},
+      {NO_COMMON_GRAMS, "no_common_grams", {}},
+      {ESTIMATE_COUNT, "estimate_count", "no_estimate_count"},
+      {DECIMAL_SCALED, "decimal_scaled", "no_decimal_scaled"},
+  }};
+
   static constexpr Level levelOf(const api::SearchRequest&) { return Level::REQUEST; }
   static constexpr Level levelOf(const api::SearchOp&) { return Level::OP; }
 
@@ -70,32 +84,17 @@ struct RequestFlags {
                              Level level = Level::REQUEST) {
     Override out;
     for (auto name : names) {
-      if (name == "decimal_scaled") {
-        if (out.flagsSet & DECIMAL_SCALED) throw RequestError("duplicate decimal_scaled flag");
-        out.flags |= DECIMAL_SCALED;
-        out.flagsSet |= DECIMAL_SCALED;
-        continue;
+      bool boolean = false;
+      for (auto [bit, on, off] : BOOLEAN_FLAGS) {
+        if (name != on && (off.empty() || name != off)) continue;
+        if (off.empty() && level == Level::OP) throw RequestError(std::string(on) + " is request-level only");
+        if (out.flagsSet & bit) throw RequestError("duplicate " + std::string(on) + " flag");
+        if (name == on) out.flags |= bit;
+        out.flagsSet |= bit;
+        boolean = true;
+        break;
       }
-      if (name == "int64_str") {
-        if (level == Level::OP) throw RequestError("int64_str is request-level only");
-        if (out.flagsSet & INT64_STR) throw RequestError("duplicate int64_str flag");
-        out.flags |= INT64_STR;
-        out.flagsSet |= INT64_STR;
-        continue;
-      }
-      if (name == "estimate_count") {
-        if (out.flagsSet & ESTIMATE_COUNT) throw RequestError("duplicate estimate_count flag");
-        out.flags |= ESTIMATE_COUNT;
-        out.flagsSet |= ESTIMATE_COUNT;
-        continue;
-      }
-      if (name == "no_common_grams") {
-        if (level == Level::OP) throw RequestError("no_common_grams is request-level only");
-        if (out.flagsSet & NO_COMMON_GRAMS) throw RequestError("duplicate no_common_grams flag");
-        out.flags |= NO_COMMON_GRAMS;
-        out.flagsSet |= NO_COMMON_GRAMS;
-        continue;
-      }
+      if (boolean) continue;
       size_t mode = 0;
       for (; mode < DATE_NAMES.size(); mode++) if (DATE_NAMES[mode] == name) break;
       if (mode == DATE_NAMES.size()) {
@@ -113,10 +112,10 @@ struct RequestFlags {
   static std::vector<std::string_view> names(uint64_t flags, uint64_t flagsSet) {
     std::vector<std::string_view> out;
     if (flagsSet & DATE_MASK) out.push_back(dateName(flags));
-    if (flags & flagsSet & INT64_STR) out.push_back("int64_str");
-    if (flags & flagsSet & ESTIMATE_COUNT) out.push_back("estimate_count");
-    if (flags & flagsSet & DECIMAL_SCALED) out.push_back("decimal_scaled");
-    if (flags & flagsSet & NO_COMMON_GRAMS) out.push_back("no_common_grams");
+    for (auto [bit, on, off] : BOOLEAN_FLAGS) {
+      if (flags & flagsSet & bit) out.push_back(on);
+      else if ((flagsSet & bit) && !off.empty()) out.push_back(off);
+    }
     return out;
   }
 

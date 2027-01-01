@@ -474,7 +474,7 @@ public:
         }
         // With limit 0 there are no ordinary buckets for it to choose, but
         // sum_other_counts still counts only the terms it keeps.
-        if (resolvedTermFilter && (limit != 0 || fieldFacet.sum_other_counts)) {
+        if (resolvedTermFilter && (limit != 0 || fieldFacet.sum_other_counts.value_or(false))) {
           termFilter = &*resolvedTermFilter;
         }
       }
@@ -2695,7 +2695,7 @@ public:
     if (inputDomain != nullptr || bucketDomain != nullptr || needsStructuralScope) return nullptr;
     if (countDistinct != nullptr || context.stringColumn == nullptr || ordMap == nullptr
         || !subOps.empty() || !inlineSubOps.empty() || !fieldFacet.sort.empty()
-        || fieldFacet.sum_other_counts) {
+        || fieldFacet.sum_other_counts.value_or(false)) {
       return nullptr;
     }
     for (const auto& bucket : context.stringColumn->buckets) {

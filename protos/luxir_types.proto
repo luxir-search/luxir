@@ -176,9 +176,9 @@ message Collapse {
     GROUP = 1;  // Preserve present tuple components and tag missing ones as null.
     DROP = 2;   // Exclude documents missing any component.
   }
-  MissingPolicy missing = 2;
+  optional MissingPolicy missing = 2; // Default EXPAND.
   repeated SortSpec head_sort = 3; // Display member order; defaults to the list sort.
-  bool get_count = 4; // Count members of each returned group in the finalized match set.
+  optional bool get_count = 4; // Count members of each returned group in the finalized match set. Default false.
   // Per-group operations on matching members; facet count units start at docs.
   // Explicit group units still resolve to this nearest enclosing collapse.
   map<string, SearchOp> ops = 5;
@@ -196,7 +196,7 @@ message Collapse {
 // A document cap, applied before paging in the list's ordinary rank order.
 message Diversify {
   repeated string field = 1; // One field or an exact tuple, as in Collapse.
-  Collapse.MissingPolicy missing = 3;
+  optional Collapse.MissingPolicy missing = 3; // Default EXPAND.
   string owner = 4;          // "/", "..": cap child rows per owner row, as in Collapse.owner.
   oneof kind {
     int64 max_per_key = 2; // Positive cap; keeps each key's best documents.
@@ -226,7 +226,7 @@ message TopDocs {
   // many ranked matches, then return up to limit (-1: all remaining; 0: none).
   // Each response DocList.offset is the absolute rank of that batch's first
   // row, or the requested offset for an empty page. Ignored as a Fusion source.
-  int64 offset = 3;
+  optional int64 offset = 3; // Default 0.
 
   // Maximum documents to return. Unset = 10; 0 = none; -1 = all remaining.
   optional sint64 limit = 4;
@@ -237,7 +237,7 @@ message TopDocs {
   // valid for every nonzero value. Must be >= -2. Ops, collapse, diversify,
   // field sorts, nested lists and limit 0 retain exact counting.
   optional sint64 count_limit = 5;
-  bool get_scores = 6;          // return the relevancy score for each document returned
+  optional bool get_scores = 6;          // Return relevance scores. Default false.
 
   // Fields to return for each document.  Empty returns every retrievable field
   // (stored or column-backed; not vectors or engine fields such as _version_),
@@ -259,8 +259,8 @@ message TopDocs {
   // Maximum documents per streaming batch. Nonpositive = default (100);
   // the server caps positive values at 256. More documents produce more
   // batches. Ignored beneath a facet bucket, where all rows return together.
-  int32 batch_size = 9;
-  DocFormat document_format = 10;  // placement of returned fields: rows, columns, or adaptive (see DocFormat)
+  optional int32 batch_size = 9;
+  optional DocFormat document_format = 10;  // placement of returned fields: rows, columns, or adaptive (see DocFormat)
 
   Diversify diversify = 12; // Incompatible with collapse; found counts capped documents.
   Collapse collapse = 11; // limit, offset and found count groups; found_docs counts eligible documents.
@@ -297,7 +297,7 @@ message MatchedQueries {
   repeated string names = 1;
   // Report a map of name to that clause's own score instead of a list of
   // names; both are ordered by name. A document matching none has no value.
-  bool scores = 2;
+  optional bool scores = 2; // Default false.
 }
 
 // Highlight matches in the stored text of returned documents.
@@ -313,7 +313,7 @@ message Highlight {
   optional string pre_tag = 5;       // Default "<em>". TAGGED only.
   optional string post_tag = 6;      // Default "</em>". TAGGED only.
   optional bool escape_html = 7;     // Default true. TAGGED only.
-  Format format = 8;
+  optional Format format = 8; // Default TAGGED.
 }
 
 // Hybrid-search fusion: run several source queries (each a full TopDocs spec)
@@ -357,17 +357,17 @@ message Fusion {
   // sizes: paging cannot reach beyond the union of their ranked windows.
   // Each response DocList.offset is the absolute rank of that batch's first
   // row, or the requested offset for an empty page.
-  int64 offset = 4;
+  optional int64 offset = 4; // Default 0.
   // Match count: unset or 0 omits found; -1 requests exact; -2 permits an
   // estimate; positive N permits a lower bound. Fusion always supplies an exact
   // count, which is valid for -2, N and an unset count_limit under the
   // estimate_count flag. Counts eligible groups with collapse, otherwise
   // source-union documents. Must be >= -2.
   optional sint64 count_limit = 5;
-  bool get_scores = 6;
+  optional bool get_scores = 6; // Default false.
   repeated string fields = 7;   // as TopDocs.fields: empty returns every retrievable field, '*' patterns expand
-  int32 batch_size = 8; // same batching rules as TopDocs.batch_size
-  DocFormat document_format = 9;  // placement of returned fields: rows, columns, or adaptive (see DocFormat)
+  optional int32 batch_size = 8; // same batching rules as TopDocs.batch_size
+  optional DocFormat document_format = 9;  // placement of returned fields: rows, columns, or adaptive (see DocFormat)
 
   // Collapse the fused document list before paging. Source windows never refill.
   // found counts eligible groups; found_docs counts eligible fused documents.
@@ -396,7 +396,7 @@ message Fusion {
   // raw score; null for a field-sorted source), normalized (linear: the
   // normalized score; rrf: 1 / (k + rank), before the weight) and rank (the
   // 1-based rank in the source's ranked list).
-  bool explain_sources = 29;
+  optional bool explain_sources = 29; // Default false.
 
   // As TopDocs.highlight, over the union of the enabled sources' queries.
   Highlight highlight = 30;
@@ -491,9 +491,9 @@ message LinearFusion {
     SKIP = 1;   // the source is left out of the document's combination
     VALUE = 2;  // x_s = missing_value
   }
-  Normalization normalization = 1;  // unset selects MIN_MAX
-  Combination combination = 7;      // unset selects SUM
-  Missing missing = 8;              // unset selects ZERO
+  optional Normalization normalization = 1;  // unset selects MIN_MAX
+  optional Combination combination = 7;      // unset selects SUM
+  optional Missing missing = 8;              // unset selects ZERO
   // The VALUE contribution, required with VALUE and rejected otherwise:
   // finite and within float range.
   optional double missing_value = 9;
@@ -513,7 +513,7 @@ message LinearFusion {
 // One source's normalization in LinearFusion.per_source; the fields mean
 // what the LinearFusion fields of the same names mean.
 message SourceNormalization {
-  LinearFusion.Normalization normalization = 1;  // unset selects MIN_MAX
+  optional LinearFusion.Normalization normalization = 1;  // unset selects MIN_MAX
   optional double min = 2;       // FIXED lower bound
   optional double max = 3;       // FIXED upper bound
   optional double scale = 4;     // SIGMOID: finite and > 0; unset selects 1
@@ -1214,7 +1214,7 @@ message ExprQuery {
 // year:1980..1989. Missing ends and '*' range ends are open. A four-digit DATE
 // value denotes a calendar year, including as a bound or a quoted value.
 message SimpleQuery {
-  string q = 1;  // the raw user input
+  optional string q = 1;  // the raw user input
 
   // The fields unfielded (bare) terms search; scores sum across fields, each
   // multiplied by its field's weight. A field typed as field:value has weight
@@ -1232,7 +1232,7 @@ message SimpleQuery {
   // AND operator even with only a | b). With spacing enabled, a word that a
   // field splits counts as its parts, so wi-fi can count as two, and the number
   // is at most that of the clauses.
-  int32 min_match = 4;
+  optional int32 min_match = 4; // Default 0.
 
   // The names that name:value syntax may use. Empty = none: every other name is
   // literal text, never an error. A name without a value is omitted, with a
@@ -1266,7 +1266,7 @@ message SimpleQuery {
   // each field's; the same names as Match.analyzer. Clauses on other field
   // types are unaffected. Prefix and fuzzy terms keep the field's
   // normalization.
-  string analyzer = 6;
+  optional string analyzer = 6;
 
   // Also finds plain words spelled a little differently. Quoted text, filters,
   // excluded words and values of string and id fields are matched as typed.
@@ -1344,7 +1344,7 @@ message InstantQuery {
   // The raw user input. A quote that is not closed yet is a phrase to the end,
   // and a '-' before a digit, before '.' and a digit, or before a plain word
   // at the very beginning is part of the word.
-  string q = 1;
+  optional string q = 1;
 
   // What words without a name of their own search, as SimpleQuery.fields.
   // Required and non-empty. If none has a weight, the order says which counts
@@ -1362,7 +1362,7 @@ message InstantQuery {
   map<string, Qualifier> qualifiers = 4;
 
   // As SimpleQuery.analyzer.
-  string analyzer = 5;
+  optional string analyzer = 5;
 
   // As in SimpleQuery, but unset = true. Explicit lengths apply as given
   // to the word at the caret too.
@@ -1640,7 +1640,7 @@ message Qualifier {
   // min_match, but it can give the vote of such alternatives, which are together
   // one clause. A value that none of the fields can read is literal text.
   // A trailing '*' matches a beginning in STRING, ID and INT fields.
-  bool filter = 2;
+  optional bool filter = 2; // Default false.
 
   // For a STRING filter, also try letter case and then the closest values.
   // Letter case is tried even for words protected from edits. For a scoring
@@ -1696,8 +1696,8 @@ message TermFilter {
   // modulo num_partitions equals partition, so num_partitions requests with
   // partition 0..num_partitions-1 together return every term once. Unset when
   // num_partitions is 0; otherwise partition must be below num_partitions.
-  uint32 partition = 6;
-  uint32 num_partitions = 7;
+  optional uint32 partition = 6; // Default 0.
+  optional uint32 num_partitions = 7; // Default 0 (no partition filter).
 }
 
 // Buckets of distinct field values, using the field's value binding.
@@ -1719,7 +1719,7 @@ message FieldFacet {
   // STRING/ID/TEXT also accept 0 to include indexed terms absent from the domain.
   // INT/DATE/FLOAT/DOUBLE require a positive value when set.
   optional int64 mincount = 3;
-  bool missing = 4; // Return the count without a value, in the chosen count unit.
+  optional bool missing = 4; // Return the count without a value, in the chosen count unit. Default false.
 
   // Order of the ordinary buckets. Each key's expr is `count` (the bucket
   // count), `val` (the bucket value), or the name of a metric sub-operation;
@@ -1734,7 +1734,7 @@ message FieldFacet {
   // buckets missing from the ordinary page append in input order with exact
   // counts, even below mincount or absent from the index. Null is an error.
   Val selected = 7;
-  SelectionMode selection_mode = 8; // ALL requires a nonempty selection
+  optional SelectionMode selection_mode = 8; // Default ANY. Neither mode narrows an empty selection.
 
   // Unset inherits a parent facet's measure, or counts groups beneath a
   // collapsed list; entering group ops defaults to docs. Explicit GROUPS uses
@@ -1759,7 +1759,7 @@ message FieldFacet {
   Val after = 12;
 
   // Return FacetResult.sum_other_counts.
-  bool sum_other_counts = 13;
+  optional bool sum_other_counts = 13; // Default false.
 }
 
 // Buckets of value tuples, one key per source, for paging through every
@@ -1845,7 +1845,7 @@ message RangeFacet {
     CalendarGap calendar_gap = 10; // civil gap for DATE fields only
   }
   optional int64 mincount = 5; // minimum bucket count; unset = 0; must be >= 0
-  bool missing = 6; // Return the count without a value, in the chosen count unit.
+  optional bool missing = 6; // Return the count without a value, in the chosen count unit. Default false.
   map<string, SearchOp> ops = 8;  // sub-facets or search operations performed per bucket
   string time_zone = 9; // empty inherits SearchRequest.time_zone; DATE fields only; LOCAL_DATE ignores it
 
@@ -1853,7 +1853,7 @@ message RangeFacet {
   // are returned even below mincount. Null, nongenerated bounds, and duplicate
   // bounds after coercion are errors. Not supported with DATA bounds.
   Val selected = 11;
-  SelectionMode selection_mode = 12; // same filtering rules as FieldFacet; see SelectionMode
+  optional SelectionMode selection_mode = 12; // same filtering rules as FieldFacet; see SelectionMode. Default ANY.
   optional FieldFacet.CountUnit count_unit = 13; // Inherits the parent measure; GROUPS uses the nearest collapse.
   Collapse count_distinct = 14; // Exact distinct keys; same specification as Collapse.
 
@@ -1875,7 +1875,7 @@ message RangeFacet {
     // span including widening and empty interior cells; use a larger gap.
     DATA = 1;
   }
-  Bounds bounds = 15;
+  optional Bounds bounds = 15; // Default EXPLICIT.
 
   // DATA fixed gaps only; rejected with calendar_gap. Default 0. For INT,
   // FLOAT and DOUBLE, fences are origin + k * gap from a global integer k.
@@ -1896,7 +1896,7 @@ message QueryFacet {
   repeated QueryBucket buckets = 1; // required, nonempty; response order = request order
   map<string, SearchOp> ops = 6; // sub-ops per bucket
   Val selected = 7; // bucket name or array of distinct existing names; null is an error
-  SelectionMode selection_mode = 8; // same filtering rules as FieldFacet; see SelectionMode
+  optional SelectionMode selection_mode = 8; // same filtering rules as FieldFacet; see SelectionMode. Default ANY.
   optional FieldFacet.CountUnit count_unit = 9; // Inherits the parent measure; GROUPS uses the nearest collapse.
   Collapse count_distinct = 10; // Exact distinct keys; same specification as Collapse.
 }

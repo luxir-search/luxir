@@ -179,6 +179,9 @@ errors. Canonical echo and both explain modes emit names, including an explicit
 in the named unit. This applies to documents, facets, groups, sort values and
 DATE metrics; the same output types are used over gRPC.
 
+Use `no_decimal_scaled` or `no_estimate_count` to clear a flag that an operation
+would inherit.
+
 `decimal_scaled` is available at request and operation level. Decimal field
 literals use raw scaled integer units, and decimal results use raw integers
 instead of doubles; averages and percentiles remain doubles in raw units.

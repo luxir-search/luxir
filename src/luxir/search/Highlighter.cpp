@@ -518,9 +518,10 @@ public:
       throw RequestError("highlight.max_fragments must be between 0 and 100");
     if (options.size < 1 || options.size > 65536)
       throw RequestError("highlight.fragment_size must be between 1 and 65536");
-    if (spec.format != Format::TAGGED && spec.format != Format::PARTS)
+    auto format = spec.format.value_or(Format::TAGGED);
+    if (format != Format::TAGGED && format != Format::PARTS)
       throw RequestError("unknown highlight.format");
-    options.parts = spec.format == Format::PARTS;
+    options.parts = format == Format::PARTS;
     if (options.parts && (spec.pre_tag || spec.post_tag || spec.escape_html))
       throw RequestError("highlight.format PARTS does not accept pre_tag, post_tag or escape_html");
     options.preTag = spec.pre_tag.value_or(options.preTag);

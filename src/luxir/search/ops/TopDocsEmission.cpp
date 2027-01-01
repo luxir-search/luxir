@@ -257,7 +257,7 @@ void emitPage(const CollapsedPageSettings& settings,
       }
     }
     auto* keys = build::allocArray(table.keys, (size_t)(end - begin), mr);
-    int64_t* counts = page && settings.spec.get_count
+    int64_t* counts = page && settings.spec.get_count.value_or(false)
         ? build::allocArray(table.counts, (size_t)(end - begin), mr) : nullptr;
     luxir::api::ArrVal* ranks = settings.getScores
         && (metricOrder || settings.alwaysRank || (page && settings.headSort))
@@ -306,9 +306,9 @@ void emitPage(const CollapsedPageSettings& settings,
 }
 CollapsedPageSettings pageSettings(TopDocsReq& op, TopDocsReq::CalcBase& calc) {
   CollapsedPageSettings settings{op, *op.collapse, *op.topDocsProto.collapse, op.sortPlan,
-      op.headSort, op.groupOps, op.topDocsProto.fields, op.topDocsProto.batch_size,
-      op.topDocsProto.offset, op.pageEnd, op.reportCount, op.topDocsProto.get_scores,
-      op.topDocsProto.document_format,
+      op.headSort, op.groupOps, op.topDocsProto.fields, op.topDocsProto.batch_size.value_or(0),
+      op.topDocsProto.offset.value_or(0), op.pageEnd, op.reportCount, op.topDocsProto.get_scores.value_or(false),
+      op.topDocsProto.document_format.value_or(api::DocFormat::DEFAULT),
       calc.memberReplay ? (calc.preparedWeight
           ? static_cast<Query::SegmentSource*>(calc.preparedWeight.get()) : op.weight) : nullptr,
       calc.memberReplay ? std::span<const DomainHandle>(calc.memberReplay->domains)
@@ -336,7 +336,7 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
 
     if (mergeableCollector == nullptr) {
       auto& docListProto = *calc.slotArm<luxir::api::DocList>(nullptr);
-      docListProto.offset = qr.topDocsProto.offset;
+      docListProto.offset = qr.topDocsProto.offset.value_or(0);
       docListProto.pins = pinResults;
       docListProto.typed_values = typedValues();
       // found is opt-in (see emitDocsResponse): only populate it when the
@@ -399,11 +399,11 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
         [rows](int64_t i) { return rows[i].score; },
         found,
         qr.topDocsProto.fields,
-        qr.topDocsProto.batch_size,
-        qr.topDocsProto.offset,
+        qr.topDocsProto.batch_size.value_or(0),
+        qr.topDocsProto.offset.value_or(0),
         qr.reportCount,
-        qr.topDocsProto.get_scores,
-        qr.topDocsProto.document_format,
+        qr.topDocsProto.get_scores.value_or(false),
+        qr.topDocsProto.document_format.value_or(api::DocFormat::DEFAULT),
         emission, {}, foundGte, foundEstimated, extra, qr.decorators, &qr.sortPlan);
     };
     auto emitRanking = [&](auto rows, int64_t found, bool foundGte, bool foundEstimated) {
@@ -479,7 +479,7 @@ void TopDocsReq::fillMetricGroupResponse(CalcBase& calc) {
     emitPage(settings, calc, *data);
   } else {
     auto& list = *calc.slotArm<api::DocList>(nullptr);
-    list.offset = topDocsProto.offset;
+    list.offset = topDocsProto.offset.value_or(0);
     list.typed_values = typedValues();
     if (reportCount) { list.found = 0; list.found_docs = 0; }
   }
@@ -648,7 +648,7 @@ bool TopDocsReq::endStep(CalcBase& calc) {
       })) {
     auto columns = extraColumns();
     if (sortValuesRequested(topDocsProto.fields)) columns.push_back(sortValuesColumn(&sortPlan, *view, flags));
-    bool needsMatch = topDocsProto.get_scores || !decorators.empty()
+    bool needsMatch = topDocsProto.get_scores.value_or(false) || !decorators.empty()
         || std::ranges::contains(topDocsProto.fields, std::string_view("_score_"))
         || std::ranges::any_of(columns, &ExtraColumn::requiresMatch);
     full = !needsMatch;

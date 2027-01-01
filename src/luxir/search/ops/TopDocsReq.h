@@ -727,8 +727,8 @@ public:
     return collector;
   }
   bool enrichGroups() const {
-    return collapse != nullptr && (topDocsProto.collapse->get_count || headSort.has_value() || !groupOps.empty())
-        && pageEnd > topDocsProto.offset;
+    return collapse != nullptr && (topDocsProto.collapse->get_count.value_or(false) || headSort.has_value() || !groupOps.empty())
+        && pageEnd > topDocsProto.offset.value_or(0);
   }
   // Not of its sub-operations: after the collection their tasks may be using it.
   void releaseOwnState(IndexReader::Segment& segment) noexcept {

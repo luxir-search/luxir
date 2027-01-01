@@ -663,25 +663,26 @@ SimpleQueryOptions ProtobufQueryParser::typedOptions(const Request& request, std
   }
   options.qualifiers = request.qualifiers;
   options.operator_ = request.operator_;
-  queryAnalyzer(request.analyzer);  // an unknown name is an error even with no TEXT clause
-  options.analyzer = request.analyzer;
+  options.analyzer = request.analyzer.value_or(std::string_view{});
+  queryAnalyzer(options.analyzer);  // an unknown name is an error even with no TEXT clause
   options.min_prefix_length = context.minLiteralPrefix;
   return options;
 }
 
 luxir::Query* ProtobufQueryParser::parseSimpleQuery(const luxir::api::SimpleQuery& sq, StepSlot steps) {
   SimpleQueryOptions options = typedOptions(sq, "simple_query");
-  if (sq.min_match < 0) {
+  auto minMatch = sq.min_match.value_or(0);
+  if (minMatch < 0) {
     throw std::runtime_error("simple_query 'min_match' must not be negative");
   }
   // Applied by the lowering, where user clauses are distinguishable from
   // per-field expansion.
-  options.min_match = sq.min_match;
+  options.min_match = minMatch;
   options.excluded = context.prohibited;
   setTypoOptions(options, sq, false);
 
   TypedBox box{.required = steps.required};
-  Query* typed = parseTyped(lowerTyped(sq.q, options), &box, false);
+  Query* typed = parseTyped(lowerTyped(sq.q.value_or(std::string_view{}), options), &box, false);
   if (context.boxes) context.boxes->push_back(box);
   if (typed) return typed;
   // nothing parsed (e.g. all-whitespace q)
@@ -775,8 +776,9 @@ ProtobufQueryParser::InstantSettings ProtobufQueryParser::instantSettings(
   if (iq.prefix && iq.prefix->length_weight) {
     throw RequestError("Set 'prefix.length_weight' on an instant_query field entry.");
   }
+  auto text = iq.q.value_or(std::string_view{});
   if (iq.caret && *iq.caret < 0) throw RequestError("instant_query 'caret' must not be negative");
-  options.valuePosition = iq.caret ? fuzzy_units::prefixBytes(iq.q, *iq.caret) : iq.q.size();
+  options.valuePosition = iq.caret ? fuzzy_units::prefixBytes(text, *iq.caret) : text.size();
   if (!iq.prefix || !iq.prefix->off) {
     options.caret = options.valuePosition;
   }
@@ -856,7 +858,7 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
       context.warnings = warnings;
       relaxing = nullptr;
     });
-    auto* typed = parseTyped(lowerTyped(iq.q, options), &box, true, steps);
+    auto* typed = parseTyped(lowerTyped(iq.q.value_or(std::string_view{}), options), &box, true, steps);
     if (!typed) return pool.make<luxir::AllQuery>();
     typed->planQuietly();
     // Filters and exclusions alone score 0, so multiplying could not order them.
@@ -882,7 +884,7 @@ TypedFacetQuery ProtobufQueryParser::parseTypedFacet(const luxir::api::InstantQu
   auto [options, relax] = instantSettings(iq);
   options.hasPopularity = false;
   options.facetCaret = options.valuePosition;
-  auto input = lowerTyped(iq.q, options);
+  auto input = lowerTyped(iq.q.value_or(std::string_view{}), options);
   if (!input.facet) return {};
   relax.typosBelow.reset();
   relax.missingBelow = 0;

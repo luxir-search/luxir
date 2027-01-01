@@ -50,8 +50,8 @@ void TopDocsReq::fillDiversifyResponse(CalcBase& calc, MergeableCollector& data)
     emitDocsResponse(req, *view, flags, target, (int64_t)docs.size(),
         [docs](int64_t i) { return docs[i].doc; },
         [docs](int64_t i) { return docs[i].score; }, collector.totalHits(),
-        topDocsProto.fields, topDocsProto.batch_size, topDocsProto.offset,
-        reportCount, topDocsProto.get_scores, topDocsProto.document_format,
+        topDocsProto.fields, topDocsProto.batch_size.value_or(0), topDocsProto.offset.value_or(0),
+        reportCount, topDocsProto.get_scores.value_or(false), topDocsProto.document_format.value_or(api::DocFormat::DEFAULT),
         calc.onlyInFinalResponse() ? DocEmission::FINAL_RESPONSE : DocEmission::STREAM,
         {}, false, false, extra, decorators, &sortPlan);
   };

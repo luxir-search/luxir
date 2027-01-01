@@ -1392,7 +1392,8 @@ normalization and refinement, so a returned bucket value can be sent back as
 a selection, except for non-finite floating values rendered as JSON `null`.
 
 `selection_mode: "all"` requires every selected value instead of any of them,
-and then the facet's own buckets are counted over that strict set too.
+and then the facet's own buckets are counted over that strict set too. An
+empty selection leaves the document set as it is in either mode.
 
 The rules that apply to every facet kind:
 

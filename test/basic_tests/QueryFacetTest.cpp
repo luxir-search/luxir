@@ -206,7 +206,6 @@ TEST(QueryFacetJson, ObjectFormPreservesOrderAndQuerySugar) {
 
 TEST(QueryFacetJson, RejectsInvalidBucketObjectsAndUnknownKeys) {
   for (std::string_view json : {
-           R"({"query_facet":{"buckets":{}}})",
            R"({"query_facet":{"buckets":{"":{"all":true}}}})",
            R"({"query_facet":{"buckets":{"a":{"all":true},"a":{"all":true}}}})",
            R"({"query_facet":{"buckets":[{"name":"a","query":{"all":true}}]}})",
@@ -231,7 +230,7 @@ TEST(QueryFacetJson, SelectedArrayAndEchoUseObjectForm) {
   const auto& facet = std::get<api::QueryFacet>(op.kind);
   ASSERT_TRUE(facet.selected.has_value());
   ASSERT_TRUE(std::holds_alternative<api::ArrStr>(facet.selected->kind));
-  EXPECT_EQ(api::SelectionMode::ALL, facet.selection_mode);
+  EXPECT_EQ(api::SelectionMode::ALL, facet.selection_mode.value_or(api::SelectionMode::ANY));
 
   std::string encoded;
   ASSERT_TRUE(api::write_json(op, encoded));
@@ -269,7 +268,8 @@ TEST_F(QueryFacetParserTest, ProgrammaticNamesAndSelectionsAreValidated) {
   {
     auto request = localReq(luxirNode->getSearchEngine());
     auto& cursor = request->topDocs("q").allQuery().facet("prices", "brand_s");
-    queryFacet(cursor);
+    auto& op = cursor.rawOp();
+    ASSERT_TRUE(api::read_json(op, R"({"query_facet":{"buckets":{}}})", cursor.mr()));
     expectError(*request, "query_facet buckets must be nonempty");
   }
   {
@@ -332,14 +332,14 @@ TEST_F(QueryFacetParserTest, SelectedPlacementMatchesOtherFacets) {
   }
 }
 
-TEST_F(QueryFacetParserTest, SelectionModeRequiresSelected) {
+TEST_F(QueryFacetParserTest, SelectionModeAllAllowsEmptySelection) {
   {
     auto request = localReq(luxirNode->getSearchEngine());
     auto& cursor = request->topDocs("q").allQuery().facet("prices", "brand_s");
     auto& facet = addValidFacet(cursor);
     facet.selection_mode = api::SelectionMode::ALL;
-    expectError(*request,
-                "facet 'prices': selection_mode requires nonempty selected");
+    request->execute();
+    ASSERT_OK(request);
   }
   {
     auto request = localReq(luxirNode->getSearchEngine());
