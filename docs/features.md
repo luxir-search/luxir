@@ -479,7 +479,7 @@ Anywhere a query goes, it can be a structured object or an expression string.
 - [Nearest groups](guide/vector-search.md#nearest-groups): with
   `unit: "groups"`, `k` counts distinct collapse keys, so many close neighbors
   from one product or document take only one place.
-- [Passage search for RAG](guide/rag.md): split a document into chunks, each with its own
+- [Passage search for AI](guide/rag.md): split a document into chunks, each with its own
   vector. Return the best chunks with their document's title, or documents with their
   [nearest chunks](guide/nested.md#matched-chunks), filtered by who may read them.
 - ANN indexes are segment overlays: built at commit from the vector column and

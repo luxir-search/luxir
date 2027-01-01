@@ -66,7 +66,7 @@ state, and commits are crash-safe on immutable segments.
     letter on, with a query language in the same box, up to the code in the browser.
 13. [Vector and hybrid search](guide/vector-search.md) - exact and approximate
     kNN, filters inside the search, and rank or score fusion.
-14. [Passage search for RAG](guide/rag.md) - the passages that answer a question, by
+14. [Passage search for AI](guide/rag.md) - the passages that answer a question, by
     words and meaning, filtered by who may read them.
 15. [Geo search](guide/geo-search.md) - points, bounding boxes, distances,
     polygons, and the date line.

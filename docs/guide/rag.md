@@ -1,11 +1,12 @@
-# Passage search for RAG
+# Passage search for AI
 
 Luxir finds the passages that answer a question, by their words and by their meaning, and
 returns each one with its document in the same request. Your filters, such as who may read a
 document, apply inside the search.
 
 Your application makes the vectors with the embedding model you choose, and hands the
-passages to a language model.
+passages to a language model or an agent. This is the retrieval in retrieval-augmented
+generation (RAG).
 
 ## Index documents with their passages
 

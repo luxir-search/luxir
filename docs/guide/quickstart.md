@@ -514,7 +514,7 @@ member to execute it.
 - [Instant search](instant-search.md) - typo-tolerant results as people type, with a query language in the box.
 - [Faceting](faceting.md) - field facets, range facets, and nested analytics.
 - [Vector search](vector-search.md) - dense-vector and hybrid retrieval.
-- [Passage search for RAG](rag.md) - the passages that answer a question, for a language model.
+- [Passage search for AI](rag.md) - the passages that answer a question, for a language model.
 - [Geo search](geo-search.md) - bounding boxes, distances, and polygons.
 - [HTTP conventions](http-api.md) - framing, validation, and error behavior.
 - [Operating Luxir](operations.md) - persistence, resource controls, and security.

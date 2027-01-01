@@ -54,8 +54,8 @@ longtime Lucene/Solr committer.
   [pinned results](docs/guide/searching.md#pinned-results) are built in.
 - **[Vector and hybrid search](docs/guide/vector-search.md).** A vector search is a query
   like any other, with the same filters, facets, and statistics. Rank fusion combines text
-  and vector results in one request. For RAG, it returns the
-  [best passages](docs/guide/rag.md) of the documents a user may read.
+  and vector results in one request. For AI agents and RAG, it
+  returns the [best passages](docs/guide/rag.md) of the documents a user may read.
 - **[Faceting and analytics](docs/guide/faceting.md).** Send the chosen values in
   `selected`, and multi-select facets get the right filters and counts. Facets can contain
   metrics, more facets, and their top documents. Counts are exact by default.
