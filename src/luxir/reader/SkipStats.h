@@ -382,12 +382,14 @@ struct SkipStats {
   // and the windows run before their sweep; the seeded segments that ran
   // through a pull scorer (no match-window product); the rounds after the
   // first one asked for more windows because the heap was not full; the
-  // competitiveDocs answers that ended a segment.
+  // competitiveDocs answers that ended a segment; the ranges a plugin sort's
+  // sweep took without asking, because the heap was not full.
   static inline int64_t fieldSortSeedWindowActivations = 0;
   static inline int64_t fieldSortSeedWindows = 0;
   static inline int64_t fieldSortSeedWindowPullActivations = 0;
   static inline int64_t fieldSortSeedWindowRounds = 0;
   static inline int64_t fieldSortPrunerTerminations = 0;
+  static inline int64_t fieldSortPrunerShortHeapRanges = 0;
   static inline int64_t filterDocSetIdentityCollections = 0;
   static inline int64_t exactDomainDocSetCollections = 0;
   static inline int64_t exactDomainStreamFallbacks = 0;
@@ -798,6 +800,7 @@ struct SkipStats {
     fieldSortSeedWindowPullActivations = 0;
     fieldSortSeedWindowRounds = 0;
     fieldSortPrunerTerminations = 0;
+    fieldSortPrunerShortHeapRanges = 0;
     filterDocSetIdentityCollections = 0;
     exactDomainDocSetCollections = 0;
     exactDomainStreamFallbacks = 0;

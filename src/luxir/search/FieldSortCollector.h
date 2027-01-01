@@ -286,6 +286,8 @@ public:
   // said it has nothing for it.
   SortKeyPruner* primaryPruner = nullptr;
   bool prunerUnsupported = false;
+  // The docs until the pruner is asked again while the heap is not full.
+  int64_t shortHeapStep = 0;
   // The primary column's keys in the current segment when its leaves cover
   // value ranks (FieldComparator::rankedKeys): the best leaves seed the heap.
   std::optional<FieldComparator::SegmentKeys> rankedKeys;
@@ -445,6 +447,7 @@ public:
     seedRuns.clear();
     seedRoundRuns.clear();
     prunerUnsupported = false;
+    shortHeapStep = std::max<int64_t>(topCount, 16);
     if (primaryPruner != nullptr) primaryPruner->setSegment(segment);
     for (auto& clause : clauses) {
       clause.resetCache();
@@ -1013,15 +1016,22 @@ public:
   }
 
   // The primary pruner's next competitive range from `from`. Until the heap
-  // fills it has no bound, so the collector asks again about topCount docs
-  // on; under a missing bottom every doc with a value competes.
+  // fills it has no bound, so the collector asks again after a step that
+  // doubles up to CANDIDATE_PROBE_INTERVAL: a dense source fills the heap in
+  // the first ones, a sparse one may never fill it. Under a missing bottom
+  // every doc with a value competes.
   CompetitiveRange prunerRange(int32_t from) {
     if (prunerUnsupported) return {from, PostingsReader::END};
     auto later = [&](int64_t docs) {
       return CompetitiveRange{from, (int32_t)std::min<int64_t>(
           (int64_t)from + docs, (int64_t)PostingsReader::END)};
     };
-    if (!heapFull()) return later(std::max<int64_t>(topCount, 16));
+    if (!heapFull()) {
+      skipCount(SkipStats::fieldSortPrunerShortHeapRanges);
+      int64_t step = shortHeapStep;
+      shortHeapStep = std::max(step, std::min<int64_t>(2 * step, CANDIDATE_PROBE_INTERVAL));
+      return later(step);
+    }
     const RuntimeClause& primary = clauses[0];
     const typename RuntimeClause::ExprSlot& bottom = primary.expr->slots[(size_t)pq.top().slot];
     if (!bottom.valid) return later(CANDIDATE_PROBE_INTERVAL);

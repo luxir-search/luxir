@@ -513,6 +513,49 @@ TEST_F(PluginValueFunctionTest, seedRoundsFillTheHeapUnderASparseFilter) {
   }
 }
 
+// Until the heap fills, the sweep asks again after steps that double, not every
+// few docs: under a filter with about a page of matches, or a collapse with
+// fewer groups than the page, the heap fills late or never. Matches spread over
+// the segment or clustered at its end, the results are brute force's.
+TEST_F(PluginValueFunctionTest, aShortHeapStepsFurtherEachTime) {
+  constexpr int N = 20000;
+  disableFieldSortSeeding = true;
+  for (bool clustered : {false, true}) {
+    std::vector<Row> corpus;
+    std::vector<Row> domain;
+    for (int i = 0; i < N; i++) {
+      bool match = clustered ? i >= N - 10 : i % (N / 10) == 7;
+      corpus.push_back(Row{i, CENTER + (i * 7919) % N, match ? 3 : 0, {}, "g" + std::to_string(i % 3)});
+      if (match) domain.push_back(corpus.back());
+    }
+    reindex(corpus, N);
+    UncachedFilters uncached(helper);
+    SkipStatsScope stats;
+    std::string filter = R"j(,"filter":[{"range":{"field":"small_i","gte":2}}])j";
+    for (int64_t limit : {1, 5, 10, 11, 1000}) {
+      std::string what = fmt::format("{} limit {}", clustered ? "clustered" : "spread", limit);
+      SkipStats::reset();
+      auto ids = sorted(R"j("abs_diff(x_i, 17)")j", limit, 0, filter);
+      EXPECT_EQ(bruteForce(domain, nearestKey, false, 0, (size_t)limit), ids) << what;
+      EXPECT_GT(SkipStats::fieldSortPrunerShortHeapRanges, 0) << what;
+      EXPECT_LE(SkipStats::fieldSortPrunerShortHeapRanges, 20) << what;
+    }
+    // Three groups never fill a page of ten, however many docs match.
+    for (const std::string& domainFilter : {filter, std::string()}) {
+      std::string collapse = domainFilter + R"j(,"collapse":{"field":"g_s"})j";
+      auto expected = sorted(R"j("abs(x_i - 17)")j", 10, 0, collapse);
+      SkipStats::reset();
+      EXPECT_EQ(expected, sorted(R"j("abs_diff(x_i, 17)")j", 10, 0, collapse));
+      EXPECT_GT(SkipStats::fieldSortPrunerShortHeapRanges, 0);
+      EXPECT_LE(SkipStats::fieldSortPrunerShortHeapRanges, 20);
+    }
+    // Every doc matches: the heap fills after about a page of them.
+    SkipStats::reset();
+    EXPECT_EQ(bruteForce(corpus, nearestKey, false, 0, 10), sorted(R"j("abs_diff(x_i, 17)")j", 10));
+    EXPECT_EQ(1, SkipStats::fieldSortPrunerShortHeapRanges);
+  }
+}
+
 TEST_F(PluginValueFunctionTest, sortValuesReturnTheKey) {
   auto result = search(R"j({"query":{"all":true},"sort":["abs_diff(x_i, 17)","small_i desc"],"limit":3,"fields":["id","_sort_"]})j");
   ASSERT_TRUE(result.ok) << result.error;
