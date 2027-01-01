@@ -13,6 +13,7 @@
 #include "luxir/reader/DfaIntersectEnum.h"
 #include "luxir/util/automaton/WildcardCompiler.h"
 #include "luxir/util/automaton/RegExpParser.h"
+#include "luxir/util/automaton/RequiredLiteral.h"
 #include "test/LuxirTest.h"
 #include "test/TestIndex.h"
 
@@ -31,6 +32,7 @@ struct DfaStats {
   int64_t linearTerms = 0;
   int64_t suffixRejects = 0;
   int64_t dfaTerms = 0;
+  int64_t literalRejects = 0;
 };
 
 void addTerms(TestIndex& index, TestField& field, const std::vector<std::string>& terms) {
@@ -41,7 +43,8 @@ void addTerms(TestIndex& index, TestField& field, const std::vector<std::string>
 }
 
 std::vector<std::string> collectSmart(TestField& field, const ByteDfa& dfa, int64_t* examined = nullptr,
-                                      int64_t* jumps = nullptr, DfaStats* stats = nullptr) {
+                                      int64_t* jumps = nullptr, DfaStats* stats = nullptr,
+                                      bool useLiteral = false) {
   auto guard = field.testIndex.pool.rewindScopeGuard();
   auto* segment = field.currentSegment();
   TermsEnum terms(guard.pool(), segment->postingsReader(), field.fieldInfo());
@@ -49,6 +52,13 @@ std::vector<std::string> collectSmart(TestField& field, const ByteDfa& dfa, int6
   auto [prefix, state] = view.commonPrefixAndState();
   std::string commonSuffix = dfa.commonSuffix();
   DfaScanPlan plan{prefix, commonSuffix, state};
+  RequiredLiteral literal;
+  if (useLiteral) {
+    literal = requiredLiteral(view, state, commonSuffix);
+    plan.literal = literal.bytes;
+    plan.literalDecides = literal.decides;
+    plan.denseStates = literal.dense;
+  }
   DfaIntersectEnum e(guard.pool(), terms, view, plan);
   std::vector<std::string> out;
   while (e.next()) out.emplace_back(e.termView());
@@ -57,7 +67,7 @@ std::vector<std::string> collectSmart(TestField& field, const ByteDfa& dfa, int6
   if (stats != nullptr) {
     *stats = {e.termsExamined(), e.dpSteps(), e.jumps(), e.successorPlans(),
               e.targetComparisons(), e.linearTerms(), e.suffixRejects(),
-              e.dfaTerms()};
+              e.dfaTerms(), e.literalRejects()};
   }
   return out;
 }
@@ -215,6 +225,93 @@ TEST_F(AutomatonSeekTest, LeadingSuffixUsesLinearRanges) {
   EXPECT_GT(stats.suffixRejects, 500);
   EXPECT_EQ(stats.dfaTerms,
             stats.examined + stats.linearTerms - stats.suffixRejects);
+}
+
+// Front-coded neighbors, where a term's verdict reuses what the last tested
+// term left behind.
+TEST_F(AutomatonSeekTest, LiteralDifferential) {
+  std::mt19937 rng(0x6b21f);
+  TestIndex index;
+  TestField field(index, "value_s");
+  auto terms = corpus(rng);
+  auto add = [&](std::string term) {
+    if (std::find(terms.begin(), terms.end(), term) == terms.end()) terms.push_back(std::move(term));
+  };
+  for (int i = 0; i < 1500; i++) {
+    std::string term(rng() % 3 ? 0 : 40 + rng() % 180, 'c');
+    for (int n = 1 + (int)(rng() % 12); n > 0; n--) term += "abc7"[rng() % 4];
+    if (rng() % 9 == 0) term += rng() % 2 ? "\xc3\xa9" : "\xff";
+    add(std::move(term));
+  }
+  add(std::string(PackedTerm::MAX_LEN - 3, (char)0xff) + "abc");
+  add(std::string(PackedTerm::MAX_LEN - 3, 'm') + "abc");
+  addTerms(index, field, terms);
+
+  auto check = [&](const std::string& text, bool regex) {
+    Budget budget(10000000);
+    ByteDfa dfa = regex ? compileRegex(text, budget) : compileWildcard(text, budget);
+    DfaStats stats;
+    EXPECT_EQ(collectSmart(field, dfa, nullptr, nullptr, &stats, true), collectBrute(field, dfa)) << text;
+    return stats;
+  };
+  for (const char* text : {"*abc*", "*a*", "*zz*", "*ab*ca*", "c*abc*", "*abc*7", "*ab?b*", "*abcabca*"}) {
+    EXPECT_GT(check(text, false).linearTerms, 0) << text;
+  }
+  for (const char* text : {".*abc.*", ".*a.*", ".*zz.*", ".*(ab|bb)c.*", ".*ab[a-c]*7", "[ab].*ca.*",
+                           "c+a.*bc.*", ".*abc[0-9].*", ".*ab(c7)?a.*", "[^a]*abc.*"}) {
+    check(text, true);
+  }
+  for (int i = 0; i < 150; i++) {
+    std::string text = pattern(rng);
+    check(text, false);
+    check("*" + text + "*", false);
+  }
+  auto stats = check("*zz*", false);
+  EXPECT_GT(stats.literalRejects, (int64_t)terms.size() * 9 / 10);
+  // The literal decides, so only terms outside the linear ranges run the DFA.
+  stats = check("*a*", false);
+  EXPECT_GT(stats.linearTerms, stats.literalRejects);
+  EXPECT_EQ(stats.dfaTerms, stats.examined);
+}
+
+// A state with dead ASCII branches keeps the successor's jumps.
+TEST_F(AutomatonSeekTest, LiteralKeepsJumps) {
+  TestIndex index;
+  TestField field(index, "value_s");
+  std::vector<std::string> terms;
+  for (int i = 0; i < 2000; i++) {
+    terms.push_back(std::to_string(i % 10) + (i % 2 ? "x" : "abc") + std::to_string(i));
+  }
+  addTerms(index, field, terms);
+  Budget budget(10000000);
+  ByteDfa dfa = compileRegex("[0-9]+abc.*", budget);
+  int64_t before = 0, after = 0;
+  DfaStats stats;
+  auto expected = collectSmart(field, dfa, nullptr, &before);
+  EXPECT_EQ(collectSmart(field, dfa, nullptr, &after, &stats, true), expected);
+  EXPECT_EQ(before, after);
+  EXPECT_LT(stats.examined + stats.linearTerms, 1100);
+}
+
+// So does one whose dead branch is a single character beyond ASCII.
+TEST_F(AutomatonSeekTest, LiteralKeepsUnicodeJump) {
+  TestIndex index;
+  TestField field(index, "value_s");
+  std::vector<std::string> terms{"a"};
+  for (int i = 0; i < 2000; i++) terms.push_back("\xc3\xa9" + std::to_string(i));
+  terms.push_back("\xc3\xaa" "abc");
+  terms.push_back("\xc3\xaa" "abc7");
+  addTerms(index, field, terms);
+  for (const char* pattern : {"[^\xc3\xa9]*abc.*", "[^\xc3\xa9]*abc.*7"}) {
+    Budget budget;
+    ByteDfa dfa = compileRegex(pattern, budget);
+    DfaStats before, after;
+    auto expected = collectSmart(field, dfa, nullptr, nullptr, &before);
+    EXPECT_FALSE(expected.empty()) << pattern;
+    EXPECT_EQ(collectSmart(field, dfa, nullptr, nullptr, &after, true), expected) << pattern;
+    EXPECT_EQ(after.examined + after.linearTerms, before.examined + before.linearTerms) << pattern;
+    EXPECT_LT(after.examined + after.linearTerms, 10) << pattern;
+  }
 }
 
 TEST_F(AutomatonSeekTest, SuffixEmptyPreservesSuccessorOracle) {

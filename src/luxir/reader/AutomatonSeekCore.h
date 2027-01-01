@@ -36,8 +36,8 @@ protected:
 
   void resetStack() { stack[0] = initialState; }
 
-  MatchStatus matchSuffix(const A& a, std::string_view suffix, int common,
-                          int& liveDepth, int64_t& steps) {
+  LUXIR_INLINE MatchStatus matchSuffix(const A& a, std::string_view suffix, int common,
+                                       int& liveDepth, int64_t& steps) {
     if (common > liveDepth) return MatchStatus::REJECT;
     const int length = (int)suffix.size();
     const char* suffixBytes = suffix.data();
