@@ -80,6 +80,10 @@ void SourceReader::load() const {
           map = SourceMap::read(*input, mapName, maxDoc);
         } catch (const ReadRetryExhaustedError&) {
           throw;
+        } catch (const ResourceExhaustedError&) {
+          throw;  // no memory for it now, which says nothing about the map
+        } catch (const std::bad_alloc&) {
+          throw;
         } catch (const std::exception& e) {
           LOG_WARN("source map unreadable: {}", e.what());
         }
@@ -91,14 +95,17 @@ void SourceReader::load() const {
         return;
       }
     }
-    files.reserve(map->files.size());
+    // Published only once complete: a throw here leaves load() to run again.
+    std::vector<std::unique_ptr<OpenFile>> table;
+    table.reserve(map->files.size());
     for (const auto& ref : map->files) {
-      auto& file = *files.emplace_back(std::make_unique<OpenFile>());
+      auto& file = *table.emplace_back(std::make_unique<OpenFile>());
       auto it = std::ranges::find(pending, ref.name, &std::pair<std::string, std::shared_ptr<InputFile>>::first);
       if (it != pending.end()) file.input = it->second;
       else LOG_WARN("source map {} names {}, which its segment does not list", mapName, ref.name);
       if (!file.input) failed = true;
     }
+    files = std::move(table);
     pending.clear();
   });
 }
@@ -109,6 +116,13 @@ const SourceMap* SourceReader::sourceMap() const {
     return nullptr; // Keep the map handle and let the next fetch try again.
   }
   return map ? &*map : nullptr;
+}
+
+const SourceMap* SourceReader::mapToPrefetch() const noexcept {
+  try { return sourceMap(); }
+  catch (const std::exception&) {
+    return nullptr;
+  }
 }
 
 bool SourceReader::readsByRange(InputFile& input) {
@@ -181,7 +195,7 @@ void SourceReader::loadMaps(std::span<const Prefetch> segments) {
     }
   }
   for (const auto& segment : segments) {
-    if (!segment.docs.empty()) segment.reader->sourceMap();
+    if (!segment.docs.empty()) segment.reader->mapToPrefetch();
   }
 }
 
@@ -249,7 +263,7 @@ size_t SourceReader::prefetch(std::span<const Prefetch> segments) {
     const auto& [reader, docs, cursor] = segments[s];
     cursor->prefetched.clear();
     cursor->pins.reset();
-    if (docs.empty() || !reader->sourceMap()) continue;
+    if (docs.empty() || !reader->mapToPrefetch()) continue;
     size_t run = cursor->run;
     for (int32_t doc : docs) {
       uint32_t fileIndex = 0, ordinal = 0;

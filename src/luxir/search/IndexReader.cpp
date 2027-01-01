@@ -555,7 +555,11 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
         for (const auto& overlay : segment.overlays) files.overlays.push_back(fromWire(overlay.files));
       }
       for (const auto& aux : indexInfo.aux_indexes) core->auxFiles.push_back(fromWire(aux.files));
-      if (previous && previous->segmentFiles == core->segmentFiles && previous->auxFiles == core->auxFiles) {
+      // A source reader that failed is not shared, even over unchanged files.
+      if (previous && previous->segmentFiles == core->segmentFiles && previous->auxFiles == core->auxFiles
+          && std::ranges::all_of(previous->bundles, [](const auto& bundle) {
+               return !bundle.source || bundle.source->healthy();
+             })) {
         return {previousReader->snapshot->core, std::move(schema), indexInfo.commit_time, indexGen};
       }
       commitTimeUs = indexInfo.commit_time;
