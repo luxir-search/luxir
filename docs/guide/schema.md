@@ -459,7 +459,8 @@ POST /collections/furniture/_search
 
 The search uses the set from its schema snapshot. Use `"synonyms":"products"`
 when the search needs just one set. Unknown names are errors. Write the entries
-of a set directly in its array. A set cannot name another set.
+of a set directly in its array. Set names use letters, digits, underscores,
+and hyphens. A set cannot name another set.
 
 `mode=set` replaces each named set in the body and keeps the others. An empty
 array keeps the name with no entries. To remove a name, fetch the authored
@@ -471,6 +472,48 @@ changes. Get the `generation` from the last schema write or from
 `GET /collections/furniture/_schema?view=resolved`. If it is `42`, pass
 `?expected_generation=42`. A write against a different generation returns
 HTTP 409. In gRPC, both GetSchema and SetSchema return `generation`.
+
+## Search settings
+
+Store named result-list defaults under `search_settings`. Each value uses the
+same fields as a result list in a search request.
+
+```http
+POST /collections/products/_schema?mode=set
+
+{
+  "search_settings": {
+    "shop": {
+      "query": {"instant_query": {"fields": ["title_name", "brand_name"]}},
+      "filter": ["in_stock_b:true"],
+      "fields": ["id", "title_name", "price_f"],
+      "limit": 20
+    }
+  }
+}
+```
+
+Names use letters, digits, underscores, and hyphens. With `mode=set`, each
+entry in the body replaces the entire stored entry of that name. Other names
+stay in place. To remove a name, fetch the authored schema, omit the name,
+and write the schema back with `mode=replace_all`. The authored and resolved
+schema views both show search settings.
+
+Send `settings` and `unset` with the search request, including for nested
+lists. Send the list's `offset`, `pins`, and `explain_pins` with the request
+as well. Send the text `q` and the `caret` for a box at the top of the stored
+entry's query. A box wrapped inside another query needs its own text. A nested
+list can store text in its own direct box.
+
+On every schema write, Luxir prepares each stored list against the proposed
+schema and checks its explicit return fields. It uses sample text for boxes
+that take text from the request. If a list has no query and fails to prepare,
+Luxir also checks whether it can run with an instant search box supplied by
+the request. An unknown field, a field that cannot be returned, or a missing
+synonym set can block the write, and so does a [variable](query-language.md#variables):
+stored expressions cannot read the `vars` of a request. A setting left untouched
+by the write that also fails against the current schema produces a warning.
+See [Named settings](searching.md#named-settings) for how searches use these lists.
 
 ## Define fields
 

@@ -151,7 +151,7 @@ TEST(MarkedPhraseTest, formsScoresAndValueSemantics) {
   EXPECT_EQ(1, windows->getMatchCount());
   EXPECT_TRUE(renderSearchResponseBody(windows->responses.front()->proto).contains("\"val\":\"x\""));
   auto explain = request(helper, query);
-  auto notes = helper.getSearchEngine().explain(explain->rawRequest(), "");
+  auto notes = helper.getSearchEngine().explain(explain->rawRequest(), "").notes;
   EXPECT_TRUE(std::ranges::any_of(notes, [](auto& note) { return note.contains("both boundaries"); }));
 }
 

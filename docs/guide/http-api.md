@@ -157,6 +157,12 @@ the named response shape.
 The HTTP path collection is authoritative. Canonical echo may show it as
 `"collection":"books"` even when the original body omitted it.
 
+Pass `?settings=shop` to select [named settings](searching.md#named-settings)
+for the list `ops.q`. In a JSON body, the shorthand accepts `settings` and
+`unset` alongside `query` and `fields`. With `format=docs`, checks for nested
+operations, fields, and document format use the merged list. With
+`source=true`, the required `_source_` field can come from that list.
+
 ### Packed request flags
 
 The request and each operation wrapper accept a lowercase `flags` name array:
@@ -180,7 +186,7 @@ in the named unit. This applies to documents, facets, groups, sort values and
 DATE metrics; the same output types are used over gRPC.
 
 Use `no_decimal_scaled` or `no_estimate_count` to clear a flag that an operation
-would inherit.
+would inherit or that its [named settings](searching.md#named-settings) set.
 
 `decimal_scaled` is available at request and operation level. Decimal field
 literals use raw scaled integer units, and decimal results use raw integers
@@ -209,7 +215,9 @@ responses retain their integer types.
 request, including URL overlays, without acquiring readers or running semantic
 preparation. The entire response can be posted back as a request.
 
-`?explain=resolved` returns the request together with field-binding notes.
+`?explain=resolved` returns the merged request together with field-binding notes.
+The request can be posted directly. Its named settings and unset paths have
+already been applied.
 Using the [author example](documents.md#field-variants):
 
 ```http

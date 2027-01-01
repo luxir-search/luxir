@@ -270,6 +270,9 @@ With your own lengths, those are exact: words nobody uses get no earlier help.
 [`?explain=resolved`](http-api.md#explain-modes) shows the fields and weights that a
 request ends up with.
 
+Use [named settings](searching.md#named-settings) to keep typo tuning with
+the search box's fields and send only the text and choices with each search.
+
 ## Synonyms
 
 Use synonyms in an `instant_query` when people search for the same thing by

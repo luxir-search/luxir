@@ -136,7 +136,7 @@ TEST_F(MatchKeysTest, resolvedSort) {
     parseQueryRequest(std::format(R"({{"query":{},"fields":["_sort_"],"sort":{},"document_format":"rows"}})", query, sort), req->rawRequest(), req->mr);
     req->rawRequest().collection = "main";
     std::string out;
-    for (const auto& note : helper.getSearchEngine().explain(req->rawRequest(), {})) {
+    for (const auto& note : helper.getSearchEngine().explain(req->rawRequest(), {}).notes) {
       if (note.starts_with("op ") && note.find("step") == note.npos) out += note + "\n";
     }
     req->execute();

@@ -393,7 +393,7 @@ TEST(ReadScopeBindingTest, RequestEntryOverridesAmbientForExplainSerialAndQueued
   auto source = localReq(helper.getSearchEngine());
   source->collection(helper.collection().getId().name);
   source->topDocs().allQuery().fields({"id"});
-  helper.getSearchEngine().explain(source->rawRequest(), {});
+  helper.getSearchEngine().explain(source->rawRequest(), {}).notes;
   expectFrame(&ambientReads.scope, &ambientControl);
   for (int mode : {-2, -1, 0, 1}) {
     auto req = localReq(helper.getSearchEngine());

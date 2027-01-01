@@ -3,6 +3,7 @@
 
 #include "Schema.h"
 #include "GeneratedFieldName.h"
+#include "luxir/api/settings_merge.h"
 #include "luxir/query/Synonyms.h"
 #include "luxir/reader/Space.h"
 #include "luxir/util/log.h"
@@ -1325,7 +1326,9 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
   }
   for (const auto& [name, wire] : def.synonyms) {
     try {
-      if (name.empty()) throw RequestError("A set needs a name");
+      if (invalidStopWords == InvalidStopWords::REJECT && !api::validSearchName(name)) {
+        throw RequestError("Names are restricted to [A-Za-z0-9_-]+.");
+      }
       std::vector<SynonymEntry> entries;
       entries.reserve(wire.entries.size());
       for (const auto& entry : wire.entries) entries.push_back(SynonymSet::readEntry(entry, entries.size() + 1));
@@ -1338,6 +1341,32 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
     }
   }
   std::ranges::sort(synonymPairs, {}, &SynonymPair::first);
+
+  using SettingsPair = std::pair<std::string_view, api::TopDocs>;
+  std::vector<SettingsPair> settingsPairs;
+  for (const auto& [name, list] : baseSrc.search_settings) {
+    if (!def.search_settings.contains(name)) {
+      settingsPairs.emplace_back(name, list);
+      schema->searchSettings.emplace(name, base->searchSettings.find(name)->second);
+    }
+  }
+  for (const auto& [name, list] : def.search_settings) {
+    try {
+      if (invalidStopWords == InvalidStopWords::REJECT && !api::validSearchName(name)) {
+        throw RequestError("Names are restricted to [A-Za-z0-9_-]+.");
+      }
+      if (invalidStopWords == InvalidStopWords::REJECT) api::checkStoredSettings(list);
+      auto [it, inserted] = schema->searchSettings.try_emplace(std::string(name));
+      if (!inserted) throw RequestError("Duplicate settings name.");
+      auto& bytes = it->second;
+      if (!api::encode(list, bytes)) throw RequestError("Cannot encode the list.");
+      bytes.resize(bytes.size() + api::PADDED_PROTO_INPUT_BYTES);
+      settingsPairs.emplace_back(name, list);
+    } catch (const RequestError& e) {
+      throw SchemaError(std::format("Search settings '{}': {}", name, e.what()));
+    }
+  }
+  std::ranges::sort(settingsPairs, {}, &SettingsPair::first);
 
   sv_flat_set newNames;
   for (const auto& [name, fd] : def.fields) newNames.insert(name);
@@ -1542,6 +1571,7 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
       (e.isTemplate ? templatePairs : fieldPairs).push_back({e.name, &e.def});
     }
     luxir::api::SchemaDef src;
+    src.search_settings = std::span<const SettingsPair>(settingsPairs);
     src.synonyms = api::map_view<std::string_view, api::Synonyms>(std::span<const SynonymPair>(synonymPairs));
     // A SET without index_sort keeps the base setting; one without keys clears it.
     if (authoredSort && !authoredSort->keys.empty()) src.index_sort = authoredSort;

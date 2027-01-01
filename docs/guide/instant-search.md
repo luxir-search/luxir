@@ -575,6 +575,11 @@ app.get("/api/films", async (req, res) => {
 });
 ```
 
+To change the fields, the ranking or the filters without a new release of your server, store
+the list in the collection as [named settings](searching.md#named-settings), say
+`films-box`. The route then sends `settings: "films-box"` and, in `instant_query`, only `q`
+and `caret`.
+
 What people type never makes a request fail for its syntax: an open quote, a lone
 `-` or a stray `:` is read as well as it can be. **An empty box** finds every
 document, the most popular first, so the same request fills the page before anybody
@@ -821,8 +826,9 @@ ends up with.
 
 ## Coming from Algolia, Typesense or Meilisearch
 
-Most settings have a counterpart. In Luxir all of these belong to the request, so
-trying another value needs no change to the index.
+Most settings have a counterpart. In Luxir a request can carry all of these, so
+trying another value needs no change to the index. The ones that work can be stored
+under a name.
 
 | Algolia | Typesense | Meilisearch | Luxir |
 |---|---|---|---|
@@ -841,6 +847,7 @@ trying another value needs no change to the index.
 | `promote` in a rule | `pinned_hits` | a rule that pins | [`pins`](searching.md#pinned-results) |
 | `facets`, `facetFilters` | `facet_by`, `filter_by` | `facets`, `filter` | `field_facet` with `selected` |
 | `attributesToHighlight` | `highlight_fields` | `attributesToHighlight` | `highlight` |
+| settings of the index or of a replica | `preset` | settings of the index | [`settings`](searching.md#named-settings) |
 
 The main difference is the ranking. Algolia and Meilisearch compare results by one
 criterion after the other, such as the number of typos, and the next one only decides

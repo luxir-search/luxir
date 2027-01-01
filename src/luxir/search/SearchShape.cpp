@@ -11,27 +11,21 @@
 #include <utility>
 #include <variant>
 
-#include <glaze/reflection/get_name.hpp>
-#include <glaze/reflection/to_tuple.hpp>
 #include <xxhash.h>
+
+#include "luxir/api/reflection.h"
 
 namespace luxir {
 
 namespace {
 
-template<class T> struct IsMap : std::false_type {};
-template<class V> struct IsMap<api::map_view<std::string_view, V>> : std::true_type {};
-template<class T> struct IsSpan : std::false_type {};
-template<class T> struct IsSpan<std::span<const T>> : std::true_type {};
-template<class T> struct IsVariant : std::false_type {};
-template<class... T> struct IsVariant<std::variant<T...>> : std::true_type {};
-template<class T> concept Pointing = requires(const T& t) { (bool)t.has_value(); *t; };
+using namespace api::reflection;
 
 // Members whose text names something in the schema or selects behavior.  Any
 // other text is taken for user input.
 constexpr bool isName(std::string_view member) {
   for (std::string_view name : {"field", "fields", "name", "names", "path", "owner", "unit", "analyzer", "dimension",
-                                "score", "time_zone", "replay", "to", "except_ops", "half_life"}) {
+                                "score", "time_zone", "replay", "to", "except_ops", "half_life", "settings", "unset"}) {
     if (member == name) return true;
   }
   return false;
@@ -129,7 +123,7 @@ class Hasher {
     } else if constexpr (IsVariant<T>::value) {
       add(value.index());
       std::visit([&](const auto& arm) { addMember(arm, {}); }, value);
-    } else if constexpr (Pointing<T>) {
+    } else if constexpr (Optional<T>) {
       add(value.has_value());
       if (value.has_value()) addMember(*value, member);
     } else if constexpr (requires { *value; }) {
@@ -144,13 +138,7 @@ class Hasher {
 
   template<class T>
   void addMembers(const T& message) {
-    constexpr size_t n = glz::detail::count_members<T>;
-    if constexpr (n > 0) {
-      auto members = glz::to_tie(message);
-      [&]<size_t... I>(std::index_sequence<I...>) {
-        (addMember(glz::get<I>(members), glz::member_names<T>[I]), ...);
-      }(std::make_index_sequence<n>{});
-    }
+    members(message, [&]<size_t I>(const auto& value) { addMember(value, glz::member_names<T>[I]); });
   }
 
 public:

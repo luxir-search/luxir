@@ -15,6 +15,7 @@
 #include "luxir/reader/DocsEnum.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/search/IndexReader.h"
+#include "luxir/search/SearchEngine.h"
 #include "luxir/search/TermHeadsCache.h"
 #include "luxir/search/WordRows.h"
 #include "luxir/search/ColumnCodes.h"
@@ -148,13 +149,16 @@ static std::shared_ptr<Schema> compileSchemaChange(const api::SchemaDef& def, ap
 }
 
 std::shared_ptr<const CommitSnapshot> Collection::updateSchema(const api::SchemaDef& def, api::SchemaRequest_::Mode mode,
-                                                               std::optional<uint64_t> expectedGeneration) {
+                                                               std::optional<uint64_t> expectedGeneration,
+                                                               SearchEngine* engine) {
   return shard->requireIndexWriter()->updateSchema([&](const Schema* current) {
     if (expectedGeneration && current->gen_ != *expectedGeneration) {
       throw ApiError(ErrorKind::FAILED_PRECONDITION, kSchemaGenerationConflict,
                      std::format("Expected schema generation {}, current generation is {}", *expectedGeneration, current->gen_));
     }
-    return compileSchemaChange(def, mode, current);
+    auto schema = compileSchemaChange(def, mode, current);
+    if (engine) engine->checkSettings(schema, current, getId().tenant);
+    return schema;
   }, /*request=*/true);
 }
 
@@ -844,12 +848,14 @@ static void clearMarkers(const CollectionId& name, Directory& dir, std::span<con
 
 // SET starts with the built-in fields and templates. The source default also
 // applies to REPLACE_ALL, just as if the default schema had already been saved.
-std::shared_ptr<Schema> Collections::newCollectionSchema(InitialSchema requested) const {
+std::shared_ptr<Schema> Collections::newCollectionSchema(InitialSchema requested, std::string_view tenant) const {
   auto base = requested.mode == api::SchemaRequest_::Mode::SET ? Schema::createDefaultSchema(true) : nullptr;
   if (!requested.def && !config.index.source_default) return base;
   api::StoredResourceDef defaultSource;
-  return compileSchemaChange(requested.def ? *requested.def : api::SchemaDef{}, requested.mode, base.get(),
+  auto schema = compileSchemaChange(requested.def ? *requested.def : api::SchemaDef{}, requested.mode, base.get(),
       config.index.source_default ? &defaultSource : nullptr);
+  if (requested.engine) requested.engine->checkSettings(schema, nullptr, tenant);
+  return schema;
 }
 
 Collections::WriterInitialization Collections::openOrCreateWriter(const CollectionId& name,
@@ -860,7 +866,7 @@ Collections::WriterInitialization Collections::openOrCreateWriter(const Collecti
     if (auto entry = storage.findForWriter(name.name)) return initWriter(name, *entry, {}, startup);
     if (!schema) {
       if (requested.def) Signal::emit("initialSchemaPreparing", this);
-      schema = newCollectionSchema(requested);
+      schema = newCollectionSchema(requested, name.tenant);
     }
     if (requested.def) {
       if (auto gate = updateGate->get()) (*gate)(name);
@@ -1118,7 +1124,7 @@ std::shared_ptr<Collection> Collections::getOrCreate(const CollectionId& key, bo
   return getOrCreateWriter(key, autoCreate, {}).collection;
 }
 
-std::shared_ptr<Collection> Collections::create(const CollectionId& key, const api::SchemaDef* schema) {
+std::shared_ptr<Collection> Collections::create(const CollectionId& key, const api::SchemaDef* schema, SearchEngine* engine) {
   validate(key);
   bool createdHere = false;
   std::shared_ptr<Collection> created;
@@ -1126,7 +1132,7 @@ std::shared_ptr<Collection> Collections::create(const CollectionId& key, const a
   inCreationSlot(key, [&] {
     createdHere = true;
     Transition transition(*this, key);
-    auto initialSchema = newCollectionSchema({schema});
+    auto initialSchema = newCollectionSchema({.def = schema, .engine = engine}, key.tenant);
     std::string reserved;
     try {
       reserved = catalog(key.tenant).reserve(key.name, {}, true);

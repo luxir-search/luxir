@@ -128,7 +128,7 @@ protected:
     req->execute();
     EXPECT_TRUE(req->ok()) << req->errorMsg();
     size_t proofs = 0;
-    for (const auto& note : helper.getSearchEngine().explain(req->rawRequest(), "")) {
+    for (const auto& note : helper.getSearchEngine().explain(req->rawRequest(), "").notes) {
       proofs += note.starts_with("op q: ") && note.contains("example absent prefix");
     }
     std::set<std::string> ids;

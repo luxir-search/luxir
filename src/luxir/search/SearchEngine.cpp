@@ -2,13 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstring>
-#include <iterator>
+#include <format>
 #include <algorithm>
 #include <limits>
 #include <variant>
 #include <optional>
 
 #include "luxir/api/padded_input.h"
+#include "luxir/api/settings_merge.h"
+#include "luxir/index/CommitSnapshot.h"
+#include "luxir/store/Directory.h"
+#include "luxir/store/IncarnationState.h"
 
 #include "SearchEngine.h"
 #include "SearchShape.h"
@@ -35,9 +39,6 @@ namespace {
 
 // "name:kind,..." for the in-flight table, truncated to its field.
 void summarizeOps(const ReqProto& proto, char (&out)[InflightRegistry::kOperationBytes]) {
-  static constexpr const char* kinds[] = {"none", "top_docs", "fusion", "field_facet", "range_facet",
-                                          "query_facet", "composite_facet", "typed_facet", "expr", "plugin"};
-  static_assert(std::size(kinds) == std::variant_size_v<decltype(api::SearchOp::kind)>);
   size_t n = 0;
   auto append = [&](std::string_view text) {
     size_t take = std::min(text.size(), sizeof(out) - 1 - n);
@@ -48,10 +49,34 @@ void summarizeOps(const ReqProto& proto, char (&out)[InflightRegistry::kOperatio
     if (n) append(",");
     append(name);
     append(":");
-    append(kinds[op->kind.index()]);
+    append(op->kind.index() == 0 ? "none" : api::searchOpArms[op->kind.index()]);
   }
   out[n] = '\0';
 }
+
+void decodeSettings(api::TopDocs& list, const std::vector<std::byte>& bytes, std::pmr::memory_resource& mr) {
+  auto data = std::span(bytes).first(bytes.size() - api::PADDED_PROTO_INPUT_BYTES);
+  if (!api::decode(list, data, mr)) {
+    throw ApiError(ErrorKind::INTERNAL, "internal", "failed to decode stored search settings");
+  }
+}
+
+class PreparationRequest final : public SearchRequest {
+public:
+  std::string* requestJson = nullptr;
+
+  using SearchRequest::SearchRequest;
+  ReplyStatus reply(SearchResponse&) override { return ReplyStatus::OK; }
+
+  void onSettingsResolved() override {
+    if (!requestJson) return;
+    auto resolved = proto;
+    resolved.ops = ops();
+    if (!api::write_json(resolved, *requestJson)) {
+      throw ApiError(ErrorKind::INTERNAL, "internal", "failed to serialize resolved request");
+    }
+  }
+};
 
 } // namespace
 
@@ -68,19 +93,26 @@ RootOp* SearchEngine::prepare(SearchRequest& req) {
       "-1 (publish every sibling), or -2 (serial inline)");
   }
   getResources(req);
+  if (!req.resolvedOps) {
+    auto lookup = [&](std::string_view list, std::string_view name, api::TopDocs& stored) {
+      auto found = req.schema->searchSettings.find(name);
+      if (found == req.schema->searchSettings.end()) {
+        throw RequestError(std::format("List '{}': unknown search settings '{}'", list, name));
+      }
+      decodeSettings(stored, found->second, req.requestPool);
+    };
+    req.resolvedOps = api::resolveSettings(req.proto.ops, lookup, req.requestPool);
+    req.onSettingsResolved();
+  }
   if (!req.lastResponse) req.lastResponse = SearchResponse::create(req, true);
 
   auto* root = ProtobufSearchParser(req).parse();
   req.materialize();
+  root->init();
   return root;
 }
 
-std::vector<std::string> SearchEngine::explain(const ReqProto& proto, std::string tenant) {
-  class ExplainRequest final : public SearchRequest {
-  public:
-    using SearchRequest::SearchRequest;
-    ReplyStatus reply(SearchResponse&) override { return ReplyStatus::OK; }
-  };
+SearchEngine::Explanation SearchEngine::explain(const ReqProto& proto, std::string tenant) {
   // An expr splices its expansion into the request. Give preparation a
   // disposable deep copy so its pool can die without changing caller views.
   std::pmr::monotonic_buffer_resource source;
@@ -90,15 +122,87 @@ std::vector<std::string> SearchEngine::explain(const ReqProto& proto, std::strin
       || !api::decode(copy, api::copyToPaddedInput(encoded, source), source)) {
     throw ApiError(ErrorKind::INTERNAL, "internal", "failed to copy explain request");
   }
-  std::vector<std::string> notes;
+  Explanation result;
   google::protobuf::Arena arena;
-  auto* req = arenaCreate<ExplainRequest>(arena, *this, copy, arena);
+  auto* req = arenaCreate<PreparationRequest>(arena, *this, copy, arena);
   req->maxParallel = proto.max_parallel;
   req->tenant = std::move(tenant);
-  req->resolvedFields = &notes;
+  req->resolvedFields = &result.notes;
+  req->requestJson = &result.request;
   ReadFrameBinding binding({&req->readScope, &req->control});
-  prepare(*req);
-  return notes;
+  try {
+    prepare(*req);
+  } catch (const std::exception& e) {
+    auto info = classifyException(e, ErrorKind::INVALID_REQUEST);
+    if (req->addSettingsContext(info)) throw ApiError(info);
+    throw;
+  }
+  return result;
+}
+
+void SearchEngine::checkSettings(const std::shared_ptr<Schema>& candidate, const Schema* current,
+                                 std::string_view tenant) {
+  if (candidate->searchSettings.empty()) return;
+  RAMDir directory;
+  IncarnationState::create(directory);
+  auto emptyReader = [&](std::shared_ptr<Schema> schema) {
+    CommitSnapshot snapshot{};
+    snapshot.schema = std::move(schema);
+    return std::make_shared<IndexReader>(directory, snapshot);
+  };
+  auto nextReader = emptyReader(candidate);
+  std::shared_ptr<IndexReader> currentReader;
+  auto check = [&](std::string_view name, const std::vector<std::byte>& encoded,
+                   const std::shared_ptr<IndexReader>& reader) -> std::optional<std::string> {
+    bool hasQuery = false;
+    auto prepareSample = [&](bool addBox) -> std::optional<std::string> {
+      std::pmr::monotonic_buffer_resource source;
+      api::SearchOp op;
+      auto& list = op.kind.emplace<api::TopDocs>();
+      decodeSettings(list, encoded, source);
+      hasQuery = list.query.has_value();
+      api::sampleSettingsQueries(list, addBox, source);
+      std::pair<std::string_view, hpp_proto::indirect_view<api::SearchOp>> entry{name, &op};
+      ReqProto proto;
+      proto.ops = std::span<const decltype(entry)>(&entry, 1);
+      google::protobuf::Arena arena;
+      auto* req = arenaCreate<PreparationRequest>(arena, *this, proto, arena);
+      req->reader = reader;
+      req->tenant = tenant;
+      req->checkingSettings = true;
+      ReadFrameBinding binding({&req->readScope, &req->control});
+      try {
+        prepare(*req);
+        return std::nullopt;
+      } catch (const std::exception& e) {
+        auto info = classifyException(e, ErrorKind::INVALID_REQUEST);
+        if (info.kind != ErrorKind::INVALID_REQUEST) throw;
+        return info.message;
+      }
+    };
+    auto error = prepareSample(false);
+    if (error && !hasQuery && !prepareSample(true)) return std::nullopt;
+    return error;
+  };
+  for (const auto& [name, bytes] : candidate->searchSettings) {
+    auto error = check(name, bytes, nextReader);
+    if (!error) continue;
+    auto message = std::format("Search settings '{}': {}", name, *error);
+    // An unchanged entry that failed before does not stand in the way of other changes.
+    if (current) {
+      auto old = current->searchSettings.find(name);
+      if (old != current->searchSettings.end() && old->second == bytes) {
+        // The schema transaction keeps current alive until all checks finish.
+        if (!currentReader) currentReader = emptyReader(
+            std::shared_ptr<Schema>(std::shared_ptr<Schema>{}, const_cast<Schema*>(current)));
+        if (check(name, old->second, currentReader)) {
+          candidate->updateWarnings.emplace_back("invalid_search_settings", std::move(message));
+          continue;
+        }
+      }
+    }
+    throw SchemaError(message);
+  }
 }
 
 Metrics& SearchEngine::metrics() const { return *node.metrics; }
@@ -148,7 +252,6 @@ void SearchEngine::runBody(SearchRequest& req) {
       req.beginRound();
     }
     auto* root = prepare(req);
-    root->init();
     std::unique_ptr<RootOp::Calc> calc(root->createCalculator(nullptr, -1));
     calc->earlier = std::move(req.rootCalc);
     // The request owns the calculator tree: a flow-controlled emitter can

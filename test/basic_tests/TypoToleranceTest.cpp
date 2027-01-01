@@ -3045,7 +3045,7 @@ TEST_F(TypoToleranceTest, rescoreWithPartialWordRows) {
       auto scores = std::get<api::ColFloat>(list.columns.at("_score_").kind).v;
       for (size_t hit = 0; hit < ids.size(); ++hit) answer.hits.emplace_back(ids[hit], std::bit_cast<uint32_t>(scores[hit]));
     }
-    answer.explain = helper.getSearchEngine().explain(req->rawRequest(), {});
+    answer.explain = helper.getSearchEngine().explain(req->rawRequest(), {}).notes;
   };
   std::vector<Answer> absent(queries.size());
   for (size_t i = 0; i < queries.size(); ++i) ASSERT_NO_FATAL_FAILURE(run(i, absent[i]));
@@ -3587,7 +3587,7 @@ TEST_F(TypoToleranceTest, proximityApiKeepsSimpleMembershipAndResolvesFields) {
   EXPECT_EQ(hits(off), hits(disabled));
   EXPECT_GT(hits(on).at("0"), hits(off).at("0"));
   EXPECT_EQ(hits(on).at("1"), hits(off).at("1"));
-  auto notes = helper.getSearchEngine().explain(on->rawRequest(), {});
+  auto notes = helper.getSearchEngine().explain(on->rawRequest(), {}).notes;
   EXPECT_TRUE(std::ranges::any_of(notes, [](const auto& note) {
     return note.contains("'title_w': weight 2") && note.contains("start share 1, whole share 0");
   }));
@@ -5113,7 +5113,7 @@ TEST_F(TypoToleranceTest, completionOperations) {
   auto floor = run(R"("min_score":1,"count_limit":-1)");
   ASSERT_OK(floor);
   EXPECT_LT(floor->docList()->row_count, exact->docList()->row_count);
-  EXPECT_NO_THROW(helper.getSearchEngine().explain(sorted->rawRequest(), {}));
+  EXPECT_NO_THROW(helper.getSearchEngine().explain(sorted->rawRequest(), {}).notes);
 }
 
 TEST_F(TypoToleranceTest, completionLimitIsAtomic) {
@@ -7146,7 +7146,7 @@ TEST_F(TypoToleranceTest, stepsOnlyIfAskedFor) {
     for (bool filters : {false, true}) {
       auto req = localReq(helper.getSearchEngine());
       parseQueryRequest((filters ? R"({"filter":[)" + typo + "]" : R"({"query":)" + typo) + R"(,"fields":["id"]})", req->rawRequest(), req->mr);
-      auto notes = helper.getSearchEngine().explain(req->collection("main").rawRequest(), {});
+      auto notes = helper.getSearchEngine().explain(req->collection("main").rawRequest(), {}).notes;
       EXPECT_EQ(filters && steps > 0, std::ranges::any_of(notes, [](const auto& note) { return note.contains("only all words with any correction"); }));
       req->execute(false);
       ASSERT_OK(req);

@@ -406,15 +406,15 @@ LuxirNode::SchemaPublication LuxirNode::updateSchema(const CollectionId& id, con
   // The gate may refuse a request before its target is resolved or created.
   checkUpdate(id);
   auto [collection, snapshot] = collections_->getOrCreateWriter(id,
-      !expectedGeneration && !following() && config.ingest.auto_create_collection, {&def, mode});
+      !expectedGeneration && !following() && config.ingest.auto_create_collection, {&def, mode, searchEngine.get()});
   if (snapshot) return {id, std::move(snapshot), true};
-  snapshot = checkLoaded(collection)->updateSchema(def, mode, expectedGeneration);
+  snapshot = checkLoaded(collection)->updateSchema(def, mode, expectedGeneration, searchEngine.get());
   return {collection->getId(), std::move(snapshot), false};
 }
 
 std::shared_ptr<Collection> LuxirNode::createCollection(const CollectionId& id, const api::SchemaDef* schema) {
   if (following()) throw ReadOnlyError("cannot create collections on a follower");
-  return collections_->create(id, schema);
+  return collections_->create(id, schema, searchEngine.get());
 }
 
 void LuxirNode::renameCollection(const CollectionId& from, const CollectionId& to) {

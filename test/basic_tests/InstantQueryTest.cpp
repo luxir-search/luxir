@@ -298,7 +298,7 @@ TEST_F(InstantQueryTest, optionalWordsLeaveOtherTextsAlone) {
   auto looksUpTogether = [&] {
     auto req = localReq(helper.getSearchEngine());
     parseQueryRequest(std::format(R"({{"query":{}}})", request), req->rawRequest(), req->mr);
-    auto notes = helper.getSearchEngine().explain(req->rawRequest(), {});
+    auto notes = helper.getSearchEngine().explain(req->rawRequest(), {}).notes;
     return std::ranges::any_of(notes, [](const auto& note) { return note.starts_with("simple_query words:"); });
   };
   for (auto fields : {R"()", R"(,"fields":["title_un^2","body_un"])"}) {
@@ -346,7 +346,7 @@ TEST_F(InstantQueryTest, optionalWordBesideAStopWordField) {
   auto req = localReq(helper.getSearchEngine());
   parseQueryRequest(std::format(R"({{"query":{}}})", request(R"("stopped","title_un")")), req->rawRequest(), req->mr);
   std::string notes;
-  for (const auto& note : helper.getSearchEngine().explain(req->rawRequest(), {})) if (note.contains("optional_between")) notes += note + "\n";
+  for (const auto& note : helper.getSearchEngine().explain(req->rawRequest(), {}).notes) if (note.contains("optional_between")) notes += note + "\n";
   EXPECT_EQ("instant_query optional_between 'and' is no word in 'stopped' and has no effect there\n"
             "instant_query optional_between '&' is no word in 'stopped' and has no effect there\n"
             "instant_query optional_between '&' is no word in 'title_un' and has no effect there\n", notes);
@@ -811,7 +811,7 @@ TEST_F(InstantQueryTest, alwaysWaitsForNoCount) {
   auto req = localReq(helper.getSearchEngine());
   parseQueryRequest(R"({"query":{"instant_query":{"q":"blade runner ","fields":["title_un"],
       "relax":{"typos_below":5,"missing_below":"always"}}}})", req->rawRequest(), req->mr);
-  auto notes = helper.getSearchEngine().explain(req->collection("main").rawRequest(), {});
+  auto notes = helper.getSearchEngine().explain(req->collection("main").rawRequest(), {}).notes;
   EXPECT_TRUE(std::ranges::any_of(notes, [](const auto& note) {
     return note.ends_with(": step 0 of the query; the next one runs for fewer than 5 documents (typos_below), always (missing_below)");
   }));
@@ -1168,7 +1168,7 @@ TEST_F(InstantQueryTest, explainReportsWhenCorrectionsAreCut) {
   parseQueryRequest(R"({"query":{"instant_query":{"q":"abcde ","fields":["title_un"],"relax":false}}})",
                     request->rawRequest(), request->mr);
   request->collection("main");
-  auto notes = search.explain(request->rawRequest(), "");
+  auto notes = search.explain(request->rawRequest(), "").notes;
   EXPECT_TRUE(std::ranges::any_of(notes, [](const std::string& note) {
     return note.find("'abcde': kept 64 of 70 spelling corrections") != note.npos;
   }));
@@ -1730,7 +1730,7 @@ TEST_F(InstantQueryTest, stringReadingChangesAcrossCachedSegments) {
   EXPECT_GT(cache->counters().hits, hits);
 
   auto noteFor = [&](LocalReq& req, std::string_view expected) {
-    auto notes = helper.getSearchEngine().explain(req.rawRequest(), {});
+    auto notes = helper.getSearchEngine().explain(req.rawRequest(), {}).notes;
     EXPECT_TRUE(std::ranges::any_of(notes, [&](const auto& note) {
       return note.starts_with("op q: ") && note.contains(expected);
     })) << expected;
@@ -1954,7 +1954,7 @@ TEST_F(InstantQueryTest, qualifierTyposOverrideTextFieldSettings) {
     };
     auto corrected = query("title:runer");
     ASSERT_OK(corrected);
-    auto notes = helper.getSearchEngine().explain(corrected->rawRequest(), {});
+    auto notes = helper.getSearchEngine().explain(corrected->rawRequest(), {}).notes;
     EXPECT_TRUE(std::ranges::any_of(notes, [](const auto& note) { return note.contains("qualifier 'title' typos: on"); }));
     EXPECT_TRUE(scores(std::move(corrected)).contains("1"));
     EXPECT_TRUE(scores(query("title:blade literal:runer")).empty());
@@ -2949,7 +2949,7 @@ TEST_F(InstantQueryTest, explainShowsTheWeights) {
     EXPECT_TRUE(api::read_json(top.rawQuery(), R"({"instant_query":{"fields":["title_un","body_un"],"prefix":false,
         "optional_between":["and","x-y"]}})", top.mr()));
     std::get<api::InstantQuery>(top.rawQuery().kind).q = q;
-    return helper.getSearchEngine().explain(req->rawRequest(), {});
+    return helper.getSearchEngine().explain(req->rawRequest(), {}).notes;
   };
   EXPECT_TRUE(std::ranges::contains(notes("\"blade runner\""), std::string("instant_query fields: title_un^1, body_un^0.33333334")));
   EXPECT_TRUE(std::ranges::contains(notes("blade wi-fi"), std::string("instant_query typos: blade wi-fi in title_un^1, body_un^0.33333334")));
@@ -3475,7 +3475,7 @@ TEST_F(InstantQueryTest, greedyQualifierBeginningsCompareFoldedDocFreqs) {
     EXPECT_EQ(expected, found);
   }
   EXPECT_EQ("g", ids("brand:apple watch", settings));
-  auto notes = helper.getSearchEngine().explain(type("brand:ozark t", settings, true)->rawRequest(), {});
+  auto notes = helper.getSearchEngine().explain(type("brand:ozark t", settings, true)->rawRequest(), {}).notes;
   EXPECT_TRUE(std::ranges::any_of(notes, [](const auto& note) { return note.contains("chose 'ozark t' as a beginning"); }));
   auto both = runSelectionList(helper, R"({"ops":{
       "q":{"top_docs":{"count_limit":-1,"query":{"instant_query":{"q":"brand:ozark t","fields":["title_un"],
@@ -4161,7 +4161,7 @@ TEST_F(InstantQueryTest, caretBeginningNeedsOneRequiredBoxAtTheRoot) {
     ASSERT_OK(req);
     EXPECT_EQ(1, requestRounds(*req));
     EXPECT_EQ(0, req->getMatchCount());
-    auto notes = helper.getSearchEngine().explain(req->rawRequest(), {});
+    auto notes = helper.getSearchEngine().explain(req->rawRequest(), {}).notes;
     EXPECT_TRUE(std::ranges::any_of(notes, [](const auto& note) { return note.contains("caret value uses the index-wide reading"); }));
   };
   check(std::format(R"({{"boolean":{{"filter":[{}]}}}})", box));
@@ -4586,7 +4586,7 @@ TEST_F(InstantQueryTest, typedFacetKeepsTheListPlanAndScores) {
   auto [early, cacheSkip, cacheHit] = compare("brand:", phrase, sort, -1);
   EXPECT_GT(cacheSkip, 0);
   EXPECT_GT(cacheHit, 0);
-  auto notes = helper.getSearchEngine().explain(std::get<0>(except)->rawRequest(), {});
+  auto notes = helper.getSearchEngine().explain(std::get<0>(except)->rawRequest(), {}).notes;
   EXPECT_TRUE(std::ranges::any_of(notes, [](const auto& note) {
     return note.starts_with("op values:") && note.contains("brand_s");
   }));
@@ -5496,7 +5496,7 @@ TEST_F(InstantQueryTest, adaptivePrefixLengthWithPopularity) {
   EXPECT_TRUE(ids[0].starts_with("potter") && ids[1].starts_with("potter"));
   auto values = std::get<api::ColFloat>(both->docList()->columns.at("_score_").kind).v;
   EXPECT_EQ(std::bit_cast<uint32_t>(values[0]), std::bit_cast<uint32_t>(values[1]));
-  auto notes = helper.getSearchEngine().explain(both->rawRequest(), {});
+  auto notes = helper.getSearchEngine().explain(both->rawRequest(), {}).notes;
   EXPECT_TRUE(std::ranges::any_of(notes, [](const auto& note) {
     return note.starts_with("Completion 'har' in 'title_name': BM25 b ") && note.contains("(1 whole, ")
         && !note.contains("BM25 b 0 (");
@@ -5660,7 +5660,7 @@ TEST_F(InstantQueryTest, adaptivePrefixLengthWithoutNorms) {
   ASSERT_OK(adaptive);
   ASSERT_EQ(2, adaptive->docList()->row_count);
   expectSameRows(*half->docList(), *adaptive->docList(), "unused");
-  auto notes = helper.getSearchEngine().explain(adaptive->rawRequest(), {});
+  auto notes = helper.getSearchEngine().explain(adaptive->rawRequest(), {}).notes;
   EXPECT_TRUE(std::ranges::none_of(notes, [](const auto& note) { return note.contains("BM25 b "); }));
   auto qualified = search(R"({"length_weight":"adaptive"})", "tag_s:movie ");
   ASSERT_OK(qualified);

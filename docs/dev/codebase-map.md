@@ -376,6 +376,8 @@ locations, browse `src/luxir/<area>/`.
    - `Schema`: Separate logical input, operation-based request, and physical lookup;
      authored source stays sparse, resolved HTTP view exposes effective settings
      and introduction/segment generations for conservative coverage
+   - `api/settings_merge.cpp`: Member merge and JSON Pointer removal for named
+     search settings. The schema stores encoded lists for request-local decoding.
    - `FieldSignature`: Effective properties for schema introduction history and
      the resolved view; immutable `SchemaInfo` files persist authored definitions
      and structured introduction versions

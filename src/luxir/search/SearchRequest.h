@@ -170,6 +170,9 @@ public:
   std::shared_ptr<WordRowsSearch> wordRows;
   std::shared_ptr<ColumnCodesSearch> columnCodes;
   const ReqProto& proto;            // borrowed non-owning view over the request bytes
+  std::optional<decltype(ReqProto::ops)> resolvedOps;  // with named settings merged in, for all rounds
+  const auto& ops() const { return resolvedOps ? *resolvedOps : proto.ops; }
+  bool checkingSettings = false;     // a stored list is being checked, not searched
   google::protobuf::Arena& arena;   // engine object allocator (NOT proto storage)
   std::shared_ptr<IndexReader> reader;
 private:
@@ -339,6 +342,8 @@ public:
   /// the last one. A producer cannot recover from an exception here because
   /// it cannot tell whether that release already happened.
   virtual ReplyStatus reply(SearchResponse& response) = 0;
+  virtual void onSettingsResolved() {}
+  bool addSettingsContext(ErrorInfo& error) const;
 
   /// Called by a streaming producer after reply() returned PAUSE.  The
   /// transport must invoke `resume` exactly once when the connection drains
@@ -402,7 +407,8 @@ public:
 
   /// Ends a request that has no body running, with this error unless it has
   /// one already.
-  void fail(const ErrorInfo& info) {
+  void fail(ErrorInfo info) {
+    addSettingsContext(info);
     setError(info);
     [[maybe_unused]] bool again = bodyDone();
     assert(!again);

@@ -3865,6 +3865,72 @@ TEST_F(HttpApiTest, schemaSynonymViewsAndExpectedGeneration) {
   EXPECT_TRUE(authored["synonyms"]["empty"].get<glz::generic_sorted_u64::array_t>().empty());
 }
 
+TEST_F(HttpApiTest, namedSearchSettingsOnTheWire) {
+  auto written = httpRequest(port(), http::verb::post, "/collections/main/_schema",
+      R"({"stored_resources":{"_source_":{}},"search_settings":{
+        "shop":{"query":{"instant_query":{"fields":["title_w"],"prefix":false}},"fields":["id"],"get_scores":true},
+        "facets":{"ops":{"brand":{"field_facet":{"field":"brand_s"}}}},
+        "columns":{"fields":["id"],"document_format":"columns"},
+        "source":{"fields":["_source_"]}}})");
+  ASSERT_EQ(200, written.result_int()) << written.body();
+  for (const char* path : {"/collections/main/_schema", "/collections/main/_schema?view=resolved"}) {
+    auto get = httpRequest(port(), http::verb::get, path);
+    ASSERT_EQ(200, get.result_int()) << get.body();
+    glz::generic_sorted_u64 schema;
+    ASSERT_FALSE(glz::read_json(schema, get.body()));
+    EXPECT_TRUE(schema["search_settings"]["shop"]["query"].contains("instant_query"));
+  }
+  auto indexed = httpRequest(port(), http::verb::post, "/collections/main/_update?commit=true",
+      R"({"docs":[{"id":"a","title_w":"red chair","brand_s":"one"},{"id":"b","title_w":"blue couch","brand_s":"two"}]})");
+  ASSERT_EQ(200, indexed.result_int()) << indexed.body();
+
+  constexpr auto body = R"({"settings":"shop","query":{"instant_query":{"q":"red"}},"get_scores":false})";
+  auto shortForm = httpRequest(port(), http::verb::post, "/collections/main/_search?format=docs", body);
+  ASSERT_EQ(200, shortForm.result_int()) << shortForm.body();
+  EXPECT_EQ(R"({"id":"a"})" "\n", shortForm.body());
+
+  auto url = httpRequest(port(), http::verb::get, "/collections/main/_search?settings=shop&query=id:a&format=docs");
+  ASSERT_EQ(200, url.result_int()) << url.body();
+  EXPECT_TRUE(url.body().contains(R"("id":"a")"));
+  EXPECT_FALSE(url.body().contains(R"("id":"b")"));
+
+  auto authored = httpRequest(port(), http::verb::post, "/collections/main/_search?explain=request", body);
+  ASSERT_EQ(200, authored.result_int()) << authored.body();
+  EXPECT_TRUE(authored.body().contains(R"("settings":"shop")"));
+  auto resolved = httpRequest(port(), http::verb::post, "/collections/main/_search?explain=resolved",
+      R"({"settings":"shop","query":{"instant_query":{"q":"red"}},"unset":["/get_scores"]})");
+  ASSERT_EQ(200, resolved.result_int()) << resolved.body();
+  glz::generic_sorted_u64 explained;
+  ASSERT_FALSE(glz::read_json(explained, resolved.body()));
+  auto& list = explained["request"]["ops"]["q"]["top_docs"];
+  EXPECT_FALSE(list.contains("settings"));
+  EXPECT_FALSE(list.contains("unset"));
+  EXPECT_FALSE(list.contains("get_scores"));
+  EXPECT_TRUE(list["query"]["instant_query"].contains("fields"));
+  auto replay = httpRequest(port(), http::verb::post, "/collections/main/_search?format=docs",
+      glz::write_json(explained["request"]).value());
+  ASSERT_EQ(200, replay.result_int()) << replay.body();
+  EXPECT_EQ(shortForm.body(), replay.body());
+
+  auto facets = httpRequest(port(), http::verb::post, "/collections/main/_search?format=docs",
+      R"({"settings":"facets"})");
+  EXPECT_EQ(400, facets.result_int()) << facets.body();
+  EXPECT_TRUE(facets.body().contains("format=docs does not support nested ops"));
+
+  EXPECT_TRUE(facets.body().contains(" (with settings 'facets')"));
+  auto columns = httpRequest(port(), http::verb::get, "/collections/main/_search?format=docs&settings=columns");
+  EXPECT_EQ(400, columns.result_int()) << columns.body();
+  auto defaultFormat = httpRequest(port(), http::verb::get,
+      "/collections/main/_search?format=docs&settings=columns&document_format=default&query=id:a");
+  ASSERT_EQ(200, defaultFormat.result_int()) << defaultFormat.body();
+  EXPECT_EQ(R"({"id":"a"})" "\n", defaultFormat.body());
+
+  auto source = httpRequest(port(), http::verb::post, "/collections/main/_search?format=docs&source=true",
+      R"({"settings":"source","query":"id:a"})");
+  ASSERT_EQ(200, source.result_int()) << source.body();
+  EXPECT_TRUE(source.body().contains("red chair")) << source.body();
+}
+
 TEST_F(HttpApiTest, schemaBodiesRetainVariantDefaultsAcrossAsyncDispatch) {
   // Both collection creation and schema POST enqueue a non-owning SchemaDef.
   // Its optional string views must survive destruction of the Beast request.

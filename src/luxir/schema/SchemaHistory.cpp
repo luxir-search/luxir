@@ -239,6 +239,8 @@ size_t Schema::estimatedBytes() const {
   for (const auto& [name, set] : synonymSets) {
     bytes += sizeof(decltype(synonymSets)::value_type) + 3 * sizeof(void*) + name.capacity();
   }
+  for (const auto& [name, encoded] : searchSettings)
+    bytes += sizeof(decltype(searchSettings)::value_type) + 3 * sizeof(void*) + name.capacity() + encoded.capacity();
   for (const auto& [name, version] : introducedGen)
     bytes += sizeof(decltype(introducedGen)::value_type) + 3 * sizeof(void*) + name.capacity();
   std::set<const FieldType*> types;

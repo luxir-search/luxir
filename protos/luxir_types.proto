@@ -283,6 +283,11 @@ message TopDocs {
   // Return snippets of stored text in the _highlight_ column.
   Highlight highlight = 27;
   repeated Pin pins = 29; // Promote eligible documents before paging.
+  string settings = 30; // Name of stored defaults for this list.
+  // JSON Pointers to what is removed from the stored list before merging: a
+  // member of the list, a member of its search box
+  // (/query/instant_query/relax), or one entry of a map there (/ops/related).
+  repeated string unset = 31;
   optional bool explain_pins = 33; // Report a result for every pin. Ignored if pins is empty.
 }
 
@@ -4656,6 +4661,7 @@ message SchemaDef {
   // Named synonym sets used where an instant query names them. SET replaces
   // the named entries. An empty list defines an empty set.
   map<string, Synonyms> synonyms = 10;
+  map<string, TopDocs> search_settings = 11; // Named defaults for result lists.
 }
 
 // A merge policy selection (SchemaDef.merge_policy) and the size limits the

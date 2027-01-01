@@ -790,7 +790,7 @@ TEST_F(SimpleQueryTest, plainWordsMayBeSpelledDifferently) {
   auto req = localReq(helper.getSearchEngine());
   auto& cur = req->collection("main").topDocs("q").simpleQuery("blade -runs wi-fi", {"title_un^2", "body_un"});
   std::get<api::SimpleQuery>(cur.rawQuery().kind).typos.emplace();
-  auto notes = helper.getSearchEngine().explain(req->rawRequest(), {});
+  auto notes = helper.getSearchEngine().explain(req->rawRequest(), {}).notes;
   EXPECT_TRUE(std::ranges::contains(notes, std::string("simple_query typos: blade wi-fi in title_un^2, body_un^1")));
 }
 

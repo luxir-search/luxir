@@ -2184,7 +2184,12 @@ struct from<JSON, luxir::api::TopDocs> {
     util::scan_object_fields<Opts, true>(
         ctx, it, end, keyTarget, [](auto &, auto &) {},
         [&](auto &vit, auto &vend) {
-          if (key == "query") {
+          if (key == "settings") {
+            util::from_json<O>(value.settings, ctx, vit, vend);
+          } else if (key == "unset") {
+            decltype(auto) unset = ::hpp_proto::detail::as_modifiable(ctx, value.unset);
+            glz::util::parse_repeated<O>(false, unset, ctx, vit, vend);
+          } else if (key == "query") {
             from<JSON, ::hpp_proto::optional_indirect_view<api::Query>>::template op<O>(
                 value.query, ctx, vit, vend);
           } else if (key == "filter") {
@@ -2512,6 +2517,13 @@ struct from<JSON, luxir::api::SearchRequest> {
           } else if (key == "max_parallel") {
             util::from_json<O>(value.max_parallel, ctx, vit, vend);
           // shorthand top_docs keys
+          } else if (key == "settings") {
+            util::from_json<O>(shorthand().settings, ctx, vit, vend);
+          } else if (key == "unset") {
+            auto& topDocs = shorthand();
+            if (reusedShorthand) topDocs.unset = {};
+            decltype(auto) unset = ::hpp_proto::detail::as_modifiable(ctx, topDocs.unset);
+            glz::util::parse_repeated<O>(false, unset, ctx, vit, vend);
           } else if (key == "query") {
             from<JSON, ::hpp_proto::optional_indirect_view<api::Query>>::template op<O>(
                 shorthand().query, ctx, vit, vend);

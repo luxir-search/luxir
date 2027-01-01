@@ -663,7 +663,7 @@ TEST_F(FieldVariantsQueryTest, exactVariablesAndExplainDoNotMutateInput) {
     data[0] = "Ursula K. Le Guin";
     data[1] = "George R.R. Martin";
     req->var("values", values).var("one", {.kind = std::string_view("Ursula K. Le Guin")});
-    auto notes = helper.getSearchEngine().explain(req->rawRequest(), {});
+    auto notes = helper.getSearchEngine().explain(req->rawRequest(), {}).notes;
     EXPECT_TRUE(std::ranges::contains(notes, std::string("q: author -> author__s")));
     ASSERT_TRUE(std::holds_alternative<api::ExprQuery>(top.rawQuery().kind));
     EXPECT_EQ(expression, std::get<api::ExprQuery>(top.rawQuery().kind).q);

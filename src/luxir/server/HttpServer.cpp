@@ -62,6 +62,7 @@
 #include "luxir/search/SearchRequest.h"
 #include "luxir/store/OperationReadScope.h"
 #include "JsonRequest.h"
+#include "luxir/api/settings_merge.h"
 #include "luxir/api/build.h"
 #include "luxir/api/RequestFlags.h"
 #include "luxir/api/sort_clause.h"
@@ -141,7 +142,9 @@ static constexpr const char* kTooManyUpdates = "too_many_updates";
 // The HTTP status for a classified failure: the error's kind decides, except
 // for conditions with an HTTP idiom of their own.
 static http::status httpStatusFor(const ErrorInfo& info) {
-  if (info.code == "commit_incarnation_mismatch" || info.code == kSchemaGenerationConflict) return http::status::conflict;
+  if (info.code == "commit_incarnation_mismatch" || info.code == kSchemaGenerationConflict) {
+    return http::status::conflict;
+  }
   // A storage plugin's refusal of an update for the collection's writer
   // (an update gate, or a writer precondition): another node, or another
   // generation of this node's writer, writes the collection now.
@@ -480,6 +483,57 @@ struct HttpStreamUpdateState {
   }
 };
 
+// The docs format is pure document lines: every op must produce a DocList,
+// with nothing that would need an envelope to carry.  Multi-op requests are
+// fine - their runs are attributed by op-named _header_ markers.  Returns
+// an error message, or nullptr when the request qualifies.
+static const char* validateDocsFormat(api::SearchOps ops, bool sourceOnly) {
+  if (ops.size() == 0) {
+    return "format=docs requires at least one op";
+  }
+  std::vector<std::string_view> seen;
+  for (const auto& [name, opView] : ops) {
+    // The raw ops view preserves duplicate names (last wins at execution);
+    // docs framing attributes runs BY name, so duplicates would make the
+    // marker/multi-op decisions diverge from what actually executes.
+    if (std::find(seen.begin(), seen.end(), name) != seen.end()) {
+      return "format=docs does not support duplicate op names";
+    }
+    seen.push_back(name);
+    const luxir::api::SearchOp& op = *opView;
+    if (const auto* td = std::get_if<luxir::api::TopDocs>(&op.kind)) {
+      if (!td->ops.empty()) return "format=docs does not support nested ops";
+      if (sourceOnly && std::ranges::none_of(td->fields, Postings::isSourceField)) {
+        return "source=true requires fields [\"_source_\"]";
+      }
+      auto docFormat = td->document_format.value_or(api::DocFormat::DEFAULT);
+      if (docFormat == luxir::api::DocFormat::COLUMNS) {
+        return "format=docs emits row documents; document_format COLUMNS conflicts";
+      }
+      if (docFormat == luxir::api::DocFormat::ADAPTIVE) {
+        return "format=docs emits row documents; document_format ADAPTIVE conflicts";
+      }
+    } else if (const auto* f = std::get_if<luxir::api::Fusion>(&op.kind)) {
+      if (sourceOnly) return "source=true is not supported for fusion ops";
+      if (!f->ops.empty()) return "format=docs does not support nested ops";
+      for (const auto& [srcName, src] : f->sources) {
+        if (!src.ops.empty()) return "format=docs does not support nested ops";
+      }
+      auto docFormat = f->document_format.value_or(api::DocFormat::DEFAULT);
+      if (docFormat == luxir::api::DocFormat::COLUMNS) {
+        return "format=docs emits row documents; document_format COLUMNS conflicts";
+      }
+      if (docFormat == luxir::api::DocFormat::ADAPTIVE) {
+        return "format=docs emits row documents; document_format ADAPTIVE conflicts";
+      }
+    } else {
+      return "format=docs requires top_docs or fusion ops";
+    }
+  }
+  return nullptr;
+}
+
+
 // One SearchRequest per HTTP query.  Engine workers call reply() from a task
 // arena thread; it renders one NDJSON line and hands it to the session shard.
 // Holds a shared_ptr to the session so the connection outlives in-flight work,
@@ -518,6 +572,12 @@ public:
       session(std::move(s)),
       jsonOptions{.int64Str = (proto.flags & proto.flags_set & RequestFlags::INT64_STR) != 0} {
     docFormatDefault = luxir::api::DocFormat::ROWS;
+  }
+
+  void onSettingsResolved() override {
+    if (format != HttpSearchFormat::DOCS) return;
+    if (const char* error = validateDocsFormat(ops(), docsState.sourceOnly)) throw RequestError(error);
+    docsState.multiOp = ops().size() > 1;
   }
 
   // All defined after HttpSession.
@@ -1908,6 +1968,7 @@ private:
                                          "signed 32-bit decimal integer", false,
                                          json, overlay, err)) return false;
 
+    appendStringParam(params, "settings", true, json, overlay);
     appendStringParam(params, "query", true, json, overlay);
     appendStringParam(params, "collapse", true, json, overlay);
     if (!appendIntegerParam<std::int64_t>(params, "limit",
@@ -2443,73 +2504,24 @@ private:
                                    "format=docs cannot be combined with explain"));
         return;
       }
-      if (!luxir::api::write_json(state.proto, out)) {
-        throw ApiError(ErrorKind::INTERNAL, "internal", "failed to serialize request");
-      }
       if (mode == "resolved") {
-        auto notes = node_.getSearchEngine().explain(state.proto, tenant_);
+        auto explained = node_.getSearchEngine().explain(state.proto, tenant_);
         api::Val value;
-        std::vector<std::string_view> views(notes.begin(), notes.end());
+        std::vector<std::string_view> views(explained.notes.begin(), explained.notes.end());
         value.kind.emplace<api::ArrStr>().v = views;
         std::string targets;
         if (!api::write_json(value, targets)) {
           throw ApiError(ErrorKind::INTERNAL, "internal", "failed to serialize resolved fields");
         }
-        out = "{\"request\":" + out + ",\"resolved_fields\":" + targets + "}";
+        out = "{\"request\":" + explained.request + ",\"resolved_fields\":" + targets + "}";
+      } else if (!luxir::api::write_json(state.proto, out)) {
+        throw ApiError(ErrorKind::INTERNAL, "internal", "failed to serialize request");
       }
     } catch (const std::exception& e) {
       respondException(e, ErrorKind::INVALID_REQUEST);
       return;
     }
     respondJson(http::status::ok, std::move(out));
-  }
-
-  // The docs format is pure document lines: every op must produce a DocList,
-  // with nothing that would need an envelope to carry.  Multi-op requests are
-  // fine - their runs are attributed by op-named _header_ markers.  Returns
-  // an error message, or nullptr when the request qualifies.
-  static const char* validateDocsFormat(const HttpSearchReqProto& proto, bool sourceOnly = false) {
-    if (proto.ops.size() == 0) {
-      return "format=docs requires at least one op";
-    }
-    std::vector<std::string_view> seen;
-    for (const auto& [name, opView] : proto.ops) {
-      // The raw ops view preserves duplicate names (last wins at execution);
-      // docs framing attributes runs BY name, so duplicates would make the
-      // marker/multi-op decisions diverge from what actually executes.
-      if (std::find(seen.begin(), seen.end(), name) != seen.end()) {
-        return "format=docs does not support duplicate op names";
-      }
-      seen.push_back(name);
-      const luxir::api::SearchOp& op = *opView;
-      if (const auto* td = std::get_if<luxir::api::TopDocs>(&op.kind)) {
-        if (!td->ops.empty()) return "format=docs does not support nested ops";
-        if (sourceOnly && std::ranges::none_of(td->fields, Postings::isSourceField)) {
-          return "source=true requires fields [\"_source_\"]";
-        }
-        if (td->document_format == luxir::api::DocFormat::COLUMNS) {
-          return "format=docs emits row documents; document_format COLUMNS conflicts";
-        }
-        if (td->document_format == luxir::api::DocFormat::ADAPTIVE) {
-          return "format=docs emits row documents; document_format ADAPTIVE conflicts";
-        }
-      } else if (const auto* f = std::get_if<luxir::api::Fusion>(&op.kind)) {
-        if (sourceOnly) return "source=true is not supported for fusion ops";
-        if (!f->ops.empty()) return "format=docs does not support nested ops";
-        for (const auto& [srcName, src] : f->sources) {
-          if (!src.ops.empty()) return "format=docs does not support nested ops";
-        }
-        if (f->document_format == luxir::api::DocFormat::COLUMNS) {
-          return "format=docs emits row documents; document_format COLUMNS conflicts";
-        }
-        if (f->document_format == luxir::api::DocFormat::ADAPTIVE) {
-          return "format=docs emits row documents; document_format ADAPTIVE conflicts";
-        }
-      } else {
-        return "format=docs requires top_docs or fusion ops";
-      }
-    }
-    return nullptr;
   }
 
   bool docsSource_ = false;  // ?source=true of the request being routed
@@ -2532,17 +2544,8 @@ private:
     if (requestState->proto.response_format == luxir::api::ResponseFormat::DOCS) {
       format = HttpSearchFormat::DOCS;
     }
-    bool docsMultiOp = false;
-    if (format == HttpSearchFormat::DOCS) {
-      if (const char* err = validateDocsFormat(requestState->proto, docsSource_)) {
-        respondError(ErrorInfo::of(ErrorKind::INVALID_REQUEST, err));
-        return;
-      }
-      docsMultiOp = requestState->proto.ops.size() > 1;
-      // Best effort: docs is a pipeline format, so pretty does not apply to
-      // the stream (the error response above still honors it).
-      pretty_ = false;
-    }
+    // Docs is a pipeline format, so pretty does not apply to it.
+    if (format == HttpSearchFormat::DOCS) pretty_ = false;
 
     auto& engine = node_.getSearchEngine();
     auto* sreq = luxir::arenaCreate<HttpSearchRequest>(
@@ -2550,7 +2553,6 @@ private:
     sreq->control.setStopToken(waitCancellation.get_token());
     sreq->format = format;
     sreq->requireSource = docsSource_;
-    sreq->docsState.multiOp = docsMultiOp;
     sreq->docsState.sourceOnly = docsSource_;
     sreq->docsState.requestId = sreq->proto.request_id;
     // Pin the io_context: shutdown drains until this query finishes, and the
