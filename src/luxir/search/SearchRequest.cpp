@@ -73,7 +73,7 @@ Query::PlanningContext* SearchRequest::createPlanningContext(IndexReader& view) 
       FilterKeyContext{.schemaGen = schema->gen_, .timeZone = proto.time_zone,
                        .limitedScans = searchConfig.multiterm_max_terms_examined > 0},
       scoped ? scoped->uses : filterUses, &memoryTracker, proto.profile ? record : nullptr);
-  planning->commonGrams = !(flags & RequestFlags::DISABLE_COMMON_GRAMS);
+  planning->commonGrams = !(flags & RequestFlags::NO_COMMON_GRAMS);
   planning->pruning = pruning;
   planning->requestTermHeads = &similarTerms;
   planning->requestWordRows = &wordRows;

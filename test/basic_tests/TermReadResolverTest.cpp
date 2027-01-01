@@ -3590,7 +3590,7 @@ TEST_P(TermReadResolverTest, PairPhrasePinsOnlyTheChosenListsUnderAnIsolatedCap)
     auto reset = scope_guard([&] { counts->observeChecks({}); });
     auto req = localReq(helper.getSearchEngine());
     req->reader = cached;
-    if (!pairs) req->rawRequest().flags = req->rawRequest().flags_set = RequestFlags::DISABLE_COMMON_GRAMS;
+    if (!pairs) req->rawRequest().flags = req->rawRequest().flags_set = RequestFlags::NO_COMMON_GRAMS;
     req->setReadPinLimit(cap);
     req->topDocs().limit(0).countLimit().rawQuery() = qb::phraseWords(req->mr, "body_w", {"a", "b"});
     req->execute(-2);
