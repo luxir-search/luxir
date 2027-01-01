@@ -204,7 +204,9 @@ struct MetricGroupData::Impl {
       : op(op), members(op), table(BestMemberPayload{&members}),
         selected(&members.resource), ranks(&members.resource) {
     for (auto* metric : op.metricOrder->metrics) {
-      calculators.emplace_back(metric->createInlineCalculator(parent, -1, -1));
+      // Owned before the vector grows, which can throw.
+      std::unique_ptr<SearchOp::InlineCalculator> calc(metric->createInlineCalculator(parent, -1, -1));
+      calculators.push_back(std::move(calc));
       calcs.push_back(calculators.back().get());
     }
     table.configure(calcs, op.req.memoryTracker, 0,
