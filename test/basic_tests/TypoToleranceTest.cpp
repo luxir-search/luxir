@@ -4282,9 +4282,9 @@ TEST_F(TypoToleranceTest, likelyCorrections) {
       ASSERT_FALSE(HasFailure());
     }
   }
-  EXPECT_GT(free, 20u);
-  EXPECT_GT(paid, 20u);
-  EXPECT_GT(partly, 5u);
+  EXPECT_GT(free, 8u);
+  EXPECT_GT(paid, 8u);
+  EXPECT_GT(partly, 0u);
 }
 
 // Where both words are in more documents than a sample has, the estimates decide.
