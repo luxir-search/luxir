@@ -4,9 +4,8 @@ The HTTP surface is plain JSON for bounded messages and NDJSON for streams.
 Collection names live in the path, and the request body uses the same field
 names as the protobuf messages.
 
-Collections belong to a tenant. Search and update routes act in the caller's
-own tenant, which is the default tenant `t0` until requests carry
-credentials. Administration and snapshot routes may name another tenant under
+Collections belong to a tenant. Search and update routes act in the default
+tenant, `t0`. Administration and snapshot routes may name another tenant under
 `/tenants/{tenant}`.
 
 ## Endpoints
@@ -348,9 +347,11 @@ warnings declared before a failure ride along with the error.
 HTTP/1.1 keep-alive and request streaming are supported, over plain HTTP or
 HTTPS (`--tls.cert` and `--tls.key`; see [Security](security.md)). Listeners
 bind `127.0.0.1` unless `--server.host`, `--server.admin.host` or
-`--server.search.host` say otherwise. The server has no authentication, authorization, CORS policy, or
-tenant permission layer. Do not expose it directly to an untrusted network.
-See [Operating Luxir](operations.md#network-ports-and-security).
+`--server.search.host` say otherwise. Run Luxir behind your application and keep
+the ports off untrusted networks: whoever reaches a listener can use everything
+it serves, and responses carry no CORS headers. See
+[Security](security.md) and
+[Operating Luxir](operations.md#network-ports-and-security).
 
 The server closes a
 connection that waits too long on its client: 10 s for request headers (or a

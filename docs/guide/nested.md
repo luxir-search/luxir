@@ -405,7 +405,7 @@ restrictions, formats and result-name rules.
 
 ## Chunks and vectors
 
-Text chunks are a natural use: `chunks_nested:(text_wl:"quick fox")` requires
+[Passage search for RAG](rag.md) has a complete example. Text chunks are a natural use: `chunks_nested:(text_wl:"quick fox")` requires
 the phrase within one chunk, and words split across sibling chunks do not form
 a phrase.
 
@@ -501,7 +501,7 @@ of each child matter together.
   deleted roots.
 - Followers replicate nested rows with their segments.
 
-## Not supported yet
+## Not supported
 
 - Storing the submitted nested value verbatim.
 - Owner fields in sorts, facets, collapse keys and value expressions. Collapse,

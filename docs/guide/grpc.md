@@ -69,7 +69,7 @@ protoc -I protos \
 ```
 
 Use the equivalent `grpc_tools.protoc`, Gradle, Go, Rust, or other language
-plugin for your client. Luxir does not yet publish packaged generated clients.
+plugin for your client.
 
 With `--server.grpc.reflection`, a reflection client can inspect a known
 service without local proto files:
@@ -280,6 +280,5 @@ own buffers may use (`--server.grpc.resource-quota-mb`); see
 The gRPC ports bind `127.0.0.1` unless `--server.host`, `--server.admin.host` or
 `--server.search.host` say otherwise. Data and administration services are on
 separate ports. See [Security](security.md) for TLS and mutual TLS settings.
-There is no authentication, authorization, or request tenancy layer. Put it
-behind the same network boundary as the HTTP ports; see
-[Operating Luxir](operations.md).
+Keep the gRPC ports behind the same network boundary as the HTTP ports: whoever
+reaches one can use everything it serves. See [Operating Luxir](operations.md).

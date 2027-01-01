@@ -1308,8 +1308,7 @@ rarely, change which near-tie candidates survive. A serial run
 
 ## Limits
 
-- IVF (with RaBitQ or PQ codes) is the only approximate index type. There is
-  no HNSW yet.
+- The approximate index is IVF, with RaBitQ or PQ codes. There is no HNSW index.
 - An `ann` change does not rebuild existing overlays; only segments built
   afterwards use it (see [Index settings](#index-settings)).
 - The choice between index and exact scan is made on cost, not recall. When

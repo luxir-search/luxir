@@ -291,6 +291,30 @@ The geo constraint participates in the same prepared execution as the lexical
 query. A selective surrounding domain can drive point verification; a broader
 domain can be driven by the points index.
 
+## Sort by distance
+
+Sort by the expression `geo_distance(field, lat, lon)` to list the nearest places
+first. Name `_sort_` in `fields` to return each distance, in meters:
+
+```http
+POST /collections/places/_search
+
+{
+  "query": "description_t:coffee",
+  "sort": "geo_distance(location, 48.8566, 2.3522)",
+  "fields": ["name_s", "_sort_"]
+}
+```
+
+```json
+{
+  "docs": [
+    {"name_s": "London", "_sort_": [343556.53472410236]},
+    {"name_s": "New York", "_sort_": [5837248.944770251]}
+  ]
+}
+```
+
 ## Return points
 
 A geo field in `fields` returns its points in the canonical ingest shape, so
@@ -346,9 +370,9 @@ segments are sorted and what it costs.
 
 ## Limits
 
-- There is no distance sort field. Sort by distance with the sort expression
-  `geo_distance(field, lat, lon)`, in meters.
-- The query does not emit the computed distance as a result field.
+- To sort by distance, use the sort expression `geo_distance(field, lat, lon)`, in
+  meters. Name [`_sort_`](searching.md#field-retrieval-and-result-shape) in `fields`
+  to return each distance. A list sorted some other way does not return it.
 - Polygons cannot cross the date line.
 - Polygon vertices are `{"lat","lon"}` objects; GeoJSON `Polygon` and
-  `MultiPolygon` coordinates are not accepted as query input yet.
+  `MultiPolygon` coordinates are not accepted as query input.

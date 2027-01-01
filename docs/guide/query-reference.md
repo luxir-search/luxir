@@ -1131,7 +1131,7 @@ complete ends. Shares and the field factor must be between 0 and 1.
 `instant_query` is for a search box that shows results while someone types. It
 reads the syntax of [`simple_query`](#simple-query), with defaults that suit most
 boxes as they are. [Instant search](instant-search.md) builds a page with it, and
-shows [searches that combine the syntax with typos](instant-search.md#precise-searches-that-forgive-typos).
+shows [searches that combine the syntax with typos](instant-search.md#typo-tolerant-instant-search-for-power-users).
 
 ```json
 {

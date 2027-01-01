@@ -1,10 +1,9 @@
 # Operating Luxir
 
-Luxir runs as one process on one machine and hosts many isolated
-collections. Each query runs on one node.
-[Replication](replication.md) keeps followers that serve searches. The
-[production boundary](#current-production-boundary) at the end of this page
-lists what a deployment has to supply itself.
+Luxir runs as one process that uses the whole machine and hosts many
+collections. [Replication](replication.md) keeps followers that serve searches.
+[What a deployment supplies](#what-a-deployment-supplies), at the end of this
+page, lists the parts that stay with your application and platform.
 
 The defaults are good for evaluation. Before you keep real data, decide on
 persistence and network isolation. The other settings on this page can stay
@@ -464,7 +463,7 @@ To rebuild a lost writer, start a read-only node over the bucket, copy it with
 `luxir pull`, then promote the copy:
 
 ```sh
-luxir pull http://reader:9400 /data/restored
+luxir pull http://reader:9402 /data/restored
 luxir promote /data/restored
 ```
 
@@ -821,7 +820,7 @@ offline without risking a stray write. Current limitations:
 
 Restart the read-only node to pick up newer commits and release pinned files.
 For a continuously refreshed copy with its own storage, use
-[`--replicate-from http://writer:9400`](replication.md).
+[`--replicate-from http://writer:9402`](replication.md).
 Followers own their local data directory and install verified snapshots without
 constructing an index writer.
 
@@ -958,7 +957,7 @@ collection that keeps growing can be served, merged and retired in parts, or
 handed to other nodes:
 
 ```sh
-curl -s localhost:9400/collections/_split -d '{"from":"logs","parts":2}'
+curl -s localhost:9402/collections/_split -d '{"from":"logs","parts":2}'
 ```
 
 ```json
@@ -989,7 +988,7 @@ With a `key`, each document goes to the part its key value selects, so later
 updates and deletes can be routed to the one part that holds the document:
 
 ```sh
-curl -s localhost:9400/collections/_split -d '{"from":"users","parts":4,"key":"id"}'
+curl -s localhost:9402/collections/_split -d '{"from":"users","parts":4,"key":"id"}'
 ```
 
 - The part of a value is `xxh3_64(value) % parts`, with seed 1 over the value's
@@ -1166,10 +1165,10 @@ A failed accept (for example `EMFILE`, out of descriptors) is retried after an
 exponential backoff from 10 ms to 1 s instead of immediately. Refused
 connections and accept failures log at most one warning per 10 s.
 
-Luxir does **not** provide authentication, authorization, per-tenant quotas,
-or a permission model. Whoever reaches a data listener can read and write
-every collection, and whoever reaches an admin listener can delete
-collections and download index files. Keep the admin listeners on loopback
+Luxir runs behind your application, which decides who may do what. Whoever
+reaches a data listener can read and write every collection, and whoever
+reaches an admin listener can delete collections and download index files.
+Tenants keep names apart; they are not permissions or quotas. Keep the admin listeners on loopback
 or a management network, firewall both, and enable TLS on any listener that
 leaves the host. [Security](security.md) covers TLS, mutual TLS, FIPS mode, and
 how errors are reported without internal detail.
@@ -1815,10 +1814,8 @@ histogram_quantile(0.99,
 )
 ```
 
-There are no replication metrics in `_stats`; see
-[replication status](replication.md#diagnose-status). Search admission queues and
-deadline-driven partial results are not implemented on this revision, so no
-statistics exist for those features.
+Replication has its own [status](replication.md#diagnose-status) and no metrics
+in `_stats`.
 
 ### Column zone statistics
 
@@ -2763,17 +2760,20 @@ failed, one assigned to another node (also when the assignment moves while it
 opens), followers, and nodes with bucket sync; a detach, close or second
 reopen of the same collection meanwhile fails with "changing".
 
-## Current production boundary
+## What a deployment supplies
 
-Before treating Luxir as a production service, account explicitly for what it
-does not supply:
+Some parts of a production service stay with your application and platform:
 
-- no leader election: nothing starts a new writer when one dies. On a
+- **Users and permissions.** Your application decides who may search and change
+  what. Luxir provides TLS, mutual TLS and separate ports for administration and
+  for [searches only](security.md#listeners).
+- **Starting a new writer when one dies.** Luxir does not elect one. On a
   [shared filesystem](#shared-filesystem) or [S3](#direct-s3-writer-experimental),
-  start another with the same node id, and it continues from the last commit.
-  With followers, [promote one](replication.md#copy-restore-or-promote);
-- no built-in authentication or authorization (TLS and mutual TLS are built in; see [Security](security.md));
-- no scheduled backups or automatic restore (use `luxir pull` and `luxir promote`);
-- pre-1.0 wire and schema interfaces that may change.
+  have your platform start another with the same node id, and it continues from the
+  last commit. With followers, [promote one](replication.md#copy-restore-or-promote).
+- **A schedule for backups.** `luxir pull` copies every collection from a running
+  server, and `luxir promote` turns a copy into a writer.
+  [Bucket sync](#bucket-sync-experimental) keeps a bucket up to date in the
+  background, but follows deletes too, so it is not a backup by itself.
 
-None of these can be enabled by configuration.
+Luxir is pre-1.0, and its wire and schema interfaces can change.

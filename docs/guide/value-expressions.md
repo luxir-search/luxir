@@ -2,9 +2,8 @@
 
 A value expression computes one number per document from columns, the query
 score, and constants. The same language is used in sort clauses, in
-[`rescore`](query-reference.md#rescore) and its `min_score` cut-off, in the
-per-document input of aggregates (`sum(year(published_dt))`), and in LTR
-features. Its arithmetic, `def`, conditionals, array reducers, `random`, and
+[`rescore`](query-reference.md#rescore) and its `min_score` cut-off, and in the
+per-document input of aggregates (`sum(year(published_dt))`). Its arithmetic, `def`, conditionals, array reducers, `random`, and
 decay functions are described in
 [Searching](searching.md#sort-expressions-in-detail). This page covers the rest
 of the language: operators, math, date parts, geo, hashing, local variables,

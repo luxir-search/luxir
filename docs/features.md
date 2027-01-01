@@ -1,7 +1,7 @@
 # Luxir Features
 
-Luxir is a native-code search engine with full-text relevance, vector
-similarity, faceting, analytics, and geo search in one index. Queries,
+Luxir is a native-code search engine with full-text relevance, typo-tolerant
+instant search, vector similarity, faceting, analytics, and geo search in one index. Queries,
 filters, facets, statistics, and rank fusion go in one request, over a
 JSON/HTTP API that is easy to write by hand and a gRPC API for programs. It
 is native code written for modern hardware.
@@ -160,8 +160,15 @@ whole machine. Designed from the start for parallelism on modern hardware.
   automatically. [Templates](guide/schema.md#field-templates-for-dynamic-fields)
   can be customized and combined with explicit field definitions, which take
   precedence.
-- Field types: analyzed text, string, int, float, double, date (ISO-8601 in,
-  epoch-millis storage), id, vector, sparse vector, geo point.
+- Field types: analyzed text, string, int, float, double,
+  [decimal](guide/schema.md#decimals) for exact prices, boolean, date (ISO-8601 in,
+  epoch-millis storage), [calendar date](guide/dates.md#calendar-dates-local_date) for
+  birthdays and due dates, [IP address](guide/schema.md#ip-addresses) (IPv4 and IPv6,
+  matched by address or CIDR), id, vector, sparse vector, geo point, and
+  [ranges](guide/schema.md#range-types) of numbers or dates, such as the days an offer
+  is valid.
+- [Flattened objects](guide/schema.md#flattened-objects): a JSON object with open-ended
+  keys, such as Kubernetes labels or OpenTelemetry attributes, indexed as one field.
 - Explicit schema API over HTTP/JSON and gRPC. `GET` returns the authored
   schema, and the output is itself a valid write body; `POST` sets the named
   definitions (`mode=set`) or replaces the whole schema (`mode=replace_all`;
@@ -184,6 +191,13 @@ whole machine. Designed from the start for parallelism on modern hardware.
   LZ4- or ZSTD-compressed chunks, configurable per stored resource).
 - Numeric, date, and geo fields with `index: "range"` build a points index;
   without it the same queries run off the column with the same results.
+- [Index sort](guide/schema.md#index-sort): segments sorted by up to four keys, such as
+  tenant and time, so filters and sorts on those keys read fewer blocks and the index is
+  smaller.
+- [Append-only collections](guide/schema.md#append-only-collections) for logs and events:
+  a write never looks up older documents.
+- [Original documents](guide/schema.md#the-_source_-resource-experimental)
+  (experimental): `_source_` keeps each document exactly as it was submitted.
 - Floats and doubles are stored order-preserving, so numeric sorting and
   ranges over columns need no decode step.
 
@@ -206,6 +220,11 @@ whole machine. Designed from the start for parallelism on modern hardware.
   indexed. `match`, `phrase`, and `simple_query` can name a different
   registered analyzer (`standard`, `english`, `whitespace`, `keyword`, or one
   a plugin provides) to analyze the query text.
+- [Synonym sets](guide/schema.md#synonym-sets): named sets in the schema for instant
+  search. Changing one needs no reindex.
+- Per field [BM25 settings](guide/schema.md#bm25-parameters) (`k1` and `b`), and
+  [common word pairs](guide/schema.md#common-word-pairs) that speed up exact phrases made
+  of everyday words.
 
 ## Indexing and ingest
 
@@ -315,10 +334,10 @@ Anywhere a query goes, it can be a structured object or an expression string.
 - [Value suggestions](guide/instant-search.md#show-matching-values-in-a-drop-down) with
   `typed_facet`: a drop-down of indexed string values for the name at the caret,
   with contextual document counts and exact quoted replacements.
-- [Precise searches that forgive typos](guide/instant-search.md#precise-searches-that-forgive-typos):
-  both of these correct words inside groups, alternatives and named fields, and
-  `instant_query` completes them there too, as in
-  `(blaed | fugitve) -genre:drama actor:"harrison fo`.
+- [Typo-tolerant instant search for power users](guide/instant-search.md#typo-tolerant-instant-search-for-power-users):
+  an expressive query language and typo tolerance in one search box. Both queries correct
+  words inside groups, alternatives and named fields, and `instant_query` completes them
+  there too, as in `(blaed | fugitve) -genre:drama actor:"harrison fo`.
 - `expr`, the [query language](guide/query-language.md) for developers: a
   bare string anywhere the JSON API takes a query. Fielded terms and phrases,
   AND/OR/NOT with real precedence, `+`/`-`, ranges (`year_i:[1960 TO 1970}`)
@@ -341,6 +360,16 @@ Anywhere a query goes, it can be a structured object or an expression string.
 - BM25 relevance with block-max pruning (per-block score bounds plus MaxScore
   skipping) whenever the request does not consume an exact count; exhaustive
   counting when it does.
+- [Counts](guide/searching.md#counts-are-opt-in-exact-estimated-or-bounded) on request:
+  exact, bounded, or estimated at little cost at any scale.
+- [Highlighting](guide/searching.md#highlighting-matches): snippets of stored text with
+  the matches marked.
+- [Pinned results](guide/searching.md#pinned-results): chosen documents at chosen places
+  of a list.
+- [Match keys](guide/searching.md#match-keys): return or sort by how each hit differs from
+  what was typed, in missing words, changed letters, and spacing.
+- [Named queries](guide/query-reference.md#named-queries): name any part of a query, and
+  each hit lists the named parts that it matched.
 - Sorting by column values, query score, value expressions
   (`popularity_i + score * $weight`), and reader order; ascending or
   descending; lexicographic over several keys; `offset` and `limit` paging.
@@ -377,9 +406,8 @@ Anywhere a query goes, it can be a structured object or an expression string.
   with shared and per-source filters, `limit` and `offset` over the fused
   list, per-hit per-source scores and ranks on request, and facets and
   metrics over the fused candidate set.
-- A warnings channel: declared degradations (a clamped fuzzy distance,
-  truncated fuzzy expansions, a skipped calendar bucket) carry a code and a message in the response instead
-  of silently changing the query.
+- A warnings channel: adjustments such as a clamped fuzzy distance or a skipped
+  calendar bucket carry a code and a message in the response.
 - Opt-in execution profiles (`profile: true`) with per-segment strategy,
   inputs, and timing for instrumented operations (string facets today), and
   `max_parallel` to force serial execution when isolating scheduler effects.
@@ -451,6 +479,9 @@ Anywhere a query goes, it can be a structured object or an expression string.
 - [Nearest groups](guide/vector-search.md#nearest-groups): with
   `unit: "groups"`, `k` counts distinct collapse keys, so many close neighbors
   from one product or document take only one place.
+- [Passage search for RAG](guide/rag.md): split a document into chunks, each with its own
+  vector. Return the best chunks with their document's title, or documents with their
+  [nearest chunks](guide/nested.md#matched-chunks), filtered by who may read them.
 - ANN indexes are segment overlays: built at commit from the vector column and
   carried through merges automatically, without reindexing documents.
 - Effort knobs: `k`, `refine_candidates`, `exact`, and per-engine knobs under
@@ -521,6 +552,23 @@ Anywhere a query goes, it can be a structured object or an expression string.
 - Background merging that parallelizes inside a single merge, admitted
   against a node-wide indexing-RAM budget. `--max-ram-mb` sizes the whole node
   from one number (25% of system or cgroup RAM by default).
+- [Swap, rename and split](guide/operations.md#collection-lifecycle) collections: build a
+  new version of an index beside the live one, then swap their names in one request. No
+  files move.
+- [Memory pressure](guide/operations.md#memory-pressure-admission): a node close to its
+  memory limit refuses new work with a retryable error instead of running out. It
+  also stops taking documents [before its disk fills](guide/operations.md#running-out-of-disk).
+- [Crash reports](guide/operations.md#crash-reports) name the requests that were running,
+  and [slow-operation logs](guide/operations.md#operational-logs) include the search itself.
+- [File integrity](guide/operations.md#file-integrity-checks): every committed file has a
+  recorded digest, and each copy to another node is verified against it.
+- [Readiness](guide/operations.md#readiness-and-load-balancers) for load balancers and
+  Kubernetes (`/ready`), and systemd notification and watchdog support.
+- A [search-only listener](guide/security.md#listeners), and gRPC over a
+  [Unix domain socket](guide/operations.md#unix-domain-socket) for clients on the same host.
+- [Copies in a bucket](guide/operations.md#bucket-sync-experimental) (experimental): a
+  writer with local storage publishes its commits to S3, and read-only nodes serve
+  searches from there through a local cache.
 - Operational statistics per node and per collection (`/_stats`, scraped as
   `/metrics`), as JSON or Prometheus text from one response: request, search,
   ingest and background rates and latencies, memory budgets and allocator
@@ -529,13 +577,18 @@ Anywhere a query goes, it can be a structured object or an expression string.
   process, host and cgroup statistics.
 - TLS and mutual TLS on every listener and between replication nodes, an
   optional FIPS mode on the validated OpenSSL FIPS provider, loopback-only
-  listeners by default, and administration on its own ports. There is no
-  built-in authentication: run the server inside your own network boundary.
-  See [Security](guide/security.md).
+  listeners by default, and administration on its own ports. Luxir runs behind
+  your application, like a database, inside your own network boundary, and does
+  not manage users, roles, or API keys. See [Security](guide/security.md).
+
+## Plugins
+
+[Compiled-in plugins](dev/plugins.md) add query types, search operations, field types,
+analysis components, value functions, merge policies, storage backends, and HTTP routes.
 
 ## Status
 
 Luxir is pre-1.0 and moving fast; interfaces can change without
-back-compat. There is no built-in authentication. This page lists shipped
-capabilities; the [operations guide](guide/operations.md) states the deployment
-boundary and the current limitations.
+back-compat. This page lists shipped capabilities; the
+[operations guide](guide/operations.md#what-a-deployment-supplies) lists what a
+deployment supplies itself.

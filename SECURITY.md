@@ -14,12 +14,13 @@ it. We credit reporters in the fix announcement unless you prefer otherwise.
 
 ## Scope
 
-Luxir is pre-1.0 and, by design, currently has no built-in authentication or
-TLS. It runs inside a network boundary you provide, and clients on that
-network are trusted applications, typically a web tier sending known request
-shapes; the [operations guide](docs/guide/operations.md) explains the
-deployment model. Reports that Luxir lacks authentication or TLS are known
-limitations, not vulnerabilities.
+Luxir runs behind your application, like a database, inside a network boundary
+you provide. Its clients are trusted applications, typically a web tier sending
+known request shapes. Every listener supports TLS, and mutual TLS can limit
+connections to clients with a certificate from your CA. By design, Luxir does
+not manage users, roles, or API keys, and their absence is not a vulnerability.
+The [security guide](docs/guide/security.md) explains the listeners and TLS, and
+the [operations guide](docs/guide/operations.md) the deployment model.
 
 Because clients are trusted, anything a client can do through the API by
 design is out of scope: creating any number of collections, sending expensive
@@ -31,6 +32,8 @@ In scope is the engine failing to honor its own contracts on input it accepts:
 - crashes or memory-safety errors triggered by malformed or oversized
   requests, which the parsers are meant to reject cleanly (they enforce depth
   and size limits for this reason);
+- a TLS listener that accepts a connection its settings should refuse, such as
+  one without the client certificate that `--tls.client-ca` requires;
 - reading or writing files outside the configured data directory, for
   example through a crafted collection or field name;
 - corruption or loss of committed data, or a crash that leaves a

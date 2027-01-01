@@ -15,7 +15,7 @@ It is not only for plain lists of words. Both queries also correct words in grou
 alternatives and named fields. With the name `author` in
 [`qualifiers`](query-reference.md#qualifiers), `author:(atwod | herbrt) -messiah` finds the
 books of *Atwood* and *Herbert* without *Dune Messiah*. See
-[Precise searches that forgive typos](instant-search.md#precise-searches-that-forgive-typos).
+[Typo-tolerant instant search for power users](instant-search.md#typo-tolerant-instant-search-for-power-users).
 
 There is nothing to prepare in the index: it works on the text fields that are
 there already. This page shows what is found, which fields suit it, and what to
@@ -178,7 +178,9 @@ if accents should count. For long text, stemming is often worth more than
 corrections. Then have both: a [variant](schema.md#field-variants) indexes the same
 value a second time. That is not meant for a box that searches while people type, where
 only [the title](instant-search.md#find-other-endings-of-a-word) should have such a
-variant.
+variant. For questions that are sent once they are complete, `simple_query` with
+`"typos": true` on a field with stemming works well. For questions while people type, see
+[Questions and whole sentences](instant-search.md#questions-and-whole-sentences).
 
 **String and id fields match whole values.** List them beside the text
 fields to let people paste a part number into the same box. With

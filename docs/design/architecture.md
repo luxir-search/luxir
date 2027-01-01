@@ -20,14 +20,35 @@ single efficient process that can use an entire modern machine.
   on every hot path.
 - **Scales up before it scales out.** One process is designed around large
   machines, many cores, and a memory-mapped address space, with no managed-heap
-  ceiling or per-node coordination tax. Replication and scale-to-zero are
-  separate future layers rather than reasons to shard first.
+  ceiling or per-node coordination tax. [Replication](../guide/replication.md)
+  adds servers for more searches without splitting the index. In one index, term
+  statistics, facet counts and joins see every document. Splitting it makes them
+  approximate, slower, or dependent on which documents are stored together.
 - **One request tree.** Lexical queries, vector similarity, filters, facets,
   statistics, and fusion are nodes in one request tree. A result page with
   ranking and analytics is one request and one round trip.
 - **Frugal with memory.** Native code with no garbage collector, arenas and
   pools instead of general-purpose allocation on hot paths, and an index
   served from memory-mapped files.
+
+## Deployment shapes
+
+Luxir does not bring its own cluster manager or consensus protocol. Your platform
+already starts processes, routes requests and stores files, for example with
+Kubernetes or systemd, a load balancer, and a shared filesystem or an object store.
+Luxir is one executable that works with those.
+
+| Shape | How it works |
+|---|---|
+| One server | One process, with the index on a local disk or in memory. |
+| Beside the application | On the same host or in the same pod, with gRPC over a [Unix domain socket](../guide/operations.md#unix-domain-socket). It needs no network port. |
+| One writer, many readers | [Followers](../guide/replication.md) keep verified copies and answer searches. A load balancer sends traffic to those that are [ready](../guide/operations.md#readiness-and-load-balancers). |
+| Shared filesystem | One node writes a collection, and read-only nodes [on the same files](../guide/operations.md#shared-filesystem) follow its commits. |
+| Object store (experimental) | The index lives in [S3](../guide/operations.md#direct-s3-writer-experimental). A writer can start, index, commit and exit, and read-only nodes search through a local cache. |
+| Built elsewhere | Build an index on one machine, [copy it](../guide/replication.md#copy-restore-or-promote) with `luxir pull`, and serve the copy from another. |
+
+The storage settles which writer may commit: a lock on a filesystem, and conditional
+writes on S3, where a newer writer takes over and the commits of the older one fail.
 
 ## Data model
 

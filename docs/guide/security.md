@@ -1,8 +1,9 @@
 # Security
 
-Luxir has no authentication or authorization. Its security model is network
-placement plus transport security: listeners bind loopback unless told
-otherwise, administration runs on separate ports that you can firewall apart
+Luxir runs behind your application, like a database. Your application decides
+who may search and change what: Luxir has no users, roles or API keys of its
+own. Its security model is network placement plus transport security:
+listeners bind loopback unless told otherwise, administration runs on separate ports that you can firewall apart
 from client traffic, every listener and the replication client speak TLS, and
 error responses do not carry internal detail. FIPS mode restricts all of it to
 FIPS-approved cryptography from a validated module.

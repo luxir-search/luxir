@@ -16,9 +16,10 @@ curl http://localhost:9402/_replication/status   # on R1
 ```
 
 Replication runs over the admin listeners, which also serve collection deletes
-and raw index files and have no authentication. Bind them only where followers
-can reach them and firewall the rest; use `https://` sources with
-[TLS](security.md#tls) between hosts.
+and raw index files to whoever can reach them. Bind them only where followers
+can reach them and firewall the rest. Between hosts, use `https://` sources with
+[TLS](security.md#replication-over-tls); mutual TLS admits only clients that
+have your certificate.
 
 A follower follows every tenant by default. Use
 `--replication.tenants alpha,beta` to follow only those tenants.
@@ -380,11 +381,7 @@ and
 
 ## Limits
 
-- Luxir has no authentication or authorization. Replication endpoints are on
-  the admin listeners; restrict them to the followers' network. TLS (including
-  mutual TLS between followers and the source) is described in
-  [Security](security.md).
-- Failover is manual (`luxir promote`).
+- A follower becomes the writer when you run `luxir promote`, not by itself.
 - The tenant subscription is fixed for the life of the process.
 - `luxir pull` does not capture all collections at one instant.
 - Pins and acknowledgments are process-local, and a partially downloaded file

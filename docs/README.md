@@ -1,7 +1,7 @@
 # Luxir Documentation
 
-Luxir is a native-code search engine with full-text relevance, vector
-similarity, faceting, analytics, and geo search in one index. It has a JSON
+Luxir is a native-code search engine with full-text relevance, typo-tolerant
+instant search, vector similarity, faceting, analytics, and geo search in one index. It has a JSON
 API over HTTP and a gRPC API. Built-in field templates mean you can start
 without writing a schema, and they also cover field names that show up later
 in your data. Writing to a new collection creates it, and one request can
@@ -16,7 +16,10 @@ The main design points:
 
 - **One request returns a whole results page.** Documents, facets,
   statistics, and hybrid fusion are named operations in the same request, all
-  computed over the same view of the index. Counts are exact by default.
+  computed over the same view of the index. Facet counts are exact by default.
+- **The search box forgives typos and reads a query language.**
+  [Instant search](guide/instant-search.md) shows results from the first letter on,
+  and people can type groups, phrases, exclusions, ranges, and named filters.
 - **Text and vector search work together.** A vector search is just another
   query. It takes the same filters, applied inside the search rather than
   after it, and the same facets and metrics. Rank fusion combines lexical and
@@ -59,25 +62,25 @@ state, and commits are crash-safe on immutable segments.
    nested facets, metrics, top documents per bucket, and multi-select.
 11. [Typo tolerance](guide/typo-tolerance.md) - misspelled, split and joined
     words in a search box: what is found, which fields suit it, and tuning.
-12. [Instant search](guide/instant-search.md) - a search box with results from the
-    first letter on, up to the code in the browser.
+12. [Instant search](guide/instant-search.md) - typo-tolerant results from the first
+    letter on, with a query language in the same box, up to the code in the browser.
 13. [Vector and hybrid search](guide/vector-search.md) - exact and approximate
     kNN, filters inside the search, and rank or score fusion.
-14. [Geo search](guide/geo-search.md) - points, bounding boxes, distance
-    queries, and the dateline.
-15. [Dates and time zones](guide/dates.md) - date values, date math, civil
+14. [Passage search for RAG](guide/rag.md) - the passages that answer a question, by
+    words and meaning, filtered by who may read them.
+15. [Geo search](guide/geo-search.md) - points, bounding boxes, distances,
+    polygons, and the date line.
+16. [Dates and time zones](guide/dates.md) - date values, date math, civil
     time, and calendar buckets.
-16. [HTTP API conventions](guide/http-api.md) - endpoints, framing, strict
+17. [HTTP API conventions](guide/http-api.md) - endpoints, framing, strict
     JSON, explain modes, and errors.
-17. [gRPC API](guide/grpc.md) - services, streams, and how the typed surface
+18. [gRPC API](guide/grpc.md) - services, streams, and how the typed surface
     maps onto the JSON one.
-18. [Operating Luxir](guide/operations.md) - persistence, ports, memory
-    budgets, read-only nodes, and the current security and availability
-    boundary.
-
-19. [Index replication](guide/replication.md) - following a source, discovery,
+19. [Operating Luxir](guide/operations.md) - persistence, S3, ports, memory
+    budgets, monitoring, crash reports, and what a deployment supplies.
+20. [Index replication](guide/replication.md) - following a source, discovery,
     pinned snapshots, resumable downloads, and installation status.
-20. [Security](guide/security.md) - data and admin listeners, TLS and mutual
+21. [Security](guide/security.md) - data and admin listeners, TLS and mutual
     TLS, replication over TLS, FIPS mode, and error redaction.
 
 ## Reference
@@ -95,9 +98,9 @@ state, and commits are crash-safe on immutable segments.
   recovery.
 - [Vector search design](design/vector-search.md) covers segment overlays and
   the ANN execution model.
-- [Storage and object stores](design/storage.md) lays out the storage
-  roadmap: object-store durability, nodes reading from the store through a
-  local cache, and the publication contract both use.
+- [Storage and object stores](design/storage.md) explains
+  object-store durability, nodes that read from the store through a local
+  cache, and the publication contract both use.
 - [Codebase map](dev/codebase-map.md) traces source components and request
   flow.
 - [Build setup](dev/build-setup.md) covers toolchains, dependencies, presets,

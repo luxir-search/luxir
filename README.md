@@ -1,111 +1,175 @@
 # Luxir
 
-Luxir is a high-performance hybrid search engine: full-text relevance, vector
-similarity, faceting, and analytics in one native-code core. Queries, filters,
-facets, metrics, and rank fusion are one composable request tree, served over
-an HTTP/JSON API for humans and a typed streaming gRPC API for applications.
+Luxir is an open source search engine for full-text, typo-tolerant instant, vector, and
+faceted search, with analytics, in one native-code engine. One request can return a whole
+results page: documents, facets, and statistics, over HTTP/JSON or streaming gRPC.
 
 ```http
 POST /collections/books/_search
 Content-Type: application/json
 
-{"query":"title_t:(dune OR messiah) AND year_i:>=1965",
- "fields":["id","title_t","year_i"],"count_limit":-2}
+{
+  "query": "author_name:sanderson AND year_i:>=2000",
+  "fields": ["title_name", "year_i"],
+  "ops": {
+    "series": {"field_facet": {"field": "series_s"}},
+    "average_price": "avg(price_f)"
+  }
+}
 ```
 
 ```json
 {
-  "found": 2,
   "docs": [
-    {
-      "id": "b1",
-      "title_t": "Dune",
-      "year_i": 1965
-    },
-    {
-      "id": "b2",
-      "title_t": "Dune Messiah",
-      "year_i": 1969
+    {"title_name": "The Way of Kings", "year_i": 2010},
+    {"title_name": "Words of Radiance", "year_i": 2014},
+    {"title_name": "Mistborn: The Final Empire", "year_i": 2006}
+  ],
+  "ops": {
+    "average_price": 12.0,
+    "series": {
+      "buckets": [
+        {"val": "Stormlight", "count": 2},
+        {"val": "Mistborn", "count": 1}
+      ]
     }
-  ]
+  }
 }
 ```
 
-No collection creation, schema, or client library is required to get
-there. Built-in field templates provide useful defaults. Templates also
-handle new field names as your data grows, and can be combined with explicit
-field definitions. A write to a new collection creates it, and a
-terse request can always be echoed back in its canonical form.
+There is no schema to write or collection to create first. Built-in field templates take a
+field's type from the end of its name, such as `_i` for an integer, and you can add your own
+templates and field definitions. [Try it](#try-it) indexes the books used here.
 
 ## Why Luxir
 
-Luxir is a new search engine from Yonik Seeley, the original author of Apache
-Solr and a longtime Lucene/Solr committer.
+Luxir is a new search engine from Yonik Seeley, the original author of Apache Solr and a
+longtime Lucene/Solr committer.
 
-- Native code, designed for high throughput and efficient memory use, with parallel
-  indexing, merging, and search.
-- Text and vector search work together, with shared filters and built-in
-  rank fusion.
-- One request can return several result lists, facets, and statistics, all
-  over the same view of the index.
-- Queries can be structured JSON or protobuf, or expressions such as
-  `title_t:dune AND year_i:>=1965`. Variables let you reuse a query with
-  different input without constructing or escaping query strings.
-- Multi-select faceting handles filtering and facet counts automatically:
-  send the chosen values in `selected`. Facets can also contain metrics,
-  nested facets, and top matching documents.
-- Stream any number of documents in or out. Load a dataset in one request,
-  retrieve all matches, or pipe results into another collection or server.
+- **[Typo-tolerant instant search](docs/guide/instant-search.md) with the power of a query
+  language.** Results appear from the first letter on, and people can type groups,
+  alternatives, phrases, exclusions, ranges, and named filters into the same box.
+  `(blaed | fugitve) -genre:drama actor:"harrison fo` corrects both misspelled words and
+  completes the open quote. [Synonyms](docs/guide/typo-tolerance.md#synonyms) and
+  [pinned results](docs/guide/searching.md#pinned-results) are built in.
+- **[Vector and hybrid search](docs/guide/vector-search.md).** A vector search is a query
+  like any other, with the same filters, facets, and statistics. Rank fusion combines text
+  and vector results in one request. For RAG, it returns the
+  [best passages](docs/guide/rag.md) of the documents a user may read.
+- **[Faceting and analytics](docs/guide/faceting.md).** Send the chosen values in
+  `selected`, and multi-select facets get the right filters and counts. Facets can contain
+  metrics, more facets, and their top documents. Counts are exact by default.
+- **Results shaped for the page.** [Group variants](docs/guide/searching.md#collapsing-results)
+  into one hit per product, [highlight](docs/guide/searching.md#highlighting-matches)
+  matches, search [nested documents](docs/guide/nested.md), and filter or sort by
+  [location](docs/guide/geo-search.md).
+- **Several searches in one request.** Result lists, facets, and statistics are named
+  operations that run in parallel over the same view of the index.
+- **Queries for programs and for people.** Write a query as structured JSON or protobuf, or
+  as an [expression](docs/guide/query-language.md) such as `title_t:dune AND year_i:>=1965`.
+  Variables put user input into an expression without any escaping.
+- **Streams of any size.** Load a dataset in one request, retrieve every match, or pipe
+  results into another collection or server.
+- **Native code that uses the whole machine.** Indexing, merging, and search run in parallel
+  across all cores, with no garbage collector and no heap ceiling.
 
-The complete shipped capability list is in [Luxir Features](docs/features.md).
-For the design rationale, see [Architecture](docs/design/architecture.md).
+[Luxir Features](docs/features.md) has the complete list, and
+[Architecture](docs/design/architecture.md) explains the design.
 
 ## Try it
 
-Download a single binary from <https://luxir.org/download/>,
-start it, and check the HTTP endpoint:
+Luxir is a single executable. Get the nightly build for Linux or macOS from
+<https://luxir.org/download/>. On Linux x86-64:
 
 ```bash
-./luxir
-curl http://localhost:9400/health
+curl -fL https://github.com/luxir-search/luxir/releases/download/nightly/luxir-nightly-linux-x86_64-v2 -o luxir
+chmod +x luxir
+./luxir --store.backend=fs --store.data-dir=./data
 ```
 
-Index a document and commit it:
+Index a few books:
 
 ```bash
 curl -X POST http://localhost:9400/collections/books/_update \
   -H 'Content-Type: application/json' \
   -d '{
     "docs": [
-      {
-        "id": "b1",
-        "title_t": "The Way of Kings",
-        "author_name": "Brandon Sanderson",
-        "year_i": 2010
-      }
+      {"id": "1", "title_name": "The Way of Kings", "author_name": "Brandon Sanderson",
+       "series_s": "Stormlight", "year_i": 2010, "price_f": 12.5},
+      {"id": "2", "title_name": "Words of Radiance", "author_name": "Brandon Sanderson",
+       "series_s": "Stormlight", "year_i": 2014, "price_f": 15.0},
+      {"id": "3", "title_name": "Mistborn: The Final Empire", "author_name": "Brandon Sanderson",
+       "series_s": "Mistborn", "year_i": 2006, "price_f": 8.5}
     ],
     "commit": {}
   }'
 ```
 
-Search it:
+Search them with a URL:
+
+```bash
+curl 'http://localhost:9400/collections/books/_search?pretty&query=title_name:kings'
+```
+
+Or the way a search box does while somebody is still typing. This finds
+*Words of Radiance*:
 
 ```bash
 curl -X POST 'http://localhost:9400/collections/books/_search?pretty' \
   -H 'Content-Type: application/json' \
-  -d '{"query":{"match":{"title_t":"kings"}},"fields":["id","author_name","year_i"]}'
+  -d '{
+    "query": {"instant_query": {"q": "sandersen radi", "fields": ["title_name", "author_name"]}},
+    "fields": ["title_name", "author_name"],
+    "limit": 1
+  }'
 ```
 
 Continue with the [Quickstart](docs/guide/quickstart.md), then use the
 [documentation map](docs/README.md) to go deeper.
 
+## Running in production
+
+Luxir runs behind your application, like a database. By default it accepts only local
+connections, and administration has its own ports. Every listener supports
+[TLS](docs/guide/security.md), and mutual TLS can limit access to clients with your
+certificate. Luxir doesn't manage users, roles, or API keys.
+
+- **Overload.** Close to its memory limit, a server
+  [refuses new work](docs/guide/operations.md#memory-pressure-admission) with an error that
+  clients can retry. It stops taking documents
+  [before the disk is full](docs/guide/operations.md#running-out-of-disk).
+- **Finding problems.** [Slow searches](docs/guide/operations.md#operational-logs) are logged
+  with their request, [crash reports](docs/guide/operations.md#crash-reports) name the requests
+  that were running, and [metrics](docs/guide/operations.md#prometheus-scraping) are ready for
+  Prometheus.
+- **Load balancers and restarts.** `/ready` says when a server can take
+  [traffic](docs/guide/operations.md#readiness-and-load-balancers), also on Kubernetes. systemd
+  gets start, stop, and watchdog notifications.
+- **More servers.** [Replication](docs/guide/replication.md) keeps copies of collections on
+  other servers, which answer searches.
+- **Storage.** An index lives on a local disk, on a
+  [shared filesystem](docs/guide/operations.md#shared-filesystem), or on
+  [S3](docs/guide/operations.md#direct-s3-writer-experimental) (experimental), where a writer
+  can start, index, commit, and exit.
+- **Rebuilds and copies.** Build a new version of an index beside the live one, then
+  [swap their names](docs/guide/operations.md#collection-lifecycle) in one request. `luxir pull`
+  [copies](docs/guide/replication.md#copy-restore-or-promote) every collection from a running
+  server into a directory.
+
+## Project status
+
+Luxir is pre-1.0. The APIs, the configuration, and the index format can still change between
+versions, so expect to reindex when you upgrade.
+
+Nightly builds cover Linux on x86-64 and ARM64, and macOS on Apple silicon. Numbered releases
+are for Linux on x86-64.
+
 ## Build from source
 
-Releases with binaries are published on the [download page](https://luxir.org/download/).
 Build with the [development container](docs/dev/container-build.md) or a
-[native toolchain](docs/dev/build-setup.md). The container supplies Ubuntu 22.04,
-GCC 16.2, CMake, and the pinned normal/ASan dependencies. After building or
-importing the image as described in the container guide:
+[native toolchain](docs/dev/build-setup.md). The container supplies Ubuntu 22.04, GCC 16.2,
+CMake, and the pinned normal and ASan dependencies. After building or importing the image as
+described in the container guide:
 
 ```bash
 ./tools/dev-container cmake --preset container-release
@@ -115,23 +179,11 @@ importing the image as described in the container guide:
 
 The resulting executable can run directly on a supported Linux host.
 
-The project is licensed under the [Apache License 2.0](LICENSE). Third-party
-components and their licenses are listed in [NOTICE](NOTICE).
-See [CONTRIBUTING.md](CONTRIBUTING.md) for how to report problems and
-contribute, and [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
+## Contributing and license
 
-## Current scope
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to report problems and contribute, and
+[SECURITY.md](SECURITY.md) how to report vulnerabilities. Questions and ideas are welcome in
+[GitHub Discussions](https://github.com/luxir-search/luxir/discussions).
 
-Luxir is pre-release software. The HTTP and gRPC APIs, configuration, and the
-on-disk index format change without notice, and there is no compatibility
-guarantee before 1.0: expect to reindex when upgrading. There is no built-in
-authentication. It binds loopback by default, keeps administration on separate
-ports, and supports TLS, but deploy it behind your own network and security
-boundary. [Replication](docs/guide/replication.md) keeps followers that serve
-searches. With an index on a
-[shared filesystem](docs/guide/operations.md#shared-filesystem) or on
-[S3](docs/guide/operations.md#direct-s3-writer-experimental) (experimental), a
-writer can start, index, commit, and exit, and only one writer at a time can
-commit. Nightly binaries cover Linux on x86-64 and ARM64, and macOS on Apple
-silicon; numbered releases are Linux x86-64 only.
-See more in the [operations guide](docs/guide/operations.md).
+Luxir is licensed under the [Apache License 2.0](LICENSE). Third-party components and their
+licenses are listed in [NOTICE](NOTICE).

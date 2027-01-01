@@ -1,17 +1,17 @@
-# Instant search
+# Typo-tolerant instant search
 
-An instant search box shows results from the first letter on, and the list gets
-better with every key. For that a search has to finish the word that someone is
-typing, forgive mistakes, and answer before the next key.
+Luxir searches as you type, forgives typos, and reads a query language in the same box:
+groups, alternatives, phrases, exclusions, ranges and named filters.
 
 [`instant_query`](query-reference.md#instant-query) does this in one request per
 key. It needs no index of its own: it searches the text fields that are there. This
 page builds a film search with it, from the fields to the code in the browser. How
 misspelled words are found has a page of its own, [Typo tolerance](typo-tolerance.md).
 
-People can also type
-[alternatives, groups, phrases, exclusions and named fields](#precise-searches-that-forgive-typos).
-Completion and typo tolerance keep working in such a search.
+In `(blaed | fugitve) -genre:drama actor:"harrison fo`, both misspelled words are
+corrected, dramas are left out, and the open quote is completed.
+[Typo-tolerant instant search for power users](#typo-tolerant-instant-search-for-power-users)
+has a list of what people can type.
 
 ## Try it
 
@@ -112,12 +112,13 @@ is how the list changes while someone types:
 - The unfinished word can match as a whole word or as a beginning. `dont` can
   find `Don't` and `bladeru` can find `Blade Runner`.
 
-## Precise searches that forgive typos
+## Typo-tolerant instant search for power users
 
-The box takes more than a list of words. Alternatives, groups, phrases, exclusions and
-named fields can all be combined, and **words in groups, alternatives and named fields are
-still completed and corrected**. People who know exactly what they want can say so, and
-don't have to spell it right:
+You no longer have to choose between an expressive query language and typo-tolerant
+instant search. `instant_query` has both in one box. Alternatives, groups, phrases,
+exclusions, ranges and named fields can all be combined, and **words in groups,
+alternatives and named fields are still completed and corrected**. People who know exactly
+what they want can say so, and don't have to spell it right:
 
 ```text
 (blaed | fugitve) -genre:drama actor:"harrison fo
@@ -137,7 +138,7 @@ POST /collections/films/_search
       "qualifiers": {
         "title": {"fields": ["title_name"]},
         "actor": {"fields": ["cast_names"]},
-        "genre": {"fields": ["genre_ss"],"filter": true},
+        "genre": {"fields": ["genre_ss"],"filter": true,"typos": true},
         "year": {"fields": ["year_i"],"filter": true}
       },
       "popularity": {"field": "votes_i","reference": 100000}
@@ -161,20 +162,60 @@ POST /collections/films/_search
 ```
 
 The list keeps up while such a search is typed. It shows films after every key of this
-one, and the same two are in front from the `f` of `fugitve` on. More of what people can
-type, with the same request:
+one, and the same two are in front from the `f` of `fugitve` on.
 
-| Typed | First results |
-|---|---|
-| `blaed -trinity` | *Blade Runner*, *Blade Runner 2049* |
-| `"blade runner" \| fugitve` | *Blade Runner*, *The Fugitive*, *Blade Runner 2049* |
-| `(blaed runer) \| (hary sally)` | *When Harry Met Sally*, *Blade Runner*, *Blade Runner 2049* |
-| `actor:(harison \| goslin) blade` | *Blade Runner 2049*, *Blade Runner*, *The Fugitive* |
-| `title:harry actor:cai` | *Harry Brown* |
-| `genre:thriller -blade har` | *Harry Brown*, *The Fugitive* |
-| `year:(1982 \| 2017) blaed` | *Blade Runner*, *Blade Runner 2049* |
-| `year:1980..1989 genre:thr* blade` | *Blade Runner* |
+This is what else people can type, with the same request.
 
+**Words and phrases**
+
+| To | Type | First results |
+|---|---|---|
+| Find either of two films | `blaed \| fugitve` | *The Fugitive*, *Blade Runner*, *Blade: Trinity* |
+| Group words | `(blaed runer) \| (hary sally)` | *When Harry Met Sally*, *Blade Runner*, *Blade Runner 2049* |
+| Leave something out | `blaed -trinity` | *Blade Runner*, *Blade Runner 2049* |
+| See results before a quote is closed | `"harry met sa` | *When Harry Met Sally* |
+| Put a phrase beside a misspelled word | `"blade runner" \| fugitve` | *Blade Runner*, *The Fugitive*, *Blade Runner 2049* |
+| Let a phrase skip a word | `"harry sally"~1` | *When Harry Met Sally* |
+| Type two words as one | `bladerunner \| fugitve` | *The Fugitive*, *Blade Runner*, *Blade Runner 2049* |
+
+**Named fields**
+
+| To | Type | First results |
+|---|---|---|
+| Search one field | `actor:harison` | *The Fugitive*, *Blade Runner*, *Blade Runner 2049* |
+| Search each field for something else | `title:harry actor:cai` | *Harry Brown* |
+| Give a field alternatives | `actor:(harison \| goslin) blade` | *Blade Runner 2049*, *Blade Runner*, *The Fugitive* |
+
+**Filters and ranges**
+
+| To | Type | First results |
+|---|---|---|
+| Misspell the value of a filter | `blaed genre:thriler` | *Blade Runner* |
+| Filter by a range | `blaed year:1980..1989` | *Blade Runner* |
+| Filter from a value on | `blaed year:>2010` | *Blade Runner 2049* |
+| Choose several values | `year:(1982 \| 2017) blaed` | *Blade Runner*, *Blade Runner 2049* |
+| Start a filter without emptying the list | `blade year:>` | *Blade Runner*, *Blade: Trinity*, *Blade Runner 2049* |
+| Filter by the first digits of a number | `blaed year:19` | *Blade Runner* |
+| Ask for a beginning with `*` | `year:1980..1989 genre:thr* blade` | *Blade Runner* |
+
+**All together**
+
+| To | Type | First results |
+|---|---|---|
+| Combine filters and exclusions | `genre:thriller actor:ford -blade` | *The Fugitive* |
+| Mix filters as alternatives | `harry (genre:comedy \| year:>2000)` | *Harry Brown*, *When Harry Met Sally* |
+
+By their usual names, this is search as you type with OR, NOT, grouping, phrase and
+proximity search, fielded search, range filters, prefixes (`run*`) and fuzzy search
+(`ryn~1`).
+
+Facets, sorting, highlighting, popularity and recency work with these searches too. While
+a quote is open, facets can also count documents that have its words but not the phrase,
+unless the list has `"count_limit": -1`. The response tells the page [how each filter value was read](searching.md#match-keys),
+and a [drop-down](#show-matching-values-in-a-drop-down) can offer the values that fit.
+
+- **Nobody has to know any of this.** The signs mean something only where a word begins or
+  ends, so `rock-n-roll` and `c++` are words, and no input is a syntax error.
 - **Groups work before you close them.** `(blade | fug` looks for `blade` or a
   word that begins with `fug`. `-(blade | fug` excludes `blade` and the word
   `fug` as typed. A closing `)` finishes the last word when the caret follows it.
@@ -203,8 +244,6 @@ type, with the same request:
   search word.
 - **`+` keeps a word.** A list with few results goes on with films that lack a word.
   `+harison blaed` allows that for `blaed` only.
-- **Nobody has to know any of this.** The signs mean something only where a word begins or
-  ends, so `rock-n-roll` and `c++` are words, and no input is a syntax error.
 
 [`simple_query`](query-reference.md#simple-query) reads the same syntax for a search that
 is sent when it is complete, and corrects words too with `"typos": true`. Its reference
@@ -212,6 +251,9 @@ lists everything that can be typed, and [Qualifiers](query-reference.md#qualifie
 how names work in detail.
 
 ## Show matching values in a drop-down
+
+One request can return the films and also suggest values for the filter that someone is
+typing. At `blade genre:sc`, the menu offers `sci-fi` with the number of films.
 
 Add a `typed_facet` to the list's `ops` when the user is typing a brand,
 category, or another value held in one string field.
@@ -225,7 +267,7 @@ category, or another value held in one string field.
           "instant_query": {
             "q": "blade genre:sc",
             "fields": ["title_name"],
-            "qualifiers": {"genre": {"fields": ["genre_s"], "filter": true}}
+            "qualifiers": {"genre": {"fields": ["genre_ss"], "filter": true}}
           }
         },
         "ops": {"genres": {"typed_facet": {"limit": 5}}}
@@ -499,10 +541,12 @@ input.addEventListener("input", async () => {
 });
 ```
 
-`/api/films` is a route of your own server. **Do not let browsers talk to Luxir
-directly:** it has [no authentication](security.md), and who can search can also
-write. The route takes the text and the caret and adds the rest, so nobody
-outside can change the fields, the filters or the limit:
+`/api/films` is a route of your own server. Luxir is meant to run behind your
+application, like a database, and has no API keys for browsers. The route takes the text
+and the caret and adds the rest, so nobody outside can change the fields, the filters or
+the limit. Port 9400 also accepts writes. For a server that should only search, turn on a
+[search-only listener](security.md#listeners) with `--server.search.http.port` and use
+that port here:
 
 ```js
 app.get("/api/films", async (req, res) => {
@@ -514,6 +558,12 @@ app.get("/api/films", async (req, res) => {
         q: String(req.query.q ?? "").slice(0, 200),
         caret: Math.max(0, parseInt(req.query.caret) || 0),
         fields: ["title_name", "cast_names"],
+        qualifiers: {
+          title: {fields: ["title_name"]},
+          actor: {fields: ["cast_names"]},
+          genre: {fields: ["genre_ss"], filter: true, typos: true},
+          year: {fields: ["year_i"], filter: true}
+        },
         popularity: {field: "votes_i", reference: 100000}
       }},
       limit: 8,
@@ -579,11 +629,79 @@ can say "No results for all the words. Similar:" above the list.
 It is left out if counting stopped early (`count_limit`) before it came to such a document.
 [Few results](query-reference.md#few-results) has the exact order and the settings.
 
+## Questions and whole sentences
+
+Documents with every typed word come first by default, which suits titles, names and
+products. People ask an encyclopedia or a help page whole questions, and the best answer to
+`what is a satellite` may not have the word "what". Two settings make the same box work for
+questions. Index a few articles:
+
+```http
+POST /collections/articles/_update
+
+{
+  "docs": [
+    {"id":"1","title_name":"Satellite","body_un":"A satellite is an object in orbit around a planet."},
+    {"id":"2","title_name":"Moon landing","body_un":"What is remembered is a flag. The satellite photos came later."},
+    {"id":"3","title_name":"Orbit","body_un":"Rockets reach it."}
+  ],
+  "commit": {}
+}
+```
+
+```http
+POST /collections/articles/_search
+
+{
+  "query": {
+    "instant_query": {
+      "q": "what is a satellite",
+      "fields": ["title_name","body_un"],
+      "operator": "or",
+      "relax": {"typos_below": "always"}
+    }
+  },
+  "fields": ["title_name"]
+}
+```
+
+```json
+{
+  "docs": [
+    {
+      "title_name": "Satellite"
+    },
+    {
+      "title_name": "Moon landing"
+    }
+  ]
+}
+```
+
+*Satellite* comes first although it has no "what". Without the two settings, *Moon landing*
+does, as the only article with every word. Typos and unfinished words are no problem here
+either: `what is a satelite` and `what is a satel` give the same list.
+
+- **`"operator": "or"`** makes any of the words enough. Articles with more of them, and with
+  rarer ones, still score higher.
+- **`"typos_below": "always"`** corrects a misspelled word even if some other article has it.
+  Otherwise that stops at 20 results, and with `or` there are nearly always more.
+
+Use this for articles, documentation and help pages where people type questions or
+sentences. Stay with the defaults for titles, names, brands and products. Leave out
+`popularity` or give it a smaller `strength`, as a popular article that lacks a word could
+otherwise pass the right one. More articles match, so searches take longer, and counts and
+facets are larger.
+
+If questions are only sent once they are complete, use
+[`simple_query`](query-reference.md#simple-query) with `"typos": true` on fields with word
+stems, such as `_t`. Any of the words is enough there by default.
+
 ## Filters and facets
 
 A click on a facet belongs into [`selected`](faceting.md#easy-multi-select-with-selected),
 as on any page. People who prefer to type can use the
-[names in `qualifiers`](#precise-searches-that-forgive-typos), and both work together:
+[names in `qualifiers`](#typo-tolerant-instant-search-for-power-users), and both work together:
 
 ```http
 POST /collections/films/_search
@@ -696,7 +814,7 @@ can contain names or other private things.
 | Where the words stand does not matter | `"proximity": false` |
 | Only hits that have every typed word earn proximity credit | `"proximity": {"missing": false}` |
 | Last names count as much as first names | `"proximity": {"start": 0}` |
-| Any one of the words is enough | `"operator": "or"` |
+| Any one of the words is enough, as for [questions](#questions-and-whole-sentences) | `"operator": "or"` |
 
 [`?explain=resolved`](http-api.md#explain-modes) shows the settings that a request
 ends up with.
@@ -714,9 +832,9 @@ trying another value needs no change to the index.
 | `minWordSizefor1Typo`, `minWordSizefor2Typos` | `min_len_1typo`, `min_len_2typo` | `minWordSizeForTypos` | `"typos": [4,8]` |
 | `disableTypoToleranceOnAttributes` | `num_typos`, one for each field | `disableOnAttributes` | `"typos": false` in the field's entry |
 | `disableTypoToleranceOnWords` | none | `disableOnWords` | `no_edit_words` in `typos` |
-| `allowTyposOnNumericTokens` | `enable_typos_for_numerical_tokens`, `enable_typos_for_alpha_numerical_tokens` | `disableOnNumbers` | `no_edits` in `typos` |
+| `allowTyposOnNumericTokens` | `enable_typos_for_numerical_tokens`, `enable_typos_for_alpha_ numerical_tokens` | `disableOnNumbers` | `no_edits` in `typos` |
 | `queryType` | `prefix` | `prefixSearch` | `prefix` |
-| `advancedSyntax`: phrases and excluded words | phrases and excluded words, always on | phrases and excluded words, always on | always on, and also [alternatives, groups and named fields](#precise-searches-that-forgive-typos) |
+| `advancedSyntax`: phrases and excluded words | phrases and excluded words, always on | phrases and excluded words, always on | always on, and also [alternatives, groups and named fields](#typo-tolerant-instant-search-for-power-users) |
 | synonym records | `synonym_sets` | `synonyms` | [`synonyms`](typo-tolerance.md#synonyms) |
 | `minProximity`, the `proximity` criterion | part of `_text_match`, `prioritize_token_position` | the `proximity` rule, `proximityPrecision` | [`proximity`](query-reference.md#words-close-together) |
 | `removeWordsIfNoResults` | `drop_tokens_threshold` | `matchingStrategy` | `relax` |
@@ -729,9 +847,9 @@ criterion after the other, such as the number of typos, and the next one only de
 between results that are equal so far. Typesense makes one number of the text
 criteria and compares your own fields after it. Luxir has one score for everything:
 correcting a word that exists lowers it to a fifth, and popularity multiplies it. Popularity
-alone does not make up for a corrected letter: a value as high as `reference` makes the score
-three times as high, and it would take five times. Only together with a better match, such as a
-rarer word or a shorter title, can a famous film with a corrected letter come before an unknown
+alone rarely makes up for a corrected letter: a value as high as `reference` makes the score
+three times as high, and it would take five times. Together with a better match, such as a
+rarer word or a shorter title, a famous film with a corrected letter can come before an unknown
 one that has the word as typed. Such films are looked for only if fewer than 20 results have
 [all words as typed](query-reference.md#few-results).
 
