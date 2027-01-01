@@ -505,7 +505,8 @@ is one-way for the engine's lifetime. `cache.headroom=false` always records.
 cap. Switching starts at the larger of this gap and the background reclaim
 reserve. This gap stays available to fills during the drain; it is not an
 additional reservation or an allowance to exceed the cap. Long requests can
-delay the drain, and a cold ask that cannot fit during it fails immediately.
+delay the drain, and a cold ask that cannot fit during it is read past the
+cache (below).
 A smaller tenant or node allocation cap can trigger switching before the
 cache's own threshold. Closed files also wait for existing headroom readers,
 without making every new request delay their eventual teardown. File identity,
@@ -525,8 +526,34 @@ Leave room outside `cache.bytes` for page tables, allocator overhead, the
 buffered filesystem page cache and other node work. Many readers still pin
 whole parts, and persistent readers retain catalogs, dictionaries and overlays.
 Choose a cap large enough for those owners plus simultaneous requests and fill
-bookkeeping. Unpinned chunks can be evicted; pinned chunks cannot. A whole part
-larger than available capacity fails rather than bypassing the cache.
+bookkeeping. Unpinned chunks can be evicted; pinned chunks cannot.
+
+A full cache makes a search slower, not fail. A required read that finds no room
+evicts. If that does not help, because other requests or the request itself hold
+the room, the read does not wait but goes past the cache: into an unlinked
+scratch file in the node's private directory (`node/tmp` under the data directory, or a remote store's
+local directory; the system's temporary directory, `TMPDIR`, where the backend
+has none, as for a read-only node on an object store), mapped for as long as the request holds it. Its pages are
+ordinary page cache, which the kernel writes back and reclaims, so they are
+outside `cache.bytes` and cost disk space instead of memory. They count toward
+`cache.request-pin-bytes`. They are not shared
+between requests or kept for the next one: a search that reads past the cache
+reads the source again every time. Bookkeeping may exceed `cache.bytes` by a
+64th (at least 256 KiB) while that happens; data never does.
+
+Rising `overflow_reads` means the cap is too small for what single requests pin.
+Raise `cache.bytes`, and keep free disk space for `overflow_live_bytes`.
+
+`--store.option cache.overflow-bytes=20GiB` limits the disk space those reads
+hold at once, merges included (default: twice `cache.bytes`, at least `4GiB`);
+`0` turns them off. Files that reads are done with are reused or freed within
+seconds; on a busy disk they can take up to as much again. Overflow reads also leave `indexing.min-free-disk-mb` plus 512 MiB
+free on the disk. On tmpfs, where the pages are memory, they are off unless the
+option is set. When the limit, the disk or a directory that cannot be written
+leaves no scratch space, a read waits up to two seconds for room in the cache. A required read
+still fails with `cache_memory_limit` when that did not help either, when
+bookkeeping exceeds its allowance, when an allocation limit of the tenant or the
+node refuses the bookkeeping, or on the `ram` backend, which uses no disk.
 
 Each open cached file reserves address space the size of the file. Only the
 chunks that reads fill use memory, and cgroup memory limits count only those.
@@ -617,7 +644,9 @@ bytes a query asked for is the chunk read amplification), `fetch_failures`,
 `fetch_retries`, `joins` (required asks that waited on another ask's fetch),
 `gap_bytes`, `advisory_dropped`, `admission_attempts`, `admission_waits` and
 `admission_failures` (required asks that found the cap reached, those that
-waited for room, and those refused with `cache full`), `passes` and
+waited for room, and those the cache refused), `overflow_reads`,
+`overflow_bytes` and `overflow_live_bytes` (required reads served past the
+cache, their source bytes, and the disk space they hold now), `passes` and
 `discarded_chunks` (evictions). A warm query raises none of the fetch totals.
 Prometheus exports them as `luxir_range_cache_*` gauges and `_total` counters
 under the same names.
@@ -630,11 +659,13 @@ Writes, publication, sync and deletion keep the backend's behavior. The core
 read-only and checked wrappers remain outside the configured layers.
 
 - `RESOURCE_EXHAUSTED` / `cache_memory_limit`: required work could not fit after
-  bounded reclaim, or a storage allocation account refused it. Diagnostics name
+  bounded reclaim and could not be read past the cache either: no scratch space,
+  bookkeeping used up its allowance, or the backend is `ram`. Diagnostics name
   needed, budget, charged, loading and observed pinned bytes. Advisory work that
   cannot fit is dropped. During the headroom drain the message explicitly says
   `headroom drain`, no reclaim scan is reported, and `drain_admission_failures`
-  increments. Required work never waits for capacity it might itself retain.
+  increments, also for a read then served past the cache. Required work never
+  waits for capacity it might itself retain.
 - `RESOURCE_EXHAUSTED` / `request_pin_limit_exceeded`: the request's optional
   pin ceiling was exceeded, independently of its heap limit.
 - `UNAVAILABLE` / `storage_read_expired`: an already opened source lost missing
@@ -1622,7 +1653,7 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_search_resource_exhausted_total`, `luxir_search_warnings_total` | Resource-limit failures (including the request memory breaker), and searches that reported at least one warning. |
 | `luxir_search_read_rounds_total`, `luxir_search_read_ranges_total`, `luxir_search_read_bytes_total` | Cache rounds finished searches waited for, and the ranges and bytes those rounds required; see the profile's `read_*` fields above. Zero on RAM and mmap storage. |
 | `luxir_search_source_requests_total`, `luxir_search_source_bytes_total` | Preads and object GETs sent for reads finished searches started, and the bytes they returned. |
-| `luxir_range_cache_*` | The range cache layer, when it is on: capacity, chunk size, charged, resident and loading bytes, and `_total` counters of source fetches, joins, admission attempts, waits and failures, and evictions. See `memory.range_cache` above. |
+| `luxir_range_cache_*` | The range cache layer, when it is on: capacity, chunk size, charged, resident and loading bytes, and `_total` counters of source fetches, joins, admission attempts, waits and failures, reads past the cache, and evictions. See `memory.range_cache` above. |
 | `luxir_s3_*_total` | S3 client submissions, transfer attempts, retries, backoffs, ambiguous multipart initiations, throttles, credential renewal and replays, request errors, and unknown writes, by `role`. |
 | `luxir_s3_credential_waiters`, `luxir_s3_credential_seconds` | Requests waiting for credentials and whole seconds until the signing cutoff, by `role`. Seconds are only reported for renewable credentials. |
 | `luxir_object_retirement_pending`, `luxir_object_retirement_retrying` | Direct writer file retirements that are queued, held by a lease, or in flight, and the subset on the retry lists. |

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include "CacheOptions.h"
 #include "luxir/store/ReadAccounts.h"
 
 namespace luxir::cache {
@@ -25,6 +26,10 @@ struct MetaFull : std::bad_alloc {
 // Bookkeeping is small and its failure is a failed ledger or a failed pin of resident bytes, so a
 // part of the cap is kept for it: data stops short of the cap by whatever of that part bookkeeping
 // has not taken yet. Past that part, bookkeeping competes with data like any reservation.
+//
+// With overflow reads the cap can be full of pins and still not stop a reader, which then needs a
+// little bookkeeping to go on: overdraftBytes(capacity) more, for bookkeeping and file state only,
+// and only after a reclaim attempt. Data never takes it, so everything charged stays under the sum.
 class Budget {
   uint64_t capacityBytes = 0;                // Zero: no cap of the core's own.
   uint64_t floorBytes = 0;                   // Of the cap: what data leaves to bookkeeping.
@@ -32,6 +37,7 @@ class Budget {
   void (*pressure)(void*) noexcept = nullptr; // Notification only: never reclaims under an account or core lock.
   void (*metaReturning)(void*) noexcept = nullptr; // Test-only pause between the two metadata-return updates.
   AllocationAccount* metaAccount = nullptr;  // May be null.
+  std::atomic<bool> overdraftAllowed = false;
   // Written by every fill and eviction, so apart from what pins read.
   alignas(64) std::atomic<int64_t> chargedBytes = 0;
   std::atomic<int64_t> peakBytes = 0;
@@ -48,6 +54,7 @@ public:
     pressure = notify;
     metaReturning = returning;
   }
+  void allowOverdraft() noexcept { overdraftAllowed.store(true, std::memory_order_relaxed); }
   uint64_t capacity() const noexcept { return capacityBytes; }
   int64_t charged() const noexcept { return chargedBytes.load(); }
   int64_t peak() const noexcept { return peakBytes.load(std::memory_order_relaxed); }
@@ -89,6 +96,20 @@ public:
       return false;
     }
     credit -= from;
+    metaBytes.fetch_add(bytes);
+    return true;
+  }
+  // Per-file state and bookkeeping past the cap. False when no overdraft was allowed, or it is used up.
+  bool tryOverdraft(uint64_t bytes) noexcept {
+    return overdraftAllowed.load(std::memory_order_relaxed)
+        && take(bytes, (int64_t)(capacityBytes + overdraftBytes(capacityBytes)));
+  }
+  bool tryOverdraftMeta(uint64_t bytes) noexcept {
+    if (!tryOverdraft(bytes)) return false;
+    if (metaAccount && !metaAccount->tryReserve(bytes)) {
+      release(bytes);
+      return false;
+    }
     metaBytes.fetch_add(bytes);
     return true;
   }

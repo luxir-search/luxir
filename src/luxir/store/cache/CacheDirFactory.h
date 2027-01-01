@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <optional>
 #include "CacheDirectory.h"
 
 namespace luxir {
@@ -22,9 +23,16 @@ class CacheDirFactory final : public DelegatingDirFactory {
   bool headroom;
   uint64_t reserve;
   CacheSourceTuning tuning;
+  std::optional<uint64_t> overflowBytes;  // Unset: a default, and not on a memory filesystem.
+  uint64_t freeDiskBytes;
+
+  void overflowInto(const Directory& dir);
 public:
   CacheDirFactory(std::unique_ptr<DirectoryFactory> inner, uint64_t bytes, uint64_t requestPinBytes = 0,
-      bool headroom = true, uint64_t reserve = 0, CacheSourceTuning tuning = {}, uint64_t chunkBytes = 64 << 10);
+      bool headroom = true, uint64_t reserve = 0, CacheSourceTuning tuning = {}, uint64_t chunkBytes = 64 << 10,
+      std::optional<uint64_t> overflowBytes = {}, uint64_t freeDiskBytes = 0);
+  // The disk space that reads past the cache may hold at once. Zero: none go there.
+  uint64_t maxOverflowBytes() const;
   bool exclusive() const override { return delegate->exclusive(); }
   std::shared_ptr<StorageMemory> memory() override { return storage->memory(); }
   std::shared_ptr<Directory> directory(StorageRoot root, std::string_view path, ViewOptions options = {}) override;

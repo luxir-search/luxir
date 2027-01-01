@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <stdexcept>
@@ -46,6 +47,19 @@ enum class HookPoint : uint8_t {
   RETRY_QUEUED        // A lone transient read was requeued; no lock is held.
 };
 
+// What bookkeeping may take over a cap of `capacity` bytes once an overflow directory is set.
+constexpr uint64_t overdraftBytes(uint64_t capacity) noexcept {
+  return std::max<uint64_t>(capacity / 64, 256 * 1024);
+}
+
+// What reads past the cache may take of the disk they go to.
+struct OverflowLimits {
+  // Held at once. Files that ended may take as much again until the disk frees them. Zero: nothing is
+  // read past the cache.
+  uint64_t maxBytes = UINT64_MAX;
+  uint64_t freeBytes = 0;          // Left free on the disk.
+};
+
 struct CacheOptions {
   uint64_t chunkBytes = 64 * 1024;  // Power of two, and a multiple of the page size.
   // Hard cap on everything the core allocates: data, per-file state, and its own bookkeeping
@@ -64,7 +78,8 @@ struct CacheOptions {
   // the headroom coordinator still services pressure drains and closed-file grace periods.
   uint64_t reclaimReserveBytes = 64 * 1024 * 1024;
   // How long a required ask that finds the cap reached keeps reclaiming and waiting for fills, pins
-  // and other asks to give room back before it fails, unless its request's deadline comes first.
+  // and other asks to give room back before it fails, unless its request's deadline comes first. A read
+  // that can go past the cache does not wait, unless there is no scratch space for it.
   uint64_t admissionWaitMs = 2000;
   uint32_t restoredSkips = 8;  // Sweeps of the clock hand that pass over a chunk a scan found pinned.
   uint64_t maxReadBytes = 4 * 1024 * 1024;  // Size cap of one source op, merged runs included.
@@ -86,6 +101,8 @@ inline const char* switchName(HeadroomSwitch reason) noexcept {
 }
 
 // A required ask did not fit: bounded reclaim freed too little, or the headroom drain prevented it.
+// With an overflow directory such an ask is read past the cache, and this is left for scratch space that
+// is used up or does not work, and for bookkeeping past its overdraft.
 class CacheFullError : public std::runtime_error {
   uint64_t neededBytes;
   uint64_t budgetBytes;
@@ -96,7 +113,7 @@ class CacheFullError : public std::runtime_error {
   bool drain; // Reclamation was unavailable while unrecorded owners drained.
 public:
   CacheFullError(uint64_t needed, uint64_t budget, uint64_t charged, uint64_t loading, uint64_t pinnedObserved,
-                 bool scanned, bool draining = false);
+                 bool scanned, bool draining = false, const std::string& detail = {});
   uint64_t needed() const noexcept { return neededBytes; }
   uint64_t budget() const noexcept { return budgetBytes; }  // Zero when an allocation account refused, not the core.
   uint64_t charged() const noexcept { return chargedBytes; }
@@ -138,7 +155,10 @@ struct CacheStats {
   uint64_t advisoryDropped = 0;   // Advice not read: no room, or its context expired while queued.
   uint64_t admissionAttempts = 0; // Reclaim attempts run for a required ask.
   uint64_t admissionWaits = 0;    // Of those, attempts made after waiting for room: the first did not fit.
-  uint64_t admissionFailures = 0;
+  uint64_t admissionFailures = 0; // Asks the cache refused, whether or not they were then read past it.
+  uint64_t overflowReads = 0;     // Required reads served past the cache.
+  uint64_t overflowBytes = 0;     // Source bytes those reads took.
+  uint64_t overflowLiveBytes = 0; // Disk space overflow reads hold now. Not charged to the cap.
   uint64_t finishedEvictions = 0; // Chunks retired first because their one-pass reader was done.
   uint64_t rescues = 0;           // Retired chunks an asker took back.
   uint64_t passes = 0;

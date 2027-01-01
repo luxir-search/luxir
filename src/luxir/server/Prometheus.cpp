@@ -190,6 +190,7 @@ void memory(Renderer& r, const api::MemoryStats& m) {
     r.gauge("luxir_range_cache_drain_seconds", "Elapsed drain duration, final after the drain completes.", (double)c.drain_ns / 1e9);
     r.counter("luxir_range_cache_drain_admission_failures_total", "Required asks refused while the headroom drain prevented reclaim.",
         (double)c.drain_admission_failures);
+    r.gauge("luxir_range_cache_overflow_live_bytes", "Disk space held by reads served past the cache.", (double)c.overflow_live_bytes);
     r.gauge("luxir_range_cache_closed_grace_bytes", "Closed-file bytes awaiting headroom readers.", (double)c.closed_grace_bytes);
     for (auto [name, help, value] : {
              std::tuple{"luxir_range_cache_capacity_bytes", "Configured cap on everything the range cache charges.", c.capacity_bytes},
@@ -212,7 +213,9 @@ void memory(Renderer& r, const api::MemoryStats& m) {
              {"luxir_range_cache_advisory_dropped_total", "Read advice not acted on: no room, or its request expired.", c.advisory_dropped},
              {"luxir_range_cache_admission_attempts_total", "Reclaim attempts made for a required ask at the cap.", c.admission_attempts},
              {"luxir_range_cache_admission_waits_total", "Admission attempts made after waiting for room.", c.admission_waits},
-             {"luxir_range_cache_admission_failures_total", "Required asks refused for want of room, drain refusals included.", c.admission_failures},
+             {"luxir_range_cache_admission_failures_total", "Required asks the cache refused for want of room, drain refusals included.", c.admission_failures},
+             {"luxir_range_cache_overflow_reads_total", "Required reads served past the cache.", c.overflow_reads},
+             {"luxir_range_cache_overflow_bytes_total", "Source bytes read past the cache.", c.overflow_bytes},
              {"luxir_range_cache_passes_total", "Eviction passes.", c.passes},
              {"luxir_range_cache_discarded_chunks_total", "Chunks evicted.", c.discarded_chunks}})
       r.counter(name, help, (double)value);

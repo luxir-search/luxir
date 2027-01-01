@@ -2738,9 +2738,12 @@ The range cache layer: its protection mode and the one-way transition to recorde
 | <a id="field-luxir.rangecachestats.advisory_dropped"></a>[`advisory_dropped`](#field-luxir.rangecachestats.advisory_dropped) | 25 | `uint64` | singular | Read advice not acted on: no room, or its request expired. |
 | <a id="field-luxir.rangecachestats.admission_attempts"></a>[`admission_attempts`](#field-luxir.rangecachestats.admission_attempts) | 26 | `uint64` | singular | Reclaim attempts made for a required ask at the cap. |
 | <a id="field-luxir.rangecachestats.admission_waits"></a>[`admission_waits`](#field-luxir.rangecachestats.admission_waits) | 27 | `uint64` | singular | Of those, attempts made after waiting for room. |
-| <a id="field-luxir.rangecachestats.admission_failures"></a>[`admission_failures`](#field-luxir.rangecachestats.admission_failures) | 28 | `uint64` | singular | Required asks refused for want of room, drain refusals included. |
+| <a id="field-luxir.rangecachestats.admission_failures"></a>[`admission_failures`](#field-luxir.rangecachestats.admission_failures) | 28 | `uint64` | singular | Required asks the cache refused for want of room, drain refusals included. |
 | <a id="field-luxir.rangecachestats.passes"></a>[`passes`](#field-luxir.rangecachestats.passes) | 29 | `uint64` | singular | Eviction passes. |
 | <a id="field-luxir.rangecachestats.discarded_chunks"></a>[`discarded_chunks`](#field-luxir.rangecachestats.discarded_chunks) | 30 | `uint64` | singular | Chunks evicted. |
+| <a id="field-luxir.rangecachestats.overflow_reads"></a>[`overflow_reads`](#field-luxir.rangecachestats.overflow_reads) | 31 | `uint64` | singular | Required reads served past the cache, which had no room for them. |
+| <a id="field-luxir.rangecachestats.overflow_bytes"></a>[`overflow_bytes`](#field-luxir.rangecachestats.overflow_bytes) | 32 | `uint64` | singular | Source bytes those reads took. |
+| <a id="field-luxir.rangecachestats.overflow_live_bytes"></a>[`overflow_live_bytes`](#field-luxir.rangecachestats.overflow_live_bytes) | 33 | `uint64` | singular | Disk space they hold now, outside the cap. |
 
 <a id="message-luxir.rangefacet"></a>
 

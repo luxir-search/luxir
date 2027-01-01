@@ -23,11 +23,12 @@
 namespace luxir::cache {
 
 CacheFullError::CacheFullError(uint64_t needed, uint64_t budget, uint64_t charged, uint64_t loading,
-                               uint64_t pinnedObserved, bool scanned, bool draining)
+                               uint64_t pinnedObserved, bool scanned, bool draining,
+                               const std::string& detail)
     : std::runtime_error(std::string(draining ? "cache full during headroom drain: needed " : "cache full: needed ") + std::to_string(needed) + " bytes, budget " + std::to_string(budget)
           + ", charged " + std::to_string(charged) + ", loading " + std::to_string(loading)
           + (scanned ? ", pinned (observed by one reclaim scan) " + std::to_string(pinnedObserved)
-                     : std::string(", pinned not observed: no reclaim scan ran"))),
+                     : std::string(", pinned not observed: no reclaim scan ran")) + detail),
       neededBytes(needed), budgetBytes(budget), chargedBytes(charged), loadingBytes(loading),
       pinnedBytes(pinnedObserved), didScan(scanned), drain(draining) {}
 
@@ -465,7 +466,8 @@ void Engine::throwFull(uint64_t needed, const Admission& admission) {
       && (headroomCount(0) || headroomCount(1)));
   bool scanned = attempted && !draining;
   if (draining) drainFailures.fetch_add(1, std::memory_order_relaxed);
-  throw CacheFullError(needed, opts.capacityBytes, charged, loadingBytes.load(), observedPinned, scanned, draining);
+  throw CacheFullError(needed, opts.capacityBytes, charged, loadingBytes.load(), observedPinned, scanned, draining,
+                       overflow.brokenReason());
 }
 
 // ---- Engine: budget
@@ -480,6 +482,16 @@ bool Engine::reserve(FileImpl& file, uint64_t bytes, uint64_t* credit, Refusal* 
     return false;
   }
   if (credit) *credit -= from;
+  file.chargedBytes.fetch_add(bytes, std::memory_order_relaxed);
+  return true;
+}
+
+bool Engine::overdraft(FileImpl& file, uint64_t bytes) noexcept {
+  if (!budget.tryOverdraft(bytes)) return false;
+  if (file.account && !file.account->tryReserve(bytes)) {
+    budget.release(bytes);
+    return false;
+  }
   file.chargedBytes.fetch_add(bytes, std::memory_order_relaxed);
   return true;
 }
@@ -499,10 +511,34 @@ void Engine::reserveMeta(uint64_t bytes) {
     bool byAccount = false;
     bool done = budget.tryReserveMeta(bytes, admission.credit, byAccount);
     dropCredit(admission);
-    if (done) return;
+    // Pins can hold the whole cap, and reading past the cache takes bookkeeping too: one pass, then
+    // the overdraft, before any wait.
+    if (done || budget.tryOverdraftMeta(bytes)) return;
     refusal = byAccount ? Refusal::ACCOUNT : Refusal::CAP;
   }
+  if (budget.tryOverdraftMeta(bytes)) return;
   throwFull(bytes, admission);
+}
+
+bool Engine::setOverflowDirectory(const std::filesystem::path& path, bool fallback, OverflowLimits limits) {
+  if (!overflow.setDirectory(path, fallback, limits)) return false;
+  budget.allowOverdraft();
+  return true;
+}
+
+// Whether the demand's chunks cannot all be pinned at once, however much is evicted: then loading them
+// into the cache would only throw out what others use. What the request holds of them counts once.
+bool Engine::exceedsRoom(const Demand& demand) const noexcept {
+  if (!opts.capacityBytes || !overflow.enabled()) return false;
+  uint64_t limit = (uint64_t)std::max<int64_t>(0, budget.dataLimit() - (int64_t)budget.meta());
+  uint64_t bytes = demand.file->pin.chargeFor(demand.first, demand.last + 1);
+  if (bytes > limit) return true;
+  if (!demand.group || !demand.group->account) return false;
+  SpinGuard lock(demand.group->mu);
+  uint64_t own = demand.group->charged;
+  if (bytes <= limit - std::min(limit, own)) return false;
+  uint64_t held = (uint64_t)demand.group->cover.held(demand.file->pin.id, demand.first, demand.last) << shift;
+  return own + bytes > limit + std::min(bytes, held);
 }
 
 bool Engine::admit(Admission& admission, uint64_t needed, uint64_t target, bool handOff, Refusal refusal,
@@ -537,10 +573,15 @@ bool Engine::admit(Admission& admission, uint64_t needed, uint64_t target, bool 
     if (caller && caller->observe() != RequestControl::StopReason::NONE) return false;
     // Partial credit goes back first: an asker that sleeps holds nothing another could finish with.
     dropCredit(admission);
-    // Background passes and fills run meanwhile; the next attempt runs a pass of its own.
-    auto pause = std::chrono::microseconds(100 << std::min<uint32_t>(admission.attempts, 8));
-    std::this_thread::sleep_for(std::min<Clock::duration>(pause, limit - now));
-    counters.admissionWaits.fetch_add(1, std::memory_order_relaxed);
+    if (admission.passes) {
+      // Waiting would only decide whether what is read is kept, and the next ask would wait again.
+      if (admission.attempts >= admission.passes) return false;
+    } else {
+      // Background passes and fills run meanwhile; the next attempt runs a pass of its own.
+      auto pause = std::chrono::microseconds(100 << std::min<uint32_t>(admission.attempts, 8));
+      std::this_thread::sleep_for(std::min<Clock::duration>(pause, limit - now));
+      counters.admissionWaits.fetch_add(1, std::memory_order_relaxed);
+    }
   }
   admission.waiting = true;
   ++admission.attempts;
@@ -610,6 +651,7 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
   // The one state of an identity, for as long as a handle, a ledger record or a read retains it. A
   // state whose last handle is gone but which records still name is found here and gets a new handle.
   // Sets refused, and returns nothing, when that handle's box finds no room.
+  bool overdraw = false;  // The handle's box may take from the bookkeeping overdraft.
   auto existing = [&](bool& refused) -> std::shared_ptr<FileState> {  // Under filesMu.
     auto it = byIdentity.find(identity);
     if (it == byIdentity.end()) return nullptr;
@@ -618,7 +660,7 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
     if (std::shared_ptr<FileState> live = file->handle.lock()) return live;
     // The handle before this one is gone, but its box may not have finished closing yet.
     bool second = file->boxes != 0;
-    if (second && !reserve(*file, kHandleBytes)) {
+    if (second && !reserve(*file, kHandleBytes) && !(overdraw && overdraft(*file, kHandleBytes))) {
       refused = true;
       return nullptr;
     }
@@ -647,9 +689,13 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
       lock.lock();
       if (!again) break;
       refused = false;
+      overdraw = true;  // One pass, then the overdraft, before any wait.
       found = existing(refused);
       if (!refused) return found;
     }
+    refused = false;
+    overdraw = true;
+    if (std::shared_ptr<FileState> last = existing(refused); !refused) return last;
     throwFull(kHandleBytes, admission);
   };
   {
@@ -678,6 +724,12 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
     credit -= from;
     return true;
   };
+  auto overdrawn = [&]() noexcept {
+    if (!budget.tryOverdraft(charge)) return false;
+    if (!account || account->tryReserve(charge)) return true;
+    budget.release(charge);
+    return false;
+  };
   uint64_t none = 0;
   if (!take(none)) {
     Admission admission;
@@ -685,7 +737,9 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
     while (!taken && admit(admission, charge, charge, true, refusal, 0, 0, nullptr)) {
       taken = take(admission.credit);
       dropCredit(admission);
+      if (!taken) taken = overdrawn();
     }
+    if (!taken) taken = overdrawn();
     if (!taken) throwFull(charge, admission);
   }
   uint64_t slotBytes = 0;  // Engine bookkeeping reserved for the slot this file may add to the table.
@@ -1219,13 +1273,14 @@ std::shared_ptr<Ledger> Engine::createLedger(ReadRole role, std::shared_ptr<PinA
     // Independent root ledgers of one account find each other through a bucket any thread can reach.
     AccountBucket& bucket = bucketOf(key);
     Admission admission;
+    bool overdraw = false;
     while (!group) {
       uint64_t needed = 0;
       try {
         SpinGuard lock(bucket.mu);
         group = bucket.find(key);
         if (!group) {
-          bucket.insert(key, fresh, budget);
+          bucket.insert(key, fresh, budget, overdraw);
           fresh->account = key;
           fresh->ledgers = 1;  // Nobody can reach the group before the bucket's lock is dropped.
           group = fresh;
@@ -1241,7 +1296,9 @@ std::shared_ptr<Ledger> Engine::createLedger(ReadRole role, std::shared_ptr<PinA
         throw;
       }
       if (group) break;
+      if (admission.attempts && !std::exchange(overdraw, true)) continue;  // Before any wait.
       if (!admit(admission, needed, needed, false, Refusal::UNKNOWN, 0, 0, nullptr)) {
+        if (!std::exchange(overdraw, true)) continue;
         putBack();
         throwFull(needed, admission);
       }
@@ -1367,6 +1424,7 @@ std::optional<ReadView> Engine::pinSlow(LedgerImpl& ledger, FileImpl& file, cons
   if (ledger.unrecorded) return tryPinHeadroom(&nodes, file.pin, extent);
   ChunkRange range = chunksOf(file.pin, extent.offset(), extent.protectedLength());  // Not empty: that was answered.
   Admission admission;
+  admission.passes = overflow.enabled() ? kPassesBeforeOverflow : 0;
   for (;;) {
     hook(HookPoint::PIN_SLOW);
     try {
@@ -1377,6 +1435,7 @@ std::optional<ReadView> Engine::pinSlow(LedgerImpl& ledger, FileImpl& file, cons
     } catch (const MetaFull& full) {
       // The account's cover set could not grow under the lock. Reclaim outside it.
       if (!admit(admission, full.bytes, full.bytes, false, Refusal::UNKNOWN, 0, 0, nullptr)) {
+        if (admission.passes) return std::nullopt;  // A miss: the required read that follows can overflow.
         throwFull(full.bytes, admission);
       }
     }
@@ -1426,6 +1485,7 @@ void Engine::adopt(LedgerImpl& parent, LedgerImpl& round) noexcept {
     std::fputs("luxir cache: adopt() across engines, roles, pin accounts or parents\n", stderr);
     std::abort();
   }
+  if (auto views = takeOverflow(round)) keepOverflow(parent, std::move(views));
   auto keepParent = adoptTicket(parent, round);
   if (!round.pin.group) {
     round.released = true;
@@ -1501,6 +1561,7 @@ void Engine::adopt(LedgerImpl& parent, LedgerImpl& round) noexcept {
 void Engine::release(LedgerImpl& ledger) noexcept {
   if (ledger.released) return;
   ledger.released = true;
+  takeOverflow(ledger);
   Group* group = ledger.pin.group;
   ledger.pin.group = nullptr;
   if (!group) { ledger.parent.reset(); return; }
@@ -1655,6 +1716,9 @@ CacheStats Engine::stats() const {
   s.admissionAttempts = get(counters.admissionAttempts);
   s.admissionWaits = get(counters.admissionWaits);
   s.admissionFailures = get(counters.admissionFailures);
+  s.overflowReads = get(counters.overflowReads);
+  s.overflowBytes = get(counters.overflowBytes);
+  s.overflowLiveBytes = overflow.liveBytes();
   s.rescues = get(counters.rescues);
   s.finishedEvictions = get(finishedEvictions);
   s.passes = get(counters.passes);
@@ -1776,6 +1840,10 @@ RangeCache::RangeCache(CacheOptions options, std::shared_ptr<AllocationAccount> 
 }
 
 RangeCache::~RangeCache() { engine->stop(); }
+
+bool RangeCache::setOverflowDirectory(const std::filesystem::path& path, bool fallback, OverflowLimits limits) {
+  return engine->setOverflowDirectory(path, fallback, limits);
+}
 
 uint64_t RangeCache::dataCapacity() const noexcept { return engine->dataCapacity(); }
 

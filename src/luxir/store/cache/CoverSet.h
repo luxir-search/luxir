@@ -158,6 +158,7 @@ public:
   }
   // Exactly undoes one earlier add() of the same range.
   Delta remove(uint32_t file, uint32_t first, uint32_t last) noexcept;
+  uint32_t held(uint32_t file, uint32_t first, uint32_t last) noexcept;  // Chunks of the range some record holds.
   void clear() noexcept;
   bool empty() const noexcept;
   size_t bounds() const noexcept;  // Total bounds held, for tests of the memory bound.

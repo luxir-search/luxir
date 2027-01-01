@@ -58,6 +58,7 @@
 #include <unordered_map>
 #include <vector>
 #include "CacheOptions.h"
+#include "CacheOverflow.h"
 #include "PinPath.h"
 #include "Headroom.h"
 #include "luxir/store/FetchOutcome.h"
@@ -72,7 +73,25 @@ inline constexpr uint32_t kBlockShift = 12;  // Chunks per populated-count block
 class Engine;
 class FileImpl;
 struct Demand;
+struct OverflowRead;
+struct OverflowOp;
 template <class T> struct ProtectionAllocator;
+
+// Chunks a ledger got past the cache. The handle keeps the file's id, which the views are found by.
+struct OverflowView {
+  std::shared_ptr<FileState> file;
+  std::shared_ptr<void> space;   // See OverflowFiles::Block.
+  std::shared_ptr<void> charge;  // See OverflowCharge.
+  const char* data;  // Where chunk `first` begins.
+  uint32_t first;
+  uint32_t last;
+};
+// One demand's part in an overflow read.
+struct OverflowReader {
+  std::shared_ptr<OverflowRead> read;  // While a demand has it, somebody waits for the read.
+  std::shared_ptr<void> charge;
+};
+using OverflowViews = std::multimap<uint64_t, OverflowView>;  // By CoverIndex::key. A view handed out never goes early.
 
 // Allocated from the engine's pool of ledger blocks, which also counts it: the engine outlives every
 // ledger, whatever happens to the RangeCache object.
@@ -86,6 +105,7 @@ public:
   ReadRole role;
   bool released = false;  // Released, or adopted by a parent that now owns the nodes.
   bool unrecorded = false; // Immutable pin mode; protection may include either kind after adoption.
+  std::unique_ptr<OverflowViews> overflow; // Null until a read of the ledger overflows. Under overflowMu.
 #ifndef NDEBUG
   std::atomic<uint64_t> liveSubmissions = 0; // Live submissions borrowing this ledger, for tests.
 #endif
@@ -144,6 +164,10 @@ public:
   uint32_t adviceInflight = 0; // Of those, ops issued as advice.
   bool hold = false;           // A queue-full retry waits for the next completion of this file.
   std::exception_ptr expired;  // Set once the source proves the file gone: missing chunks stay missing.
+  std::shared_ptr<OverflowRead> overflowHead;  // Reads past the cache with ops to issue, linked in turn.
+  OverflowRead* overflowTail = nullptr;
+  uint32_t overflowInflight = 0;  // Of `inflight`.
+  bool overflowTurn = false;      // Fetches and overflow reads take turns.
 
   // Fixed at open.
   uint32_t concurrency = 1;
@@ -183,8 +207,16 @@ public:
 
 struct LoadSubmission;
 
+// What a source's error means for the read that got it.
+enum class Failure { TRANSIENT, EXPIRED, OTHER };
+Failure classify(const std::exception_ptr& error) noexcept;
+
 // What refused a reservation: the core's cap, an allocation account, or the caller cannot tell.
 enum class Refusal : uint8_t { CAP, ACCOUNT, UNKNOWN };
+
+// An ask that can be read past the cache runs so many passes first: one sees a single batch of chunks,
+// which can be all pinned. Once a submission went past the cache, its next asks run only one.
+inline constexpr uint32_t kPassesBeforeOverflow = 4;
 
 // The reclaim attempts of an asker's required reservations. Each reservation's first attempt runs at
 // once. Later ones wait first, for fills to finish, pins to go and other asks to take what they
@@ -193,6 +225,7 @@ enum class Refusal : uint8_t { CAP, ACCOUNT, UNKNOWN };
 struct Admission {
   uint32_t attempts = 0;        // Of every reservation.
   bool waiting = false;         // The current reservation already had its immediate attempt.
+  uint32_t passes = 0;          // Of an ask that can read past the cache: it runs so many and does not wait.
   bool drainBlocked = false;    // The last attempt could not scan, even if the drain has since completed.
   bool retriedRoom = false;     // The current reservation retried once without a pass because room was there.
   uint64_t observedPinned = 0;  // What the last attempt's scan found pinned.
@@ -220,6 +253,13 @@ struct Demand {
   Node* node = nullptr;    // Where the slot's pending record sits; null when it needs none.
   uint32_t rec = 0;
   bool promised = false;   // The record holds a promise of room in the parent's index.
+  bool metadata = false;   // See isMetadata.
+  bool pastCache = false;  // The cache has no room for it: finish() takes it from an overflow read.
+  bool exceedsRoom = false;  // See Engine::exceedsRoom.
+  bool mustWait = false;     // There was no scratch space for it: it waits for room in the cache.
+  uint32_t passes = kPassesBeforeOverflow;  // See Admission::passes.
+  const char* overflowData = nullptr;  // Its first chunk, in an overflow view the request already held.
+  OverflowReader overflowRead;  // Shared with its neighbours.
   uint8_t inlineSize = 0;  // Number of live inline entries, or spilled when overflow is active.
   Group* group = nullptr;  // The ledger's pin group, whose charge is what the request itself holds.
   Admission admission;     // Shared by fetch planning and settlement.
@@ -309,7 +349,7 @@ struct alignas(64) AccountBucket {
     return nullptr;
   }
   // The account is not present. Throws MetaFull when more room cannot be reserved.
-  void insert(PinAccount* account, Group* group, Budget& budget) {
+  void insert(PinAccount* account, Group* group, Budget& budget, bool overdraw) {
     for (Entry& entry : first) {
       if (!entry.account) {
         entry = Entry{account, group};
@@ -325,7 +365,7 @@ struct alignas(64) AccountBucket {
     // The whole new array is reserved: the old one exists until its entries are copied.
     uint32_t grown = moreCapacity ? moreCapacity * 2 : 4;
     uint64_t bytes = (uint64_t)grown * sizeof(Entry);
-    if (!budget.tryReserveMeta(bytes)) throw MetaFull(bytes);
+    if (!budget.tryReserveMeta(bytes) && !(overdraw && budget.tryOverdraftMeta(bytes))) throw MetaFull(bytes);
     Entry* next = new (std::nothrow) Entry[grown]();
     if (!next) {
       budget.releaseMeta(bytes);
@@ -382,6 +422,7 @@ class Engine {
     std::atomic<uint64_t> advisoryDropped = 0, admissionAttempts = 0, admissionWaits = 0, admissionFailures = 0, rescues = 0;
     std::atomic<uint64_t> passes = 0, passNs = 0, scanNs = 0, discardNs = 0, retiredChunks = 0, restoredChunks = 0;
     std::atomic<uint64_t> discardedChunks = 0, discardFailures = 0, scannedNodes = 0, scannedRecords = 0;
+    std::atomic<uint64_t> overflowReads = 0, overflowBytes = 0;
     std::atomic<uint64_t> files = 0, ledgerNodes = 0, ledgerGroups = 0, residentBytes = 0, staleChunks = 0;
   };
   // Stable tables that grow by whole blocks and are read without a lock: file id -> state, node id -> node.
@@ -487,8 +528,10 @@ class Engine {
   // Budget and admission.
   // Takes from `credit` first, when given: charge a pass handed to the asker. Says what refused.
   bool reserve(FileImpl& file, uint64_t bytes, uint64_t* credit = nullptr, Refusal* refusal = nullptr) noexcept;
+  bool overdraft(FileImpl& file, uint64_t bytes) noexcept;  // Per-file state, from the bookkeeping overdraft.
   void unreserve(FileImpl& file, uint64_t bytes) noexcept;
-  void reserveMeta(uint64_t bytes);  // With bounded reclaim attempts; throws CacheFullError.
+  // With bounded reclaim attempts, then from the overdraft; throws CacheFullError.
+  void reserveMeta(uint64_t bytes);
   // A reclaim attempt for a reservation of `needed` bytes that `refusal` refused, after waiting when it
   // is not the reservation's first: false when no attempt should be made and the reservation fails.
   // The pass frees up to `target` and, with `handOff`, keeps what the credit lacks of `needed` charged
@@ -553,9 +596,32 @@ class Engine {
   void onRead(Fetch* fetch, std::exception_ptr error) noexcept;
   void failFetch(FileImpl& file, Fetch* fetch, bool inFlight, const std::exception_ptr& error) noexcept;
   void deleteFetch(Fetch* fetch) noexcept;
-  bool settle(LedgerImpl& ledger, Demand& demand, CacheResult& result, RequestControl* caller) noexcept;
+  bool settle(LedgerImpl& ledger, Demand& demand, CacheResult& result, RequestControl* caller,
+              const ReadContextPtr& context) noexcept;
   void waitFreeing(const uint64_t* states, uint32_t chunk) noexcept;
   void wakeFreeing() noexcept;
+
+  // Required reads the cache has no room for. See OverflowFiles.
+  OverflowFiles overflow;
+  std::mutex overflowMu;  // Every ledger's views. Taken before protectionMu, and no other lock under it.
+  std::atomic<uint64_t> overflowLedgers = 0;  // Ledgers with views: without any, nothing looks for one.
+  bool refusedForRoom(const std::exception_ptr& error) const noexcept;  // And an overflow read can serve it.
+  bool exceedsRoom(const Demand& demand) const noexcept;
+  void overflowLater(LedgerImpl& ledger, Demand& demand) noexcept;
+  const char* findOverflow(LedgerImpl& ledger, const FileImpl& file, uint32_t first, uint32_t last) noexcept;
+  OverflowReader queueOverflow(LedgerImpl& ledger, const Demand& demand, uint32_t last, bool metadata,
+                               const ReadContextPtr& context);
+  void queueOverflowLocked(FileImpl& file, std::shared_ptr<OverflowRead> read, bool front) noexcept;
+  bool pumpOverflow(FileImpl& file, std::unique_lock<std::mutex>& lock) noexcept;
+  std::shared_ptr<OverflowRead> expireOverflow(FileImpl& file) noexcept;
+  static void releaseOverflowChain(std::shared_ptr<OverflowRead> chain) noexcept;
+  std::vector<Demand*> startOverflow(LedgerImpl& ledger, std::span<Demand> demands, bool retry,
+                                     RequestControl* caller, const ReadContextPtr& context);
+  void refuseOverflow(Demand& demand, const OverflowUnavailable& reason) noexcept;
+  bool serveOverflow(LedgerImpl& ledger, Demand& demand, CacheResult& result, RequestControl* caller,
+                     const ReadContextPtr& context) noexcept;
+  void keepOverflow(LedgerImpl& ledger, std::unique_ptr<OverflowViews> views) noexcept;
+  std::unique_ptr<OverflowViews> takeOverflow(LedgerImpl& ledger) noexcept;
 
   // Reclaim.
   PassResult pass(uint64_t neededBytes, uint64_t targetBytes, bool force, bool clockOnly = false) noexcept;
@@ -608,6 +674,8 @@ public:
   static void letGo(Engine* engine) noexcept;
   AccountBucket& bucketOf(const PinAccount* account) noexcept { return accounts[bucketIndex(account)]; }
 
+  bool setOverflowDirectory(const std::filesystem::path& path, bool fallback, OverflowLimits limits);
+  void onOverflow(OverflowOp& op, std::exception_ptr error) noexcept;  // An overflow read's op completed.
   CacheStats stats() const;
   void finishedReading(FileImpl& file, uint32_t first, uint32_t last) noexcept;
   uint64_t reclaimNow(uint64_t targetBytes, bool force);

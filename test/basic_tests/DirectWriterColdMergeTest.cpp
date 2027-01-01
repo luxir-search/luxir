@@ -176,6 +176,7 @@ TEST(DirectWriterTest, VersityCacheLimitedMergeWaitsForInputChange) {
     ASSERT_NO_FATAL_FAILURE(buildMergeCorpus(writer, MergeCorpus::SMALL, 32000));
     inputs = inputInventory(writer, bucket.options.bucket, bucket.prefix);
   }
+  bucket.overflow = false;  // The cache's refusal stands.
   ASSERT_GT(inputs.largestRun, kTooSmallCache);
   SignalGate starts("mergeStart"), stageReads("mergeStageCopy");
   {
