@@ -383,7 +383,7 @@ public:
   std::optional<api::TypedFacetSpan> typed;
 
   void declareOrdinalReads(ReadDeclarer& reads) const {
-    if (prefixAdmission) reads.undeclared(*prefixAdmission->prefix);
+    if (prefixAdmission) reads.onDemand(*prefixAdmission->prefix);
   }
 
   StrFacetOp(SearchRequest& req, const std::shared_ptr<IndexReader>& view, const ReqFieldFacet& fieldFacet, std::string_view fieldName,

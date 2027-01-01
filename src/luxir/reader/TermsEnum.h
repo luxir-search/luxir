@@ -12,6 +12,7 @@
 #include "PostingsGroupTable.h"
 #include "ReaderErrors.h"
 #include "SkipStats.h"
+#include "TermInterval.h"
 #include "TermFreqStats.h"
 #include "TrieReader.h"
 #include "luxir/util/screaming.h"
@@ -32,6 +33,17 @@ class ReadRound;
 
 // Seeks and enumerates the terms of one field, loading postings metadata on demand.
 class TermsEnum {
+public:
+  struct DictionaryView {
+    ReadView blocks = {}, offsets = {}, trie = {};
+    TermInterval interval = {};
+    LinearPack::Window offsetWindow = {};
+    uint64_t blockOrigin = 0;
+    int32_t firstBlock = 0;
+    int32_t endBlock = 0; // Zero denotes a whole dictionary.
+  };
+
+private:
   friend class DocsEnum;
   friend class ScanTermsEnum;
   friend class TermReadResolver;
@@ -124,7 +136,11 @@ class TermsEnum {
   const char* blockOffsets = nullptr;  // Packed block starts within termsIS.
   uint64_t blockOffsetMask = 0;
   uint8_t blockOffsetBits = 0;
-  const char* trieBase = nullptr;  // Start of the trie bytes.
+  bool windowed = false;
+  union {
+    const char* trieBase = nullptr;
+    const DictionaryView* window;
+  };
   int32_t numTermBlocks = 0;
   const field_parts::TermRun* runs = nullptr;
   const field_parts::TermRun* run = nullptr;  // The selected dictionary run.
@@ -215,6 +231,20 @@ public:
 
   TermsEnum(MemPool& pool, PostingsReader& reader, const DecodedFieldRecord& fieldInfo)
       : TermsEnum(pool, reader, fieldInfo, Exact{}) {
+    readDictionary();
+  }
+
+  TermsEnum(MemPool& pool, PostingsReader& reader, const DecodedFieldRecord& fieldInfo,
+            const DictionaryView* supplied)
+      : TermsEnum(pool, reader, fieldInfo, Exact{}) {
+    if (supplied) bindDictionary(*supplied);
+    else readDictionary();
+  }
+
+private:
+  void bindDictionary(const DictionaryView& supplied);
+
+  void readDictionary() {
     if (!termData) return;
     auto offsets = termData->blockOffsets(numTermBlocks);
     termsIS = streamThrough(termData->dictionaryBlocks(), PartKind::TERM_BLOCKS);
@@ -225,6 +255,7 @@ public:
     trieBase = navigation[1].data();
   }
 
+public:
   void routingParts(auto&& emit) const {
     if (!termData) return;
     auto offsets = termData->blockOffsets(numTermBlocks);
@@ -235,7 +266,9 @@ public:
   void bindRouting(ReadView offsets, ReadView trie);
   void bindBlockOffsets(ReadView offsets);
   void bindTrie(ReadView trie);
-  void discardRouting() noexcept { blockOffsets = trieBase = nullptr; }
+  void discardRouting() noexcept {
+    if (!windowed) blockOffsets = trieBase = nullptr;
+  }
   int32_t routeBlock(std::string_view target) const;
   BlockPart blockPart(int32_t blockOrdinal) const;
   void bindBlock(const BlockPart& part, ReadView view);
@@ -389,6 +422,14 @@ public:
         && passes((std::string_view) firstTermForNextBlock(termBlockIndex + ahead));
   }
 
+  template <class F>
+  bool laterIntervalBlockStarts(int32_t ahead, F&& passes) const {
+    // The window includes the first rejected term. An interval cannot
+    // accept any later block that follows that window.
+    return (!windowed || ahead < window->endBlock - termBlockIndex)
+        && laterBlockStarts(ahead, std::forward<F>(passes));
+  }
+
   int32_t termsLeftInBlock() const { return maxOrdInBlock - ordInBlock + 1; }
 
   // Read only the docFreqs of the next count terms, including the current one.
@@ -487,6 +528,7 @@ public:
   // One estimate per stride of term blocks. The next sample's offsets, or
   // the exact ends of this run's streams, delimit the sampled postings.
   std::vector<BlockEstimate> estimateTermBlocks(int32_t stride = 1) {
+    if (windowed) [[unlikely]] throw std::logic_error("term block estimates require the whole dictionary");
     assert(stride >= 1);
     std::vector<BlockEstimate> blocks;
     if (!termData) return blocks;
@@ -1073,8 +1115,14 @@ protected:
 
 
   PackedTerm firstTermForNextBlock(int32_t nextBlock) const {
+    if (windowed) [[unlikely]] return windowFirstTerm(nextBlock);
     return termsIS.readPackedTerm(blockOffset(nextBlock));
   }
+
+  ReadView windowBlock(int32_t block) const;
+  PackedTerm windowFirstTerm(int32_t block) const;
+  void readWindowBlock();
+  void seekWindowBlock(std::string_view target);
 
   // Seeks to termBlockIndex and reads the eager block-entry state from the
   // format written by TextWriter::flushTerms: header values, hash pointer,
@@ -1082,6 +1130,10 @@ protected:
   // It does not parse metadata run byte lengths or decode any stats/postings
   // metadata.  Those happen on demand in decodeStats and decodePostings.
   void readTermBlock() {
+    if (windowed) [[unlikely]] {
+      readWindowBlock();
+      return;
+    }
     assert(termsIS.ptr() != nullptr);
     termsIS.seek(blockOffset(termBlockIndex));
     decodeTermBlock(termsIS, termsIS.ptr(
@@ -1277,6 +1329,10 @@ protected:
   // cannot be existing terms, and seekCeil must be able to land on that block.
   // Shared by seek(), seekCeilForward(), and seekCeil().
   void seekBlock(std::string_view target, int32_t firstBlock) {
+    if (windowed) [[unlikely]] {
+      seekWindowBlock(target);
+      return;
+    }
     TrieReader trie(trieBase, (uint64_t)termData->trieRootOffset, numTermBlocks);
     termBlockIndex = trie.floorBlock(target);
     assert(termBlockIndex >= firstBlock);
@@ -1303,6 +1359,7 @@ public:
   /// restarts before the current block.
   bool seekCeilForward(std::string_view target) {
     if (!termData) return false;
+    if (windowed) [[unlikely]] return seekCeil(target);
     if (termBlockIndex < 0) {
       termBlockIndex = 0;
       readTermBlock();

@@ -5,8 +5,15 @@
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
 #include "test/StrictStorage.h"
+#include "test/TestReadScope.h"
 #include "test/TestUtils.h"
+#include "luxir/query/AutomatonQuery.h"
+#include "luxir/query/BooleanQuery.h"
+#include "luxir/query/PrefixFrequency.h"
+#include "luxir/query/ReadDeclarer.h"
+#include "luxir/query/TermQuery.h"
 #include "luxir/query/TermReadResolver.h"
+#include "luxir/util/automaton/WildcardCompiler.h"
 
 #include <functional>
 #include <set>
@@ -17,9 +24,10 @@ using namespace luxir::test;
 
 namespace {
 
-// Queries that scan a dictionary hold it whole in every segment. On a cached
-// image the declared dictionaries are read in one round across segments,
-// instead of the routing data and term blocks of each segment in turn.
+std::string sku(int i, int segment) {
+  return std::format("{:04}{:03}{}", i, segment, std::string(i == 150 ? 340 : 40, '7'));
+}
+
 class DictionaryReadsTest : public ::testing::TestWithParam<bool> {
 protected:
   static constexpr int SEGMENTS = 4;
@@ -39,7 +47,8 @@ protected:
         auto text = std::format("apple{}x{} band{} pad{}{:04} {}", segment, i, i % 7, std::string(40, 'q'), i,
                                 i % 3 ? "apricot banana" : "aprikot");
         docs.push_back(flatdoc("id", std::format("{}-{}", segment, i), "body_w", text,
-                               "tag_s", std::format("tag{}{:03}{}", segment, i, std::string(40, 'q'))));
+                               "tag_s", std::format("tag{}{:03}{}", segment, i, std::string(40, 'q')),
+                               "sku_s", sku(i, segment)));
       }
       ASSERT_TRUE(collection.indexAll(docs, UpdateMessage::COMMIT).success);
     }
@@ -144,6 +153,267 @@ TEST_P(DictionaryReadsTest, ScansReadDeclaredDictionariesInOneRound) {
     EXPECT_EQ(SEGMENTS, dictionaryRounds[false]);
     EXPECT_EQ(1, dictionaryRounds[true]);
   }
+}
+
+struct DictionaryBytes {
+  struct Body {
+    uint64_t fileBytes, start, end;
+  };
+  std::vector<Body> bodies;
+  uint64_t whole = 0;
+  uint64_t read = 0;
+
+  DictionaryBytes(IndexReader& reader, std::string_view field) {
+    for (auto& segment : reader.segments()) {
+      auto& postings = segment.postingsReader();
+      auto blocks = postings.fieldInfo(field)->terms()->dictionaryBlocks();
+      auto extent = postings.core().part(blocks, PartKind::TERM_BLOCKS).whole().extent();
+      bodies.push_back({extent.fileSize(), extent.offset(), extent.end()});
+      whole += blocks.bytes;
+    }
+  }
+
+  void observe(std::span<const cache::CacheRead> ranges) {
+    for (const auto& range : ranges) {
+      if (range.kind != PartKind::TERM_BLOCKS) continue;
+      uint64_t overlap = 0;
+      for (auto body : bodies) {
+        if (body.fileBytes != range.extent.fileSize()) continue;
+        auto start = std::max(body.start, range.extent.offset());
+        auto end = std::min(body.end, range.extent.end());
+        if (start < end) overlap = std::max(overlap, end - start);
+      }
+      read += overlap;
+    }
+  }
+};
+
+TEST_P(DictionaryReadsTest, NarrowScansReadOnlyIntersectingBlocks) {
+  LuxirConfig config;
+  config.queryCacheBytes = 0;
+  LuxirNode node(config);
+  CollectionHelper collection(node);
+  ASSERT_NO_FATAL_FAILURE(index(collection));
+  auto writer = collection.getIndexWriter();
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  std::shared_ptr<Directory> source(writer, &writer->dir);
+  auto direct = std::make_shared<IndexReader>(*source, snapshot);
+  auto previous = TermReadResolver::setSmallScanDictionaryBytesForTests(0);
+  auto restore = scope_guard([&] { TermReadResolver::setSmallScanDictionaryBytesForTests(previous); });
+  const ScanCase queries[] = {
+      {"prefix", "sku_s", [](OpCursor& q, auto&) { q.prefixQuery("sku_s", "0150"); }},
+      {"fitted prefix", "sku_s", [](OpCursor& q, auto&) { q.prefixQuery("sku_s", sku(150, 2)); }},
+      {"miss", "sku_s", [](OpCursor& q, auto&) { q.prefixQuery("sku_s", "0150x"); }},
+      {"automaton prefix", "sku_s", [](OpCursor& q, auto&) {
+         q.prefixQuery("sku_s", "0150");
+         std::get<api::PrefixQuery>(q.rawQuery().kind).case_insensitive = true;
+       }},
+      {"case variant rewrite", "sku_s", [](OpCursor& q, auto&) {
+         q.matchQuery("sku_s", sku(151, 2));
+         std::get<api::Match>(q.rawQuery().kind).case_insensitive = true;
+       }},
+      {"exclusive", "sku_s", [](OpCursor& q, auto& mr) {
+         qb::setQuery(q, qb::range(mr, "sku_s", nullptr, qb::valStr(mr, sku(150, 0)),
+                                 qb::valStr(mr, sku(151, 3)), nullptr));
+       }},
+      {"backwards", "sku_s", [](OpCursor& q, auto& mr) {
+         qb::setQuery(q, qb::range(mr, "sku_s", nullptr, qb::valStr(mr, sku(159, 0)),
+                                 qb::valStr(mr, "0150"), nullptr));
+       }},
+      {"open upper", "sku_s", [](OpCursor& q, auto& mr) {
+         qb::setQuery(q, qb::range(mr, "sku_s", qb::valStr(mr, "0900"), nullptr, nullptr, nullptr));
+       }},
+      {"open lower", "sku_s", [](OpCursor& q, auto& mr) {
+         qb::setQuery(q, qb::range(mr, "sku_s", nullptr, nullptr, qb::valStr(mr, "0002"), nullptr));
+       }},
+  };
+  for (const auto& query : queries) {
+    SCOPED_TRACE(query.name);
+    auto counts = counters();
+    StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(dir, snapshot);
+    DictionaryBytes bytes(*cached, query.field);
+    counts->discardUnpinned();
+    auto search = [&](auto reader) {
+      auto req = localReq(collection.getSearchEngine());
+      req->reader = std::move(reader);
+      auto& q = req->topDocs("q").fields({"id", "_score_"}).countLimit().limit(-1);
+      query.build(q, req->mr);
+      req->execute(-2);
+      return req;
+    };
+    auto expected = search(direct);
+    ASSERT_OK(expected);
+    counts->observeRounds([&](auto ranges) { bytes.observe(ranges); });
+    auto clear = scope_guard([&] { counts->observeRounds({}); });
+    auto actual = search(cached);
+    ASSERT_OK(actual);
+    EXPECT_EQ(expected->getMatchCount("q"), actual->getMatchCount("q"));
+    EXPECT_EQ(hits(*expected), hits(*actual));
+    EXPECT_GT(bytes.read, 0u);
+    EXPECT_LT(bytes.read, bytes.whole / 4);
+    auto before = counts->sourceReads();
+    ASSERT_OK(search(cached));
+    EXPECT_EQ(before, counts->sourceReads());
+  }
+}
+
+TEST_P(DictionaryReadsTest, FrequencyAndWitnessEntryPointsReadWindows) {
+  CollectionHelper collection;
+  auto writer = collection.getIndexWriter();
+  writer->setMergeFactor(100);
+  std::vector<std::string> deletes;
+  for (int segment = 0; segment < SEGMENTS; ++segment) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 1000; ++i) {
+      auto id = std::format("{}-{}", segment, i);
+      std::vector<std::string> tags{sku(10 * i, segment)};
+      if (i < 40 && segment != SEGMENTS - 1) tags.emplace_back("5555a");
+      if (i >= 20 && i < 50) tags.emplace_back("5555b");
+      if (i == 0 || i == 2) tags.emplace_back("6666a");
+      if (i == 0) tags.emplace_back("7777a");
+      if (i < 2) deletes.push_back(id);
+      docs.push_back(flatdoc("id", id, "skus_ss", tags));
+    }
+    ASSERT_TRUE(collection.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  ASSERT_TRUE(collection.deleteByIds(deletes, UpdateMessage::COMMIT).success);
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  std::shared_ptr<Directory> source(writer, &writer->dir);
+  auto counts = counters();
+  StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, snapshot);
+  FilterCache cache({.minSegmentDocs = 0, .admissionThreshold = 1});
+  ASSERT_TRUE(cache.onReaderPublished(reader));
+  auto previous = TermReadResolver::setSmallScanDictionaryBytesForTests(0);
+  auto restore = scope_guard([&] { TermReadResolver::setSmallScanDictionaryBytesForTests(previous); });
+  DictionaryBytes bytes(reader, "skus_ss");
+  counts->observeRounds([&](auto ranges) { bytes.observe(ranges); });
+  auto clear = scope_guard([&] { counts->observeRounds({}); });
+  PrefixQuery heavy("skus_ss", "5555"), witness("skus_ss", "6666"), deleted("skus_ss", "7777");
+  auto check = [&](auto run) {
+    counts->discardUnpinned();
+    bytes.read = 0;
+    TestReadScope reads;
+    MemPool pool;
+    auto uses = std::make_shared<FilterCache::UseRegistry>(&cache, reader);
+    Query::Context context(pool, reader, {}, nullptr, {}, uses);
+    run(context);
+    EXPECT_GT(bytes.read, 0u);
+    EXPECT_LT(bytes.read, bytes.whole / 4);
+  };
+  check([&](auto& context) {
+    EXPECT_EQ(true, heavy.termWitness(context));
+  });
+  check([&](auto& context) {
+    std::set<std::string> names;
+    auto collect = [&](std::string_view term) { names.emplace(term); };
+    EXPECT_TRUE(heavy.findsAnyTerm(context, collect));
+    EXPECT_EQ((std::set<std::string>{"5555a", "5555b"}), names);
+  });
+  check([&](auto& context) {
+    auto fields = std::array{heavy.declareFrequency(context), witness.declareFrequency(context),
+                             deleted.declareFrequency(context)};
+    oneapi::tbb::task_arena arena(4);
+    FanoutScope tasks(&arena, FanoutPolicy::EVERY);
+    ASSERT_TRUE(PrefixFrequency::collect(fields, &tasks));
+    EXPECT_EQ(240, fields.front().statistics().sum);
+    EXPECT_EQ(8, fields[1].statistics().sum);
+  });
+  check([&](auto& context) {
+    auto admitted = heavy.declareFrequency(context);
+    ASSERT_TRUE(PrefixFrequency::collect(std::span(&admitted, 1)));
+    auto afterCollect = bytes.read;
+    EXPECT_GT(admitted.estimate(), 0);
+    EXPECT_GT(bytes.read, afterCollect);
+  });
+  check([&](auto& context) {
+    auto admitted = witness.declareFrequency(context);
+    ASSERT_TRUE(PrefixFrequency::collect(std::span(&admitted, 1)));
+    auto afterCollect = bytes.read;
+    EXPECT_FALSE(admitted.atMost(0));
+    EXPECT_GT(bytes.read, afterCollect);
+  });
+  check([&](auto& context) {
+    auto admitted = deleted.declareFrequency(context);
+    ASSERT_TRUE(PrefixFrequency::collect(std::span(&admitted, 1)));
+    SkipStatsScope work;
+    EXPECT_TRUE(admitted.atMost(0));
+    EXPECT_EQ(1, SkipStats::termScanBindings);
+    for (const auto& segment : admitted.segments()) EXPECT_EQ(0, segment.exact);
+  });
+}
+
+TEST_P(DictionaryReadsTest, ScoredRewriteUsesWindowsInProofExcludedSegments) {
+  CollectionHelper collection;
+  auto writer = collection.getIndexWriter();
+  writer->setMergeFactor(100);
+  for (int segment = 0; segment < 2; ++segment) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 900; ++i) {
+      auto gate = i == 0 ? "a" : i == 1 && segment == 0 ? "m" : "z";
+      auto doc = flatdoc("id", std::format("{}-{}", segment, i), "gate_s", gate,
+                         "sku_s", i == 1 ? "123" : sku(i, segment));
+      if (segment == 0 && i == 0) doc.push_back(flatdoc("sparse_s", "present").front());
+      docs.push_back(std::move(doc));
+    }
+    ASSERT_TRUE(collection.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  std::shared_ptr<Directory> source(writer, &writer->dir);
+  auto counts = counters();
+  StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, snapshot);
+  ASSERT_EQ(2u, reader.segments().size());
+  for (const auto& segment : reader.segments()) ASSERT_FALSE(segment.hasTermMembership());
+  auto previous = TermReadResolver::setSmallScanDictionaryBytesForTests(0);
+  auto restore = scope_guard([&] { TermReadResolver::setSmallScanDictionaryBytesForTests(previous); });
+  counts->discardUnpinned();
+  TestReadScope reads;
+  MemPool pool;
+  std::optional<TermFactsCache> facts;
+  Query::PlanningContext planning(pool, reader);
+  planning.sharedTermFacts = &facts;
+  automaton::Budget budget;
+  auto dfa = automaton::compileWildcard("123", budget);
+  AutomatonQuery numeric("sku_s", AutomatonQuery::Kind::MATCH, true, "123", dfa.view(),
+                         automaton::ByteDfaKind::SINGLE, "123", {});
+  TermQuery gate("gate_s", "m");
+  Query* required[] = {&gate};
+  Query* optional[] = {&numeric};
+  BooleanQuery query(required, optional, {}, {});
+  query.validateLogical(planning);
+  ReadDeclarer projection(std::pmr::new_delete_resource());
+  projection.root(query, planning, Query::NEED_SCORES);
+  auto* mask = planning.pruning->findMask(query, planning);
+  ASSERT_TRUE(mask && mask->consumers().all());
+  TermFactsCache* caches[] = {&facts.value()};
+  TermReadResolver::resolveDeclared(*currentReadScope(), caches, {}, nullptr, &projection);
+  ASSERT_FALSE(mask->catalogRestricted());
+  ASSERT_FALSE(mask->test(1)); // Exact term evidence settled the root before weight entry.
+  ASSERT_TRUE(mask->test(0));
+  auto& postings = reader.segments()[1].postingsReader();
+  auto body = postings.fieldInfo("sku_s")->terms()->dictionaryBlocks();
+  auto file = Postings::getIndexFileName(postings.core().segmentName(), body.location.filenum());
+  int whole = 0;
+  counts->observeChecks([&](std::string_view name, ReadExtent extent, PartKind kind) {
+    if (kind == PartKind::TERM_BLOCKS && name == file && extent.offset() == body.location.offset()
+        && extent.length() == body.bytes) ++whole;
+  });
+  auto clear = scope_guard([&] { counts->observeChecks({}); });
+  google::protobuf::Arena arena;
+  auto* context = Query::Context::create(&arena, planning);
+  auto* weight = context->createRootWeight(query, Query::NEED_SCORES);
+  EXPECT_TRUE(weight->provenEmpty(reader.segments()[1]));
+  EXPECT_EQ(0, whole);
+  auto& sparse = *facts->getCachedFieldInfo("sparse_s");
+  facts->bindDictionaries(sparse);
+  auto binding = facts->bindDictionaryScan(sparse, {{"present", "present"}, {}});
+  EXPECT_NE(nullptr, binding.at(0));
+  EXPECT_EQ(nullptr, binding.at(1));
 }
 
 INSTANTIATE_TEST_SUITE_P(Engines, DictionaryReadsTest, ::testing::Bool());

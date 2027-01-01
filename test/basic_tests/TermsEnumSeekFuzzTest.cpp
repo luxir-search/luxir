@@ -13,6 +13,7 @@
 #include "luxir/reader/FilteredTermsEnum.h"
 #include "luxir/reader/Postings.h"
 #include "luxir/reader/TermsEnum.h"
+#include "luxir/query/MultiTermBudget.h"
 #include "test/CollectionHelper.h"
 #include "test/LuxirTest.h"
 #include "test/TestIndex.h"
@@ -180,6 +181,82 @@ void expectSeekForward(PostingsReader& postingsReader, const DecodedFieldRecord&
 class TermsEnumSeekFuzzTest : public LuxirTest {
 };
 
+TEST_F(TermsEnumSeekFuzzTest, IntervalWindowsPreserveTermsOrdinalsAndVisits) {
+  TestIndex ti;
+  TestField field(ti, "window_s");
+  std::mt19937_64 random(5137);
+  auto terms = makeTerms(random);
+  terms.insert(terms.end(), {"zzzz", "\xff", "\xff\xff"});
+  terms = sortedUnique(std::move(terms));
+  indexTerms(ti, field, terms);
+  auto* segment = field.currentSegment();
+  auto& postings = segment->postingsReader();
+  const auto& info = field.fieldInfo();
+  auto& core = postings.core();
+  auto body = info.terms()->dictionaryBlocks();
+  MemPool pool;
+  TermsEnum routing(pool, postings, info, TermsEnum::Exact{});
+  routing.bindRouting(core.slice(info.termBlockOffsets(), PartKind::TERM_OFFSETS),
+                      core.slice(info.termTrie(), PartKind::TERM_TRIE));
+  auto check = [&](TermInterval interval, auto makeEnum, bool limited = false) {
+    auto rewind = pool.rewindScopeGuard();
+    auto first = interval.lower ? routing.routeBlock(*interval.lower) : 0;
+    auto last = interval.seekUpper() ? routing.routeBlock(*interval.seekUpper()) : routing.numBlocks() - 1;
+    auto end = std::min<int64_t>(routing.numBlocks(), (int64_t)last + 2);
+    auto start = routing.blockPart(first).slice.location.offset() - body.location.offset();
+    auto past = routing.blockPart((int32_t)end - 1).slice.end().offset() - body.location.offset();
+    auto bits = field_parts::Terms::blockOffsetWidth(body.bytes, routing.numBlocks());
+    auto layout = LinearPack::window(routing.numBlocks(), first, std::min<int64_t>(routing.numBlocks(), end + 1), bits);
+    auto blocks = core.slice(body.subSlice(start, past - start), PartKind::TERM_BLOCKS);
+    auto offsets = core.slice(info.termBlockOffsets().subSlice(layout.offset, layout.bytes), PartKind::TERM_OFFSETS);
+    TermsEnum::DictionaryView view{blocks, offsets, {}, interval, layout, start, first, (int32_t)end};
+    TermsEnum full(pool, postings, info), partial(pool, postings, info, interval.whole() ? nullptr : &view);
+    auto direct = makeEnum(full);
+    auto window = makeEnum(partial);
+    MultiTermLimits limits{.maxTermsExamined = limited ? 1 : 0};
+    MultiTermBudget reference(limits), supplied(limits);
+    if (limited) {
+      direct.setAllowance(reference.scanAllowance());
+      window.setAllowance(supplied.scanAllowance());
+    }
+    while (direct.next()) {
+      ASSERT_TRUE(window.next());
+      EXPECT_EQ(direct.termView(), window.termView());
+      EXPECT_EQ(full.ord(), partial.ord());
+      EXPECT_EQ(full.docFreq(), partial.docFreq());
+    }
+    EXPECT_FALSE(window.next());
+    EXPECT_EQ(direct.termsVisited(), window.termsVisited());
+    EXPECT_EQ(direct.stoppedAtVisitLimit(), window.stoppedAtVisitLimit());
+    if (limited) {
+      EXPECT_TRUE(window.stoppedAtVisitLimit());
+    }
+    if (!interval.whole() && end < routing.numBlocks()) {
+      auto* run = info.terms()->runs.data();
+      EXPECT_THROW(partial.seekOrd(run->firstTermForBlock((int32_t)end)), std::out_of_range);
+    }
+  };
+  for (int i = 0; i < 160; ++i) {
+    auto& a = terms[random() % terms.size()];
+    auto& b = terms[random() % terms.size()];
+    TermInterval interval{a, b};
+    if (i % 8 == 0) interval.lower.reset();
+    if (i % 8 == 1) interval.upper.reset();
+    check(interval, [&](TermsEnum& te) {
+      return RangeTermsEnum(te, interval.lower, i % 2 == 0, interval.upper, i % 3 == 0);
+    });
+    auto prefix = std::string_view(a).substr(0, random() % (a.size() + 1));
+    std::string successor;
+    check(TermInterval::prefix(prefix, successor), [&](TermsEnum& te) { return PrefixTermsEnum(te, prefix); });
+  }
+  for (std::string_view prefix : {"", "zzz", "zzzzz", "\xff", "\xff\xff"}) {
+    std::string successor;
+    check(TermInterval::prefix(prefix, successor), [&](TermsEnum& te) { return PrefixTermsEnum(te, prefix); });
+  }
+  auto& only = terms[Postings::TERMS_BLOCK_SIZE - 1];
+  check({only, only}, [&](TermsEnum& te) { return RangeTermsEnum(te, only, true, only, true); }, true);
+}
+
 TEST_F(TermsEnumSeekFuzzTest, GapRoutingAcrossSeparatorBoundary) {
   // A target after block 0's last term but before block 1's first term is a
   // miss, and seekCeil must still land on block 1's first term.
@@ -205,6 +282,26 @@ TEST_F(TermsEnumSeekFuzzTest, GapRoutingAcrossSeparatorBoundary) {
   TermsEnum ceilEnum(guard.pool(), seg->postingsReader(), field.fieldInfo());
   ASSERT_TRUE(ceilEnum.seekCeil("azm"));
   EXPECT_EQ((std::string_view)ceilEnum.term(), "azzz");
+
+  const auto& info = field.fieldInfo();
+  auto& postings = seg->postingsReader();
+  auto& core = postings.core();
+  auto offsets = info.termBlockOffsets();
+  auto offsetBytes = core.slice(offsets, PartKind::TERM_OFFSETS);
+  ceilEnum.bindRouting(offsetBytes, core.slice(info.termTrie(), PartKind::TERM_TRIE));
+  auto last = ceilEnum.blockPart(1).slice;
+  auto dictionary = info.terms()->dictionaryBlocks();
+  auto width = field_parts::Terms::blockOffsetWidth(dictionary.bytes, 2);
+  auto layout = LinearPack::window(2, 1, 2, width);
+  TermsEnum::DictionaryView view{core.slice(last, PartKind::TERM_BLOCKS),
+      offsetBytes.subspan(layout.offset, layout.bytes), {}, {"azm", "azn"}, layout,
+      last.location.offset() - dictionary.location.offset(), 1, 2};
+  TermsEnum partial(guard.pool(), postings, info, &view);
+  EXPECT_THROW(partial.seekCeil("a031"), std::out_of_range);
+  ASSERT_TRUE(partial.seekCeil("azm"));
+  EXPECT_EQ("azzz", (std::string_view)partial.term());
+  EXPECT_EQ(32, partial.ord());
+  EXPECT_FALSE(partial.nextTerm());
 }
 
 TEST_F(TermsEnumSeekFuzzTest, ExplicitTermsForwardMergeCrossesBlocksAndGaps) {

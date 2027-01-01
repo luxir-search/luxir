@@ -376,11 +376,17 @@ owners immediately. Independent operations use an unbounded wait.
 A search over cached images reads its exact terms in waves. When the first
 weight misses, the request projects the reads its remaining queries declare
 and resolves them together: routing data, then term blocks, then postings and
-norms. Prefix, term range, wildcard, regexp and fuzzy queries scan their
-dictionaries, so they declare each segment's routing data and term blocks
-whole. Those join the first wave and stay pinned for the request, and the
-scans then read nothing more from the dictionaries. The terms a scan finds,
-and their docs streams, are read on demand. A scan never reads positions.
+norms. Prefixes, string ranges with a bound, and automata that enumerate a
+single value or prefix declare their byte bounds. For an uncached dictionary
+window, the planner routes both ends through the trie or term directory. It
+retains one contiguous block view and its packed offsets, including the
+following block or directory group so the scan can visit its first rejected
+term. A held or resident whole dictionary can serve a scan immediately.
+Otherwise resident routing selects a window. A cold dictionary with a body
+of at most 256 KiB can be read whole in the first wave when the read scope
+has no pin ceiling for that file. Unrestricted scans and general automata
+read whole dictionaries. Scans use their supplied views, and read the docs
+streams of the terms they find on demand.
 A numeric range declares the parts its suppliers read whole, settled by each
 segment's bounds: nothing where it misses them, the documents with a value
 where it covers them, else the number column (and the points where the
@@ -525,9 +531,11 @@ directories across segments, then batches the spans selected by separator
 floor. A span is walked using the term block headers. Resident exact lookups
 keep using the trie and packed starts. Cold lookups read those whole in two
 cases: when both together take at most 1 MiB, about one request, and once the
-field's lookups have chosen as many bytes through the directory as the trie and
-starts take. A node that stays up thus gets resident routing back. Small
-dictionaries can still co-read their routing and blocks.
+directory has selected as many bytes as the trie and starts take. The count
+includes the groups selected by exact lookups and the endpoint and guard
+groups selected by interval scans, counted once per directory pass. A node
+that stays up thus gets resident routing back. Small dictionaries can still
+co-read their routing and blocks.
 
 Over an object store the rounds of requests that a query waits on in sequence
 decide its latency, so work on reads counts both requests and rounds. Each read

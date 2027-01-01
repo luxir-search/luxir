@@ -36,8 +36,16 @@ struct ReadConsumer {
 using ReadConsumers = std::pmr::list<ReadConsumer>;
 
 class ReadDeclarer {
+public:
+  struct ProjectedScan {
+    CachedFieldInfo* field;
+    DictionaryScan scan;
+  };
+
+private:
   bool complete = true;
   ReadConsumers consumers;
+  std::pmr::vector<ProjectedScan> scans;
   bool guardProducts;
   bool trackEdges;
 
@@ -49,14 +57,16 @@ protected:
   } consumerScope;
   std::vector<Query::ReadEdge> declarationPath;
   virtual void record(Query::PlanningContext&, std::string_view,
-                      std::optional<std::string_view>, uint8_t, SegmentSet);
+                      std::optional<std::string_view>, uint8_t, SegmentSet, TermInterval = {});
   virtual bool suppresses(const Query&) const { return false; }
 
 public:
   explicit ReadDeclarer(std::pmr::memory_resource* memory = nullptr, bool trackEdges = false)
-      : consumers(memory ? memory : std::pmr::get_default_resource()), guardProducts(memory != nullptr), trackEdges(trackEdges) {}
+      : consumers(memory ? memory : std::pmr::get_default_resource()), scans(consumers.get_allocator().resource()),
+        guardProducts(memory != nullptr), trackEdges(trackEdges) {}
   virtual ~ReadDeclarer() = default;
   const ReadConsumers& guardedReads() const noexcept { return consumers; }
+  std::span<const ProjectedScan> dictionaryScans() const noexcept { return scans; }
   bool tracksOccurrences() const noexcept { return trackEdges; }
 
   virtual void root(const Query& query, Query::PlanningContext& planning,
@@ -74,7 +84,11 @@ public:
   // Field parts may be wanted in only some segments: `within` narrows the root's.
   void field(Query::PlanningContext& planning, std::string_view field,
              uint8_t products = 0, SegmentSet within = {});
+  void dictionary(Query::PlanningContext& planning, std::string_view field, TermInterval interval,
+                  bool readerWide = false);
   virtual void undeclared(const Query&) { complete = false; }
+  // The query reads only if the rest of the request leaves its answer open.
+  void onDemand(const Query&) { complete = false; }
   // The op has no projection for any of its weights.
   virtual void undeclaredOwner() { complete = false; }
   bool fullyDeclared() const noexcept { return complete; }
@@ -104,6 +118,7 @@ public:
   struct Demand : ReadDemand {
     bool lookedUp = false;
     VerifiedRead binding;
+    std::vector<DictionaryScan> scans;
 
     // For fixtures with independently known product needs, not the lookup oracle.
     int unusedProducts(uint8_t needed) const { return std::popcount((unsigned)(products & ~needed)); }
@@ -166,7 +181,7 @@ private:
   }
   [[noreturn]] void fail(std::string message);
   void record(Query::PlanningContext&, std::string_view,
-              std::optional<std::string_view>, uint8_t, SegmentSet) override;
+              std::optional<std::string_view>, uint8_t, SegmentSet, TermInterval) override;
   bool suppresses(const Query& query) const override;
   void undeclared(const Query& query) override;
 
@@ -250,11 +265,25 @@ public:
     }
   };
 
+  class RewriteScope {
+    ReadVerification* verification;
+    std::optional<QueryKind> previous;
+
+  public:
+    explicit RewriteScope(QueryKind owner) : verification(active()) {
+      if (verification) previous = std::exchange(verification->exempt, verification->exempt.value_or(owner));
+    }
+    ~RewriteScope() {
+      if (verification) verification->exempt = previous;
+    }
+  };
+
   Query::Weight* buildChild(Query& query, Query::Context& context, int32_t flags, float multiplier);
   void declareGeneratedChild(const Query& query, Query::PlanningContext& planning, int32_t flags,
                              float multiplier, Query::ReadEdge edge);
   const VerifiedRead* check(const Query::PlanningContext& planning, std::string_view field,
-                            std::optional<std::string_view> term, uint8_t products, SegmentSet segments);
+                            std::optional<std::string_view> term, uint8_t products, SegmentSet segments,
+                            TermInterval interval = {});
 };
 
 } // namespace luxir

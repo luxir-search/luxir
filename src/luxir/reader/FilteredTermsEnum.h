@@ -151,14 +151,14 @@ public:
   int32_t acceptedRun() final {
     int32_t left = te.termsLeftInBlock();
     if (left == 1 || visitedTerms + left - 1 > sliceEnd
-        || !te.laterBlockStarts(1, [&](std::string_view term) { return acceptsUpTo(term); })) return 1;
+        || !te.laterIntervalBlockStarts(1, [&](std::string_view term) { return acceptsUpTo(term); })) return 1;
     visitedTerms += left - 1;
     return left;
   }
 
   bool endsWithin(int32_t terms) const final {
-    return !te.laterBlockStarts(terms / Postings::TERMS_BLOCK_SIZE + 1,
-                                [&](std::string_view term) { return acceptsUpTo(term); });
+    return !te.laterIntervalBlockStarts(terms / Postings::TERMS_BLOCK_SIZE + 1,
+                                        [&](std::string_view term) { return acceptsUpTo(term); });
   }
 };
 

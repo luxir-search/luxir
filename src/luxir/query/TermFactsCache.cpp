@@ -355,4 +355,100 @@ void TermFactsCache::bindDictionaries(CachedFieldInfo& field, SegmentSet segment
   }
 }
 
+bool CachedFieldInfo::WindowOrder::operator()(std::optional<std::string_view> a,
+                                               std::optional<std::string_view> b) const {
+  skipCount(SkipStats::termScanIntervalComparisons);
+  return a < b;
+}
+
+const TermsEnum::DictionaryView* CachedFieldInfo::DictionaryWindows::find(TermInterval interval) const {
+  const auto* candidate = first;
+  if (tree) {
+    auto i = tree->upper_bound(interval.lower);
+    candidate = i == tree->begin() ? nullptr : std::prev(i)->second;
+  }
+  if (!candidate) return nullptr;
+  skipCount(SkipStats::termScanIntervalComparisons);
+  return candidate->interval.covers(interval) ? candidate : nullptr;
+}
+
+TermInterval TermFactsCache::retainDictionaryInterval(TermInterval interval) {
+  if (batch) {
+    if (!batch->dictionaryKeyOwner) batch->dictionaryKeyOwner = this;
+    if (batch->dictionaryKeyOwner != this) return batch->dictionaryKeyOwner->retainDictionaryInterval(interval);
+  }
+  auto intern = [&](std::optional<std::string_view> key) -> std::optional<std::string_view> {
+    if (!key) return std::nullopt;
+    if (key->empty()) return std::string_view();
+    auto i = dictionaryKeys.lower_bound(*key);
+    if (i != dictionaryKeys.end() && *i == *key) return *i;
+    auto* bytes = allocRetained(key->size(), 1, "dictionary interval key");
+    std::memcpy(bytes, key->data(), key->size());
+    return *dictionaryKeys.emplace_hint(i, bytes, key->size());
+  };
+  return {intern(interval.lower), intern(interval.upper)};
+}
+
+void TermFactsCache::publishDictionaryWindow(CachedFieldInfo& field, size_t segment, TermsEnum::DictionaryView view) {
+  if (field.dictionaryView(segment, {})) return;
+  auto& windows = field.cold->dictionaryWindows;
+  if (windows.empty()) windows = dictionaryArray<CachedFieldInfo::DictionaryWindows>();
+  auto& index = windows[segment];
+  CachedFieldInfo::WindowTree::iterator at;
+  auto* candidate = index.first;
+  bool sameLower = false;
+  if (index.tree) {
+    at = index.tree->lower_bound(view.interval.lower);
+    sameLower = at != index.tree->end() && at->first == view.interval.lower;
+    if (sameLower) candidate = at->second;
+    else if (at != index.tree->begin()) candidate = std::prev(at)->second;
+  }
+  if (candidate) {
+    skipCount(SkipStats::termScanIntervalComparisons);
+    if (candidate->interval.covers(view.interval)) return;
+  }
+  view.interval = retainDictionaryInterval(view.interval);
+  auto* saved = new (allocRetained(sizeof(view), alignof(decltype(view)), "dictionary window"))
+      TermsEnum::DictionaryView(view);
+  if (!index.tree) {
+    if (index.first) skipCount(SkipStats::termScanIntervalComparisons);
+    if (!index.first || view.interval.covers(index.first->interval)) {
+      index.first = saved;
+      return;
+    }
+    auto& tree = dictionaryIndexes.emplace_back();
+    tree.emplace(index.first->interval.lower, index.first);
+    tree.emplace(view.interval.lower, saved);
+    index.tree = &tree;
+    index.first = nullptr;
+    return;
+  }
+  // With increasing lower bounds the surviving ends increase strictly.
+  // Remove index entries only: an earlier scan may still hold their views.
+  if (sameLower) at->second = saved;
+  else at = index.tree->emplace_hint(at, view.interval.lower, saved);
+  auto i = std::next(at);
+  while (i != index.tree->end()) {
+    skipCount(SkipStats::termScanIntervalComparisons);
+    if (!view.interval.covers(i->second->interval)) break;
+    i = index.tree->erase(i);
+  }
+}
+
+DictionaryBindings TermFactsCache::bindDictionaryScan(CachedFieldInfo& field, DictionaryScan scan) {
+  assert(!batch || !batch->projecting);
+  assert(!scan.interval.whole());
+  auto* scope = currentReadScope();
+  if (!field.staged() || scan.segments.none() || !scope || TermReadResolver::disableDictionariesForTests) return {};
+  skipCount(SkipStats::termScanBindings);
+  checkpoint();
+  DictionaryBindings bindings;
+  if (TermReadResolver::bindDictionaryScan(*scope, *this, field, scan, bindings) == TermReadResolver::BindResult::NeedsBatch) {
+    auto onMiss = std::exchange(batch->onMiss, nullptr);
+    onMiss(batch->owner, {*this, field, nullptr, scan.segments, 0, scan.interval});
+    TermReadResolver::bindDictionaryScan(*scope, *this, field, scan, bindings);
+  }
+  return bindings;
+}
+
 } // namespace luxir

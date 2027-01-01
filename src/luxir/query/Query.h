@@ -1909,6 +1909,7 @@ public:
     Weight* buildCheckedChildWeight(const Query& owner, Query& child, int32_t flags, float multiplier, ReadEdge edge);
   public:
     PlanningContext& planningContext() const noexcept { return planning; }
+    SegmentSet entrySegments() const noexcept { return consumerSegments; }
     bool hasCatalogRestriction() const noexcept {
       return cachedMembership ? cachedMembership->catalogRestricted() : !consumerSegments.all();
     }
@@ -2108,6 +2109,20 @@ public:
       termFacts.bindDictionaries(field, consumerSegments);
     }
 
+    DictionaryBindings bindDictionaryScan(CachedFieldInfo& field, TermInterval interval, SegmentSet segments) {
+      assertTermPlanning();
+#ifndef NDEBUG
+      if (verifyReadDeclarationsForTests) {
+        checkRead(field.segInfos.name(), std::nullopt, interval.whole() ? TERM_DICTIONARY : 0, interval, segments);
+      }
+#endif
+      if (interval.whole()) {
+        termFacts.bindDictionaries(field, segments);
+        return {};
+      }
+      return termFacts.bindDictionaryScan(field, {interval, segments});
+    }
+
     void bindDeferredFieldNorms(const Query& owner, CachedFieldInfo& field) {
       assertTermPlanning();
 #ifndef NDEBUG
@@ -2132,7 +2147,8 @@ public:
                              , const VerifiedRead* verified
 #endif
                              );
-    const VerifiedRead* checkRead(std::string_view field, std::optional<std::string_view> term, uint8_t products = 0);
+    const VerifiedRead* checkRead(std::string_view field, std::optional<std::string_view> term, uint8_t products = 0,
+                                  TermInterval interval = {}, std::optional<SegmentSet> segments = {});
   };
 
   // A weight is created by a query for execution over a specific index

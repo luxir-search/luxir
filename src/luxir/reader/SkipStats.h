@@ -406,6 +406,8 @@ struct SkipStats {
   static inline int64_t termSourceSelectionSweeps = 0;
   static inline int64_t termReadProjections = 0;
   static inline int64_t termReadBatches = 0;
+  static inline int64_t termScanIntervalComparisons = 0;
+  static inline int64_t termScanBindings = 0;
   static inline int64_t termReadRounds = 0;
   static inline int64_t termWindowSegments = 0; // Conjunction segments read by postings group windows.
   static inline int64_t termWindowGroups = 0; // Follower groups those segments read.
@@ -812,6 +814,8 @@ struct SkipStats {
     termSourceSelectionSweeps = 0;
     termReadProjections = 0;
     termReadBatches = 0;
+    termScanIntervalComparisons = 0;
+    termScanBindings = 0;
     termReadRounds = 0;
     termWindowSegments = 0;
     termWindowGroups = 0;

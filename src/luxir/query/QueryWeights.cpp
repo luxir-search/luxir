@@ -99,6 +99,23 @@ FilteredTermsEnum* AutomatonQuery::createFilteredEnum(MemPool& pool, TermsEnum& 
   return nullptr;
 }
 
+TermInterval AutomatonQuery::dictionaryInterval(std::string& successor) const {
+  if (classification == automaton::ByteDfaKind::PREFIX) return TermInterval::prefix(exactOrPrefix, successor);
+  if (classification == automaton::ByteDfaKind::SINGLE) return {exactOrPrefix, exactOrPrefix};
+  return {};
+}
+
+DictionaryBindings MultiTermQuery::bindDictionaryScan(Context& context, CachedFieldInfo& info, bool readerWide) const {
+  if (!info.staged()
+#ifndef NDEBUG
+      && !verifyReadDeclarationsForTests
+#endif
+      ) return {};
+  std::string successor;
+  auto interval = dictionaryInterval(successor);
+  return context.bindDictionaryScan(info, interval, readerWide ? SegmentSet() : context.entrySegments());
+}
+
 Query::Weight* AutomatonQuery::createWeight(
     Context& context, int32_t flags, float multiplier) {
   if (!hasScoredRewrite()) {
@@ -111,11 +128,15 @@ Query::Weight* AutomatonQuery::createWeight(
   // query's scored weight before its count weight, so in a ranked request the
   // rewrite exists by then.
   Query*& rewritten = MultiTermQuery::Weight::sharedRewrite(context, *this);
+  auto buildRewrite = [&](Query& generated) {
+    ReadVerification::RewriteScope reads(QueryKind::AUTOMATON);
+    return context.buildChildWeight(*this, generated, flags, multiplier);
+  };
   if ((flags & NEED_SCORES) == 0) {
     if (rewritten == nullptr) return MultiTermQuery::createWeight(context, flags, multiplier);
     auto* filter = context.pool.make<ConstantScoreQuery>(rewritten);
     filter->markPlannerGenerated();
-    return context.buildChildWeight(*this, *filter, flags, multiplier);
+    return buildRewrite(*filter);
   }
   if (rewritten == nullptr) rewritten = rewriteCaseVariants(context);
 #ifndef NDEBUG
@@ -123,7 +144,7 @@ Query::Weight* AutomatonQuery::createWeight(
     rewritten->validateLogical(context.planningContext(), multiplier);
   }
 #endif
-  return context.buildChildWeight(*this, *rewritten, flags, multiplier);
+  return buildRewrite(*rewritten);
 }
 
 Query* AutomatonQuery::rewriteCaseVariants(Context& context) {
@@ -135,12 +156,12 @@ Query* AutomatonQuery::rewriteCaseVariants(Context& context) {
       context.planningContext().memoryTracker, field, "multi-term selection");
   std::pmr::set<std::pmr::string> variants(&variantMemory);
   if (auto* fieldInfo = context.getCachedFieldInfo(field)) {
-    context.bindDictionaries(*fieldInfo);
+    auto dictionaries = bindDictionaryScan(context, *fieldInfo, true);
     for (auto& segment : context.topReader.segments()) {
       const auto* segInfo = fieldInfo->segInfos.at(segment);
       if (segInfo == nullptr) continue;
       MemPool scratch;
-      TermsEnum te(scratch, segment.postingsReader(), *segInfo);
+      TermsEnum te(scratch, segment.postingsReader(), *segInfo, dictionaries.at(segment.ord));
       auto* filtered = createFilteredEnum(scratch, te);
       filtered->setAllowance(budget.scanAllowance());
       int32_t segmentVariants = 0;
@@ -730,7 +751,7 @@ const PhrasePrefixQuery::Rewrite& PhrasePrefixQuery::logicalRewrite(Context& con
 #ifndef NDEBUG
         if (context.logicalValidationActive()) query->validateLogical(context.planningContext());
 #endif
-        frequencies.push_back(query->declareFrequency(reader));
+        frequencies.push_back(query->declareFrequency(reader).withWholeDictionary());
       }
       return context.pool.make<Rewrite>(
           Rewrite{PrefixFrequency::collect(frequencies) ? openWord : finished(), {}});
@@ -739,7 +760,7 @@ const PhrasePrefixQuery::Rewrite& PhrasePrefixQuery::logicalRewrite(Context& con
 #ifndef NDEBUG
     if (context.logicalValidationActive()) query->validateLogical(context.planningContext());
 #endif
-    std::array frequencies{query->declareFrequency(reader)};
+    std::array frequencies{query->declareFrequency(reader).withWholeDictionary()};
     if (!PrefixFrequency::collect(frequencies)) {
       return context.pool.make<Rewrite>(Rewrite{finished(), {}});
     }
@@ -785,6 +806,10 @@ Query::Weight* PhrasePrefixQuery::createWeight(
 
 FilteredTermsEnum* PrefixQuery::createFilteredEnum(MemPool& pool, TermsEnum& te) {
   return pool.make<PrefixTermsEnum>(te, prefix);
+}
+
+TermInterval PrefixQuery::dictionaryInterval(std::string& successor) const {
+  return TermInterval::prefix(prefix, successor);
 }
 
 Query::Weight* RescoreQuery::createWeight(

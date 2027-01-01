@@ -167,7 +167,7 @@ void FirstFoundQuery::declareReportReads(ReadDeclarer& reads, PlanningContext& p
     if (auto* term = dynamic_cast<const TermQuery*>(&leaf)) {
       reads.term(source, term->getField(), term->getTerm(), TERM_STATS);
     } else {
-      reads.undeclared(leaf);
+      reads.onDemand(leaf);
     }
     return false;
   });

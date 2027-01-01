@@ -62,6 +62,7 @@ public:
   }
 
   FilteredTermsEnum* createFilteredEnum(MemPool& pool, TermsEnum& te) override;
+  TermInterval dictionaryInterval(std::string& successor) const override;
   bool scansDictionary() const override { return true; }
 
 protected:

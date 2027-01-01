@@ -23,11 +23,11 @@ void add(int64_t& total, int64_t value) {
 enum class Scan { FREQUENCY, ALL, FIRST };
 
 TermFreqStats scan(IndexReader::Segment& segment, const DecodedFieldRecord& field,
-                   MultiTermQuery& query, MultiTermBudget& budget, Scan purpose,
+                   const TermsEnum::DictionaryView* view, MultiTermQuery& query, MultiTermBudget& budget, Scan purpose,
                    std::vector<PrefixUseStats::HeavyTerm>* heavy = nullptr,
                    std::optional<std::function_ref<void(std::string_view)>> visit = {}) {
   MemPool pool;
-  TermsEnum dictionary(pool, segment.postingsReader(), field);
+  TermsEnum dictionary(pool, segment.postingsReader(), field, view);
   auto& terms = *query.createFilteredEnum(pool, dictionary);
   const auto& limits = budget.getLimits();
   terms.setAllowance(budget.scanAllowance());
@@ -66,7 +66,7 @@ TermFreqStats scan(IndexReader::Segment& segment, const DecodedFieldRecord& fiel
 // A term above the reader's floor must exceed at least one leaf's floor.
 int64_t largestPrefixTerm(Query::Context& context, MultiTermQuery& query, CachedFieldInfo& field,
                           PrefixUseStats& stats, int64_t largest) {
-  context.bindDictionaries(field);
+  auto dictionaries = query.bindDictionaryScan(context, field);
   struct Candidate {
     int64_t count = 0;
     int64_t knownUpper = 0;
@@ -78,7 +78,8 @@ int64_t largestPrefixTerm(Query::Context& context, MultiTermQuery& query, Cached
   std::vector<TermsEnum*> terms(segments.size());
   auto cursor = [&](size_t ord) -> TermsEnum& {
     if (!terms[ord]) {
-      terms[ord] = cursors.make<TermsEnum>(cursors, segments[ord].postingsReader(), *field.segInfos.at((int32_t)ord));
+      terms[ord] = cursors.make<TermsEnum>(cursors, segments[ord].postingsReader(),
+          *field.segInfos.at((int32_t)ord), dictionaries.at(ord));
     }
     return *terms[ord];
   };
@@ -95,7 +96,8 @@ int64_t largestPrefixTerm(Query::Context& context, MultiTermQuery& query, Cached
     if (leaf.heavy.empty()) {
       // The segment aggregate survived from another reader generation or request.
       MultiTermBudget replay;
-      scan(segments[ord], *field.segInfos.at((int32_t)ord), query, replay, Scan::FREQUENCY, &leaf.heavy);
+      scan(segments[ord], *field.segInfos.at((int32_t)ord), dictionaries.at(ord),
+           query, replay, Scan::FREQUENCY, &leaf.heavy);
     }
     auto& dictionary = cursor(ord);
     for (const auto& term : leaf.heavy) {
@@ -152,14 +154,14 @@ static bool findTerm(MultiTermQuery& query, Query::Context& context, Scan purpos
   assert(!context.hasCatalogRestriction());
   auto* field = context.getCachedFieldInfo(query.getField());
   if (!field) return false;
-  context.bindDictionaries(*field);
+  auto dictionaries = query.bindDictionaryScan(context, *field);
   auto& budget = context.multiTermBudget();
   bool found = false;
   for (auto& segment : context.topReader.segments()) {
     pollReadRequest();
     const auto* record = field->segInfos.at(segment);
     if (!record || !record->terms()) continue;
-    found |= scan(segment, *record, query, budget, purpose, nullptr, visit).terms != 0;
+    found |= scan(segment, *record, dictionaries.at(segment.ord), query, budget, purpose, nullptr, visit).terms != 0;
     if (found && purpose == Scan::FIRST) break;
   }
   return found;
@@ -212,6 +214,7 @@ bool PrefixFrequency::collect(std::span<const PrefixFrequency> fields, FanoutSco
     const DecodedFieldRecord& info;
     PrefixUseStats::Segment& out;
     size_t ord;
+    const TermsEnum::DictionaryView* dictionary = nullptr;
     bool done = false;
     bool rejected = false;
   };
@@ -244,7 +247,13 @@ bool PrefixFrequency::collect(std::span<const PrefixFrequency> fields, FanoutSco
       if (cached) out.terms = *cached;
       else if (leaf->terms() != nullptr) jobs.push_back({field.query, *leaf, out, ord});
     }
-    if (jobs.size() != first) field.context.bindDictionaries(*info);
+    if (jobs.size() != first) {
+      if (field.wholeDictionary) field.context.bindDictionaries(*info);
+      else {
+        auto dictionaries = field.query.bindDictionaryScan(field.context, *info);
+        for (auto& job : std::span(jobs).subspan(first)) job.dictionary = dictionaries.at(job.ord);
+      }
+    }
   }
 
   auto run = [&](size_t i) {
@@ -253,7 +262,7 @@ bool PrefixFrequency::collect(std::span<const PrefixFrequency> fields, FanoutSco
     try {
       auto* heavy = job.query.getKind() == QueryKind::PREFIX && segments.size() > 1 && !job.out.disjoint
           ? &job.out.heavy : nullptr;
-      job.out.terms = scan(segments[job.ord], job.info, job.query, budget, Scan::FREQUENCY, heavy);
+      job.out.terms = scan(segments[job.ord], job.info, job.dictionary, job.query, budget, Scan::FREQUENCY, heavy);
     } catch (const ResourceExhaustedError& error) {
       if (!MultiTermBudget::isLimit(error)) throw;
       job.rejected = true;
@@ -404,13 +413,11 @@ std::pair<int64_t, int64_t> PrefixFrequency::liveBounds(bool hasDeletes) const {
   return {lower, upper};
 }
 
-static int32_t witnessPrefix(Query::Context& context, MultiTermQuery& query, IndexReader::Segment& segment,
+static int32_t witnessPrefix(Query::Context& context, MultiTermQuery& query, const DecodedFieldRecord& record,
+                             const TermsEnum::DictionaryView* view, IndexReader::Segment& segment,
                              int32_t needed, int32_t largest) {
-  auto& field = *context.getCachedFieldInfo(query.getField());
-  context.bindDictionaries(field);
-  const auto& record = *field.segInfos.at(segment);
   MemPool scratch;
-  TermsEnum terms(scratch, segment.postingsReader(), record);
+  TermsEnum terms(scratch, segment.postingsReader(), record, view);
   auto& accepted = *query.createFilteredEnum(scratch, terms);
   ReadRequestPoll check;
   while (accepted.next()) {
@@ -469,10 +476,20 @@ bool PrefixFrequency::atMost(int64_t threshold) const {
   }
 
   if (threshold < lower || upper <= threshold) return upper <= threshold;
+  CachedFieldInfo* witnessField = nullptr;
+  DictionaryBindings witnessDictionaries;
+  auto witness = [&](IndexReader::Segment& segment, int32_t needed, int32_t largest) {
+    if (!witnessField) {
+      witnessField = context.getCachedFieldInfo(query.getField());
+      witnessDictionaries = query.bindDictionaryScan(context, *witnessField);
+    }
+    return witnessPrefix(context, query, *witnessField->segInfos.at(segment),
+                         witnessDictionaries.at(segment.ord), segment, needed, largest);
+  };
   if (threshold == 0) {
     for (const auto& [ord, bounds] : unknown) {
       auto& leaf = facts.segments[ord];
-      if (witnessPrefix(context, query, segments[ord], 1, leaf.terms.largest)) {
+      if (witness(segments[ord], 1, leaf.terms.largest)) {
         leaf.witnessed = 1;
         if (SkipStats::enabled) SkipStats::prefixProofDocs += 1;
         return false;
@@ -494,7 +511,7 @@ bool PrefixFrequency::atMost(int64_t threshold) const {
     bool full = threshold - lower + 1 >= hi - lo;
     int32_t stop = full ? hi : lo + (int32_t)(threshold - lower + 1);
     if (!full && segment.numDeletes() && leaf.terms.largest >= stop) {
-      int32_t seen = witnessPrefix(context, query, segment, stop, leaf.terms.largest);
+      int32_t seen = witness(segment, stop, leaf.terms.largest);
       if (SkipStats::enabled) SkipStats::prefixProofDocs += seen;
       leaf.witnessed = std::max(leaf.witnessed, seen);
       if (seen == stop) return false;

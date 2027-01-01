@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "luxir/store/ReadTypes.h"
+#include "luxir/reader/TermInterval.h"
 #include "SegmentSet.h"
 
 namespace luxir {
@@ -22,6 +23,12 @@ struct TermReadUse;
 struct StreamUse;
 struct CachedFieldInfo;
 struct CachedTermInfo;
+struct DictionaryBindings;
+
+struct DictionaryScan {
+  TermInterval interval;
+  SegmentSet segments;
+};
 
 // Shared by the request's view caches during serial materialization.
 struct TermReadBatch {
@@ -31,10 +38,12 @@ struct TermReadBatch {
     CachedTermInfo* term; // Null for a field-wide demand.
     SegmentSet segments;
     uint8_t products = 0; // A field-wide demand's FIELD_NORMS or TERM_DICTIONARY.
+    TermInterval interval = {}; // A single-interval scan, independent of products.
   };
 
   void* owner = nullptr;
   void (*onMiss)(void*, const Demand&) = nullptr;
+  TermFactsCache* dictionaryKeyOwner = nullptr; // Shares retained bounds across request views.
 #ifndef NDEBUG
   bool projecting = false;
 #endif
@@ -58,6 +67,8 @@ class TermReadResolver {
   static BindResult bindNorms(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field, SegmentSet segments);
   static BindResult bindDictionaries(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field,
                                      SegmentSet segments);
+  static BindResult bindDictionaryScan(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field,
+      DictionaryScan scan, DictionaryBindings& bindings);
 
 public:
   struct Checkpoint {
@@ -96,6 +107,7 @@ public:
 
   using Observer = std::function_ref<void(const WaveEvent&)>;
   static constexpr uint64_t SMALL_DICTIONARY_BYTES = 64ULL << 10;
+  static constexpr uint64_t SMALL_SCAN_DICTIONARY_BYTES = 256ULL << 10;
   // Leaves scanned dictionaries to the scans' on-demand reads, for comparisons.
   static inline bool disableDictionariesForTests = false;
   // Binds a conjunction's whole docs even when they exceed the pin ceiling, for comparisons.
@@ -112,6 +124,7 @@ public:
                               const TermReadBatch::Demand* initiating = nullptr,
                               const ReadDeclarer* projection = nullptr);
   static uint64_t setSmallDictionaryBytesForTests(uint64_t bytes);
+  static uint64_t setSmallScanDictionaryBytesForTests(uint64_t bytes);
   static uint64_t setSmallRoutingBytesForTests(uint64_t bytes);
   static const Observer* setObserverForTests(const Observer* observer);
 };

@@ -17,6 +17,7 @@
 #include "luxir/query/NumericPredicateQuery.h"
 #include "luxir/query/PhraseQuery.h"
 #include "luxir/reader/DocsGroupEntries.h"
+#include "luxir/reader/FilteredTermsEnum.h"
 #include "luxir/reader/NormsReader.h"
 #include "luxir/query/ReadDeclarer.h"
 #include "luxir/query/TermQuery.h"
@@ -490,6 +491,398 @@ TEST_P(TermReadResolverTest, ScannedDictionaryNeedsNoTermDirectory) {
   EXPECT_EQ((std::set{PartKind::TERM_OFFSETS, PartKind::TERM_TRIE, PartKind::TERM_BLOCKS}), asked);
 }
 
+TEST_P(TermReadResolverTest, DirectoryRoutesTwoScanWindowsAndAnExactLookupTogether) {
+  SmallRouting small(0);
+  auto specs = guideTerms(11'200);
+  auto ram = std::make_shared<RAMDir>();
+  MemPool pool;
+  std::unique_ptr<SegmentCore> original;
+  buildRawField(*ram, pool, POSITIONED, specs, original);
+  auto counts = counters();
+  StrictDirectory dir(ram, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, rawTermSnapshot(*original));
+  auto& postings = reader.segments().front().postingsReader();
+  const auto& record = *postings.fieldInfo("f");
+  const auto& terms = *record.terms();
+  ASSERT_GT(terms.guideBytes, 0u);
+  counts->discardUnpinned();
+  TermInterval low{specs[777].name, specs[777].name}, high{specs[9501].name, specs[9501].name};
+  TestReadScope reads;
+  Declarations declared(reader);
+  declared.reads.dictionary(declared.planning, "f", low);
+  declared.reads.dictionary(declared.planning, "f", high);
+  declared.reads.term(declared.planning, "f", specs[4001].name, TERM_STATS);
+  size_t guides = 0;
+  uint64_t guided = 0;
+  std::vector<ReadExtent> windows;
+  auto observe = [&](const Event& event) {
+    if (event.phase != Event::Phase::SEALED) return;
+    for (const auto& entry : event.frontier) {
+      if (entry.range.kind() == PartKind::TERM_GUIDE) ++guides;
+      if (entry.range.kind() == PartKind::TERM_BLOCKS) {
+        guided += entry.range.extent().length();
+        if (!entry.transient) windows.push_back(entry.range.extent());
+      }
+    }
+  };
+  TermReadResolver::Observer observer(observe);
+  auto* old = TermReadResolver::setObserverForTests(&observer);
+  auto restore = scope_guard([&] { TermReadResolver::setObserverForTests(old); });
+  auto& cache = *declared.cache;
+  TermFactsCache* caches[] = {&cache};
+  TermReadResolver::resolveDeclared(*currentReadScope(), caches, {}, nullptr, &declared.reads);
+  EXPECT_EQ(1u, guides);
+  ASSERT_EQ(2u, windows.size());
+  EXPECT_LT(windows[0].end(), windows[1].offset());
+  for (auto extent : windows) EXPECT_LE(extent.length(), 2u * Postings::TERM_GUIDE_SPAN_BYTES);
+  EXPECT_EQ(guided, terms.guidedBytes); // Each singleton selects its endpoint and guard group.
+  ASSERT_GE(terms.guidedBytes, record.termBlockOffsets().bytes + record.termTrie().bytes);
+  auto& field = *cache.getCachedFieldInfo("f");
+  EXPECT_TRUE(field.cold->dictionaryReady.empty());
+  auto compare = [&](DictionaryBindings binding, size_t index) {
+    ASSERT_NE(nullptr, binding.at(0));
+    TermsEnum cursor(pool, postings, record, binding.at(0));
+    cursor.seekOrd((int64_t)index);
+    EXPECT_EQ(specs[index].name, (std::string_view)cursor.term());
+    EXPECT_EQ(specs[index].docs.size(), (size_t)cursor.docFreq());
+  };
+  auto fetched = counts->sourceReads();
+  compare(cache.bindDictionaryScan(field, {low, {}}), 777);
+  compare(cache.bindDictionaryScan(field, {high, {}}), 9501);
+  EXPECT_EQ(fetched, counts->sourceReads());
+  ASSERT_TRUE(cache.getCachedTerminfo(field, specs[4001].name, TERM_STATS));
+  {
+    MemPool nextPool;
+    TermFactsCache next(nextPool, reader);
+    auto& nextField = *next.getCachedFieldInfo("f");
+    TermInterval middle{specs[6100].name, specs[6100].name};
+    ASSERT_TRUE(next.bindDictionaryScan(nextField, {middle, {}}).at(0));
+    EXPECT_EQ(1u, guides); // The next cold window uses the promoted routing.
+  }
+  cache.bindDictionaries(field);
+  auto full = cache.bindDictionaryScan(field, {low, {}}).at(0);
+  ASSERT_NE(nullptr, full);
+  EXPECT_EQ(0, full->endBlock);
+  EXPECT_EQ(terms.dictionaryBytes, full->blocks.size());
+}
+
+TEST_P(TermReadResolverTest, ManyDisjointIntervalsAndReverseBindsKeepStableViews) {
+  auto specs = guideTerms(11'200);
+  auto ram = std::make_shared<RAMDir>();
+  MemPool pool;
+  std::unique_ptr<SegmentCore> original;
+  buildRawField(*ram, pool, POSITIONED, specs, original);
+  auto counts = counters();
+  StrictDirectory dir(ram, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, rawTermSnapshot(*original));
+  auto& postings = reader.segments().front().postingsReader();
+  const auto& record = *postings.fieldInfo("f");
+  counts->discardUnpinned();
+  TestReadScope reads;
+  Declarations declared(reader), alias(reader);
+  constexpr size_t first = 4000, past = 5000;
+  auto interval = [&](size_t i) -> TermInterval { return {specs[i].name, specs[i].name}; };
+  for (size_t i = first; i < past; ++i) declared.reads.dictionary(declared.planning, "f", interval(i));
+  declared.reads.dictionary(alias.planning, "f", interval(first));
+  TermFactsCache* caches[] = {&*declared.cache, &*alias.cache};
+  SkipStatsScope work;
+  TermReadResolver::resolveDeclared(*currentReadScope(), caches, {}, nullptr, &declared.reads);
+  RecordProperty("projection_bound_comparisons", std::to_string(SkipStats::termScanIntervalComparisons));
+  EXPECT_LT(SkipStats::termScanIntervalComparisons, 50 * (past - first));
+  auto& other = *alias.cache->getCachedFieldInfo("f");
+  ASSERT_TRUE(other.dictionaryView(0, interval(first)));
+  auto before = SkipStats::termScanIntervalComparisons;
+  auto fetched = counts->sourceReads();
+  TermFactsCache late(pool, reader);
+  auto& field = *late.getCachedFieldInfo("f");
+  std::vector<const TermsEnum::DictionaryView*> earlier;
+  for (size_t i = past; i-- > first;) {
+    auto* view = late.bindDictionaryScan(field, {interval(i), {}}).at(0);
+    ASSERT_TRUE(view && view->endBlock);
+    earlier.push_back(view);
+  }
+  EXPECT_EQ(fetched, counts->sourceReads());
+  RecordProperty("reverse_bind_bound_comparisons", std::to_string(SkipStats::termScanIntervalComparisons - before));
+  EXPECT_LT(SkipStats::termScanIntervalComparisons - before, 80 * (past - first));
+  TermInterval hull{specs[first].name, specs[past - 1].name};
+  ASSERT_TRUE(late.bindDictionaryScan(field, {hull, {}}).at(0));
+  EXPECT_EQ(1u, field.cold->dictionaryWindows[0].tree->size());
+  for (size_t i : {first, past - 1, (first + past) / 2}) {
+    TermsEnum cursor(pool, postings, record, earlier[past - 1 - i]);
+    EXPECT_TRUE(cursor.seek(specs[i].name));
+    EXPECT_EQ(i, (size_t)cursor.ord());
+  }
+}
+
+TEST_P(TermReadResolverTest, PinCeilingKeepsBothSmallScanBodiesWindowed) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
+  Corpus corpus(2);
+  auto counts = counters();
+  StrictDirectory dir(corpus.ram, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, corpus.snapshot);
+  auto& postings = reader.segments().front().postingsReader();
+  const auto& record = *postings.fieldInfo("large_w");
+  const auto& body = record.terms()->dictionaryBlocks();
+  ASSERT_LT(body.bytes, TermReadResolver::SMALL_SCAN_DICTIONARY_BYTES);
+  auto end = record.termTrie().end().offset() + kReadViewSlack;
+  auto ceiling = ((end + CHUNK - 1) / CHUNK - body.location.offset() / CHUNK) * CHUNK;
+  counts->discardUnpinned();
+  LuxirNode node;
+  auto req = localReq(node.getSearchEngine());
+  req->setReadPinLimit(ceiling);
+  auto scope = req->makeReadScope();
+  ReadFrameBinding binding({&scope, &req->control});
+  MemPool pool;
+  TermFactsCache cache(pool, reader);
+  auto& field = *cache.getCachedFieldInfo("large_w");
+  TermInterval key{corpus.large[400].name, corpus.large[400].name};
+  auto dictionaries = cache.bindDictionaryScan(field, {key, {}});
+  for (size_t i = 0; i < 2; ++i) {
+    auto* view = dictionaries.at(i);
+    ASSERT_TRUE(view && view->endBlock);
+    EXPECT_LT(view->blocks.size(), body.bytes / 4);
+  }
+  EXPECT_LE(req->readPinnedBytes(), ceiling);
+}
+
+TEST_P(TermReadResolverTest, ResidentRoutingSelectsWindowBelowSmallBodyCutoff) {
+  Corpus corpus(1);
+  auto counts = counters();
+  StrictDirectory dir(corpus.ram, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, corpus.snapshot);
+  auto& postings = reader.segments().front().postingsReader();
+  const auto& record = *postings.fieldInfo("large_w");
+  ASSERT_LT(record.terms()->dictionaryBytes, TermReadResolver::SMALL_SCAN_DICTIONARY_BYTES);
+  counts->discardUnpinned();
+  {
+    TestReadScope preload;
+    postings.core().slice(record.termBlockOffsets(), PartKind::TERM_OFFSETS);
+    postings.core().slice(record.termTrie(), PartKind::TERM_TRIE);
+  }
+  TestReadScope reads;
+  MemPool pool;
+  TermFactsCache cache(pool, reader);
+  auto& field = *cache.getCachedFieldInfo("large_w");
+  TermInterval key{corpus.large[400].name, corpus.large[400].name};
+  auto* view = cache.bindDictionaryScan(field, {key, {}}).at(0);
+  ASSERT_TRUE(view && view->endBlock);
+  auto fetched = counts->sourceReads();
+  TermFactsCache repeat(pool, reader);
+  ASSERT_TRUE(repeat.bindDictionaryScan(*repeat.getCachedFieldInfo("large_w"), {key, {}}).at(0));
+  EXPECT_EQ(fetched, counts->sourceReads());
+}
+
+TEST_P(TermReadResolverTest, LargeDictionaryWithoutDirectoryReadsRoutingThenWindow) {
+  std::vector<RawTermSpec> specs;
+  for (int i = 0; i < 6000; ++i) {
+    specs.push_back({std::format("{:05x}{}", i, std::string(180, (char)('a' + i % 26))), {{0, 1}}});
+  }
+  auto ram = std::make_shared<RAMDir>();
+  MemPool pool;
+  std::unique_ptr<SegmentCore> original;
+  buildRawField(*ram, pool, POSITIONED, specs, original);
+  auto counts = counters();
+  StrictDirectory dir(ram, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, rawTermSnapshot(*original));
+  auto& postings = reader.segments().front().postingsReader();
+  const auto& record = *postings.fieldInfo("f");
+  ASSERT_EQ(0u, record.terms()->guideBytes);
+  ASSERT_GT(record.terms()->dictionaryBytes, 1u << 20);
+  counts->discardUnpinned();
+  TestReadScope reads;
+  TermInterval interval{specs[4800].name, specs[4800].name};
+  TermFactsCache cache(pool, reader);
+  auto& field = *cache.getCachedFieldInfo("f");
+  auto binding = cache.bindDictionaryScan(field, {interval, {}});
+  ASSERT_NE(nullptr, binding.at(0));
+  EXPECT_LT(binding.at(0)->blocks.size(), 16u << 10);
+  EXPECT_GT(binding.at(0)->blockOrigin, 768u << 10);
+  TermsEnum cursor(pool, postings, record, binding.at(0));
+  EXPECT_TRUE(cursor.seek(*interval.lower));
+  EXPECT_EQ(4800, cursor.ord());
+  EXPECT_THROW(cursor.seek(specs[0].name), std::out_of_range);
+  auto fetched = counts->sourceReads();
+  MemPool retryPool;
+  TermFactsCache retry(retryPool, reader);
+  auto& retryField = *retry.getCachedFieldInfo("f");
+  EXPECT_TRUE(retry.bindDictionaryScan(retryField, {interval, {}}).at(0));
+  EXPECT_EQ(fetched, counts->sourceReads());
+}
+
+TEST_P(TermReadResolverTest, PinLimitedScanRetriesAnUnpublishedWindow) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
+  Corpus corpus(1);
+  auto previous = TermReadResolver::setSmallScanDictionaryBytesForTests(0);
+  auto restoreSize = scope_guard([&] { TermReadResolver::setSmallScanDictionaryBytesForTests(previous); });
+  for (bool interrupt : {false, true}) {
+    SCOPED_TRACE(interrupt);
+    auto sources = std::make_shared<TrackedSources>(corpus.ram);
+    auto counts = counters();
+    StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+    IndexReader reader(dir, corpus.snapshot);
+    auto& postings = reader.segments().front().postingsReader();
+    const auto& record = *postings.fieldInfo("large_w");
+    ASSERT_GT(record.terms()->dictionaryBytes, 8 * CHUNK);
+    auto file = sources->sources.at(Postings::getIndexFileName(postings.core().segmentName(),
+        record.terms()->dictionaryBlocks().location.filenum()));
+    counts->discardUnpinned();
+    const auto& key = corpus.large[400].name;
+    TermInterval interval{key, key};
+    Declarations declared(reader);
+    declared.reads.dictionary(declared.planning, "large_w", interval);
+    auto& cache = *declared.cache;
+    auto& field = *cache.getCachedFieldInfo("large_w");
+    TermFactsCache* caches[] = {&cache};
+    LuxirNode node;
+    {
+      auto req = localReq(node.getSearchEngine());
+      req->setReadPinLimit(8 * CHUNK);
+      std::stop_source stop;
+      req->control.setStopToken(stop.get_token());
+      auto scope = req->makeReadScope();
+      ReadFrameBinding binding({&scope, &req->control});
+      bool injected = false;
+      auto observe = [&](const Event& event) {
+        if (event.phase != Event::Phase::SEALED || injected) return;
+        for (const auto& entry : event.frontier) {
+          if (entry.range.kind() != PartKind::TERM_BLOCKS) continue;
+          injected = true;
+          EXPECT_FALSE(entry.transient);
+          if (interrupt) stop.request_stop();
+          else file->failureAt = entry.range.extent().offset() + 64;
+          break;
+        }
+      };
+      TermReadResolver::Observer observer(observe);
+      auto* old = TermReadResolver::setObserverForTests(&observer);
+      auto restore = scope_guard([&] { TermReadResolver::setObserverForTests(old); });
+      auto resolve = [&] {
+        TermReadResolver::resolveDeclared(scope, caches, {nullptr, [](void*) { pollReadRequest(); }},
+                                          nullptr, &declared.reads);
+      };
+      if (interrupt) {
+        EXPECT_THROW(resolve(), RequestInterrupted);
+      } else {
+        EXPECT_NO_THROW(resolve());
+      }
+      EXPECT_TRUE(injected);
+      EXPECT_EQ(nullptr, field.dictionaryView(0, interval));
+    }
+    file->failureAt = TrackedSources::NO_FAILURE_BYTE;
+    counts->discardUnpinned();
+    auto req = localReq(node.getSearchEngine());
+    req->setReadPinLimit(8 * CHUNK);
+    auto scope = req->makeReadScope();
+    ReadFrameBinding binding({&scope, &req->control});
+    auto view = cache.bindDictionaryScan(field, {interval, {}}).at(0);
+    ASSERT_NE(nullptr, view);
+    EXPECT_GT(view->firstBlock, 0);
+    TermsEnum cursor(declared.pool, postings, record, view);
+    ASSERT_TRUE(cursor.seek(key));
+    EXPECT_EQ(400, cursor.ord());
+    EXPECT_LE(req->readPinnedBytes(), 8 * CHUNK);
+  }
+}
+
+TEST(TermReadResolverPressureTest, ScanUsesItsReadPastTheCacheView) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
+  auto specs = guideTerms(12'000);
+  auto ram = std::make_shared<RAMDir>();
+  MemPool pool;
+  std::unique_ptr<SegmentCore> original;
+  buildRawField(*ram, pool, POSITIONED, specs, original);
+  cache::CacheOptions options;
+  options.chunkBytes = CHUNK;
+  options.capacityBytes = 64 * CHUNK;
+  options.reclaimReserveBytes = 0;
+  options.headroom = false;
+  auto storage = std::make_shared<CacheStorage>(options, std::make_shared<StorageMemory>());
+  auto temp = std::filesystem::temp_directory_path() / ("luxir-dictionary-window-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(temp); });
+  ASSERT_TRUE(storage->engine()->setOverflowDirectory(temp));
+  CacheDirectory dir(ram, storage);
+  IndexReader reader(dir, rawTermSnapshot(*original));
+  auto& postings = reader.segments().front().postingsReader();
+  const auto& record = *postings.fieldInfo("f");
+  TestReadScope reads;
+  TermFactsCache cache(pool, reader);
+  auto& field = *cache.getCachedFieldInfo("f");
+  TermInterval interval{specs[2500].name, specs[11'000].name};
+  auto before = storage->engine()->stats().overflowReads;
+  auto view = cache.bindDictionaryScan(field, {interval, {}}).at(0);
+  ASSERT_NE(nullptr, view);
+  EXPECT_GT(view->blocks.size(), options.capacityBytes);
+  EXPECT_GT(view->blockOrigin, 0u);
+  EXPECT_GT(storage->engine()->stats().overflowReads, before);
+  TermsEnum cursor(pool, postings, record, view);
+  RangeTermsEnum range(cursor, interval.lower, true, interval.upper, true);
+  size_t ord = 2500;
+  while (range.next()) {
+    ASSERT_LE(ord, 11'000u);
+    EXPECT_EQ((int64_t)ord, cursor.ord());
+    EXPECT_EQ(specs[ord++].name, range.termView());
+  }
+  EXPECT_EQ(11'001u, ord);
+  EXPECT_EQ(8502, range.termsVisited());
+  EXPECT_EQ(view, cache.bindDictionaryScan(field, {interval, {}}).at(0));
+}
+
+TEST_P(TermReadResolverTest, WindowKeepsOrdinalsAcrossShortMergedRuns) {
+  CollectionHelper source;
+  source.getIndexWriter()->setMergeFactor(100);
+  auto key = [](int ord) { return std::format("key{:03}", ord); };
+  for (auto [first, end] : {std::pair{0, 33}, std::pair{33, 73}}) {
+    std::vector<Doc> docs;
+    for (int i = first; i < end; ++i) {
+      docs.push_back(flatdoc("id", std::to_string(i), "body_w", key(i)));
+    }
+    if (!first) {
+      for (int i = 0; i < 600; ++i) {
+        docs.push_back(flatdoc("id", std::format("heavy{}", i), "body_w", "key032 key032 key032"));
+      }
+    }
+    ASSERT_TRUE(source.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  auto sourceReader = source.getIndexWriter()->snapshots.readers.getReader();
+  std::vector<MergeInput> inputs;
+  for (auto& segment : sourceReader->segments()) inputs.emplace_back(segment.segmentCoreShared());
+  auto output = std::make_shared<RAMDir>();
+  PostingsWriter writer(*output, 900, 1, -1);
+  IndexRamBudget budget;
+  MergeReservations reserves(budget);
+  auto schema = source.collection().getSchema();
+  StoredDictionaryRegistry dictionaries;
+  dictionaries.setSchema(StoredDictionaryRegistry::prepareSchema(*schema));
+  SegmentMerger merger(inputs, writer, reserves, 1, 1, 2, *schema, dictionaries);
+  merger.merge();
+  writer.finish();
+  SegmentCore merged(*output, 900, 1);
+  auto counts = counters();
+  StrictDirectory dir(output, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, rawTermSnapshot(merged));
+  auto& postings = reader.segments().front().postingsReader();
+  const auto& record = *postings.fieldInfo("body_w");
+  ASSERT_EQ(2u, record.terms()->runs.size());
+  ASSERT_EQ(33, record.terms()->runs[1].firstTermOrd);
+  ASSERT_EQ(2, record.terms()->runs[1].firstBlockOrd);
+  auto previous = TermReadResolver::setSmallScanDictionaryBytesForTests(0);
+  auto restore = scope_guard([&] { TermReadResolver::setSmallScanDictionaryBytesForTests(previous); });
+  TestReadScope reads;
+  MemPool pool;
+  TermFactsCache cache(pool, reader);
+  auto& field = *cache.getCachedFieldInfo("body_w");
+  auto view = cache.bindDictionaryScan(field, {{"key033", "key072"}, {}}).at(0);
+  ASSERT_NE(nullptr, view);
+  EXPECT_EQ(2, view->firstBlock);
+  TermsEnum cursor(pool, postings, record, view);
+  for (int i : {33, 72, 34, 65}) {
+    cursor.seekOrd(i);
+    EXPECT_EQ(i, cursor.ord());
+    EXPECT_EQ(key(i), (std::string_view)cursor.term());
+  }
+  EXPECT_THROW(cursor.seekOrd(32), std::out_of_range);
+}
+
 TEST_P(TermReadResolverTest, ColdTermDirectoryAndWarmRepeat) {
   SmallRouting small(0);
   auto specs = guideTerms(11'200);
@@ -644,6 +1037,51 @@ TEST_P(TermReadResolverTest, DamagedTermDirectoryOrBlockFailsExactLookup) {
     auto& cached = *cache.getCachedFieldInfo("f");
     EXPECT_THROW(cache.getCachedTerminfo(cached, specs[1].name, TERM_STATS), SegmentCorruptError);
   }
+}
+
+TEST_P(TermReadResolverTest, ShiftedDirectoryBlockCountsFailWindowBinding) {
+  SmallRouting small(0);
+  auto specs = guideTerms(11'200);
+  auto ram = std::make_shared<RAMDir>();
+  MemPool pool;
+  std::unique_ptr<SegmentCore> original;
+  buildRawField(*ram, pool, POSITIONED, specs, original);
+  auto snapshot = rawTermSnapshot(*original);
+  const auto& field = *original->rootReader().fieldInfo("f");
+  auto guide = field.terms()->guide(field.termTrie());
+  auto file = Postings::getIndexFileName(original->segmentName(), guide.location.filenum());
+  auto bytes = ram->readAll(file);
+  ASSERT_TRUE(bytes && guide.bytes);
+  auto damaged = *bytes;
+  auto origin = guide.location.offset();
+  InputStream input(bytes->data() + origin, bytes->data() + guide.end().offset());
+  auto countAt = [&] {
+    input.checkedPackedTerm();
+    input.skip(sizeof(uint16_t));
+    auto offset = origin + input.offset();
+    return std::pair{offset, input.checkedVint()};
+  };
+  auto [firstAt, firstCount] = countAt();
+  auto [secondAt, secondCount] = countAt();
+  ASSERT_LT(firstCount + 1, 128u);
+  ASSERT_GT(secondCount, 1u);
+  ASSERT_LT(secondCount, 128u);
+  damaged[firstAt] = (char)(firstCount + 1);
+  damaged[secondAt] = (char)(secondCount - 1);
+  ASSERT_TRUE(ram->publishFile(file, std::as_bytes(std::span(damaged)), Directory::PublishMode::REPLACE));
+  auto counts = counters();
+  StrictDirectory dir(ram, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, snapshot);
+  auto& postings = reader.segments().front().postingsReader();
+  const auto& record = *postings.fieldInfo("f");
+  counts->discardUnpinned();
+  TestReadScope reads;
+  TermFactsCache cache(pool, reader);
+  auto& info = *cache.getCachedFieldInfo("f");
+  auto key = std::string_view(specs[firstCount * Postings::TERMS_BLOCK_SIZE].name);
+  auto view = cache.bindDictionaryScan(info, {{key, key}, {}}).at(0);
+  ASSERT_NE(nullptr, view);
+  EXPECT_THROW(TermsEnum(pool, postings, record, view), SegmentCorruptError);
 }
 
 TEST(TermDirectoryTest, RoutingSizeCutoff) {

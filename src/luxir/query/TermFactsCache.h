@@ -9,7 +9,9 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <list>
 #include <new>
+#include <set>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -142,11 +144,24 @@ struct CommonGramLookup {
 };
 
 struct CachedFieldInfo {
+  struct WindowOrder {
+    bool operator()(std::optional<std::string_view> a, std::optional<std::string_view> b) const;
+  };
+  using WindowTree = std::pmr::map<std::optional<std::string_view>, const TermsEnum::DictionaryView*, WindowOrder>;
+  struct DictionaryWindows {
+    const TermsEnum::DictionaryView* first = nullptr; // The single-window case needs no tree.
+    WindowTree* tree = nullptr;
+
+    const TermsEnum::DictionaryView* find(TermInterval interval) const;
+  };
+
   struct ColdState {
     ReadDemand* requested = nullptr; // Field products independent of any term's presence.
     std::span<uint8_t> normsReady = {}; // Whole values and presence bitmap readiness per segment.
     std::span<uint8_t> exactBlockOnly = {}; // Whole-dictionary co-fetch previously failed.
     std::span<uint8_t> dictionaryReady = {}; // Routing data and term blocks held per segment.
+    std::span<TermsEnum::DictionaryView> dictionaries = {}; // Whole views, in dictionaryReady order.
+    std::span<DictionaryWindows> dictionaryWindows = {}; // Published windows by segment.
     std::span<uint8_t> partsReady = {}; // Field parts held per segment.
     bool requestedReady = false; // Unconditional norms, dictionary and parts declarations are ready.
     bool unresolved = false; // Declared field metadata opens only on a weight lookup.
@@ -173,12 +188,19 @@ struct CachedFieldInfo {
 
   bool unresolved() const { return cold && cold->unresolved; }
   bool staged() const { return cold && cold->staged; }
+  const TermsEnum::DictionaryView* dictionaryView(size_t segment, TermInterval interval) const;
 
 #ifndef NDEBUG
   void assertNormsReady(size_t segment) const {
     assert(!staged() || (!cold->normsReady.empty() && cold->normsReady[segment] == 3));
   }
 #endif
+};
+
+struct DictionaryBindings {
+  std::span<const TermsEnum::DictionaryView*> views = {};
+
+  const TermsEnum::DictionaryView* at(size_t ord) const { return views.empty() ? nullptr : views[ord]; }
 };
 
 class Query;
@@ -317,6 +339,19 @@ class TermFactsCache {
   // Borrowed request slot, armed only during serial materialization.
   TermReadBatch* batch;
   size_t retainedBytes = 0;
+  class DictionaryMemory final : public std::pmr::memory_resource {
+    TermFactsCache& cache;
+
+    void* do_allocate(size_t bytes, size_t alignment) override {
+      return cache.allocRetained(bytes, alignment, "dictionary scan state");
+    }
+    void do_deallocate(void*, size_t, size_t) override {}
+    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+  public:
+    explicit DictionaryMemory(TermFactsCache& cache) : cache(cache) {}
+  } dictionaryMemory{*this};
+  std::pmr::set<std::string_view, std::less<>> dictionaryKeys{&dictionaryMemory};
+  std::pmr::list<CachedFieldInfo::WindowTree> dictionaryIndexes{&dictionaryMemory};
   // Unscored exact-term conjunctions intersected from postings group windows.
   // Their terms' streams are not bound in a segment that has a set here.
   struct Windowed {
@@ -333,6 +368,14 @@ class TermFactsCache {
 
   size_t numSegments() const noexcept { return reader.segments().size(); }
   char* allocRetained(size_t bytes, size_t alignment = 1, std::string_view detail = "retained term facts");
+  template<class T>
+  std::span<T> dictionaryArray() {
+    size_t size = numSegments();
+    auto* storage = allocRetained(size * sizeof(T), alignof(T), "dictionary scan state");
+    return {new (storage) T[size](), size};
+  }
+
+  void publishDictionaryWindow(CachedFieldInfo& field, size_t segment, TermsEnum::DictionaryView view);
 public:
   // Charged facts and segment-set words that live as long as the cache.
   struct RetainedWords {
@@ -607,6 +650,8 @@ public:
   // Holds the routing data and every term block of a staged field in the
   // bound scope, so a dictionary scan in these segments reads nothing more.
   void bindDictionaries(CachedFieldInfo& field, SegmentSet segments = {});
+  DictionaryBindings bindDictionaryScan(CachedFieldInfo& field, DictionaryScan scan);
+  TermInterval retainDictionaryInterval(TermInterval interval);
 
   bool lookupTermStats(std::string_view field, std::string_view term, Similarity::TermStats& result) {
     CachedFieldInfo* cachedFieldInfo = getCachedFieldInfo(field);

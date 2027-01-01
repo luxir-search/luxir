@@ -25,6 +25,7 @@ class PrefixFrequency {
   MultiTermQuery& query;
   Query::Context& context;
   const FilterKey& key;
+  bool wholeDictionary = false; // Open quotes use the same dictionary in their other passes.
 
   friend class MultiTermQuery;
   PrefixFrequency(MultiTermQuery& query, Query::Context& context, const FilterKey& key)
@@ -34,6 +35,12 @@ class PrefixFrequency {
   FilterCache::Use& admittedUse() const;
 
 public:
+  PrefixFrequency withWholeDictionary() const {
+    auto handle = *this;
+    handle.wholeDictionary = true;
+    return handle;
+  }
+
   // False means a multi-term limit rejected the word.
   static bool collect(std::span<const PrefixFrequency> fields, FanoutScope* tasks = nullptr);
   const PrefixFieldStats& statistics() const;

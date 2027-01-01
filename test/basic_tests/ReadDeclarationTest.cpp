@@ -8,6 +8,7 @@
 #include "test/TestUtils.h"
 #include "test/SchemaBuilder.h"
 #include "luxir/store/ReadScopeBinding.h"
+#include "luxir/query/AutomatonQuery.h"
 #include "luxir/query/BooleanQuery.h"
 #include "luxir/query/CombinedFieldQuery.h"
 #include "luxir/query/ConstantScoreQuery.h"
@@ -30,6 +31,7 @@
 #include "luxir/search/ops/RootOp.h"
 #include "luxir/search/ops/TopDocsReq.h"
 #include "luxir/server/JsonRequest.h"
+#include "luxir/util/automaton/WildcardCompiler.h"
 #include "luxir/value/ValueExprParser.h"
 
 namespace luxir::test {
@@ -546,6 +548,77 @@ TEST_F(ReadDeclarationTest, ProductAndMaskChecksArePerRootEvenAfterAnotherRootBi
   EXPECT_NO_THROW(context.createRootWeight(alpha, 0));
 }
 
+TEST_F(ReadDeclarationTest, DictionaryBoundsAndSegmentsBelongToEachOccurrence) {
+  CollectionHelper multi("dictionary_masks");
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_TRUE(multi.index(flatdoc("id", std::to_string(i), "body_w", "alpha beta", "price_i", (int64_t)i),
+                            UpdateMessage::COMMIT).success);
+  }
+  auto view = multi.getIndexWriter()->snapshots.readers.getReader();
+  MemPool pool;
+  Query::Context context(pool, *view);
+  auto& planning = context.planningContext();
+  PrefixQuery alpha("body_w", "al"), beta("body_w", "be"), all("body_w", "");
+  NumericPredicateQuery price("price_i", 0, 0);
+  Query* optional[] = {&alpha, &beta};
+  Query* filter[] = {&price};
+  BooleanQuery selected({}, optional, {}, filter);
+  selected.validateLogical(planning);
+  all.validateLogical(planning);
+  ReadVerification reads(false);
+  reads.root(selected, planning, Query::NEED_SCORES);
+  reads.root(all, planning, 0);
+  auto first = SegmentSet::select(pool, 2, [](size_t i) { return i == 0; });
+  TermInterval al{"al", "am"}, be{"be", "bf"};
+  {
+    ReadVerification::RootScope root(selected, planning, Query::NEED_SCORES, 1, false);
+    ReadVerification::EdgeScope edge({Query::ReadEdge::Role::OPTIONAL, 0});
+    EXPECT_NE(nullptr, reads.check(planning, "body_w", {}, 0, first, al));
+    EXPECT_THROW(reads.check(planning, "body_w", {}, 0, first, be), std::logic_error);
+    EXPECT_THROW(reads.check(planning, "body_w", {}, 0, {}, al), std::logic_error);
+    EXPECT_THROW(reads.check(planning, "body_w", {}, TERM_DICTIONARY, first), std::logic_error);
+  }
+  {
+    ReadVerification::RootScope root(all, planning, 0, 1, false);
+    EXPECT_NE(nullptr, reads.check(planning, "body_w", {}, 0, {}, al));
+  }
+}
+
+TEST_F(ReadDeclarationTest, AutomatonScansAreVerifiedBeforeGeneratedReads) {
+  ASSERT_TRUE(docs.index(flatdoc("id", "digits", "body_w", "0150 01501"), UpdateMessage::COMMIT).success);
+  auto view = reader();
+  MemPool pool;
+  Query::Context context(pool, *view);
+  auto& planning = context.planningContext();
+  automaton::Budget budget;
+  auto prefixDfa = automaton::compileWildcard("0150*", budget);
+  auto singleDfa = automaton::compileWildcard("0150", budget);
+  AutomatonQuery prefix("body_w", AutomatonQuery::Kind::PREFIX, true, "0150", prefixDfa.view(),
+                        automaton::ByteDfaKind::PREFIX, "0150", {});
+  AutomatonQuery single("body_w", AutomatonQuery::Kind::MATCH, true, "0150", singleDfa.view(),
+                        automaton::ByteDfaKind::SINGLE, "0150", {});
+  prefix.validateLogical(planning);
+  single.validateLogical(planning);
+  {
+    ReadVerification suppressed(false);
+    ReadVerification::suppressForTests(QueryKind::AUTOMATON);
+    suppressed.root(prefix, planning, 0);
+    suppressed.root(single, planning, Query::NEED_SCORES);
+    EXPECT_THROW(context.createRootWeight(prefix, 0), std::logic_error);
+    EXPECT_THROW(context.createRootWeight(single, Query::NEED_SCORES), std::logic_error);
+    ReadVerification::suppressForTests(std::nullopt);
+  }
+  {
+    ReadVerification checked(false);
+    checked.root(prefix, planning, 0);
+    checked.root(single, planning, Query::NEED_SCORES);
+    EXPECT_NO_THROW(context.createRootWeight(prefix, 0));
+    EXPECT_NO_THROW(context.createRootWeight(single, Query::NEED_SCORES));
+    EXPECT_GE(checked.countsFor(QueryKind::AUTOMATON).lookupsChecked, 4u);
+    EXPECT_GT(checked.countsFor(QueryKind::AUTOMATON).lookupsExempt, 0u);
+  }
+}
+
 TEST_F(ReadDeclarationTest, CachedPairReadsCheckTheirDeclarationAndFinalMask) {
   LuxirConfig config;
   config.store.backend = "ram";
@@ -671,7 +744,7 @@ TEST_F(ReadDeclarationTest, NestedAllRootAndChangedPlanningRestoreTheOuterDeclar
     NestedReads(Query& nested, Query::PlanningContext& other) : nested(nested), other(other) {}
   private:
     void record(Query::PlanningContext& planning, std::string_view,
-                std::optional<std::string_view> term, uint8_t, SegmentSet segments) override {
+                std::optional<std::string_view> term, uint8_t, SegmentSet segments, TermInterval) override {
       if (!term) return;
       masks[{&planning, *term}] = segments;
       if (!std::exchange(entered, true)) {

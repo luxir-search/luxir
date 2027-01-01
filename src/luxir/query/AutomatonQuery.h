@@ -114,6 +114,8 @@ public:
   void visitImpl(QueryVisitor& visitor, Context& context, float boost) const override;
 
   FilteredTermsEnum* createFilteredEnum(MemPool& pool, TermsEnum& te) override;
+  TermInterval dictionaryInterval(std::string& successor) const override;
+  void declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags, float multiplier) const override;
   bool scansDictionary() const override { return true; }
 
   const DfaScanPlan& getScanPlan() const { return scanPlan; }

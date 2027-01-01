@@ -5,6 +5,7 @@
 #include "luxir/query/ReadDeclarer.h"
 
 #include "luxir/query/BooleanQuery.h"
+#include "luxir/query/AutomatonQuery.h"
 #include "luxir/query/CombinedFieldQuery.h"
 #include "luxir/query/ConstantScoreQuery.h"
 #include "luxir/query/DisMaxQuery.h"
@@ -92,11 +93,23 @@ void PhraseQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, i
   if (storedSource) reads.child(storedSource->conjunction, planning, flags, multiplier);
 }
 
-// A scan reads the field's dictionary whole. The terms it finds, and their
-// postings, are known only after the scan, so they are read on demand.
+// Postings are read on demand once a scan discovers the terms.
 void MultiTermQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t, float) const {
-  if (scansDictionary()) reads.field(planning, field, TERM_DICTIONARY);
-  else reads.undeclared(*this);
+  if (!scansDictionary()) return reads.undeclared(*this);
+  std::string successor;
+  reads.dictionary(planning, field, planning.topReader.hasCachedBaseImages() || reads.tracksOccurrences()
+      ? dictionaryInterval(successor) : TermInterval{});
+}
+
+void AutomatonQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
+                                  float multiplier) const {
+  if ((flags & NEED_SCORES) && hasScoredRewrite()) {
+    std::string successor;
+    auto interval = planning.topReader.hasCachedBaseImages() || reads.tracksOccurrences()
+        ? dictionaryInterval(successor) : TermInterval{};
+    return reads.dictionary(planning, field, interval, true);
+  }
+  MultiTermQuery::declareReads(reads, planning, flags, multiplier);
 }
 
 void FuzzyQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t, float) const {

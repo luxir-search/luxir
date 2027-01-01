@@ -426,7 +426,9 @@ bool SearchRequest::bodyDone() {
 }
 
 void SearchRequest::beginRound() {
+  auto* dictionaryKeyOwner = round.termReadBatch.dictionaryKeyOwner;
   round = Round();
+  round.termReadBatch.dictionaryKeyOwner = dictionaryKeyOwner;
   round.lists = std::exchange(repeats, {});
   // The end of a paused stream continues the request on another thread.
   filterUses->adopt();

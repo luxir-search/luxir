@@ -65,6 +65,8 @@ public:
 
   // Build the per-segment filtered term iterator.
   virtual FilteredTermsEnum* createFilteredEnum(MemPool& pool, TermsEnum& te) = 0;
+  virtual TermInterval dictionaryInterval(std::string& /* successor */) const { return {}; }
+  DictionaryBindings bindDictionaryScan(Context& context, CachedFieldInfo& info, bool readerWide = false) const;
 
   // False when the terms come from the request itself (TermInSetQuery), so
   // the request size already bounds them; the scan budgets still apply.
@@ -81,8 +83,7 @@ public:
   virtual std::string describe() const = 0;
 
   // True when the filtered enum scans the dictionary rather than seeking
-  // terms the request names. A staged dictionary is then declared and held
-  // whole in every segment before the per-segment scans start.
+  // terms the request names. Bind staged dictionary views before scanning.
   virtual bool scansDictionary() const { return false; }
 
   void declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
@@ -519,6 +520,7 @@ public:
 
     MultiTermQuery& query;
     CachedFieldInfo* cachedFieldInfo = nullptr;
+    DictionaryBindings dictionaries;
     // Bound facts of the query's declared terms in term order, null for a
     // term no segment holds. Empty when expansions walk the dictionary.
     std::span<CachedTermInfo*> declaredTerms;
@@ -644,7 +646,7 @@ public:
         }
       }
       if (cachedFieldInfo != nullptr && query.scansDictionary()) {
-        context.bindDictionaries(*cachedFieldInfo);
+        dictionaries = query.bindDictionaryScan(context, *cachedFieldInfo);
         auto* cache = reader.filterCache();
         if (cache != nullptr && cache->enabled() && scorerModeForTests == ScorerMode::AUTO) {
           constexpr auto LANE = FilterCache::AdmissionLane::EXPANSION;
@@ -906,7 +908,7 @@ public:
           FilteredTermsEnum* fenum = nullptr;
           if (declaredTerms.empty()) {
             auto* termsEnum = scratchPool.make<TermsEnum>(
-                scratchPool, segment.postingsReader(), *fieldInfo);
+                scratchPool, segment.postingsReader(), *fieldInfo, dictionaries.at(segment.ord));
             fenum = query.createFilteredEnum(scratchPool, *termsEnum);
             fenum->setAllowance(budget.scanAllowance());
           }
