@@ -405,6 +405,14 @@ fixed beginning or the first live byte extension of that beginning, then
 uses the usual scan loop. Unrestricted scans, total-transition automata and
 unanchored linear walks still read whole dictionaries. Scans read the docs
 streams of the terms they find on demand.
+
+A value still being typed can project the other-case and beginning scans
+alongside its exact lookup. These scans use the whole index in the field's
+own row space. The resolver can batch their dictionary ranges and defers
+storage failures until a reading needs the range. Requests with a pin or
+query-memory ceiling leave the additional scans to the choice so the
+earlier reading has its usual allowance.
+
 A numeric range declares the parts its suppliers read whole, settled by each
 segment's bounds: nothing where it misses them, the documents with a value
 where it covers them, else the number column (and the points where the

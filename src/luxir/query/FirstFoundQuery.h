@@ -81,6 +81,9 @@ private:
   struct NearestValues;
 
   Query* arm(Kind) const;
+  const Reading* preparedReading() const;
+  // Returns whether the caller should also project the exact arm.
+  bool declareReadingScans(ReadDeclarer&, PlanningContext&) const;
 
   Reading choose(Context&) const;
   const Reading& resolve(PlanningContext&, google::protobuf::Arena&) const;

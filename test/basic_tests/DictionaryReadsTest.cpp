@@ -4,6 +4,7 @@
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
+#include "test/SchemaBuilder.h"
 #include "test/StrictStorage.h"
 #include "test/TestReadScope.h"
 #include "test/TestUtils.h"
@@ -71,9 +72,9 @@ const ScanCase CASES[] = {
      }},
 };
 
-std::vector<std::pair<std::string, float>> hits(const LocalReq& req) {
+std::vector<std::pair<std::string, float>> hits(const LocalReq& req, std::string_view op = "q") {
   std::vector<std::pair<std::string, float>> result;
-  for (const auto& doc : req.getAllDocs("q")) {
+  for (const auto& doc : req.getAllDocs(op)) {
     auto* id = find(doc, "id");
     auto* score = find(doc, "_score_");
     result.emplace_back(id ? std::get<std::string>(*id) : "", score ? std::get<float>(*score) : 0);
@@ -315,6 +316,104 @@ TEST_P(DictionaryReadsTest, AutomataAndInstantFiltersReadReachableBlocks) {
     EXPECT_LT(bytes.read, bytes.whole / 4);
     RecordProperty(std::string(pattern) + "_body_bytes", std::to_string(bytes.read));
     RecordProperty("whole_body_bytes", std::to_string(bytes.whole));
+  }
+}
+
+TEST_P(DictionaryReadsTest, TypedFilterArmsShareABodyRound) {
+  LuxirConfig config;
+  config.queryCacheBytes = 0;
+  LuxirNode node(config);
+  auto cutoff = TermReadResolver::setSmallScanDictionaryBytesForTests(0);
+  auto restore = scope_guard([&] { TermReadResolver::setSmallScanDictionaryBytesForTests(cutoff); });
+  for (bool nested : {false, true}) {
+    SCOPED_TRACE(nested);
+    CollectionHelper collection(node, nested ? "nested" : "flat");
+    if (nested) {
+      SchemaBuilder schema;
+      schema.field("items").type = api::FieldDef::FieldClass::NESTED;
+      schema.field("items.brand").type = api::FieldDef::FieldClass::STRING;
+      schema.set(collection.collection());
+    }
+    auto field = nested ? "items.brand" : "brand_s";
+    CollectionHelper::UpdateBuilder input;
+    for (int i = 0; i < 4800; ++i) {
+      auto value = std::format("prod-{:05}{}", i, std::string(80, (char)('a' + i % 26)));
+      if (i == 800) value = "Nike";
+      if (i == 3000) value = "Stainkea";
+      auto json = nested ? std::format(R"({{"id":"{}","items":[{{"brand":"{}"}}]}})", i, value)
+                         : std::format(R"({{"id":"{}","brand_s":"{}"}})", i, value);
+      input.addRaw([&](auto& doc, auto& arena) { EXPECT_TRUE(api::read_json(doc, json, arena)); });
+    }
+    input.commit();
+    ASSERT_TRUE(collection.submit(input).success);
+    auto writer = collection.getIndexWriter();
+    auto snapshot = *writer->snapshots.snapshot();
+    snapshot.openCores.clear();
+    std::shared_ptr<Directory> source(writer, &writer->dir);
+    auto direct = std::make_shared<IndexReader>(*source, snapshot);
+    auto search = [&](auto reader) {
+      auto req = localReq(collection.getSearchEngine());
+      req->reader = std::move(reader);
+      for (auto [name, typed] : {std::pair{"q", "ni"}, {"second", "st"}}) {
+        auto& q = req->topDocs(name).fields({"id", "_score_"}).countLimit().limit(-1);
+        EXPECT_TRUE(api::read_json(q.rawQuery(), std::format(R"({{"instant_query":{{"q":"brand:{}", "fields":["title_un"],
+          "relax":false,"qualifiers":{{"brand":{{"fields":["{}"],"filter":true}}}}}}}})", typed, field), req->mr));
+      }
+      req->execute(-2);
+      return req;
+    };
+    auto expected = search(direct);
+    ASSERT_OK(expected);
+    EXPECT_EQ(1, expected->getMatchCount("q"));
+    EXPECT_EQ(1, expected->getMatchCount("second"));
+    for (bool warm : {false, true}) {
+      SCOPED_TRACE(warm);
+      auto counts = counters();
+      StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
+      auto cached = std::make_shared<IndexReader>(dir, snapshot);
+      auto rows = nested ? cached->view("items") : cached;
+      ASSERT_TRUE(rows);
+      DictionaryBytes bytes(*rows, field);
+      counts->discardUnpinned();
+      if (warm) {
+        TestReadScope reads;
+        for (auto& segment : rows->segments()) {
+          auto& postings = segment.postingsReader();
+          auto* record = postings.fieldInfo(field);
+          ASSERT_NE(nullptr, record);
+          auto& scope = *currentReadScope();
+          scope.pin(postings.core().part(record->termTrie(), PartKind::TERM_TRIE).whole());
+          scope.pin(postings.core().part(record->termBlockOffsets(), PartKind::TERM_OFFSETS).whole());
+        }
+      }
+      counts->observeRounds([&](auto ranges) { bytes.observe(ranges); });
+      auto clear = scope_guard([&] { counts->observeRounds({}); });
+      using Event = TermReadResolver::WaveEvent;
+      size_t start = 0;
+      int bodyRounds = 0;
+      auto observe = [&](const Event& event) {
+        if (event.phase == Event::Phase::SEALED) start = counts->sourceReads();
+        else if (counts->sourceReads() > start && std::ranges::any_of(event.frontier, [](const auto& slot) {
+          return slot.range.kind() == PartKind::TERM_BLOCKS;
+        })) ++bodyRounds;
+      };
+      TermReadResolver::Observer observer(observe);
+      auto* previous = TermReadResolver::setObserverForTests(&observer);
+      auto reset = scope_guard([&] { TermReadResolver::setObserverForTests(previous); });
+      auto actual = search(cached);
+      ASSERT_OK(actual);
+      EXPECT_EQ(hits(*expected), hits(*actual));
+      EXPECT_EQ(hits(*expected, "second"), hits(*actual, "second"));
+      for (auto name : {"q", "second"}) {
+        ASSERT_EQ(1u, actual->docList(name)->typed_values.size());
+        EXPECT_EQ(api::TypedValue::Reading::BEGINNING, actual->docList(name)->typed_values.front().reading);
+      }
+      EXPECT_EQ(1, bodyRounds);
+      EXPECT_GT(bytes.read, 0u);
+      EXPECT_LT(bytes.read, bytes.whole / 3);
+      RecordProperty(std::format("{}_{}_body_bytes", nested ? "child" : "root", warm ? "warm" : "cold"),
+                     std::to_string(bytes.read));
+    }
   }
 }
 

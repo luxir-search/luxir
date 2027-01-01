@@ -8,6 +8,7 @@
 #include <mutex>
 #include <ostream>
 #include "luxir/query/QueryPruning.h"
+#include "luxir/store/ReadScopeAccess.h"
 #include "luxir/util/luxir_util.h"
 
 namespace luxir {
@@ -159,6 +160,15 @@ void ReadDeclarer::dictionary(Query::PlanningContext& planning, std::string_view
   auto segments = !readerWide && consumerScope.planning == &planning && consumerScope.membership
       ? consumerScope.membership->mask.consumers() : SegmentSet();
   record(planning, field, std::nullopt, !automaton && interval.whole() ? TERM_DICTIONARY : 0, segments, interval, automaton);
+}
+
+void ReadDeclarer::wantedDictionary(Query::PlanningContext& planning, std::string_view field,
+                                    TermInterval interval, const AutomatonQuery* automaton) {
+  // A projected batch defers storage failures to the on-demand bind. Even
+  // successful optional reads could crowd out that bind under a ceiling.
+  auto* scope = currentReadScope();
+  if (!scope || ReadScopeAccess(*scope).pinCeiling() != UINT64_MAX || planning.memoryTracker.ceiling()) return;
+  if (automaton || !interval.whole()) dictionary(planning, field, interval, true, automaton);
 }
 
 void ReadDeclarer::record(Query::PlanningContext& planning, std::string_view field,

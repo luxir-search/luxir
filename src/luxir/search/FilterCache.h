@@ -556,6 +556,7 @@ public:
     void storePrefixTerms(size_t segmentOrd, const TermFreqStats& terms);
     // Facts stay pinned by this Use. Only the registry's thread reads or writes them.
     const Fact* loadFact();
+    const Fact* pinnedFact() const { return factPin.get(); }
     // Whether a fact can be kept without making a cache entry for it.
     bool takesFact() const { return entry != nullptr; }
     // Replacing a fact invalidates pointers borrowed from this Use.

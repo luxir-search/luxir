@@ -158,12 +158,16 @@ void FirstFoundQuery::validateLogicalImpl(PlanningContext& planning, float multi
 }
 
 void FirstFoundQuery::declareReads(ReadDeclarer& reads, PlanningContext& view, int32_t flags, float multiplier) const {
-  reads.child(*arm(Kind::AS_TYPED), view, flags, multiplier, {ReadEdge::Role::FORWARD});
-  reads.undeclared(*this);  // the other arms need their dictionaries only on demand
+  if (declareReadingScans(reads, view)) {
+    reads.child(*arm(Kind::AS_TYPED), view, flags, multiplier, {ReadEdge::Role::FORWARD});
+  }
+  reads.undeclared(*this);
 }
 
 void FirstFoundQuery::declareReportReads(ReadDeclarer& reads, PlanningContext& planning) const {
-  terms(*arm(Kind::AS_TYPED), rows ? *rows : planning, [&](const Query& leaf, PlanningContext& source) {
+  auto& view = rows ? *rows : planning;
+  if (!declareReadingScans(reads, view)) return;
+  terms(*arm(Kind::AS_TYPED), view, [&](const Query& leaf, PlanningContext& source) {
     if (auto* term = dynamic_cast<const TermQuery*>(&leaf)) {
       reads.term(source, term->getField(), term->getTerm(), TERM_STATS);
     } else {
@@ -171,6 +175,39 @@ void FirstFoundQuery::declareReportReads(ReadDeclarer& reads, PlanningContext& p
     }
     return false;
   });
+}
+
+const FirstFoundQuery::Reading* FirstFoundQuery::preparedReading() const {
+  return prepared && (prepared->kind == arms.front().reading || prepared->kind == Kind::BEGINNING)
+      ? prepared : nullptr;
+}
+
+bool FirstFoundQuery::declareReadingScans(ReadDeclarer& reads, PlanningContext& view) const {
+  if (!arm(Kind::BEGINNING)) return true;
+  auto scans = [&](Query* query) {
+    if (!query) return;
+    terms(*query, view, [&](Query& leaf, PlanningContext& source) {
+      auto* scan = dynamic_cast<const MultiTermQuery*>(&leaf);
+      if (scan && scan->scansDictionary() && source.topReader.hasCachedBaseImages()) {
+        std::string successor;
+        reads.wantedDictionary(source, scan->getField(), scan->dictionaryInterval(successor), scan->dictionaryCover());
+      }
+      return false;
+    });
+  };
+  auto* known = static_cast<const Reading*>(view.pinnedFilterFact(*this));
+  if (!known) known = preparedReading();
+  if (known) {
+    scans(arm(known->kind));
+    // selected() falls back to the exact arm for a value that was not found.
+    return known->kind == Kind::AS_TYPED || known->kind == Kind::NOT_FOUND || known->kind == Kind::LIMITED;
+  }
+  // A prepared fallback still competes with the arms before it.
+  for (const auto& a : arms) {
+    if (a.reading == Kind::OTHER_CASE || a.reading == Kind::BEGINNING) scans(a.query);
+    if (prepared && prepared->kind == a.reading) break;
+  }
+  return true;
 }
 
 bool FirstFoundQuery::hasAlternateCase(const Query& query) {
@@ -257,8 +294,8 @@ bool FirstFoundQuery::admitNearest(const NearestScore& reading, MultiTermBudget&
 const FirstFoundQuery::Reading& FirstFoundQuery::resolve(PlanningContext& view, google::protobuf::Arena& arena) const {
   auto* use = view.getFilterUse(*this);
   if (auto* known = use ? use->loadFact() : nullptr) return static_cast<const Reading&>(*known);
-  bool ready = prepared && (prepared->kind == arms.front().reading || prepared->kind == Kind::BEGINNING);
-  auto reading = ready ? *prepared : choose(*Context::create(&arena, view));
+  auto* ready = preparedReading();
+  auto reading = ready ? *ready : choose(*Context::create(&arena, view));
   auto& budget = *view.limits.multiTermBudget;
   if (reading.kind == Kind::NEAREST && (!prepared || prepared->kind != Kind::NEAREST) && !admitNearest(reading, budget)) {
     reading = Reading(Kind::LIMITED);

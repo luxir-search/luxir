@@ -1638,6 +1638,13 @@ public:
           ? filterUses->get(*identity.key, identity.scope, lane) : nullptr;
     }
 
+    const FilterCache::Fact* pinnedFilterFact(const Query& query) {
+      if (!filterUses) return nullptr;
+      const auto& identity = filterIdentity(query);
+      auto* use = identity.key ? filterUses->find(*identity.key) : nullptr;
+      return use ? use->pinnedFact() : nullptr;
+    }
+
     FilterKeyScope filterScope(const Query& query) { return filterIdentity(query).scope; }
 
     const std::optional<FilterKey>& filterKey(const Query& query) {

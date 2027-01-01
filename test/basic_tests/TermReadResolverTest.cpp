@@ -2219,6 +2219,82 @@ TEST_P(TermReadResolverTest, GreedyQualifierBatchesWholeValueProbesBeforeLowerin
   EXPECT_EQ(18, req->docList()->typed_values.front().end);
 }
 
+TEST_P(TermReadResolverTest, WantedTypedFilterReadsCannotFailAnExactAnswer) {
+  LuxirConfig config;
+  config.queryCacheBytes = 0;
+  LuxirNode node(config);
+  CollectionHelper collection(node);
+  std::vector<Doc> docs{flatdoc("id", "exact", "brand_s", "ni", "missing_s", "nz"),
+                        flatdoc("id", "beginning", "brand_s", "Nike", "missing_s", "Nike")};
+  for (int i = 0; i < 5000; ++i) {
+    auto value = std::format("{}{:05}{}", i < 800 ? "Ni" : i < 2000 ? "Na" : i < 3200 ? "Ny" : "pa", i,
+                             std::string(130, (char)('a' + i % 26)));
+    docs.push_back(flatdoc("id", std::to_string(i), "brand_s", value, "missing_s", value));
+  }
+  ASSERT_TRUE(collection.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto writer = collection.getIndexWriter();
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  auto source = std::shared_ptr<Directory>(writer, &writer->dir);
+  IndexReader direct(*source, snapshot);
+  auto cutoff = TermReadResolver::setSmallScanDictionaryBytesForTests(0);
+  auto restore = scope_guard([&] { TermReadResolver::setSmallScanDictionaryBytesForTests(cutoff); });
+  for (auto [field, typed, limit] : {std::tuple{"brand_s", false, uint64_t(0)}, {"brand_s", true, 0},
+                                     {"missing_s", true, 0}, {"brand_s", true, 12 * CHUNK}}) {
+    SCOPED_TRACE(std::format("{} typed={} pins={}", field, typed, limit));
+    auto counts = counters();
+    auto sources = std::make_shared<TrackedSources>(source, false, true);
+    StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(dir, snapshot);
+    counts->discardUnpinned();
+    auto& postings = direct.segments().front().postingsReader();
+    MemPool pool;
+    TermsEnum terms(pool, postings, *postings.fieldInfo(field));
+    ASSERT_TRUE(terms.seek("Nike"));
+    auto block = terms.blockPart(terms.routeBlock("Nike")).slice;
+    auto exact = terms.blockPart(terms.routeBlock("ni")).slice;
+    ASSERT_GT(exact.location.offset(), block.end().offset() + CHUNK);
+    auto file = sources->sources.at(Postings::getIndexFileName(postings.core().segmentName(), block.location.filenum()));
+    file->failureAt = block.location.offset();
+    int failures = 0;
+    auto observe = [&](const Event& event) {
+      if (event.phase != Event::Phase::SETTLED) return;
+      for (size_t i = 0; i < event.results.size(); ++i) {
+        if (event.frontier[i].range.kind() == PartKind::TERM_BLOCKS && event.results[i].error) ++failures;
+      }
+    };
+    TermReadResolver::Observer observer(observe);
+    auto* previous = TermReadResolver::setObserverForTests(&observer);
+    auto reset = scope_guard([&] { TermReadResolver::setObserverForTests(previous); });
+    auto req = localReq(node.getSearchEngine());
+    req->reader = cached;
+    req->setReadPinLimit(limit);
+    auto& q = req->topDocs().fields({"id"}).countLimit().limit(-1);
+    ASSERT_TRUE(api::read_json(q.rawQuery(), std::format(R"({{"instant_query":{{"q":"brand:ni", "fields":["title_un"],
+      "prefix":{},"relax":false,"qualifiers":{{"brand":{{"fields":["{}"],"filter":true}}}}}}}})", typed, field), req->mr));
+    SkipStatsScope stats;
+    req->execute(-2);
+    if (std::string_view(field) == "missing_s") {
+      EXPECT_FALSE(req->ok());
+      EXPECT_NE(std::string::npos, req->errorMsg().find("premature source EOF"));
+      EXPECT_GE(failures, 2);
+    } else {
+      ASSERT_OK(req);
+      EXPECT_EQ(1, req->getMatchCount());
+      auto results = req->getAllDocs();
+      ASSERT_EQ(1u, results.size());
+      auto* id = find(results.front(), "id");
+      ASSERT_NE(nullptr, id);
+      EXPECT_EQ("exact", std::get<std::string>(*id));
+      EXPECT_TRUE(req->docList()->typed_values.empty());
+      EXPECT_EQ(typed && !limit ? 1 : 0, failures);
+      if (!typed || limit) {
+        EXPECT_EQ(0, SkipStats::termCoverFloors);
+      }
+    }
+  }
+}
+
 TEST(TermReadRequestTest, MmapAndEmptyReadersSkipTheHandoff) {
   CollectionHelper collection;
   auto writer = collection.getIndexWriter();

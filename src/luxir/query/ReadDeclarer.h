@@ -86,6 +86,8 @@ public:
              uint8_t products = 0, SegmentSet within = {});
   void dictionary(Query::PlanningContext& planning, std::string_view field, TermInterval interval,
                   bool readerWide = false, const AutomatonQuery* automaton = nullptr);
+  void wantedDictionary(Query::PlanningContext& planning, std::string_view field, TermInterval interval,
+                        const AutomatonQuery* automaton);
   virtual void undeclared(const Query&) { complete = false; }
   // The query reads only if the rest of the request leaves its answer open.
   void onDemand(const Query&) { complete = false; }
