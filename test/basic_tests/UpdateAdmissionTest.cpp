@@ -278,3 +278,30 @@ TEST_F(UpdateAdmissionHttpTest, ndjsonRespectsNodeAdmission) {
   ASSERT_EQ(200, query.status()) << query.rawResponse();
   EXPECT_EQ(6, query.found()) << query.rawResponse();
 }
+
+// An inline _update_ is charged its record like other NDJSON records, both when
+// it is submitted at once and when it waits for the batch before it. It goes
+// ahead of the byte limit, which it then holds against others.
+TEST_F(UpdateAdmissionHttpTest, ndjsonInlineUpdateChargesItsBytes) {
+  auto& admission = node.getUpdateAdmission();
+  admission.setLimits(0, 100);
+  for (bool deferred : {false, true}) {
+    std::string collection = deferred ? "inline_deferred" : "inline_direct";
+    std::string record = R"({"_update_":{"collection":")" + collection + R"(","docs":[{"id":"i","t_w":")" +
+                         std::string(4000, 'x') + R"("}]}})";
+    std::string body = deferred ? "{\"id\":\"before\"}\n" + record + "\n" : record + "\n";
+    HeldUpdate held(collection);
+    auto stream = std::async(std::launch::async,
+                             [&] { return post("inline_default", body, "application/x-ndjson"); });
+    ASSERT_TRUE(held.waitEntered());
+    EXPECT_TRUE(eventually([&] { return admission.snapshot().updates == 1; }));
+    EXPECT_EQ((int64_t)record.size(), admission.snapshot().bytes) << collection;
+    EXPECT_EQ(429, post("inline_other", R"({"docs":[{"id":"r"}]})").result_int()) << collection;
+
+    held.release();
+    auto response = stream.get();
+    EXPECT_EQ(200, response.result_int()) << response.body();
+    EXPECT_TRUE(eventually([&] { return admission.snapshot().updates == 0; }));
+    EXPECT_EQ(0, admission.snapshot().bytes) << collection;
+  }
+}
