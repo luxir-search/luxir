@@ -30,6 +30,7 @@
 #include "luxir/search/SearchRequest.h"
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/util/BigBuffer.h"
+#include "luxir/util/MajorityKey.h"
 #include "luxir/util/thread.h"
 
 
@@ -1262,6 +1263,21 @@ public:
     return entry;
   }
 
+  // The counts of a batch mostly of one key; false, with nothing counted, for
+  // any other. Out of line, so that its positions stay off the frame of the
+  // batches that do not need them.
+  LUXIR_NOINLINE bool addMajorityCounts(std::span<const int64_t> keys, size_t changes) {
+    MajorityKey majority;
+    if (!majority.find(keys, changes)) return false;
+    auto count = [&](int64_t key, size_t added) {
+      char* entry = keyedEntry(key);
+      storeUnaligned<int64_t>(entry, loadUnaligned<int64_t>(entry) + (int64_t)added);
+    };
+    count(majority.key, keys.size() - majority.others().size());
+    for (uint16_t other : majority.others()) count(keys[other], 1);
+    return true;
+  }
+
   // add(keys[i], docs[i]) for every i, in doc order (at most
   // InlineColumnBatch::MAX_DOCS): entry counts first, then one batch per
   // calculator instead of a call per document, every column it reads decoded
@@ -1279,8 +1295,9 @@ public:
       // member, which would otherwise be reloaded for every document.
       char* base = denseEntries.data();
       size_t entryStride = stride;
-      // One update per run of equal keys when runs are long, else one per
-      // document (a run-detection branch mispredicts on interleaved keys).
+      // One update per run of equal keys when runs are long, or for the key
+      // most of the batch shares, else one per document (a run-detection
+      // branch mispredicts on interleaved keys).
       size_t n = keys.size();
       size_t changes = 0;
       if (runEnds.empty()) {
@@ -1299,6 +1316,7 @@ public:
         countDocs(keys[i], end - i);
         i = end;
       }
+      if (runEnds.empty() && MajorityKey::possible(n, changes) && addMajorityCounts(keys, changes)) i = n;
       while (i < n) {
         int64_t key = keys[i];
         size_t j = i + 1;

@@ -3441,8 +3441,8 @@ TEST_F(AggregateExprTest, fieldAndRangeFacetsFoldColumnMetricsIntoCountPass) {
     {facet(R"("field_facet":{"field":"bucket_i","limit":1,"sort":[{"expr":"total","dir":"desc"}])", stats("y_d")), true, true, false},
     {facet(R"("field_facet":{"field":"tags_is","limit":-1)", stats("y_d")), true, false, false},
     // A multi-valued int facet folds per document; seven values over a
-    // one-bucket page stay on the bucket-domain feed, which reads less.
-    {facet(R"("field_facet":{"field":"bucket_i","limit":1)", stats("x_i")), false, false, false},
+    // one-bucket page fold the returned bucket after the count.
+    {facet(R"("field_facet":{"field":"bucket_i","limit":1)", stats("x_i")), true, true, false},
     {facet(R"("range_facet":{"field":"bucket_i","start":0,"end":9,"gap":2,"mincount":0)", stats("x_i")), true, true, false},
     {facet(R"("range_facet":{"field":"bucket_i","start":1,"end":6,"gap":1)", stats("y_d"), "x_i:[0 TO *]"), true, true, false},
     {facet(R"("range_facet":{"field":"tags_is","start":0,"end":4,"gap":1)", stats("x_i")), true, true, false},
