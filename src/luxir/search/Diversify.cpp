@@ -16,7 +16,7 @@ api::Collapse diversifyKeySpec(const api::TopDocs& spec) {
   api::Collapse keys;
   keys.field = cap.field;
   keys.owner = cap.owner;
-  keys.missing = cap.missing;
+  keys.missing = cap.missing.value_or(api::Collapse_::MissingPolicy::EXPAND);
   return keys;
 }
 

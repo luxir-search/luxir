@@ -37,7 +37,7 @@ protected:
       top.document_format = format;
       for (const auto& [key, row] : top.row_ops) {
         auto& inner = const_cast<api::TopDocs&>(std::get<api::TopDocs>(row->kind));
-        if (inner.document_format == api::DocFormat::DEFAULT) inner.document_format = format;
+        if (inner.document_format.value_or(api::DocFormat::DEFAULT) == api::DocFormat::DEFAULT) inner.document_format = format;
       }
     }
     req->execute(1); EXPECT_OK(req);

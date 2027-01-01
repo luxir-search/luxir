@@ -1432,7 +1432,7 @@ private:
         const api::Val* whole = tryWholeVarValue();
         member = whole != nullptr ? whole : allocVal(parseRawText(fn));
       }
-    } else if constexpr (std::is_same_v<T, std::string_view>) {
+    } else if constexpr (std::is_same_v<T, std::string_view> || std::is_same_v<T, std::optional<std::string_view>>) {
       member = argName == expr::valueExprArg(fn) ? parseRawText(fn) : parseMainText(fn, argName);
     } else {
       fail(argPos, fmt::format("{}() does not take a positional argument", fn));

@@ -5514,7 +5514,7 @@ protected:
       int64_t limit = facetOp.limit.value_or(0);
       bool hasMin = facetOp.mincount.has_value();
       int64_t mincount = hasMin ? std::max<int64_t>(*facetOp.mincount, 1) : 1;
-      bool includeMissing = facetOp.missing;
+      bool includeMissing = facetOp.missing.value_or(false);
 
       bool isIntField = fieldName.ends_with("_i") || fieldName.ends_with("_is")
           || fieldName.ends_with("_dt");
@@ -5654,7 +5654,7 @@ protected:
         out.rangePairs.push_back({start + k * gap, std::min(start + (k + 1) * gap, end)});
         out.counts.push_back(count);
       }
-      if (rf.missing) out.missing = missingCount;
+      if (rf.missing.value_or(false)) out.missing = missingCount;
       return out;
     }
   };
@@ -6159,7 +6159,7 @@ public:
               ASSERT_EQ(actual.counts.size(), expected.counts.size()) << "counts size: " << ctx;
               for (int i = 0; i < (int)expected.counts.size(); i++)
                 EXPECT_EQ(actual.counts[i], expected.counts[i]) << "count " << i << ": " << ctx;
-              if (ff.missing) { EXPECT_EQ(actual.missing.value_or(0), expected.missing.value_or(0)) << "missing: " << ctx; }
+              if (ff.missing.value_or(false)) { EXPECT_EQ(actual.missing.value_or(0), expected.missing.value_or(0)) << "missing: " << ctx; }
               // avg() sub-op result: one typed Val per returned bucket.
               for (const auto& [opName, subPtr] : ff.ops) {
                 const auto& sub = *subPtr;
@@ -6225,7 +6225,7 @@ public:
                     ASSERT_EQ(af.counts.size(), ef.counts.size()) << "range counts size: " << ctx;
                     for (int i = 0; i < (int)ef.counts.size(); i++)
                       EXPECT_EQ(af.counts[i], ef.counts[i]) << "range count " << i << ": " << ctx;
-                    if (std::get<luxir::api::RangeFacet>(op.kind).missing) { EXPECT_EQ(af.missing.value_or(0), ef.missing.value_or(0)) << "range missing: " << ctx; }
+                    if (std::get<luxir::api::RangeFacet>(op.kind).missing.value_or(false)) { EXPECT_EQ(af.missing.value_or(0), ef.missing.value_or(0)) << "range missing: " << ctx; }
                   } else if (const auto* topDocs = std::get_if<luxir::api::TopDocs>(&op.kind)) {
                     ASSERT_TRUE(actualOps.contains(name) && actualOps.at(name)->docList()) << "actual docs missing: " << path + nameStr << "\n" << req->toString();
                     ASSERT_TRUE(expectedOps.contains(nameStr) && expectedOps.at(nameStr).isDocList) << "expected docs missing: " << path + nameStr;
@@ -6654,9 +6654,6 @@ TEST_F(FacetTest, selectedValidationIsParseTime) {
         << req->errorMsg();
   };
 
-  expectError(R"({"limit":0,"ops":{"f":{"field_facet":{
-    "field":"brand_s","selection_mode":"all"}}}})",
-      "selection_mode requires nonempty selected");
   expectError(R"({"limit":0,"ops":{"f":{"field_facet":{
     "field":"brand_s","selected":[null]}}}})",
       "selected[0] must not be null");

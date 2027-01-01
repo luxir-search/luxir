@@ -183,7 +183,7 @@ struct SourceNormalization {
   std::optional<double> max;
   std::optional<double> scale;
   std::optional<double> midpoint;
-  LinearFusion_::Normalization normalization = LinearFusion_::Normalization::MIN_MAX;
+  std::optional<LinearFusion_::Normalization> normalization = {};
 };
 struct LinearFusion {
   using Normalization = luxir::api::LinearFusion_::Normalization;
@@ -195,9 +195,9 @@ struct LinearFusion {
   std::optional<double> midpoint;
   std::optional<double> missing_value;
   map_view<std::string_view, ::hpp_proto::indirect_view<SourceNormalization>> per_source;
-  Normalization normalization = Normalization::MIN_MAX;
-  Combination combination = Combination::SUM;
-  Missing missing = Missing::ZERO;
+  std::optional<Normalization> normalization = {};
+  std::optional<Combination> combination = {};
+  std::optional<Missing> missing = {};
 };
 struct CalendarGap {
   using Unit = luxir::api::CalendarGap_::Unit;
@@ -1443,22 +1443,22 @@ struct Filter {
 };
 struct Collapse {
   std::span<const std::string_view> field;
-  Collapse_::MissingPolicy missing = Collapse_::MissingPolicy::EXPAND;
+  std::optional<Collapse_::MissingPolicy> missing = {};
   std::span<const SortSpec> head_sort;
   std::span<const SortSpec> sort;
-  bool get_count = false;
+  std::optional<bool> get_count = {};
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> ops;
   std::string_view owner;
 };
 struct Diversify {
   std::span<const std::string_view> field;
-  Collapse_::MissingPolicy missing = Collapse_::MissingPolicy::EXPAND;
+  std::optional<Collapse_::MissingPolicy> missing = {};
   std::optional<int64_t> max_per_key;
   std::string_view owner;
 };
 struct MatchedQueries {
   std::span<const std::string_view> names;
-  bool scores = false;
+  std::optional<bool> scores = {};
 };
 namespace Highlight_ {
 enum class Format { TAGGED = 0, PARTS = 1 };
@@ -1472,7 +1472,7 @@ struct Highlight {
   std::optional<std::string_view> pre_tag;
   std::optional<std::string_view> post_tag;
   std::optional<bool> escape_html;
-  Format format = Format::TAGGED;
+  std::optional<Format> format = {};
 };
 namespace Pin_ {
 enum class Ignore { NONE = 0, SELECTIONS = 1, FILTERS = 2 };
@@ -1487,18 +1487,18 @@ struct TopDocs {                                                 // all indirect
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> row_ops;
   ::hpp_proto::optional_indirect_view<Query> query;
   std::span<const Filter> filter;
-  int64_t offset = 0;
+  std::optional<int64_t> offset = {};
   std::optional<std::int64_t> limit;
   std::optional<std::int64_t> count_limit;
   std::span<const std::string_view> fields;
   std::span<const SortSpec> sort;
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> ops;
   std::optional<float> min_score;
-  int32_t batch_size = 0;
+  std::optional<int32_t> batch_size = {};
   ::hpp_proto::optional_indirect_view<Collapse> collapse;
   ::hpp_proto::optional_indirect_view<Diversify> diversify;
-  DocFormat document_format = DocFormat::DEFAULT;                // align 4 (enum)
-  bool get_scores = false;
+  std::optional<DocFormat> document_format = {};                // align 4 (enum)
+  std::optional<bool> get_scores = {};
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> decorate;
   ::hpp_proto::optional_indirect_view<MatchedQueries> matched_queries;
   ::hpp_proto::optional_indirect_view<Highlight> highlight;
@@ -1511,19 +1511,19 @@ struct Fusion {                                                  // needs TopDoc
   std::span<const Filter> filter;
   std::optional<std::int64_t> limit;
   std::optional<std::int64_t> count_limit;
-  int64_t offset = 0;
+  std::optional<int64_t> offset = {};
   std::span<const std::string_view> fields;
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> ops;
   map_view<std::string_view, double> weights;
   ::hpp_proto::optional_indirect_view<Collapse> collapse;
   std::variant<std::monostate, RrfFusion, LinearFusion> method;  // align 4
-  int32_t batch_size = 0;
-  DocFormat document_format = DocFormat::DEFAULT;                // align 4 (enum)
-  bool get_scores = false;
+  std::optional<int32_t> batch_size = {};
+  std::optional<DocFormat> document_format = {};                // align 4 (enum)
+  std::optional<bool> get_scores = {};
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> decorate;
   ::hpp_proto::optional_indirect_view<MatchedQueries> matched_queries;
   ::hpp_proto::optional_indirect_view<Highlight> highlight;
-  bool explain_sources = false;
+  std::optional<bool> explain_sources = {};
 };
 struct Domain {
   std::optional<std::string_view> replay;
@@ -1541,8 +1541,8 @@ struct TermFilter {
   std::string_view exclude_regex;
   ::hpp_proto::optional_indirect_view<Val> include;
   ::hpp_proto::optional_indirect_view<Val> exclude;
-  uint32_t partition = 0;
-  uint32_t num_partitions = 0;
+  std::optional<uint32_t> partition = {};
+  std::optional<uint32_t> num_partitions = {};
 };
 
 struct FieldFacet {
@@ -1556,9 +1556,9 @@ struct FieldFacet {
   ::hpp_proto::optional_indirect_view<Val> selected;
   std::optional<TermFilter> term_filter;
   ::hpp_proto::optional_indirect_view<Val> after;
-  SelectionMode selection_mode = SelectionMode::ANY;
-  bool missing = false;
-  bool sum_other_counts = false;
+  std::optional<SelectionMode> selection_mode = {};
+  std::optional<bool> missing = {};
+  std::optional<bool> sum_other_counts = {};
 };
 struct QueryBucket {
   std::string_view name;
@@ -1570,7 +1570,7 @@ struct QueryFacet {
   std::span<const QueryBucket> buckets;
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> ops;
   ::hpp_proto::optional_indirect_view<Val> selected;
-  SelectionMode selection_mode = SelectionMode::ANY;
+  std::optional<SelectionMode> selection_mode = {};
 };
 struct SearchRequest {
   std::string_view request_id;
@@ -1695,9 +1695,9 @@ struct RangeFacet {                                             // needs Val,Cal
   std::string_view time_zone;
   ::hpp_proto::optional_indirect_view<Val> selected;
   ::hpp_proto::optional_indirect_view<Val> origin;
-  SelectionMode selection_mode = SelectionMode::ANY;
-  RangeFacet_::Bounds bounds = RangeFacet_::Bounds::EXPLICIT;
-  bool missing = false;
+  std::optional<SelectionMode> selection_mode = {};
+  std::optional<RangeFacet_::Bounds> bounds = {};
+  std::optional<bool> missing = {};
 };
 struct CompositeSource {                                        // needs Val,CalendarGap
   using SortDir = luxir::api::SortSpec_::SortDir;
@@ -1842,7 +1842,7 @@ struct Typos {
 };
 struct Qualifier {
   std::span<const WeightedField> fields;
-  bool filter = false;
+  std::optional<bool> filter = {};
   std::optional<Typos> typos = {};
   std::optional<bool> greedy = {};
 };
@@ -1871,14 +1871,14 @@ struct SimpleField {
 };
 struct SimpleQuery {                                           // needs Qualifier,Typos
   using Operator = luxir::api::Match_::Operator;
-  std::string_view q;
+  std::optional<std::string_view> q = {};
   std::span<const SimpleField> fields;
   map_view<std::string_view, Qualifier> qualifiers;
-  std::string_view analyzer;
+  std::optional<std::string_view> analyzer = {};
   std::optional<Typos> typos;
   std::optional<Proximity> proximity = {};
   Operator operator_ = Operator::OPERATOR_UNSPECIFIED;
-  int32_t min_match = 0;
+  std::optional<int32_t> min_match = {};
   std::optional<bool> spacing = {};
   std::optional<ArrStr> optional_between = {};
 };
@@ -1933,9 +1933,9 @@ struct InstantFactors {
 };
 struct InstantQuery {                                          // needs Qualifier,Typos,Relax,InstantPrefix
   using Operator = luxir::api::Match_::Operator;
-  std::string_view q;
+  std::optional<std::string_view> q = {};
   std::span<const InstantField> fields;
-  std::string_view analyzer;
+  std::optional<std::string_view> analyzer = {};
   map_view<std::string_view, Qualifier> qualifiers;
   std::span<const Popularity> popularity;
   std::span<const Recency> recency;

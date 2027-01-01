@@ -205,12 +205,12 @@ public:
         if (qualifier.fields.empty()) {
           if (qualifier.greedy.value_or(false) && !name.contains('*')) {
             const auto* target = fieldFor(name, OpClass::SEARCH);
-            checkGreedy(qualifier, target && (qualifier.filter || !canScore(target)) && greedyField(*target));
+            checkGreedy(qualifier, target && (qualifier.filter.value_or(false) || !canScore(target)) && greedyField(*target));
           }
           if (typos) {
             const auto* target = name.contains('*') ? nullptr : fieldFor(name, OpClass::SEARCH);
-            if (target && (qualifier.filter || !canScore(target))) checkFilterTypos(std::span(&target, 1));
-            else if (!qualifier.filter) {
+            if (target && (qualifier.filter.value_or(false) || !canScore(target))) checkFilterTypos(std::span(&target, 1));
+            else if (!qualifier.filter.value_or(false)) {
               const auto* listed = target ? settingsOf(*target) : nullptr;
               checkFactorOrder(&*qualifier.typos, listed ? listed->spacing : std::nullopt);
             }
@@ -676,7 +676,7 @@ private:
       throw std::runtime_error("a name with 'fields' must not be empty, start with '+', '-' or '|', or "
                                "contain a space, a double quote, '*', ':', '(', ')' or '\\'");
     }
-    bool filter = qualifier.filter || std::ranges::none_of(qualifier.fields, [&](const api::WeightedField& f) {
+    bool filter = qualifier.filter.value_or(false) || std::ranges::none_of(qualifier.fields, [&](const api::WeightedField& f) {
       return canScore(&resolver().resolve(f.field, OpClass::SEARCH));
     });
     auto fields = filter ? filterFields(qualifier.fields) : textFields(qualifier.fields);
@@ -1958,7 +1958,7 @@ private:
       field.synonyms = specified->synonyms;
       field.prefixLengthWeight = specified->prefixLengthWeight;
     }
-    bool filter = qualifier->filter || !canScore(target);
+    bool filter = qualifier->filter.value_or(false) || !canScore(target);
     std::optional<FieldTypoPolicy> typos;
     if (qualifier->typos) {
       // A pattern also lets fields be typed that have no closest values.
@@ -1988,7 +1988,7 @@ private:
       warnPresence(name);
       return {};
     }
-    return {node(message(exists(name))), qualifier->filter || !canScore(fieldFor(name, OpClass::SEARCH))};
+    return {node(message(exists(name))), qualifier->filter.value_or(false) || !canScore(fieldFor(name, OpClass::SEARCH))};
   }
 
   Lowered hasValue(std::string_view name, const Binding& own) {

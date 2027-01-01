@@ -112,7 +112,7 @@ std::vector<ExtraColumn> SearchOp::rowColumns() {
         if (op.requirements.needsCount()) {
           result.found = found;
         }
-        result.offset = op.topDocsProto.offset;
+        result.offset = op.topDocsProto.offset.value_or(0);
         selected.clear();
         selectedScores.clear();
         auto select = [&](auto hits) {
@@ -137,10 +137,10 @@ std::vector<ExtraColumn> SearchOp::rowColumns() {
           });
           fields = op.rowFields;
         }
-        auto placement = op.topDocsProto.document_format;
+        auto placement = op.topDocsProto.document_format.value_or(api::DocFormat::DEFAULT);
         if (placement == api::DocFormat::DEFAULT) placement = op.req.docFormatDefault;
         loadDocuments(response, target, selected, fields, result, memory,
-            {op.flags, {}, placement, fields.size() + 1, 0, op.topDocsProto.get_scores, &memory},
+            {op.flags, {}, placement, fields.size() + 1, 0, op.topDocsProto.get_scores.value_or(false), &memory},
             [&](int64_t i) { return selectedScores[(size_t)i]; }, scratch);
         previous = bounds;
         previousValue = values[row];

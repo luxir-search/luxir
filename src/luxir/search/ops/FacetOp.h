@@ -532,7 +532,7 @@ protected:
 public:
   void init() override {
     FacetReq::init();
-    otherCount = fieldFacet.sum_other_counts;
+    otherCount = fieldFacet.sum_other_counts.value_or(false);
     resolveSortKeys();
     if (countDistinct != nullptr) {
       // Distinct counting feeds result children with ordinary bucket document

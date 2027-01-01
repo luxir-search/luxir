@@ -425,10 +425,6 @@ void readQueryFacetBuckets(
         return bool(ctx.error);
       },
       [](auto &, auto &) {});
-  if (!bool(ctx.error) && buckets.empty()) {
-    ctx.error = error_code::syntax_error;
-    ctx.custom_error_message = "query_facet buckets must be nonempty";
-  }
 }
 
 template <>
@@ -478,10 +474,6 @@ struct from<JSON, luxir::api::QueryFacet> {
           return bool(ctx.error);
         },
         [](auto &, auto &) {});
-    if (!bool(ctx.error) && !sawBuckets) {
-      ctx.error = error_code::missing_key;
-      ctx.custom_error_message = "query_facet requires buckets";
-    }
   }
 };
 
@@ -490,37 +482,47 @@ struct to<JSON, luxir::api::QueryFacet> {
   template <auto Opts, class B>
   static void op(const luxir::api::QueryFacet &value, is_context auto &ctx,
                  B &b, auto &ix) noexcept {
-    dump<"{\"buckets\":{" >(b, ix);
-    for (size_t i = 0; i < value.buckets.size(); i++) {
-      if (i != 0) dump<','>(b, ix);
-      serialize<JSON>::template op<Opts>(value.buckets[i].name, ctx, b, ix);
+    dump<'{'>(b, ix);
+    char separator = 0;
+    auto member = [&](std::string_view name) {
+      if (separator) dump<','>(b, ix);
+      separator = ',';
+      serialize<JSON>::template op<Opts>(name, ctx, b, ix);
       dump<':'>(b, ix);
-      if (value.buckets[i].query.has_value()) {
-        serialize<JSON>::template op<Opts>(
-            *value.buckets[i].query, ctx, b, ix);
-      } else {
-        dump<"null">(b, ix);
+    };
+    if (!value.buckets.empty()) {
+      member("buckets");
+      dump<'{'>(b, ix);
+      for (size_t i = 0; i < value.buckets.size(); i++) {
+        if (i != 0) dump<','>(b, ix);
+        serialize<JSON>::template op<Opts>(value.buckets[i].name, ctx, b, ix);
+        dump<':'>(b, ix);
+        if (value.buckets[i].query.has_value()) {
+          serialize<JSON>::template op<Opts>(*value.buckets[i].query, ctx, b, ix);
+        } else {
+          dump<"null">(b, ix);
+        }
       }
+      dump<'}'>(b, ix);
     }
-    dump<'}'>(b, ix);
     if (!value.ops.empty()) {
-      dump<",\"ops\":" >(b, ix);
+      member("ops");
       serialize<JSON>::template op<Opts>(value.ops, ctx, b, ix);
     }
     if (value.selected.has_value()) {
-      dump<",\"selected\":" >(b, ix);
+      member("selected");
       serialize<JSON>::template op<Opts>(*value.selected, ctx, b, ix);
     }
-    if (value.selection_mode != luxir::api::SelectionMode::ANY) {
-      dump<",\"selection_mode\":" >(b, ix);
-      serialize<JSON>::template op<Opts>(value.selection_mode, ctx, b, ix);
+    if (value.selection_mode.has_value()) {
+      member("selection_mode");
+      serialize<JSON>::template op<Opts>(value.selection_mode.value_or(luxir::api::SelectionMode::ANY), ctx, b, ix);
     }
     if (value.count_unit) {
-      dump<",\"count_unit\":" >(b, ix);
+      member("count_unit");
       serialize<JSON>::template op<Opts>(*value.count_unit, ctx, b, ix);
     }
     if (value.count_distinct) {
-      dump<",\"count_distinct\":" >(b, ix);
+      member("count_distinct");
       serialize<JSON>::template op<Opts>(*value.count_distinct, ctx, b, ix);
     }
     dump<'}'>(b, ix);
@@ -2036,11 +2038,6 @@ struct from<JSON, luxir::api::Collapse> {
       }
     };
     if ((char)*it == '"') {
-      value.missing = luxir::api::Collapse_::MissingPolicy::EXPAND;
-      value.head_sort = {};
-      value.sort = {};
-      value.get_count = false;
-      value.ops = {};
       readFields(it, end);
       return;
     }

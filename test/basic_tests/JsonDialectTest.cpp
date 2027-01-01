@@ -323,7 +323,7 @@ TEST(JsonDialect, FacetSelectionsUseLowercaseEnumNames) {
   const auto& fieldSelected = std::get<P::ArrStr>(fieldFacet.selected->kind).v;
   ASSERT_EQ(2u, fieldSelected.size());
   EXPECT_EQ("x", fieldSelected[0]);
-  EXPECT_EQ(P::SelectionMode::ALL, fieldFacet.selection_mode);
+  EXPECT_EQ(P::SelectionMode::ALL, fieldFacet.selection_mode.value_or(P::SelectionMode::ANY));
   std::string encoded;
   ASSERT_TRUE(P::write_json(field, encoded));
   EXPECT_TRUE(encoded.contains("\"selected\":[\"x\",\"y\"]"));
@@ -337,7 +337,7 @@ TEST(JsonDialect, FacetSelectionsUseLowercaseEnumNames) {
   const auto& rangeSelected = std::get<P::ArrInt>(rangeFacet.selected->kind).v;
   ASSERT_EQ(1u, rangeSelected.size());
   EXPECT_EQ(10, rangeSelected[0]);
-  EXPECT_EQ(P::SelectionMode::ANY, rangeFacet.selection_mode);
+  EXPECT_EQ(P::SelectionMode::ANY, rangeFacet.selection_mode.value_or(P::SelectionMode::ANY));
 }
 
 TEST(JsonDialect, ValWritesUntagged) {

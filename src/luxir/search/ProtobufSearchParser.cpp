@@ -126,7 +126,7 @@ FusionOp::Normalizer resolveNormalizer(std::string_view fusionName, const std::s
     throw std::runtime_error(fusionPrefix(fusionName) + what + msg);
   };
   FusionOp::Normalizer n;
-  n.kind = spec.normalization;
+  n.kind = spec.normalization.value_or(api::LinearFusion::Normalization::MIN_MAX);
   if ((int)n.kind < (int)Normalization::MIN_MAX || (int)n.kind > (int)Normalization::SIGMOID) {
     fail(" has unsupported normalization " + std::to_string((int)n.kind));
   }
@@ -196,7 +196,7 @@ LinearCombination resolveCombination(std::string_view fusionName,
   auto fail = [&](const std::string& msg) {
     throw std::runtime_error(fusionPrefix(fusionName) + "linear" + msg);
   };
-  LinearCombination resolved{linear.combination, linear.missing, 0};
+  LinearCombination resolved{linear.combination.value_or(Combination::SUM), linear.missing.value_or(Missing::ZERO), 0};
   if ((int)resolved.combination < (int)Combination::SUM
       || (int)resolved.combination > (int)Combination::HARMONIC_MEAN) {
     fail(" has unsupported combination " + std::to_string((int)resolved.combination));
@@ -976,11 +976,11 @@ public:
   }
 
   template<typename Facet>
-  void validateSelectionEnvelope(std::string_view facetName,
+  bool validateSelectionEnvelope(std::string_view facetName,
                                  const Facet& facetReq,
                                  OpsPlacement placement) {
-    if (facetReq.selection_mode != api::SelectionMode::ANY
-        && facetReq.selection_mode != api::SelectionMode::ALL) {
+    auto selectionMode = facetReq.selection_mode.value_or(api::SelectionMode::ANY);
+    if (selectionMode != api::SelectionMode::ANY && selectionMode != api::SelectionMode::ALL) {
       throw std::runtime_error("facet '" + std::string(facetName)
           + "': selection_mode must be ANY or ALL");
     }
@@ -990,13 +990,7 @@ public:
         ? ValueSequence(*facetReq.selected, valueName,
                         ValueSequence::NullError::MUST_NOT_BE_NULL)
         : ValueSequence();
-    if (selected.empty()) {
-      if (facetReq.selection_mode != api::SelectionMode::ANY) {
-        throw std::runtime_error("facet '" + std::string(facetName)
-            + "': selection_mode requires nonempty selected");
-      }
-      return;
-    }
+    if (selected.empty()) return false;
     if (placement != OpsPlacement::TOP_DOCS) {
       std::string location = placement == OpsPlacement::REQUEST_ROOT
           ? "request root"
@@ -1007,6 +1001,7 @@ public:
           + location
           + ": selected is only supported on facets directly inside TopDocs.ops");
     }
+    return true;
   }
 
   static std::string selectionValueText(const api::Val& value) {
@@ -1022,8 +1017,10 @@ public:
 
   CollapsePlan* resolveCollapse(const api::Collapse& spec, bool getNumber) {
     using Missing = luxir::api::Collapse_::MissingPolicy;
-    if (spec.missing != Missing::EXPAND && spec.missing != Missing::GROUP
-        && spec.missing != Missing::DROP) throw RequestError("invalid collapse.missing");
+    auto missing = spec.missing.value_or(Missing::EXPAND);
+    if (missing != Missing::EXPAND && missing != Missing::GROUP && missing != Missing::DROP) {
+      throw RequestError("invalid collapse.missing");
+    }
     if (spec.field.empty() && spec.owner.empty()) throw RequestError("collapse.field must not be empty");
     std::string ownerPath;
     if (!spec.owner.empty()) {
@@ -1036,7 +1033,7 @@ public:
       if (spec.owner != "/") ownerPath = ancestorPath(spec.owner, "owner");
     }
     auto* collapse = luxir::arenaCreate<CollapsePlan>(
-        req.arena, *view(), spec.missing, getNumber);
+        req.arena, *view(), missing, getNumber);
     std::unordered_set<std::string> resolved;
     for (std::string_view name : spec.field) {
       auto field = parseView.fields.resolveLocal(name, OpClass::VALUE);
@@ -1092,7 +1089,7 @@ public:
       }
     }
     if (facetReq.count_distinct) {
-      if (facetReq.count_distinct->get_count || !facetReq.count_distinct->head_sort.empty()
+      if (facetReq.count_distinct->get_count.value_or(false) || !facetReq.count_distinct->head_sort.empty()
           || !facetReq.count_distinct->sort.empty()
           || !facetReq.count_distinct->ops.empty()) {
         throw RequestError("count_distinct accepts only field and missing");
@@ -1133,12 +1130,14 @@ public:
                                       const ResolvedFieldHandle& target,
                                       const luxir::api::TermFilter& termFilter) {
     std::string context = std::format("facet '{}': term_filter", facetName);
-    if (termFilter.num_partitions == 0 && termFilter.partition != 0) {
+    auto partition = termFilter.partition.value_or(0);
+    auto numPartitions = termFilter.num_partitions.value_or(0);
+    if (numPartitions == 0 && partition != 0) {
       throw RequestError(context + ": partition requires num_partitions");
     }
-    if (termFilter.num_partitions != 0 && termFilter.partition >= termFilter.num_partitions) {
+    if (numPartitions != 0 && partition >= numPartitions) {
       throw RequestError(std::format("{}: partition {} must be less than num_partitions {}",
-                                     context, termFilter.partition, termFilter.num_partitions));
+                                     context, partition, numPartitions));
     }
     QueryBuilder builder(req.requestPool, *req.schema, coerceContext(*req.timeZone),
                          facetName, &req.record->warnings, &parseView.fields);
@@ -1193,8 +1192,8 @@ public:
       auto exclude = within("exclude", [&] { return normalize(*termFilter.exclude, "exclude"); });
       if (exclude) spec.exclude = std::move(*exclude);
     }
-    spec.partition = termFilter.partition;
-    spec.numPartitions = termFilter.num_partitions;
+    spec.partition = partition;
+    spec.numPartitions = numPartitions;
     return spec;
   }
 
@@ -1206,8 +1205,8 @@ public:
                                            Canonical&& canonicalValues) {
     std::string context = std::format("facet '{}': term_filter", facetName);
     if (!termFilter.prefix.empty() || !termFilter.regex.empty()
-        || !termFilter.exclude_regex.empty() || termFilter.num_partitions != 0
-        || termFilter.partition != 0) {
+        || !termFilter.exclude_regex.empty() || termFilter.num_partitions.value_or(0) != 0
+        || termFilter.partition.value_or(0) != 0) {
       throw RequestError(context + ": numeric fields accept only include and exclude");
     }
     auto values = [&](const api::Val& value, std::string_view name) -> std::optional<std::vector<int64_t>> {
@@ -1413,7 +1412,7 @@ public:
     if (facetReq.mincount.has_value()) {
       minCount = *facetReq.mincount;
     }
-    bool missing = facetReq.missing;
+    bool missing = facetReq.missing.value_or(false);
 
     // Resolve everything that could throw here in the parser and pass the
     // results into the op ctors (see TopDocsReq's ctor comment).
@@ -1582,17 +1581,20 @@ public:
   FacetReq* createRangeFacetReq(
       std::string_view facetName, const luxir::api::RangeFacet& facetReq,
       OpsPlacement placement) {
-    validateSelectionEnvelope(facetName, facetReq, placement);
+    bool hasSelection = validateSelectionEnvelope(facetName, facetReq, placement);
     const CollapsePlan* measure = resolveMeasure(facetReq);
     const auto& target = parseView.fields.resolveLocal(facetReq.field, OpClass::VALUE, std::format("facet '{}'", facetName));
     auto facetField = api::build::arenaStr(req.requestPool, target.physicalName);
-    bool dataBounds = facetReq.bounds == api::RangeFacet_::Bounds::DATA;
-    if (!dataBounds && facetReq.bounds != api::RangeFacet_::Bounds::EXPLICIT) {
+    bool missing = facetReq.missing.value_or(false);
+    using Bounds = api::RangeFacet_::Bounds;
+    auto bounds = facetReq.bounds.value_or(Bounds::EXPLICIT);
+    bool dataBounds = bounds == Bounds::DATA;
+    if (!dataBounds && bounds != Bounds::EXPLICIT) {
       throw std::runtime_error("facet '" + std::string(facetName)
           + "': bounds must be EXPLICIT or DATA");
     }
     if (dataBounds) {
-      if (facetReq.selected.has_value()) {
+      if (hasSelection) {
         throw std::runtime_error("facet '" + std::string(facetName)
             + "': selected is not supported with bounds DATA");
       }
@@ -1766,7 +1768,7 @@ public:
       if (dataBounds) {
         auto* facet = luxir::arenaCreate<IntFacetRangeReq>(req.arena, req, view(),
             facetField, facetName, std::move(grid), encodedStart, encodedEnd,
-            minCount, facetReq.missing);
+            minCount, missing);
         configureMeasure(*facet, measure);
         return facet;
       }
@@ -1780,7 +1782,7 @@ public:
       auto* facet = luxir::arenaCreate<IntFacetRangeReq>(
           req.arena, req, view(), facetField, facetName, parsed.values,
           parsed.affine, parsed.affineGap, minCount,
-          facetReq.missing, selected, parsed.runs);
+          missing, selected, parsed.runs);
       configureMeasure(*facet, measure);
       return facet;
     }
@@ -1820,7 +1822,7 @@ public:
     if (dataBounds) {
       auto* facet = luxir::arenaCreate<IntFacetRangeReq>(req.arena, req, view(),
           facetField, facetName, std::move(grid), givenStart, givenEnd,
-          minCount, facetReq.missing);
+          minCount, missing);
       configureMeasure(*facet, measure);
       return facet;
     }
@@ -1833,7 +1835,7 @@ public:
     auto* facet = luxir::arenaCreate<IntFacetRangeReq>(
         req.arena, req, view(), facetField, facetName, parsed.values,
         parsed.affine, parsed.affineGap, minCount,
-        facetReq.missing, selected, parsed.runs);
+        missing, selected, parsed.runs);
     configureMeasure(*facet, measure);
     return facet;
   }
@@ -2418,7 +2420,8 @@ public:
                 .selectedBuckets = {}});
 
         std::span<const std::string_view> exceptOps;
-        if (fieldProto->selection_mode == api::SelectionMode::ANY) {
+        bool anySelection = fieldProto->selection_mode.value_or(api::SelectionMode::ANY) == api::SelectionMode::ANY;
+        if (anySelection) {
           auto except = req.requestPool.make_span<std::string_view>(1);
           except[0] = key;
           exceptOps = except;
@@ -2434,7 +2437,7 @@ public:
           clauses[i] = builder.createAnyOfQuery(canonical.element(i));
           if (visible) skipCount(SkipStats::selectionValueFiltersPlanned);
         }
-        add(clauses, exceptOps, visible, fieldProto->selection_mode == api::SelectionMode::ANY);
+        add(clauses, exceptOps, visible, anySelection);
         continue;
       }
 
@@ -2458,7 +2461,8 @@ public:
         auto indexes = range.selectedBucketIndexes();
         auto fences = range.bucketFences();
         std::span<const std::string_view> exceptOps;
-        if (rangeProto->selection_mode == api::SelectionMode::ANY) {
+        bool anySelection = rangeProto->selection_mode.value_or(api::SelectionMode::ANY) == api::SelectionMode::ANY;
+        if (anySelection) {
           auto except = req.requestPool.make_span<std::string_view>(1);
           except[0] = key;
           exceptOps = except;
@@ -2476,7 +2480,7 @@ public:
               range.fieldName, fences[bucket], fences[bucket + 1] - 1);
           if (visible) skipCount(SkipStats::selectionValueFiltersPlanned);
         }
-        add(clauses, exceptOps, visible, rangeProto->selection_mode == api::SelectionMode::ANY);
+        add(clauses, exceptOps, visible, anySelection);
         continue;
       }
 
@@ -2486,7 +2490,8 @@ public:
       assert(inserted);
       if (plan.selectedBuckets.empty()) continue;
       std::span<const std::string_view> exceptOps;
-      if (queryProto->selection_mode == api::SelectionMode::ANY) {
+      bool anySelection = queryProto->selection_mode.value_or(api::SelectionMode::ANY) == api::SelectionMode::ANY;
+      if (anySelection) {
         auto except = req.requestPool.make_span<std::string_view>(1);
         except[0] = key;
         exceptOps = except;
@@ -2503,7 +2508,7 @@ public:
         clauses[i] = plan.bucketQueries[plan.selectedBuckets[i]];
         if (visible) skipCount(SkipStats::selectionValueFiltersPlanned);
       }
-      add(clauses, exceptOps, visible, queryProto->selection_mode == api::SelectionMode::ANY);
+      add(clauses, exceptOps, visible, anySelection);
     }
     return derived;
   }
@@ -2848,7 +2853,7 @@ public:
         const auto& collapse = *topDocsReq.collapse;
         if (!collapse.head_sort.empty()) unsupported = "pins are not supported with collapse.head_sort";
         else if (!collapse.sort.empty()) unsupported = "pins are not supported with collapse.sort";
-        else if (collapse.get_count || !collapse.ops.empty())
+        else if (collapse.get_count.value_or(false) || !collapse.ops.empty())
           unsupported = "pins are not supported with collapse member replay (get_count or ops)";
       }
       if (!unsupported.empty()) throw RequestError(std::format("top_docs '{}': {}", name, unsupported));
@@ -2893,7 +2898,7 @@ public:
     if (topDocsReq.collapse) {
       if (placement == TopDocsPlacement::FUSION_SOURCE) {
         const auto& spec = *topDocsReq.collapse;
-        if (!spec.head_sort.empty() || !spec.sort.empty() || spec.get_count || !spec.ops.empty()) {
+        if (!spec.head_sort.empty() || !spec.sort.empty() || spec.get_count.value_or(false) || !spec.ops.empty()) {
           throw RequestError("fusion source '" + std::string(name)
               + "': collapse supports only field and missing; head_sort, sort, get_count and ops"
                 " require source finalization");
@@ -2955,7 +2960,7 @@ public:
     if (placement == TopDocsPlacement::ROW_OP) refuseMatchKeys(topDocsReq.fields, "row_ops lists");
     else if (placement != TopDocsPlacement::FUSION_SOURCE) matchKeys->useIn(topDocsReq.fields);
     Query* resultQuery = topDocsReq.query || selectedRows ? query : nullptr;
-    int64_t offset = topDocsReq.offset;
+    int64_t offset = topDocsReq.offset.value_or(0);
     if (offset < 0) {
       throw std::runtime_error(
           "top_docs '" + std::string(name) + "': offset must be >= 0");
@@ -3195,7 +3200,7 @@ public:
     // plan consumes score (default ranking, SCORE, or a score-dependent EXPR).
     int32_t requestFlags = 0;
     if (requirements.needRankedDocs && (placement != TopDocsPlacement::ROW_OP || topDocsReq.query || selectedRows)
-        && (topDocsReq.get_scores || parsedSorts.rankNeedsScores
+        && (topDocsReq.get_scores.value_or(false) || parsedSorts.rankNeedsScores
             || (headSort && headSort->rankNeedsScores)
             || (pins && std::ranges::contains(topDocsReq.fields, std::string_view("_score_"))))) {
       requestFlags |= Query::NEED_SCORES;
@@ -3298,7 +3303,7 @@ public:
         addNamedQueries(qr->decorators,
             matchedClauses(*topDocsReq.matched_queries, *names,
                 [&](const api::TopDocs*) { return std::span<const ParsedFilter>(filters); }, {}),
-            topDocsReq.matched_queries->scores);
+            topDocsReq.matched_queries->scores.value_or(false));
       }
       if (topDocsReq.highlight) addHighlight(qr->decorators, *topDocsReq.highlight, qr->planning, name);
       if (!qr->decorators.empty()) req.addMaterializationStep<&TopDocsReq::bindDecorators>(*qr);
@@ -3470,7 +3475,7 @@ public:
       enclosingCollapse = collapse;
       inheritedFacetMeasure = collapse;
     }
-    int64_t offset = fusionProto.offset;
+    int64_t offset = fusionProto.offset.value_or(0);
     if (offset < 0) {
       throw std::runtime_error(fusionPrefix(name) + "offset must be >= 0");
     }
@@ -3503,7 +3508,7 @@ public:
       normalizers = resolveSourceNormalizers(name, *linear, sourceNames);
       combination = resolveCombination(name, *linear);
     }
-    if (fusionProto.explain_sources && fusionProto.row_ops.contains(FusionOp::SOURCES_COLUMN)) {
+    if (fusionProto.explain_sources.value_or(false) && fusionProto.row_ops.contains(FusionOp::SOURCES_COLUMN)) {
       throw std::runtime_error(fusionPrefix(name) + "row_ops '"
           + std::string(FusionOp::SOURCES_COLUMN) + "' conflicts with explain_sources");
     }
@@ -3601,7 +3606,7 @@ public:
       };
       addNamedQueries(fusion->decorators,
           matchedClauses(*fusionProto.matched_queries, fusionNames, filtersOf, sharedFilters),
-          fusionProto.matched_queries->scores);
+          fusionProto.matched_queries->scores.value_or(false));
     }
     if (fusionProto.highlight) {
       addHighlight(fusion->decorators, *fusionProto.highlight, fusion->sources.front()->planning, name);

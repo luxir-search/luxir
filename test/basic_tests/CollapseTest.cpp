@@ -822,10 +822,10 @@ TEST_F(CollapseTest, memberPagingWireAndRendering) {
   auto full = run("main", "*:*", collapse, -1, 0, -1, true, 1, R"("sort_i desc")");
   api::Collapse replacement;
   ASSERT_TRUE(api::read_json(replacement, collapse, full->mr));
-  ASSERT_TRUE(replacement.get_count);
+  ASSERT_TRUE(replacement.get_count.value_or(false));
   ASSERT_TRUE(api::read_json(replacement, R"("key_i")", full->mr));
   EXPECT_EQ("key_i", replacement.field[0]);
-  EXPECT_FALSE(replacement.get_count);
+  EXPECT_FALSE(replacement.get_count.value_or(false));
   EXPECT_TRUE(replacement.head_sort.empty());
   auto expected = enrichedRows(*full);
   auto jsonRows = renderSearchResponseBody(full->responses[0]->proto, true);
