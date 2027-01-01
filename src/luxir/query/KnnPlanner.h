@@ -50,8 +50,11 @@ struct KnnPlanner {
     // fold words and entry-none. PQ_LIST_SETUP counts precomputed L2 lists x subquantizers.
     // PQ_TABLE_DIM is seeded at EXACT_DIM cost, not fitted.
     // Open: IVF_REQUEST's shared 144 us remains unexplained by profiles.
-    // ONE_BIT_* and RABITQ_LIST_DIM price FAISS's distance computer, which
-    // extended codes keep. SCORER_* price RaBitQScorer on 1-bit codes. A scored
+    // ONE_BIT_* and RABITQ_LIST_DIM price FAISS's distance computer on the
+    // sign bits (query bits 0 or the forced fallback). SCORER_* price
+    // RaBitQScorer on the sign bits of every code width; EXTRA_BIT_* price
+    // FAISS's full score of an extended code. An extended list also builds
+    // FAISS's computer at its first gate survivor, which no unit prices. A scored
     // code costs a constant plus its dimensions: popcounts are cheap beside
     // reaching the code, so per-dimension units alone overprice wide vectors.
     // ENTRY_PQ and PQ's selectivity correction retain the coupled fit for
@@ -191,11 +194,11 @@ struct KnnPlanner {
     return std::clamp(std::max(fraction, request.minScanFraction), 0.0, 1.0);
   }
   static double arraySteps(int64_t card) { return (double)std::bit_width((uint64_t)std::max((int64_t)1, card)); }
-  static bool usesScorer(int32_t codeBits, int32_t queryBits, bool forceFaiss) {
-    return codeBits <= 1 && queryBits > 0 && !forceFaiss;
-  }
+  // Whether RaBitQScorer scores the sign bits of a list. Codes of any width
+  // start with them; extended codes then score gate survivors with FAISS.
+  static bool usesScorer(int32_t queryBits, bool forceFaiss) { return queryBits > 0 && !forceFaiss; }
   static bool usesScorer(const Segment& s) {
-    return s.codec == Codec::RABITQ && usesScorer(s.rabitqBits, s.rabitqQueryBits, s.forceFaissRaBitQ);
+    return s.codec == Codec::RABITQ && usesScorer(s.rabitqQueryBits, s.forceFaissRaBitQ);
   }
   static bool usesBlocks(const Segment& s) {
     return usesScorer(s) && s.rabitqBlocks && RaBitQScorer::blockKernel(s.rabitqQueryBits);
