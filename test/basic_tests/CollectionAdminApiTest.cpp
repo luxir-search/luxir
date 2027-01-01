@@ -589,7 +589,15 @@ TEST_F(CollectionAdminApiTest, renameAndSwapHttp) {
   auto renamed = post("/collections/_rename", R"({"from":"first","to":"third"})");
   ASSERT_EQ(200, renamed.result_int()) << renamed.body();
   EXPECT_EQ(first, node.getCollection("third"));
-  auto swapped = post("/collections/_swap", R"({"a":"third","b":"second"})");
+  ASSERT_EQ(200, post("/collections/third/_schema",
+      R"({"search_settings":{"shop":{"limit":8}},"synonyms":{"products":[["couch","sofa"]]}})").result_int());
+  auto refused = post("/collections/_swap", R"({"a":"third","b":"second"})");
+  EXPECT_EQ(409, refused.result_int()) << refused.body();
+  EXPECT_TRUE(refused.body().contains("settings_differ"));
+  EXPECT_TRUE(refused.body().contains("shop"));
+  EXPECT_TRUE(refused.body().contains("products"));
+  EXPECT_EQ(first, node.getCollection("third"));
+  auto swapped = post("/collections/_swap", R"({"a":"third","b":"second","allow_different_settings":true})");
   ASSERT_EQ(200, swapped.result_int()) << swapped.body();
   EXPECT_EQ(first, node.getCollection("second")); EXPECT_EQ(second, node.getCollection("third"));
   EXPECT_EQ(409, post("/collections/_rename", R"({"from":"second","to":"third"})").result_int());

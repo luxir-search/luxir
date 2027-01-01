@@ -26,6 +26,8 @@ void mergeSettings(TopDocs& stored, const TopDocs& request, std::pmr::memory_res
 void checkStoredSettings(const TopDocs& stored);
 // Gives every box that takes its text from the request a sample of one.
 void sampleSettingsQueries(TopDocs& stored, bool addRootBox, std::pmr::memory_resource& mr);
+bool sameSettings(const TopDocs& first, const TopDocs& second);
+bool sameSettings(const Synonyms& first, const Synonyms& second);
 
 using SearchOps = decltype(SearchRequest::ops);
 using SettingsLookup = std::function_ref<void(std::string_view, std::string_view, TopDocs&)>;

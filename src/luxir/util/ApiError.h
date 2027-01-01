@@ -106,6 +106,7 @@ inline constexpr const char* kNotWriter = "not_writer";
 inline constexpr const char* kEpochStale = "epoch_stale";
 
 inline constexpr const char* kSchemaGenerationConflict = "schema_generation_conflict";
+inline constexpr const char* kSettingsDiffer = "settings_differ";
 
 // The request as written cannot be served.
 class RequestError : public ApiError {

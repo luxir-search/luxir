@@ -20,6 +20,7 @@
 #include "luxir/search/WordRows.h"
 #include "luxir/search/ColumnCodes.h"
 #include "luxir/api/luxir_types.hpp"
+#include "luxir/api/settings_merge.h"
 #include "luxir/reader/IdFilter.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/store/CheckedDirFactory.h"
@@ -1816,7 +1817,40 @@ void Collections::publishMapping(std::string_view tenant,
   }
 }
 
-void Collections::changeNames(const CollectionId& from, const CollectionId& to, bool exchange) {
+static void checkSwapSettings(const Schema& first, const Schema& second) {
+  size_t count = 0;
+  std::string differences;
+  auto add = [&](std::string_view kind, std::string_view name) {
+    if (count++ >= 4) return;
+    if (!differences.empty()) differences += ", ";
+    differences += std::format("{} '{}'", kind, name);
+  };
+  if (first.searchSettings.empty() && second.searchSettings.empty()
+      && first.synonymSets.empty() && second.synonymSets.empty()) return;
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef a, b;
+  first.toProto(&a, arena);
+  second.toProto(&b, arena);
+  auto compare = [&](std::string_view kind, auto left, auto right) {
+    for (const auto& [name, value] : left) {
+      const auto* other = right.find(name);
+      if (!other || !api::sameSettings(value, *other)) add(kind, name);
+    }
+    for (const auto& [name, value] : right) {
+      if (!left.contains(name)) add(kind, name);
+    }
+  };
+  compare("search settings", a.search_settings, b.search_settings);
+  compare("synonym set", a.synonyms, b.synonyms);
+  if (count == 0) return;
+  if (count > 4) differences += std::format(", and {} more", count - 4);
+  throw ApiError(ErrorKind::FAILED_PRECONDITION, kSettingsDiffer,
+      "Collections differ in " + differences
+      + ". Write the ones to keep into both collections or pass allow_different_settings.");
+}
+
+void Collections::changeNames(const CollectionId& from, const CollectionId& to, bool exchange,
+                              bool allowDifferentSettings) {
   validate(from); validate(to);
   if (from.tenant != to.tenant || from == to) throw InvalidCollectionNameError("names must differ and belong to one tenant");
   Transition first(*this, std::min(from, to)), second(*this, std::max(from, to));
@@ -1829,6 +1863,7 @@ void Collections::changeNames(const CollectionId& from, const CollectionId& to, 
   if (!exchange && target) throw CollectionExistsError("destination collection already exists");
   if (auto reason = source->getUnavailableReason(); !reason.empty()) throw CollectionUnavailableError(reason);
   if (target) if (auto reason = target->getUnavailableReason(); !reason.empty()) throw CollectionUnavailableError(reason);
+  if (exchange && !allowDifferentSettings) checkSwapSettings(*source->getSchema(), *target->getSchema());
   std::map<std::string, std::shared_ptr<Collection>> next;
   for (const auto& entry : entries(from.tenant)) next.emplace(entry.id.name, entry.collection);
   next[to.name] = source;

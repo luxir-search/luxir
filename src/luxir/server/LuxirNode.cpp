@@ -421,9 +421,9 @@ void LuxirNode::renameCollection(const CollectionId& from, const CollectionId& t
   if (following() || config.read_only) throw ReadOnlyError("cannot rename collections on a read-only node or follower");
   collections_->rename(from, to);
 }
-void LuxirNode::swapCollections(const CollectionId& a, const CollectionId& b) {
+void LuxirNode::swapCollections(const CollectionId& a, const CollectionId& b, bool allowDifferentSettings) {
   if (following() || config.read_only) throw ReadOnlyError("cannot swap collections on a read-only node or follower");
-  collections_->swap(a, b);
+  collections_->swap(a, b, allowDifferentSettings);
 }
 std::vector<Collections::SplitPart> LuxirNode::splitCollection(const CollectionId& from, std::span<const CollectionId> to,
                                                               std::string_view key) {

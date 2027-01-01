@@ -142,7 +142,7 @@ static constexpr const char* kTooManyUpdates = "too_many_updates";
 // The HTTP status for a classified failure: the error's kind decides, except
 // for conditions with an HTTP idiom of their own.
 static http::status httpStatusFor(const ErrorInfo& info) {
-  if (info.code == "commit_incarnation_mismatch" || info.code == kSchemaGenerationConflict) {
+  if (info.code == "commit_incarnation_mismatch" || info.code == kSchemaGenerationConflict || info.code == kSettingsDiffer) {
     return http::status::conflict;
   }
   // A storage plugin's refusal of an update for the collection's writer
@@ -3012,7 +3012,7 @@ private:
       std::string out;
       std::optional<ErrorInfo> failure;
       try {
-        if constexpr (Swap) self->node_.swapCollections(first, second);
+        if constexpr (Swap) self->node_.swapCollections(first, second, state->request.allow_different_settings);
         else self->node_.renameCollection(first, second);
         Response response{first.name, second.name};
         if (!api::write_json(response, out)) throw std::runtime_error("failed to serialize collection mapping response");
