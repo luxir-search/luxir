@@ -326,7 +326,7 @@ private:
     }
     State settled = flush(s);
     int other = nextLiveSettled(settled, b0);
-    if (other != DEAD && other >= (int)lo && other <= (int)hi) {
+    if (other >= (int)lo && other <= (int)hi && (int)s.pendingLen + 1 == fuzzy_units::sequenceLength(s.pending[0])) {
       other = nextLiveSettled(settled, (int)hi + 1);
     }
     if (other != DEAD && (answer == DEAD || other < answer)) answer = other;

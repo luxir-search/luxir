@@ -386,6 +386,16 @@ TEST(LevenshteinAutomatonTest, SeeksIntoMultiByteTargets) {
   EXPECT_EQ(a.nextLiveByte(lead, 0xaa), LevenshteinAutomaton::DEAD);
 }
 
+TEST(LevenshteinAutomatonTest, SeeksIntoTruncatedSequence) {
+  Automaton am(bytes({0xe2, 0x82}), 0, false);
+  const auto& a = am.a;
+  auto lead = a.step(a.start(), 0xe2);
+  EXPECT_EQ(a.nextLiveByte(lead, 0x80), 0x82);
+  auto partial = a.step(lead, 0x82);
+  EXPECT_TRUE(a.isMatch(partial));
+  EXPECT_FALSE(a.isMatch(a.step(partial, 0xac)));
+}
+
 TEST(LevenshteinAutomatonTest, EdgeCases) {
   {
     Automaton am("", 1, false);
