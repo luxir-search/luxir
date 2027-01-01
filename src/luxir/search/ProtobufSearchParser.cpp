@@ -2533,7 +2533,7 @@ public:
   }
 
   std::span<Query*> quoteLeadQueries(const SimpleQueryWords& quote) {
-    if (req.flags & RequestFlags::DISABLE_COMMON_GRAMS) return {};
+    if (req.flags & RequestFlags::NO_COMMON_GRAMS) return {};
     auto& reader = *view();
     bool hasPairs = false;
     for (const auto& target : quote.typed.fields) {

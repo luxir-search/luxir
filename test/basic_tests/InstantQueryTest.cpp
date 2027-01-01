@@ -4981,7 +4981,7 @@ TEST_F(InstantQueryTest, openQuoteChoosesOneDeeperTry) {
       return runSelectionList(helper, std::format(R"({{"profile":true,"flags":{},"query":{{"instant_query":{{
           "q":"\"alpha beta wa","fields":["title_un"],"relax":false,"proximity":false}}}},
           "limit":{},"count_limit":-1,"get_scores":true,"fields":["id"]}})",
-          disablePairs ? R"(["disable_common_grams"])" : "[]", c.limit), 1);
+          disablePairs ? R"(["no_common_grams"])" : "[]", c.limit), 1);
     };
     auto tried = search(false);
     auto oracle = search(true);
@@ -5058,7 +5058,7 @@ TEST_F(InstantQueryTest, openQuoteLeadParityAcrossFieldsAndSegments) {
         auto body = std::format(R"({{"profile":true,"flags":{},"query":{{"instant_query":{{
           "q":"\"{}","fields":{},"relax":false,"proximity":false}}}},"offset":{},"limit":{},"count_limit":{},
           "get_scores":true,"fields":["id"]{}}})",
-          disablePairs ? R"(["disable_common_grams"])" : "[]", typed, fields, i % 4, 6 + i % 5, count, facets);
+          disablePairs ? R"(["no_common_grams"])" : "[]", typed, fields, i % 4, 6 + i % 5, count, facets);
         TopDocsReq::disableOpenQuoteTryForTests = false;
         auto tried = runSelectionList(helper, body, 1);
         TopDocsReq::disableOpenQuoteTryForTests = true;

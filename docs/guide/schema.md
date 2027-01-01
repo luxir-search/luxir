@@ -1204,7 +1204,7 @@ Check `_stats?field_bytes=true` for the pair field's storage and coverage. See
 [Per-field storage](operations.md#per-field-storage) for the counters. Set
 `"profile": true` on a search to see the selected word and pair slots under
 `common_grams` for each segment. An `absent` note gives the pair that proved
-there were no phrase matches. Use the search flag `disable_common_grams` to
+there were no phrase matches. Use the search flag `no_common_grams` to
 compare timings on the same index.
 
 ### BM25 parameters

@@ -194,7 +194,7 @@ auto searchPhrase(CollectionHelper& helper, std::string_view query, bool disable
   auto req = localReq(helper.getSearchEngine());
   auto json = fmt::format(R"({{"flags":{},"query":{},"limit":{},"count_limit":{},
                               "get_scores":true,"document_format":"columns","fields":["id"]}})",
-                          disabled ? R"(["disable_common_grams"])" : "[]", query, limit, countLimit);
+                          disabled ? R"(["no_common_grams"])" : "[]", query, limit, countLimit);
   parseQueryRequest(json, req->rawRequest(), req->mr);
   if (profile) req->rawRequest().profile = true;
   if (wire) {
