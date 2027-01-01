@@ -1218,6 +1218,12 @@ TEST_F(ScreamingTest, ramFixedBitSetRandom) {
   }
 }
 
+// A size that is a multiple of 64 has no word to read at index == size().
+TEST_F(ScreamingTest, nextClearBitAtSize) {
+  screaming::FixedBitSet empty(nullptr, 0);
+  EXPECT_EQ(empty.nextClearBit(0), screaming::FixedBitSet::MAX_INDEX);
+}
+
 // visitZeroes/visitOnes word-walkers: edge bits 0 and 63, all-zero and
 // all-one words, and exact complementarity over a multi-word array.
 TEST_F(ScreamingTest, visitZeroesAndOnes) {

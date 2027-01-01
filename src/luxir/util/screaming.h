@@ -442,6 +442,7 @@ public:
   // Returns the next clear bit starting at the given index, or MAX_INDEX if none exists.
   index_type nextClearBit(int32_t index) const {
     assert(index >= 0 && index <= nbits);
+    if (index >= nbits) return MAX_INDEX;  // words[] may end at nbits
     index_type wordIdx = index >> OBS::wordShift;
     uint8_t bitIdx = index & OBS::wordMask;
     
