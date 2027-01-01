@@ -3141,8 +3141,9 @@ private:
     void mergeRange(size_t rangeOrd, int64_t rangePostingBytes,
                     MergeAdmissionDriver::BatchAdmission& rangeAdmission) {
       writeRange(rangeOrd, rangePostingBytes);
-      bool last = completed.fetch_add(1, std::memory_order_acq_rel) + 1
-          == (int32_t) outputs.size();
+      // stitch() clears outputs, so read its size before counting this range.
+      auto ranges = (int32_t) outputs.size();
+      bool last = completed.fetch_add(1, std::memory_order_acq_rel) + 1 == ranges;
       if (last) stitch(rangeAdmission, rangePostingBytes);
     }
 

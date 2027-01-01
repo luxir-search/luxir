@@ -998,8 +998,10 @@ public:
         }
         assert(domainHandle.isDeliverable());
         input[(size_t)segnum] = std::move(domainHandle);
+        // The last segment may clear input, so read its size before counting this one.
+        auto segments = (int32_t)input.size();
         int32_t seen = gatheredDomainsSeen.fetch_add(1, std::memory_order_acq_rel) + 1;
-        if (seen == (int32_t)input.size()) calcAll(tg, input);
+        if (seen == segments) calcAll(tg, input);
         return;
       }
       if (thisOp().inlineAllCandidate) {
@@ -1010,10 +1012,11 @@ public:
         }
         assert(domainHandle.isDeliverable());
         input[(size_t)segnum] = std::move(domainHandle);
+        auto segments = (int32_t)input.size();  // read first, as above
         int32_t seen = gatheredDomainsSeen.fetch_add(
             1, std::memory_order_acq_rel) + 1;
-        assert(seen <= (int32_t)input.size());
-        if (seen == (int32_t)input.size()) {
+        assert(seen <= segments);
+        if (seen == segments) {
           calcAll(tg, input);
           // Every feed op went inline, so no result child reads them.
           if (feedOps.empty()) input.clear();
