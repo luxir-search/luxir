@@ -41,6 +41,7 @@ public:
     uint64_t blockOrigin = 0;
     int32_t firstBlock = 0;
     int32_t endBlock = 0; // Zero denotes a whole dictionary.
+    std::span<const DictionaryView> pieces = {}; // Disjoint sparse cover, in block and key order.
   };
 
 private:
@@ -243,6 +244,7 @@ public:
 
 private:
   void bindDictionary(const DictionaryView& supplied);
+  void checkWindow(const DictionaryView& supplied) const;
 
   void readDictionary() {
     if (!termData) return;
@@ -1120,6 +1122,8 @@ protected:
   }
 
   ReadView windowBlock(int32_t block) const;
+  const DictionaryView& pieceForBlock(int32_t block) const;
+  ReadView windowBlock(const DictionaryView& piece, int32_t block) const;
   PackedTerm windowFirstTerm(int32_t block) const;
   void readWindowBlock();
   void seekWindowBlock(std::string_view target);

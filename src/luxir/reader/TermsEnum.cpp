@@ -205,30 +205,50 @@ void TermsEnum::seekOrd(int64_t targetOrd, OrdinalCursor& block) {
   seekOrdInBoundBlock(targetOrd);
 }
 
+void TermsEnum::checkWindow(const DictionaryView& supplied) const {
+  if (supplied.firstBlock < 0 || supplied.firstBlock >= supplied.endBlock
+      || supplied.endBlock > numTermBlocks || supplied.interval.whole()
+      || supplied.blockOrigin > termData->dictionaryBytes
+      || supplied.blocks.empty()
+      || supplied.blocks.size() > termData->dictionaryBytes - supplied.blockOrigin) {
+    throw std::out_of_range("invalid dictionary window");
+  }
+  const auto& layout = supplied.offsetWindow;
+  auto expected = LinearPack::window(numTermBlocks, supplied.firstBlock,
+      std::min<int64_t>(numTermBlocks, (int64_t)supplied.endBlock + 1), blockOffsetBits);
+  if (layout.first != expected.first || layout.end != expected.end || layout.bits != expected.bits
+      || layout.offset != expected.offset || layout.firstBit != expected.firstBit || layout.bytes != expected.bytes) {
+    throw std::out_of_range("invalid dictionary window offsets");
+  }
+  auto offsets = layout.bind(supplied.offsets);
+  auto start = offsets.select64(supplied.firstBlock);
+  auto end = supplied.endBlock == numTermBlocks ? termData->dictionaryBytes : offsets.select64(supplied.endBlock);
+  if (start != supplied.blockOrigin || end != supplied.blockOrigin + supplied.blocks.size()) {
+    invalidBlockOffsets();
+  }
+}
+
 void TermsEnum::bindDictionary(const DictionaryView& supplied) {
   if (!termData) throw std::logic_error("dictionary view requires a term field");
   if (termBlockIndex >= 0) discardBlock();
-  if (supplied.endBlock) {
-    if (supplied.firstBlock < 0 || supplied.firstBlock >= supplied.endBlock
-        || supplied.endBlock > numTermBlocks || supplied.interval.whole()
-        || supplied.blockOrigin > termData->dictionaryBytes
-        || supplied.blocks.empty()
-        || supplied.blocks.size() > termData->dictionaryBytes - supplied.blockOrigin) {
-      throw std::out_of_range("invalid dictionary window");
+  auto body = supplied.blocks;
+  if (!supplied.pieces.empty()) {
+    int32_t end = 0;
+    std::optional<std::string_view> upper;
+    for (const auto& piece : supplied.pieces) {
+      checkWindow(piece);
+      if (!piece.interval.lower || piece.firstBlock < end
+          || (end && (!upper || *upper >= *piece.interval.lower))) {
+        throw std::out_of_range("unordered dictionary cover");
+      }
+      end = piece.endBlock;
+      upper = piece.interval.upper;
     }
-    const auto& layout = supplied.offsetWindow;
-    auto expected = LinearPack::window(numTermBlocks, supplied.firstBlock,
-        std::min<int64_t>(numTermBlocks, (int64_t)supplied.endBlock + 1), blockOffsetBits);
-    if (layout.first != expected.first || layout.end != expected.end || layout.bits != expected.bits
-        || layout.offset != expected.offset || layout.firstBit != expected.firstBit || layout.bytes != expected.bytes) {
-      throw std::out_of_range("invalid dictionary window offsets");
-    }
-    auto offsets = layout.bind(supplied.offsets);
-    auto start = offsets.select64(supplied.firstBlock);
-    auto end = supplied.endBlock == numTermBlocks ? termData->dictionaryBytes : offsets.select64(supplied.endBlock);
-    if (start != supplied.blockOrigin || end != supplied.blockOrigin + supplied.blocks.size()) {
-      invalidBlockOffsets();
-    }
+    window = &supplied;
+    windowed = true;
+    body = supplied.pieces.front().blocks;
+  } else if (supplied.endBlock) {
+    checkWindow(supplied);
     window = &supplied;
     windowed = true;
   } else {
@@ -236,21 +256,34 @@ void TermsEnum::bindDictionary(const DictionaryView& supplied) {
     windowed = false;
     bindRouting(supplied.offsets, supplied.trie);
   }
-  termsIS = InputStream(supplied.blocks.data(), supplied.blocks.data() + supplied.blocks.size());
+  termsIS = InputStream(body.data(), body.data() + body.size());
+}
+
+const TermsEnum::DictionaryView& TermsEnum::pieceForBlock(int32_t block) const {
+  if (window->pieces.empty()) return *window;
+  auto pieces = window->pieces;
+  auto i = screaming::gallopLowerBound(0, (int64_t)pieces.size(), (int64_t)block + 1,
+      [&](int64_t at) { return (int64_t)pieces[at].firstBlock; });
+  if (!i) throw std::out_of_range("term block before supplied dictionary cover");
+  return pieces[i - 1];
 }
 
 ReadView TermsEnum::windowBlock(int32_t block) const {
-  if (block < window->firstBlock || block >= window->endBlock) {
+  return windowBlock(pieceForBlock(block), block);
+}
+
+ReadView TermsEnum::windowBlock(const DictionaryView& piece, int32_t block) const {
+  if (block < piece.firstBlock || block >= piece.endBlock) {
     throw std::out_of_range("term block outside supplied dictionary window");
   }
-  auto& layout = window->offsetWindow;
+  auto& layout = piece.offsetWindow;
   auto firstBit = layout.firstBit + (block - layout.first) * blockOffsetBits;
-  auto extent = blockExtent(block, window->offsets.data(), firstBit);
-  if (extent.start < window->blockOrigin
-      || extent.start + extent.bytes - window->blockOrigin > window->blocks.size()) {
+  auto extent = blockExtent(block, piece.offsets.data(), firstBit);
+  if (extent.start < piece.blockOrigin
+      || extent.start + extent.bytes - piece.blockOrigin > piece.blocks.size()) {
     invalidBlockOffsets();
   }
-  return window->blocks.subspan(extent.start - window->blockOrigin, extent.bytes);
+  return piece.blocks.subspan(extent.start - piece.blockOrigin, extent.bytes);
 }
 
 PackedTerm TermsEnum::windowFirstTerm(int32_t block) const {
@@ -260,22 +293,36 @@ PackedTerm TermsEnum::windowFirstTerm(int32_t block) const {
 }
 
 void TermsEnum::readWindowBlock() {
-  auto view = windowBlock(termBlockIndex);
+  const auto& piece = pieceForBlock(termBlockIndex);
+  auto view = windowBlock(piece, termBlockIndex);
+  if (!window->pieces.empty()) termsIS = InputStream(piece.blocks.data(), piece.blocks.data() + piece.blocks.size());
   InputStream input(view.data(), view.data() + view.size());
   decodeTermBlock<true>(input, view.data() + view.size());
 }
 
 void TermsEnum::seekWindowBlock(std::string_view target) {
-  if (!window->interval.permitsSeek(target)) {
+  const auto* piece = window;
+  if (!window->pieces.empty()) {
+    auto pieces = window->pieces;
+    auto next = std::ranges::upper_bound(pieces, target, {},
+        [](const auto& item) { return *item.interval.lower; });
+    if (next == pieces.begin()) throw std::out_of_range("term seek before supplied dictionary cover");
+    piece = &*std::prev(next);
+  }
+  if (!piece->interval.permitsSeek(target)) {
     throw std::out_of_range("term seek outside supplied dictionary interval");
   }
-  auto first = window->firstBlock;
-  auto keyAt = [&](int64_t block) { return (std::string_view)windowFirstTerm((int32_t)block); };
-  if (termBlockIndex > first && termBlockIndex < window->endBlock && keyAt(termBlockIndex) <= target) {
+  auto first = piece->firstBlock;
+  auto keyAt = [&](int64_t block) {
+    auto view = windowBlock(*piece, (int32_t)block);
+    InputStream input(view.data(), view.data() + view.size());
+    return (std::string_view)input.checkedPackedTerm();
+  };
+  if (termBlockIndex > first && termBlockIndex < piece->endBlock && keyAt(termBlockIndex) <= target) {
     first = termBlockIndex;
   }
-  auto block = (int32_t)screaming::gallopLowerBound(first, window->endBlock, target, keyAt);
-  if (block != first && (block == window->endBlock || keyAt(block) != target)) --block;
+  auto block = (int32_t)screaming::gallopLowerBound(first, piece->endBlock, target, keyAt);
+  if (block != first && (block == piece->endBlock || keyAt(block) != target)) --block;
   termBlockIndex = block;
   readWindowBlock();
 }
@@ -452,8 +499,9 @@ TermsEnum::BlockPart TermsEnum::checkedBlockPart(int32_t blockOrdinal, uint64_t 
 TermsEnum::BlockPart TermsEnum::blockPart(int32_t blockOrdinal) const {
   checkBlockOrdinal(blockOrdinal);
   if (windowed) {
-    auto view = windowBlock(blockOrdinal);
-    auto start = window->blockOrigin + (uint64_t)(view.data() - window->blocks.data());
+    const auto& piece = pieceForBlock(blockOrdinal);
+    auto view = windowBlock(piece, blockOrdinal);
+    auto start = piece.blockOrigin + (uint64_t)(view.data() - piece.blocks.data());
     return {blockOrdinal, termData->dictionaryBlocks().subSlice(start, view.size())};
   }
   if (blockOffsetBits && !blockOffsets) throw std::logic_error("term offsets are not bound");

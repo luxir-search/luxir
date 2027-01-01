@@ -66,6 +66,7 @@ public:
   // Build the per-segment filtered term iterator.
   virtual FilteredTermsEnum* createFilteredEnum(MemPool& pool, TermsEnum& te) = 0;
   virtual TermInterval dictionaryInterval(std::string& /* successor */) const { return {}; }
+  virtual const AutomatonQuery* dictionaryCover() const { return nullptr; }
   DictionaryBindings bindDictionaryScan(Context& context, CachedFieldInfo& info, bool readerWide = false) const;
 
   // False when the terms come from the request itself (TermInSetQuery), so

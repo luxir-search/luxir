@@ -15,6 +15,7 @@
 namespace luxir {
 
 class Query;
+class AutomatonQuery;
 class ReadScope;
 class RequestMemTracker;
 class TermFactsCache;
@@ -28,6 +29,9 @@ struct DictionaryBindings;
 struct DictionaryScan {
   TermInterval interval;
   SegmentSet segments;
+  const AutomatonQuery* automaton = nullptr;
+
+  bool whole() const { return !automaton && interval.whole(); }
 };
 
 // Shared by the request's view caches during serial materialization.
@@ -39,6 +43,7 @@ struct TermReadBatch {
     SegmentSet segments;
     uint8_t products = 0; // A field-wide demand's FIELD_NORMS or TERM_DICTIONARY.
     TermInterval interval = {}; // A single-interval scan, independent of products.
+    const AutomatonQuery* automaton = nullptr;
   };
 
   void* owner = nullptr;
@@ -125,6 +130,7 @@ public:
                               const ReadDeclarer* projection = nullptr);
   static uint64_t setSmallDictionaryBytesForTests(uint64_t bytes);
   static uint64_t setSmallScanDictionaryBytesForTests(uint64_t bytes);
+  static uint32_t setCoverFloorCallsForTests(uint32_t calls);
   static uint64_t setSmallRoutingBytesForTests(uint64_t bytes);
   static const Observer* setObserverForTests(const Observer* observer);
 };

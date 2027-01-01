@@ -57,7 +57,7 @@ protected:
   } consumerScope;
   std::vector<Query::ReadEdge> declarationPath;
   virtual void record(Query::PlanningContext&, std::string_view,
-                      std::optional<std::string_view>, uint8_t, SegmentSet, TermInterval = {});
+                      std::optional<std::string_view>, uint8_t, SegmentSet, TermInterval = {}, const AutomatonQuery* = nullptr);
   virtual bool suppresses(const Query&) const { return false; }
 
 public:
@@ -85,7 +85,7 @@ public:
   void field(Query::PlanningContext& planning, std::string_view field,
              uint8_t products = 0, SegmentSet within = {});
   void dictionary(Query::PlanningContext& planning, std::string_view field, TermInterval interval,
-                  bool readerWide = false);
+                  bool readerWide = false, const AutomatonQuery* automaton = nullptr);
   virtual void undeclared(const Query&) { complete = false; }
   // The query reads only if the rest of the request leaves its answer open.
   void onDemand(const Query&) { complete = false; }
@@ -181,7 +181,7 @@ private:
   }
   [[noreturn]] void fail(std::string message);
   void record(Query::PlanningContext&, std::string_view,
-              std::optional<std::string_view>, uint8_t, SegmentSet, TermInterval) override;
+              std::optional<std::string_view>, uint8_t, SegmentSet, TermInterval, const AutomatonQuery*) override;
   bool suppresses(const Query& query) const override;
   void undeclared(const Query& query) override;
 
@@ -283,7 +283,7 @@ public:
                              float multiplier, Query::ReadEdge edge);
   const VerifiedRead* check(const Query::PlanningContext& planning, std::string_view field,
                             std::optional<std::string_view> term, uint8_t products, SegmentSet segments,
-                            TermInterval interval = {});
+                            TermInterval interval = {}, const AutomatonQuery* automaton = nullptr);
 };
 
 } // namespace luxir

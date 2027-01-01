@@ -53,8 +53,7 @@ public:
       : MultiTermQuery(QueryKind::AUTOMATON, field, maxExpansions), automatonKind(kind),
         caseInsensitive(caseInsensitive), pattern(pattern), dfa(dfa),
         classification(classification), exactOrPrefix(exactOrPrefix),
-        scanPlan(scanPlan),
-        fittedPolicy(fittedPolicy) {}
+        scanPlan(scanPlan), fittedPolicy(fittedPolicy) {}
 
   bool hasScoredRewrite() const { return automatonKind == Kind::MATCH && caseInsensitive; }
   bool hasAlternateCase() const { return hasScoredRewrite() && classification == automaton::ByteDfaKind::NORMAL; }
@@ -115,6 +114,12 @@ public:
 
   FilteredTermsEnum* createFilteredEnum(MemPool& pool, TermsEnum& te) override;
   TermInterval dictionaryInterval(std::string& successor) const override;
+  const AutomatonQuery* dictionaryCover() const override {
+    if (classification == automaton::ByteDfaKind::NORMAL && scanPlan.prefix.empty()
+        && scanPlan.commonSuffix.empty() && !dfa.allStatesLiveOnAllBytes()) return this;
+    return nullptr;
+  }
+  automaton::ByteDfaView dictionaryDfa() const { return dfa; }
   void declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags, float multiplier) const override;
   bool scansDictionary() const override { return true; }
 

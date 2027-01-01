@@ -97,17 +97,18 @@ void PhraseQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, i
 void MultiTermQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t, float) const {
   if (!scansDictionary()) return reads.undeclared(*this);
   std::string successor;
-  reads.dictionary(planning, field, planning.topReader.hasCachedBaseImages() || reads.tracksOccurrences()
-      ? dictionaryInterval(successor) : TermInterval{});
+  bool staged = planning.topReader.hasCachedBaseImages() || reads.tracksOccurrences();
+  reads.dictionary(planning, field, staged ? dictionaryInterval(successor) : TermInterval{},
+                   false, staged ? dictionaryCover() : nullptr);
 }
 
 void AutomatonQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
                                   float multiplier) const {
   if ((flags & NEED_SCORES) && hasScoredRewrite()) {
     std::string successor;
-    auto interval = planning.topReader.hasCachedBaseImages() || reads.tracksOccurrences()
-        ? dictionaryInterval(successor) : TermInterval{};
-    return reads.dictionary(planning, field, interval, true);
+    bool staged = planning.topReader.hasCachedBaseImages() || reads.tracksOccurrences();
+    return reads.dictionary(planning, field, staged ? dictionaryInterval(successor) : TermInterval{},
+                            true, staged ? dictionaryCover() : nullptr);
   }
   MultiTermQuery::declareReads(reads, planning, flags, multiplier);
 }

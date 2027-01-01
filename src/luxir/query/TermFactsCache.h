@@ -148,6 +148,7 @@ struct CachedFieldInfo {
     bool operator()(std::optional<std::string_view> a, std::optional<std::string_view> b) const;
   };
   using WindowTree = std::pmr::map<std::optional<std::string_view>, const TermsEnum::DictionaryView*, WindowOrder>;
+  using CoverIndex = std::pmr::map<const AutomatonQuery*, const TermsEnum::DictionaryView*>;
   struct DictionaryWindows {
     const TermsEnum::DictionaryView* first = nullptr; // The single-window case needs no tree.
     WindowTree* tree = nullptr;
@@ -162,6 +163,7 @@ struct CachedFieldInfo {
     std::span<uint8_t> dictionaryReady = {}; // Routing data and term blocks held per segment.
     std::span<TermsEnum::DictionaryView> dictionaries = {}; // Whole views, in dictionaryReady order.
     std::span<DictionaryWindows> dictionaryWindows = {}; // Published windows by segment.
+    std::span<CoverIndex*> dictionaryCovers = {};
     std::span<uint8_t> partsReady = {}; // Field parts held per segment.
     bool requestedReady = false; // Unconditional norms, dictionary and parts declarations are ready.
     bool unresolved = false; // Declared field metadata opens only on a weight lookup.
@@ -188,7 +190,8 @@ struct CachedFieldInfo {
 
   bool unresolved() const { return cold && cold->unresolved; }
   bool staged() const { return cold && cold->staged; }
-  const TermsEnum::DictionaryView* dictionaryView(size_t segment, TermInterval interval) const;
+  const TermsEnum::DictionaryView* dictionaryView(size_t segment, TermInterval interval,
+                                                  const AutomatonQuery* automaton = nullptr) const;
 
 #ifndef NDEBUG
   void assertNormsReady(size_t segment) const {
@@ -352,6 +355,7 @@ class TermFactsCache {
   } dictionaryMemory{*this};
   std::pmr::set<std::string_view, std::less<>> dictionaryKeys{&dictionaryMemory};
   std::pmr::list<CachedFieldInfo::WindowTree> dictionaryIndexes{&dictionaryMemory};
+  std::pmr::list<CachedFieldInfo::CoverIndex> dictionaryCoverIndexes{&dictionaryMemory};
   // Unscored exact-term conjunctions intersected from postings group windows.
   // Their terms' streams are not bound in a segment that has a set here.
   struct Windowed {
@@ -376,6 +380,8 @@ class TermFactsCache {
   }
 
   void publishDictionaryWindow(CachedFieldInfo& field, size_t segment, TermsEnum::DictionaryView view);
+  void publishDictionaryCover(CachedFieldInfo& field, size_t segment, const AutomatonQuery& automaton,
+                              std::span<const TermsEnum::DictionaryView> pieces);
 public:
   // Charged facts and segment-set words that live as long as the cache.
   struct RetainedWords {

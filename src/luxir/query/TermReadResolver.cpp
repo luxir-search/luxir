@@ -18,12 +18,14 @@
 #include <vector>
 
 #include "TermFactsCache.h"
+#include "AutomatonQuery.h"
 #include "BooleanQuery.h"
 #include "TermQuery.h"
 #include "CatalogPredicates.h"
 #include "QueryPruning.h"
 #include "ReadDeclarer.h"
 #include "luxir/reader/DocsGroupEntries.h"
+#include "luxir/reader/DfaBlockCover.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/search/RequestMemTracker.h"
 #include "luxir/store/FileIOException.h"
@@ -36,6 +38,7 @@ namespace {
 
 std::atomic<uint64_t> smallDictionaryBytes = TermReadResolver::SMALL_DICTIONARY_BYTES;
 std::atomic<uint64_t> smallScanDictionaryBytes = TermReadResolver::SMALL_SCAN_DICTIONARY_BYTES;
+std::atomic<uint32_t> coverFloorCalls = 512;
 std::atomic<uint64_t> smallRoutingBytes = TermReadResolver::SMALL_ROUTING_BYTES;
 thread_local const TermReadResolver::Observer* waveObserver = nullptr;
 
@@ -104,9 +107,11 @@ struct Lookup {
 struct ScanTarget {
   FieldSegment field;
   TermInterval interval;
+  const AutomatonQuery* automaton = nullptr;
 
   static bool before(const ScanTarget& a, const ScanTarget& b) {
     skipCount(SkipStats::termScanIntervalComparisons);
+    if (a.automaton != b.automaton) return std::less<const AutomatonQuery*>()(a.automaton, b.automaton);
     if (a.interval.lower != b.interval.lower) return a.interval.lower < b.interval.lower;
     auto au = a.interval.seekUpper(), bu = b.interval.seekUpper();
     return bu && (!au || *au > *bu);
@@ -149,6 +154,10 @@ public:
 };
 
 struct RouteJob {
+  struct SavedCover {
+    bool whole;
+    std::pmr::vector<DfaBlockCover::Piece> pieces;
+  };
   FieldSegment field;
   Targets targets;
   std::pmr::vector<ScanTarget> scans;
@@ -157,10 +166,12 @@ struct RouteJob {
   bool done = false;
   bool guide = false;
   std::pmr::vector<int32_t> ordinals; // Only materialized when the trie and offsets settle separately.
+  std::pmr::vector<SavedCover> covers; // One per distinct DFA when settlement is split.
 
   RouteJob(FieldSegment field, Targets targets, std::span<const ScanTarget> scans,
            std::pmr::memory_resource* memory)
-      : field(field), targets(std::move(targets)), scans(scans.begin(), scans.end(), memory), ordinals(memory) {}
+      : field(field), targets(std::move(targets)), scans(scans.begin(), scans.end(), memory),
+        ordinals(memory), covers(memory) {}
 };
 
 struct RoutedBlock {
@@ -180,11 +191,21 @@ struct BlockJob {
   std::optional<GuideSpan> guide = {};
 };
 
+// Pieces read so far. Shared by their windows, so an abandoned attempt frees it.
+struct CoverRead {
+  std::pmr::vector<TermsEnum::DictionaryView> pieces;
+  size_t pending;
+
+  CoverRead(size_t size, std::pmr::memory_resource* memory) : pieces(size, memory), pending(size) {}
+};
+
 struct ScanWindow {
   ScanTarget target;
   TermsEnum::DictionaryView view;
   uint64_t past = 0;
   uint8_t ready = 0;
+  std::shared_ptr<CoverRead> cover = {};
+  size_t piece = 0;
 };
 
 struct Install {
@@ -343,11 +364,19 @@ struct Misses {
 
 } // namespace
 
-const TermsEnum::DictionaryView* CachedFieldInfo::dictionaryView(size_t segment, TermInterval interval) const {
+const TermsEnum::DictionaryView* CachedFieldInfo::dictionaryView(size_t segment, TermInterval interval,
+                                                                 const AutomatonQuery* automaton) const {
   if (!cold) return nullptr;
   if (!cold->dictionaryReady.empty() && cold->dictionaryReady[segment] == DICTIONARY_READY) {
     const auto& view = cold->dictionaries[segment];
     return view.blocks.empty() ? nullptr : &view;
+  }
+  if (automaton) {
+    if (cold->dictionaryCovers.empty()) return nullptr;
+    auto* index = cold->dictionaryCovers[segment];
+    if (!index) return nullptr;
+    auto i = index->find(automaton);
+    return i == index->end() ? nullptr : i->second;
   }
   if (!cold->dictionaryWindows.empty() && !interval.whole()) {
     return cold->dictionaryWindows[segment].find(interval);
@@ -393,6 +422,10 @@ public:
   static void installWindow(ScanWindow& job, uint8_t component, ReadView view);
   static std::pair<int32_t, int32_t> scanBlocks(TermsEnum& cursor, TermInterval interval);
   static ScanWindow scanExtent(TermsEnum& cursor, const ScanTarget& scan, int32_t first, int32_t end);
+  void finishCover(const ScanTarget& target, DfaBlockCover& cover, int32_t blocks, int32_t covered);
+  void trieCover(const ScanTarget& target, TermsEnum& cursor, DfaBlockCover& cover);
+  void scanCover(const ScanTarget& target, bool whole, std::span<const DfaBlockCover::Piece> pieces,
+                 auto&& extent);
   void scanWindow(ScanWindow window);
   const TermsEnum::DictionaryView* scan(const ScanTarget& target);
 
@@ -1000,16 +1033,34 @@ class TermReadResolver::Driver {
     }
   }
 
-  template<class Route>
-  void scanRouted(TermsEnum& cursor, std::span<const ScanTarget> scans, Route route) {
+  void scanRouted(TermsEnum& cursor, std::span<const ScanTarget> scans, const RouteJob* job = nullptr) {
+    if (scans.empty()) return;
     TermInterval previous{};
     ScanWindow window{};
+    DfaBlockCover cover;
+    const AutomatonQuery* previousDfa = nullptr;
+    size_t coverIndex = 0;
     for (size_t i = 0; i < scans.size(); ++i) {
       const auto& scan = scans[i];
       try {
+        if (scan.automaton) {
+          if (previousDfa != scan.automaton) {
+            if (!job || job->covers.empty()) probe.trieCover(scan, cursor, cover);
+            else if (previousDfa) ++coverIndex;
+            previousDfa = scan.automaton;
+          }
+          bool saved = job && !job->covers.empty();
+          auto pieces = saved ? std::span<const DfaBlockCover::Piece>(job->covers[coverIndex].pieces)
+                              : std::span<const DfaBlockCover::Piece>(cover.pieces);
+          probe.scanCover(scan, saved ? job->covers[coverIndex].whole : cover.whole, pieces,
+              [&](const auto& piece) { return Probe::scanExtent(cursor, scan, piece.first, piece.end); });
+          continue;
+        }
         if (previous.whole() || previous.lower != scan.interval.lower
             || previous.seekUpper() != scan.interval.seekUpper()) {
-          auto [first, end] = route(i);
+          auto at = job ? job->targets.values().size() + 2 * i : 0;
+          auto [first, end] = job && !job->ordinals.empty()
+              ? std::pair{job->ordinals[at], job->ordinals[at + 1]} : Probe::scanBlocks(cursor, scan.interval);
           window = Probe::scanExtent(cursor, scan, first, end);
           previous = scan.interval;
         }
@@ -1044,7 +1095,7 @@ class TermReadResolver::Driver {
       TermsEnum cursor(probe.termBuffer(), *field.reader, *field.info);
       cursor.bindRouting(navigation[0], navigation[1]);
       orderAliases(scans);
-      scanRouted(cursor, scans, [&](size_t i) { return Probe::scanBlocks(cursor, scans[i].interval); });
+      scanRouted(cursor, scans);
       if (lookups.empty()) return;
       if (!probe.recordingDictionary()) {
         route(cursor, lookups, {}, [&](RoutedBlock block) { readBlock(cursor, block); });
@@ -1142,6 +1193,7 @@ class TermReadResolver::Driver {
       uint64_t start;
       uint32_t ordinal, bytes, blocks;
       std::string_view separator;
+      bool counted = false;
     };
     struct Selected {
       Group group;
@@ -1159,10 +1211,13 @@ class TermReadResolver::Driver {
     };
     if (view.size() != terms.guideBytes) throw SegmentCorruptError("incomplete term directory read");
     std::pmr::vector<Selected> selected(memory());
+    std::pmr::vector<Group> groups(memory());
+    bool needsGroups = std::ranges::any_of(job.scans, [](const auto& scan) { return scan.automaton != nullptr; });
     std::pmr::vector<Landing> landings(job.scans.size(), memory());
     std::pmr::vector<Endpoint> endpoints(memory());
     bool openLower = false, openUpper = false;
     for (size_t i = 0; i < job.scans.size(); ++i) {
+      if (job.scans[i].automaton) continue;
       auto interval = job.scans[i].interval;
       if (interval.lower) endpoints.push_back({*interval.lower, i, false});
       else openLower = true;
@@ -1229,6 +1284,10 @@ class TermReadResolver::Driver {
           land(previous, current, (size_t)limit, countFollowing);
         }
         if (countGroup) guided += previous.bytes;
+        if (needsGroups) {
+          previous.counted = countGroup;
+          groups.push_back(previous);
+        }
       }
       previous = current;
       countGroup = countFollowing;
@@ -1239,9 +1298,54 @@ class TermReadResolver::Driver {
     select(previous, {}, lookups.size());
     land(previous, previous, endpoints.size(), countGroup);
     if (countGroup || openUpper) guided += previous.bytes;
+    if (needsGroups) {
+      previous.counted = countGroup || openUpper;
+      groups.push_back(previous);
+    }
+    const AutomatonQuery* previousDfa = nullptr;
+    DfaBlockCover cover;
     for (size_t i = 0; i < job.scans.size(); ++i) {
+      const auto& scan = job.scans[i];
+      if (scan.automaton) {
+        if (previousDfa != scan.automaton) {
+          cover.pieces.clear();
+          cover.floorCalls = 0;
+          cover.whole = false;
+          auto units = (int32_t)groups.size();
+          planDfaBlockCover(scan.automaton->dictionaryDfa(), units, coverFloorCalls.load(std::memory_order_relaxed),
+              [&](std::string_view key) {
+                return (int32_t)(std::ranges::upper_bound(groups, key, {}, &Group::separator) - groups.begin() - 1);
+              }, [&](int32_t last) {
+                auto end = (int32_t)std::min<int64_t>(units, (int64_t)last + 2);
+                if (end < units && groups[last + 1].blocks == 1) ++end;
+                return end;
+              }, cover);
+          int32_t covered = 0;
+          for (const auto& piece : cover.pieces) {
+            auto& last = groups[piece.end - 1];
+            covered += (int32_t)(last.ordinal + last.blocks - groups[piece.first].ordinal);
+          }
+          probe.finishCover(scan, cover, (int32_t)blocks, covered);
+          if (!cover.whole) for (const auto& piece : cover.pieces) {
+            auto credit = [&](int32_t at) {
+              auto& group = groups[at];
+              if (!std::exchange(group.counted, true)) guided += group.bytes;
+            };
+            credit(piece.first);
+            for (auto at = piece.last; at < piece.end; ++at) credit(at);
+          }
+          previousDfa = scan.automaton;
+        }
+        probe.scanCover(scan, cover.whole, cover.pieces, [&](const auto& piece) {
+          const auto& first = groups[piece.first];
+          const auto& last = groups[piece.end - 1];
+          return ScanWindow{scan, {.blockOrigin = first.start, .firstBlock = (int32_t)first.ordinal,
+                                   .endBlock = (int32_t)(last.ordinal + last.blocks)}, last.start + last.bytes};
+        });
+        continue;
+      }
       const auto& match = landings[i];
-      probe.scanWindow({job.scans[i], {.blockOrigin = match.start, .firstBlock = match.first, .endBlock = match.end},
+      probe.scanWindow({scan, {.blockOrigin = match.start, .firstBlock = match.first, .endBlock = match.end},
                         match.past});
     }
     // Charge the union of exact groups, endpoint groups and each upper endpoint's guard.
@@ -1350,8 +1454,9 @@ class TermReadResolver::Driver {
             || !field.reader->core().isCached(field.info->terms()->dictionaryBlocks())) return;
         size_t first = scans.size();
         for (const auto& scan : seed.scans) {
-          if (!scan.segments.test(field.segment) || seed.field->dictionaryView(field.segment, scan.interval)) continue;
-          scans.push_back({field, scan.interval});
+          if (!scan.segments.test(field.segment)
+              || seed.field->dictionaryView(field.segment, scan.interval, scan.automaton)) continue;
+          scans.push_back({field, scan.interval, scan.automaton});
         }
         auto added = std::span(scans).subspan(first);
         if (!std::ranges::is_sorted(added, ScanTarget::before)) std::ranges::sort(added, ScanTarget::before);
@@ -1359,7 +1464,9 @@ class TermReadResolver::Driver {
         for (const auto& scan : added) {
           if (out != first) {
             skipCount(SkipStats::termScanIntervalComparisons);
-            if (scans[out - 1].interval.covers(scan.interval)) continue;
+            const auto& previous = scans[out - 1];
+            if (previous.automaton == scan.automaton
+                && (scan.automaton || previous.interval.covers(scan.interval))) continue;
           }
           scans[out++] = scan;
         }
@@ -1827,10 +1934,22 @@ class TermReadResolver::Driver {
     if (!offsets.ready) {
       if (job.ordinals.empty()) {
         for (const auto& lookup : lookups) job.ordinals.push_back(cursor.routeBlock(lookup.target->key));
+        DfaBlockCover cover;
+        const AutomatonQuery* previousDfa = nullptr;
         for (const auto& scan : job.scans) {
-          auto [first, end] = Probe::scanBlocks(cursor, scan.interval);
-          job.ordinals.push_back(first);
-          job.ordinals.push_back(end);
+          if (scan.automaton) {
+            if (previousDfa != scan.automaton) {
+              probe.trieCover(scan, cursor, cover);
+              job.covers.push_back({cover.whole, {cover.pieces.begin(), cover.pieces.end(), memory()}});
+              previousDfa = scan.automaton;
+            }
+            job.ordinals.push_back(0);
+            job.ordinals.push_back(0);
+          } else {
+            auto [first, end] = Probe::scanBlocks(cursor, scan.interval);
+            job.ordinals.push_back(first);
+            job.ordinals.push_back(end);
+          }
         }
       }
       job.slots[1] = NO_SLOT;
@@ -1838,11 +1957,7 @@ class TermReadResolver::Driver {
     }
     job.done = true;
     cursor.bindBlockOffsets(offsets.view);
-    scanRouted(cursor, job.scans, [&](size_t i) {
-      auto at = lookups.size() + 2 * i;
-      return job.ordinals.empty() ? Probe::scanBlocks(cursor, job.scans[i].interval)
-          : std::pair{job.ordinals[at], job.ordinals[at + 1]};
-    });
+    scanRouted(cursor, job.scans, &job);
     if (lookups.empty()) return 0;
     size_t decoded = 0;
     route(cursor, lookups, job.ordinals, [&](RoutedBlock block) {
@@ -2111,8 +2226,8 @@ public:
     std::pmr::unordered_set<CachedTermInfo*> guardedTerms(memory());
     std::pmr::unordered_map<CachedFieldInfo*, std::pmr::vector<DictionaryScan>> scans(memory());
     if (!disableDictionariesForTests) {
-      if (initiating && !initiating->interval.whole()) {
-        scans[&initiating->field].push_back({initiating->interval, initiating->segments});
+      if (initiating && (initiating->automaton || !initiating->interval.whole())) {
+        scans[&initiating->field].push_back({initiating->interval, initiating->segments, initiating->automaton});
       }
       if (projection) for (const auto& projected : projection->dictionaryScans()) {
         scans[projected.field].push_back(projected.scan);
@@ -2397,7 +2512,15 @@ void TermReadResolver::Probe::installWindow(ScanWindow& job, uint8_t component, 
   if (job.ready != (DICTIONARY_OFFSETS | DICTIONARY_BLOCKS)) return;
   const auto& field = job.target.field;
   job.view.interval = job.target.interval;
-  field.seed->cache->publishDictionaryWindow(*field.seed->field, field.segment, job.view);
+  auto& cache = *field.seed->cache;
+  if (job.cover) {
+    job.cover->pieces[job.piece] = job.view;
+    if (--job.cover->pending == 0) {
+      cache.publishDictionaryCover(*field.seed->field, field.segment, *job.target.automaton, job.cover->pieces);
+    }
+  } else {
+    cache.publishDictionaryWindow(*field.seed->field, field.segment, job.view);
+  }
 }
 
 std::pair<int32_t, int32_t> TermReadResolver::Probe::scanBlocks(TermsEnum& cursor, TermInterval interval) {
@@ -2413,6 +2536,50 @@ ScanWindow TermReadResolver::Probe::scanExtent(TermsEnum& cursor, const ScanTarg
   auto last = cursor.blockPart(end - 1).slice;
   return {scan, {.blockOrigin = begin.location.offset() - base, .firstBlock = first, .endBlock = end},
           last.end().offset() - base};
+}
+
+void TermReadResolver::Probe::finishCover(const ScanTarget& target, DfaBlockCover& cover, int32_t blocks, int32_t covered) {
+  const auto& field = target.field;
+  auto part = field.reader->core().part(field.info->terms()->dictionaryBlocks(), PartKind::TERM_BLOCKS);
+  cover.whole |= !bounded(part.whole()) && 2 * (int64_t)covered >= blocks;
+  if (SkipStats::enabled) {
+    SkipStats::termCoverFloors += cover.floorCalls;
+    SkipStats::termCoverPieces += cover.whole ? 0 : (int64_t)cover.pieces.size();
+  }
+}
+
+void TermReadResolver::Probe::trieCover(const ScanTarget& target, TermsEnum& cursor, DfaBlockCover& cover) {
+  cover.pieces.clear();
+  cover.floorCalls = 0;
+  cover.whole = false;
+  int32_t blocks = cursor.numBlocks();
+  planDfaBlockCover(target.automaton->dictionaryDfa(), blocks, coverFloorCalls.load(std::memory_order_relaxed),
+      [&](std::string_view key) { return cursor.routeBlock(key); },
+      [&](int32_t last) { return (int32_t)std::min<int64_t>(blocks, (int64_t)last + 3); }, cover);
+  int32_t covered = 0;
+  for (const auto& piece : cover.pieces) covered += piece.end - piece.first;
+  finishCover(target, cover, blocks, covered);
+}
+
+void TermReadResolver::Probe::scanCover(const ScanTarget& target, bool whole,
+                                       std::span<const DfaBlockCover::Piece> pieces, auto&& extent) {
+  const auto& field = target.field;
+  if (whole) {
+    auto& bits = dictionaryBits(*field.seed)[field.segment];
+    dictionary(field, bits);
+    return;
+  }
+  assert(!pieces.empty());
+  auto& cache = *field.seed->cache;
+  auto* memory = driver ? driver->memory() : std::pmr::get_default_resource();
+  auto cover = std::allocate_shared<CoverRead>(std::pmr::polymorphic_allocator<CoverRead>(memory), pieces.size(), memory);
+  for (size_t i = 0; i < pieces.size(); ++i) {
+    auto work = extent(pieces[i]);
+    work.target.interval = cache.retainDictionaryInterval(pieces[i].interval());
+    work.cover = cover;
+    work.piece = i;
+    scanWindow(work);
+  }
 }
 
 void TermReadResolver::Probe::scanWindow(ScanWindow window) {
@@ -2462,6 +2629,21 @@ const TermsEnum::DictionaryView* TermReadResolver::Probe::scan(const ScanTarget&
   if (pin == RoutingPin::HIT) {
     TermsEnum cursor(termBuffer(), *field.reader, *field.info);
     cursor.bindRouting(navigation[0], navigation[1]);
+    if (target.automaton) {
+      DfaBlockCover cover;
+      trieCover(target, cursor, cover);
+      auto extent = [&](const auto& piece) { return scanExtent(cursor, target, piece.first, piece.end); };
+      if (recordingDictionary()) {
+        boost::container::static_vector<ScanWindow, DfaBlockCover::MAX_PIECES> windows;
+        if (!cover.whole) for (const auto& piece : cover.pieces) windows.push_back(extent(piece));
+        releaseDictionary();
+        scanCover(target, cover.whole, cover.pieces,
+            [&](const auto& piece) { return windows[&piece - cover.pieces.data()]; });
+      } else {
+        scanCover(target, cover.whole, cover.pieces, extent);
+      }
+      return field.seed->field->dictionaryView(field.segment, {}, target.automaton);
+    }
     auto [first, end] = scanBlocks(cursor, target.interval);
     auto window = scanExtent(cursor, target, first, end);
     releaseDictionary();
@@ -2628,12 +2810,12 @@ TermReadResolver::BindResult TermReadResolver::bindDictionaryScan(ReadScope& sco
   boost::container::small_vector<size_t, 4> pending;
   for (size_t i = 0; i < cache.numSegments(); ++i) {
     if (!scan.segments.test(i) || bindings.at(i)) continue;
-    auto view = field.dictionaryView(i, scan.interval);
+    auto view = field.dictionaryView(i, scan.interval, scan.automaton);
     if (!view) {
       auto segment = probe.fieldSegment(seed, i);
       if (!segment || !segment->info || !segment->info->terms()
           || !segment->reader->core().isCached(segment->info->terms()->dictionaryBlocks())) continue;
-      view = probe.scan({*segment, scan.interval});
+      view = probe.scan({*segment, scan.interval, scan.automaton});
     }
     if (bindings.views.empty()) bindings.views = cache.dictionaryArray<const TermsEnum::DictionaryView*>();
     bindings.views[i] = view;
@@ -2641,7 +2823,7 @@ TermReadResolver::BindResult TermReadResolver::bindDictionaryScan(ReadScope& sco
   }
   if (driver && driver->finish(cache.batch) == BindResult::NeedsBatch) return BindResult::NeedsBatch;
   for (auto i : pending) {
-    auto view = field.dictionaryView(i, scan.interval);
+    auto view = field.dictionaryView(i, scan.interval, scan.automaton);
     if (!view) throw std::logic_error("dictionary scan finished without its supplied view");
     bindings.views[i] = view;
   }
@@ -2705,6 +2887,10 @@ uint64_t TermReadResolver::setSmallDictionaryBytesForTests(uint64_t bytes) {
 
 uint64_t TermReadResolver::setSmallScanDictionaryBytesForTests(uint64_t bytes) {
   return smallScanDictionaryBytes.exchange(bytes, std::memory_order_relaxed);
+}
+
+uint32_t TermReadResolver::setCoverFloorCallsForTests(uint32_t calls) {
+  return coverFloorCalls.exchange(calls, std::memory_order_relaxed);
 }
 
 uint64_t TermReadResolver::setSmallRoutingBytesForTests(uint64_t bytes) {

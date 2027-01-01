@@ -7,6 +7,7 @@
 #include <assert.h>
 #include <compare>
 #include <cstring>
+#include <functional>
 #include <string_view>
 
 #include "AutomatonSeekCore.h"
@@ -163,6 +164,9 @@ class DfaIntersectEnum final : public AutomatonSeekCore<automaton::ByteDfaView> 
       shared = s.prefixLen;
     }
     s.examined++;
+#ifndef NDEBUG
+    if (visitObserverForTests) visitObserverForTests->record(termView(), te.ord());
+#endif
     int common = shared - s.prefixLen;
     std::string_view suffix = termView().substr((size_t)s.prefixLen);
     return matchSuffix(a, suffix, common, s.liveDepth, s.steps) == MatchStatus::ACCEPT
@@ -173,6 +177,9 @@ class DfaIntersectEnum final : public AutomatonSeekCore<automaton::ByteDfaView> 
     std::string_view term = termView();
     if (!term.starts_with(prefix)) return Status::END;
     s.linearTerms++;
+#ifndef NDEBUG
+    if (visitObserverForTests) visitObserverForTests->record(term, te.ord());
+#endif
     if (!tailMatches(term)) {
       s.suffixRejects++;
       return Status::REJECT;
@@ -351,6 +358,12 @@ class DfaIntersectEnum final : public AutomatonSeekCore<automaton::ByteDfaView> 
   }
 
 public:
+#ifndef NDEBUG
+  struct VisitObserver {
+    std::function_ref<void(std::string_view, int64_t)> record;
+  };
+  static inline thread_local const VisitObserver* visitObserverForTests = nullptr;
+#endif
   DfaIntersectEnum(MemPool& pool, TermsEnum& te, A automaton, DfaScanPlan plan)
       : Core(pool, te, plan.prefix, automaton, plan.initialState),
         commonSuffix(plan.commonSuffix),

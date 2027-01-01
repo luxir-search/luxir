@@ -102,6 +102,7 @@ FilteredTermsEnum* AutomatonQuery::createFilteredEnum(MemPool& pool, TermsEnum& 
 TermInterval AutomatonQuery::dictionaryInterval(std::string& successor) const {
   if (classification == automaton::ByteDfaKind::PREFIX) return TermInterval::prefix(exactOrPrefix, successor);
   if (classification == automaton::ByteDfaKind::SINGLE) return {exactOrPrefix, exactOrPrefix};
+  if (classification == automaton::ByteDfaKind::NORMAL) return TermInterval::prefix(scanPlan.prefix, successor);
   return {};
 }
 
@@ -113,7 +114,8 @@ DictionaryBindings MultiTermQuery::bindDictionaryScan(Context& context, CachedFi
       ) return {};
   std::string successor;
   auto interval = dictionaryInterval(successor);
-  return context.bindDictionaryScan(info, interval, readerWide ? SegmentSet() : context.entrySegments());
+  return context.bindDictionaryScan(info, {interval, readerWide ? SegmentSet() : context.entrySegments(),
+                                           dictionaryCover()});
 }
 
 Query::Weight* AutomatonQuery::createWeight(

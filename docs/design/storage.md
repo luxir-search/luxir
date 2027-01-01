@@ -376,16 +376,34 @@ owners immediately. Independent operations use an unbounded wait.
 A search over cached images reads its exact terms in waves. When the first
 weight misses, the request projects the reads its remaining queries declare
 and resolves them together: routing data, then term blocks, then postings and
-norms. Prefixes, string ranges with a bound, and automata that enumerate a
-single value or prefix declare their byte bounds. For an uncached dictionary
+norms. Prefixes, string ranges with a bound, and automata with a fixed
+beginning or a single value declare their byte bounds. For an uncached dictionary
 window, the planner routes both ends through the trie or term directory. It
 retains one contiguous block view and its packed offsets, including the
 following block or directory group so the scan can visit its first rejected
 term. A held or resident whole dictionary can serve a scan immediately.
-Otherwise resident routing selects a window. A cold dictionary with a body
+Otherwise resident routing selects the blocks. A cold dictionary with a body
 of at most 256 KiB can be read whole in the first wave when the read scope
-has no pin ceiling for that file. Unrestricted scans and general automata
-read whole dictionaries. Scans use their supplied views, and read the docs
+has no pin ceiling for that file.
+
+An unanchored normal DFA with no common suffix declares its immutable plan.
+Each cached segment covers live comparison keys using the floors of byte
+prefixes in its trie or directory. It keeps the floor of each expanded key,
+refines live byte ranges until their floors agree, and widens unfinished
+ranges when its routing budget runs out. Each run also keeps two following
+blocks, or the next directory group and a further group if that next group
+has one block. These blocks cover a ceil landing and the step that can
+follow a singleton landing. Overlapping and adjacent pieces are joined.
+Past 64 pieces the smallest gaps are closed too. A cover of half
+the blocks requests the whole dictionary when the file has no recorded pin
+ceiling.
+
+A cover is published by plan identity only after all its views are ready.
+The cursor dispatches seeks by each piece's lower comparison key and uses
+block ordinals for sequential loads. Every DFA scan starts at its accepted
+fixed beginning or the first live byte extension of that beginning, then
+uses the usual scan loop. Unrestricted scans, total-transition automata and
+unanchored linear walks still read whole dictionaries. Scans read the docs
 streams of the terms they find on demand.
 A numeric range declares the parts its suppliers read whole, settled by each
 segment's bounds: nothing where it misses them, the documents with a value
@@ -533,7 +551,7 @@ keep using the trie and packed starts. Cold lookups read those whole in two
 cases: when both together take at most 1 MiB, about one request, and once the
 directory has selected as many bytes as the trie and starts take. The count
 includes the groups selected by exact lookups and the endpoint and guard
-groups selected by interval scans, counted once per directory pass. A node
+groups of each selected scan piece, counted once per directory pass. A node
 that stays up thus gets resident routing back. Small dictionaries can still
 co-read their routing and blocks.
 

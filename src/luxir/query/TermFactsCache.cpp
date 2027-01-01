@@ -437,7 +437,7 @@ void TermFactsCache::publishDictionaryWindow(CachedFieldInfo& field, size_t segm
 
 DictionaryBindings TermFactsCache::bindDictionaryScan(CachedFieldInfo& field, DictionaryScan scan) {
   assert(!batch || !batch->projecting);
-  assert(!scan.interval.whole());
+  assert(!scan.whole());
   auto* scope = currentReadScope();
   if (!field.staged() || scan.segments.none() || !scope || TermReadResolver::disableDictionariesForTests) return {};
   skipCount(SkipStats::termScanBindings);
@@ -445,10 +445,24 @@ DictionaryBindings TermFactsCache::bindDictionaryScan(CachedFieldInfo& field, Di
   DictionaryBindings bindings;
   if (TermReadResolver::bindDictionaryScan(*scope, *this, field, scan, bindings) == TermReadResolver::BindResult::NeedsBatch) {
     auto onMiss = std::exchange(batch->onMiss, nullptr);
-    onMiss(batch->owner, {*this, field, nullptr, scan.segments, 0, scan.interval});
+    onMiss(batch->owner, {*this, field, nullptr, scan.segments, 0, scan.interval, scan.automaton});
     TermReadResolver::bindDictionaryScan(*scope, *this, field, scan, bindings);
   }
   return bindings;
+}
+
+void TermFactsCache::publishDictionaryCover(CachedFieldInfo& field, size_t segment, const AutomatonQuery& automaton,
+                                            std::span<const TermsEnum::DictionaryView> pieces) {
+  if (field.dictionaryView(segment, {}, &automaton)) return;
+  auto& indexes = field.cold->dictionaryCovers;
+  if (indexes.empty()) indexes = dictionaryArray<CachedFieldInfo::CoverIndex*>();
+  auto& index = indexes[segment];
+  if (!index) index = &dictionaryCoverIndexes.emplace_back();
+  using View = TermsEnum::DictionaryView;
+  auto* storage = (View*)allocRetained((pieces.size() + 1) * sizeof(View), alignof(View), "dictionary cover");
+  std::ranges::uninitialized_copy(pieces, std::span(storage + 1, pieces.size()));
+  auto* view = new (storage) View{.pieces = {storage + 1, pieces.size()}};
+  index->try_emplace(&automaton, view);
 }
 
 } // namespace luxir

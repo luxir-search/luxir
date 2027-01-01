@@ -259,6 +259,65 @@ TEST_P(DictionaryReadsTest, NarrowScansReadOnlyIntersectingBlocks) {
   }
 }
 
+TEST_P(DictionaryReadsTest, AutomataAndInstantFiltersReadReachableBlocks) {
+  LuxirConfig config;
+  config.queryCacheBytes = 0;
+  LuxirNode node(config);
+  CollectionHelper collection(node);
+  std::vector<Doc> docs;
+  for (int i = 0; i < 8000; ++i) {
+    auto value = std::format("prod-{:06}{}", 968000 + i, std::string(80, (char)('a' + i % 26)));
+    if (i == 0) value = "NI";
+    if (i == 1) value = "Stainkea";
+    if (i == 5151) value = "prod-973151";
+    docs.push_back(flatdoc("id", std::to_string(i), "brand_s", value, "title_un", "shoe"));
+  }
+  ASSERT_TRUE(collection.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto writer = collection.getIndexWriter();
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  std::shared_ptr<Directory> source(writer, &writer->dir);
+  auto direct = std::make_shared<IndexReader>(*source, snapshot);
+  auto previous = TermReadResolver::setSmallScanDictionaryBytesForTests(0);
+  auto restore = scope_guard([&] { TermReadResolver::setSmallScanDictionaryBytesForTests(previous); });
+  for (std::string_view pattern : {"NI", "brand:ni", "?tain*", "PROD-973151"}) {
+    SCOPED_TRACE(pattern);
+    auto counts = counters();
+    StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(dir, snapshot);
+    DictionaryBytes bytes(*cached, "brand_s");
+    counts->discardUnpinned();
+    auto search = [&](auto reader) {
+      auto req = localReq(collection.getSearchEngine());
+      req->reader = std::move(reader);
+      auto& q = req->topDocs("q").fields({"id", "_score_"}).countLimit().limit(-1);
+      if (pattern == "brand:ni") {
+        EXPECT_TRUE(api::read_json(q.rawQuery(), R"({"instant_query":{"q":"brand:ni","fields":["title_un"],
+          "relax":false,"qualifiers":{"brand":{"fields":["brand_s"],"filter":true}}}})", req->mr));
+      } else if (pattern == "?tain*") {
+        q.wildcardQuery("brand_s", pattern);
+      } else {
+        q.matchQuery("brand_s", pattern);
+        std::get<api::Match>(q.rawQuery().kind).case_insensitive = true;
+      }
+      req->execute(-2);
+      return req;
+    };
+    auto expected = search(direct);
+    ASSERT_OK(expected);
+    EXPECT_EQ(1, expected->getMatchCount("q"));
+    counts->observeRounds([&](auto ranges) { bytes.observe(ranges); });
+    auto clear = scope_guard([&] { counts->observeRounds({}); });
+    auto actual = search(cached);
+    ASSERT_OK(actual);
+    EXPECT_EQ(hits(*expected), hits(*actual));
+    EXPECT_GT(bytes.read, 0u);
+    EXPECT_LT(bytes.read, bytes.whole / 4);
+    RecordProperty(std::string(pattern) + "_body_bytes", std::to_string(bytes.read));
+    RecordProperty("whole_body_bytes", std::to_string(bytes.whole));
+  }
+}
+
 TEST_P(DictionaryReadsTest, FrequencyAndWitnessEntryPointsReadWindows) {
   CollectionHelper collection;
   auto writer = collection.getIndexWriter();
@@ -355,7 +414,7 @@ TEST_P(DictionaryReadsTest, ScoredRewriteUsesWindowsInProofExcludedSegments) {
     for (int i = 0; i < 900; ++i) {
       auto gate = i == 0 ? "a" : i == 1 && segment == 0 ? "m" : "z";
       auto doc = flatdoc("id", std::format("{}-{}", segment, i), "gate_s", gate,
-                         "sku_s", i == 1 ? "123" : sku(i, segment));
+                         "sku_s", i == 1 ? (segment == 0 ? "nI" : "Ni") : sku(i, segment));
       if (segment == 0 && i == 0) doc.push_back(flatdoc("sparse_s", "present").front());
       docs.push_back(std::move(doc));
     }
@@ -378,12 +437,13 @@ TEST_P(DictionaryReadsTest, ScoredRewriteUsesWindowsInProofExcludedSegments) {
   Query::PlanningContext planning(pool, reader);
   planning.sharedTermFacts = &facts;
   automaton::Budget budget;
-  auto dfa = automaton::compileWildcard("123", budget);
-  AutomatonQuery numeric("sku_s", AutomatonQuery::Kind::MATCH, true, "123", dfa.view(),
-                         automaton::ByteDfaKind::SINGLE, "123", {});
+  auto dfa = automaton::compileWildcard("NI", budget, nullptr, true);
+  ASSERT_EQ(automaton::ByteDfaKind::NORMAL, dfa.view().classify());
+  AutomatonQuery variant("sku_s", AutomatonQuery::Kind::MATCH, true, "NI", dfa.view(),
+                         automaton::ByteDfaKind::NORMAL, {}, {});
   TermQuery gate("gate_s", "m");
   Query* required[] = {&gate};
-  Query* optional[] = {&numeric};
+  Query* optional[] = {&variant};
   BooleanQuery query(required, optional, {}, {});
   query.validateLogical(planning);
   ReadDeclarer projection(std::pmr::new_delete_resource());
@@ -395,6 +455,9 @@ TEST_P(DictionaryReadsTest, ScoredRewriteUsesWindowsInProofExcludedSegments) {
   ASSERT_FALSE(mask->catalogRestricted());
   ASSERT_FALSE(mask->test(1)); // Exact term evidence settled the root before weight entry.
   ASSERT_TRUE(mask->test(0));
+  ASSERT_TRUE(variant.dictionaryCover());
+  const auto& variants = *facts->getCachedFieldInfo("sku_s");
+  EXPECT_NE(nullptr, variants.dictionaryView(1, {}, &variant));
   auto& postings = reader.segments()[1].postingsReader();
   auto body = postings.fieldInfo("sku_s")->terms()->dictionaryBlocks();
   auto file = Postings::getIndexFileName(postings.core().segmentName(), body.location.filenum());
@@ -406,7 +469,14 @@ TEST_P(DictionaryReadsTest, ScoredRewriteUsesWindowsInProofExcludedSegments) {
   auto clear = scope_guard([&] { counts->observeChecks({}); });
   google::protobuf::Arena arena;
   auto* context = Query::Context::create(&arena, planning);
+  auto checking = std::exchange(Query::verifyReadDeclarationsForTests, true);
+  auto reset = scope_guard([&] { Query::verifyReadDeclarationsForTests = checking; });
+  ReadVerification verification(false);
+  verification.root(query, planning, Query::NEED_SCORES);
   auto* weight = context->createRootWeight(query, Query::NEED_SCORES);
+#ifndef NDEBUG
+  EXPECT_GT(verification.countsFor(QueryKind::AUTOMATON).lookupsChecked, 0u);
+#endif
   EXPECT_TRUE(weight->provenEmpty(reader.segments()[1]));
   EXPECT_EQ(0, whole);
   auto& sparse = *facts->getCachedFieldInfo("sparse_s");

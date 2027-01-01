@@ -2109,18 +2109,19 @@ public:
       termFacts.bindDictionaries(field, consumerSegments);
     }
 
-    DictionaryBindings bindDictionaryScan(CachedFieldInfo& field, TermInterval interval, SegmentSet segments) {
+    DictionaryBindings bindDictionaryScan(CachedFieldInfo& field, DictionaryScan scan) {
       assertTermPlanning();
 #ifndef NDEBUG
       if (verifyReadDeclarationsForTests) {
-        checkRead(field.segInfos.name(), std::nullopt, interval.whole() ? TERM_DICTIONARY : 0, interval, segments);
+        checkRead(field.segInfos.name(), std::nullopt, scan.whole() ? TERM_DICTIONARY : 0,
+                  scan.interval, scan.segments, scan.automaton);
       }
 #endif
-      if (interval.whole()) {
-        termFacts.bindDictionaries(field, segments);
+      if (scan.whole()) {
+        termFacts.bindDictionaries(field, scan.segments);
         return {};
       }
-      return termFacts.bindDictionaryScan(field, {interval, segments});
+      return termFacts.bindDictionaryScan(field, scan);
     }
 
     void bindDeferredFieldNorms(const Query& owner, CachedFieldInfo& field) {
@@ -2148,7 +2149,8 @@ public:
 #endif
                              );
     const VerifiedRead* checkRead(std::string_view field, std::optional<std::string_view> term, uint8_t products = 0,
-                                  TermInterval interval = {}, std::optional<SegmentSet> segments = {});
+                                  TermInterval interval = {}, std::optional<SegmentSet> segments = {},
+                                  const AutomatonQuery* automaton = nullptr);
   };
 
   // A weight is created by a query for execution over a specific index

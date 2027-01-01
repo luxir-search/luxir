@@ -155,23 +155,23 @@ void ReadDeclarer::field(Query::PlanningContext& planning, std::string_view fiel
 }
 
 void ReadDeclarer::dictionary(Query::PlanningContext& planning, std::string_view field, TermInterval interval,
-                              bool readerWide) {
+                              bool readerWide, const AutomatonQuery* automaton) {
   auto segments = !readerWide && consumerScope.planning == &planning && consumerScope.membership
       ? consumerScope.membership->mask.consumers() : SegmentSet();
-  record(planning, field, std::nullopt, interval.whole() ? TERM_DICTIONARY : 0, segments, interval);
+  record(planning, field, std::nullopt, !automaton && interval.whole() ? TERM_DICTIONARY : 0, segments, interval, automaton);
 }
 
 void ReadDeclarer::record(Query::PlanningContext& planning, std::string_view field,
                           std::optional<std::string_view> term, uint8_t products, SegmentSet segments,
-                          TermInterval interval) {
+                          TermInterval interval, const AutomatonQuery* automaton) {
   if (!planning.sharedTermFacts) return;
   auto& cache = planning.useSharedTermFacts();
 #ifndef NDEBUG
   cache.assertOwner();
 #endif
-  if (!interval.whole()) {
+  if (automaton || !interval.whole()) {
     auto& info = cache.declareField(field);
-    if (!segments.none()) scans.push_back({&info, {cache.retainDictionaryInterval(interval), segments}});
+    if (!segments.none()) scans.push_back({&info, {cache.retainDictionaryInterval(interval), segments, automaton}});
     return;
   }
   auto* occurrence = consumerScope.occurrence;
@@ -276,7 +276,7 @@ const ReadVerification::Demands& ReadVerification::demands(
 
 void ReadVerification::record(Query::PlanningContext& planning, std::string_view field,
                               std::optional<std::string_view> term, uint8_t products, SegmentSet segments,
-                              TermInterval interval) {
+                              TermInterval interval, const AutomatonQuery* automaton) {
   if (!recording) return;
   if (isGeneratedField(field) && term) {
     if (suppressPairs) return;
@@ -288,7 +288,7 @@ void ReadVerification::record(Query::PlanningContext& planning, std::string_view
     if (term) demands.try_emplace({&planning, field, std::nullopt});
     auto& demand = demands[{&planning, field, term}];
     demand.add(planning.pool, products, segments);
-    if (!interval.whole()) demand.scans.push_back({interval, segments});
+    if (automaton || !interval.whole()) demand.scans.push_back({interval, segments, automaton});
   };
   recordInto(recording->summary);
   auto& occurrence = recording->occurrences.try_emplace(declarationPath, consumerScope).first->second;
@@ -377,7 +377,7 @@ void ReadVerification::declareGeneratedChild(const Query& query, Query::Planning
 
 const VerifiedRead* ReadVerification::check(const Query::PlanningContext& planning, std::string_view field,
                                           std::optional<std::string_view> term, uint8_t products, SegmentSet segments,
-                                          TermInterval interval) {
+                                          TermInterval interval, const AutomatonQuery* automaton) {
   if (opaqueOwner || (reading != nullptr && exempt)) {
     counts[(size_t)exempt.value_or(building)].lookupsExempt++;
     return nullptr;
@@ -397,10 +397,10 @@ const VerifiedRead* ReadVerification::check(const Query::PlanningContext& planni
     fail(std::format("undeclared products or segments in op {}, query kind {}, field {}, term {}",
                      planning.opName, (int)building, field, term.value_or("<field>")));
   }
-  if (!interval.whole() && !found->second.covers(TERM_DICTIONARY, segments)) {
+  if ((automaton || !interval.whole()) && !found->second.covers(TERM_DICTIONARY, segments)) {
     auto covered = found->second.dictionary;
     for (const auto& scan : found->second.scans) {
-      if (scan.interval == interval) covered = covered.unite(planning.pool, scan.segments);
+      if (scan.interval == interval && scan.automaton == automaton) covered = covered.unite(planning.pool, scan.segments);
     }
     if (!covered.covers(segments)) {
       fail(std::format("undeclared dictionary bounds or segments in op {}, query kind {}, field {}, path {}",
@@ -446,9 +446,9 @@ Query::Weight* Query::buildCheckedWeight(Context& context, int32_t flags, float 
 
 const VerifiedRead* Query::Context::checkRead(std::string_view field, std::optional<std::string_view> term,
                                               uint8_t products, TermInterval interval,
-                                              std::optional<SegmentSet> segments) {
+                                              std::optional<SegmentSet> segments, const AutomatonQuery* automaton) {
   if (auto* verification = ReadVerification::active())
-    return verification->check(planning, field, term, products, segments.value_or(consumerSegments), interval);
+    return verification->check(planning, field, term, products, segments.value_or(consumerSegments), interval, automaton);
   return nullptr;
 }
 

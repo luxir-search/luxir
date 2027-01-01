@@ -14,8 +14,10 @@
 #include "luxir/api/RequestFlags.h"
 #include "luxir/index/SegmentMerger.h"
 #include "luxir/query/BooleanQuery.h"
+#include "luxir/query/AutomatonQuery.h"
 #include "luxir/query/NumericPredicateQuery.h"
 #include "luxir/query/PhraseQuery.h"
+#include "luxir/reader/DfaBlockCover.h"
 #include "luxir/reader/DocsGroupEntries.h"
 #include "luxir/reader/FilteredTermsEnum.h"
 #include "luxir/reader/NormsReader.h"
@@ -28,9 +30,13 @@
 #include "luxir/store/RAMReadSource.h"
 #include "luxir/store/cache/CacheDirectory.h"
 #include "luxir/util/Signal.h"
+#include "luxir/util/automaton/RegExpParser.h"
+#include "luxir/util/automaton/WildcardCompiler.h"
 
+#include <deque>
 #include <future>
 #include <numeric>
+#include <random>
 #include <semaphore>
 #include <set>
 
@@ -709,6 +715,214 @@ TEST_P(TermReadResolverTest, LargeDictionaryWithoutDirectoryReadsRoutingThenWind
   EXPECT_EQ(fetched, counts->sourceReads());
 }
 
+TEST(DfaBlockCoverTest, JoinsTheNearestPiecesPastTheLimit) {
+  automaton::Budget work;
+  auto dfa = automaton::compileRegex("[ -~]t[0-9]", work);
+  // Ten units per first byte; the digits after t lie in the seventh.
+  auto floor = [](std::string_view key) {
+    if (key.empty()) return 0;
+    return 10 * (uint8_t)key[0] + (key.size() > 1 && key[1] >= 't' ? key[1] == 't' ? 6 : 7 : 0);
+  };
+  DfaBlockCover cover;
+  planDfaBlockCover(dfa.view(), 2560, 4096, floor, [](int32_t last) { return last + 2; }, cover);
+  EXPECT_FALSE(cover.whole);
+  EXPECT_GE(cover.pieces.size(), DfaBlockCover::MAX_PIECES / 2);
+  for (size_t i = 1; i < cover.pieces.size(); ++i) {
+    EXPECT_LT(cover.pieces[i - 1].end, cover.pieces[i].first);
+    EXPECT_LT(*cover.pieces[i - 1].upper.view(), *cover.pieces[i].lower.view());
+  }
+  auto covered = [&](const std::string& key) {
+    return std::ranges::any_of(cover.pieces, [&](const auto& piece) {
+      return piece.interval().permitsSeek(key) && piece.first <= floor(key) && floor(key) + 2 <= piece.end;
+    });
+  };
+  for (char c = ' '; c <= '~'; ++c) {
+    EXPECT_TRUE(covered({c}));
+    EXPECT_TRUE(covered({c, 't'}));
+    for (char d = '0'; d <= '9'; ++d) EXPECT_TRUE(covered({c, 't', d}));
+  }
+}
+
+TEST(DfaBlockCoverTest, ClosesTheSmallestGapsAmongTies) {
+  automaton::Budget work;
+  auto dfa = automaton::compileRegex("[!-a]", work);
+  // First units of the keys' runs: 48 of eight units, 15 of four, two of eight.
+  std::vector<int32_t> starts{0};
+  for (int i = 0; i < 65; ++i) starts.push_back(starts.back() + (i < 48 || i >= 63 ? 8 : 4));
+  auto floor = [&](std::string_view key) {
+    int lead = key.empty() ? 0 : std::clamp((uint8_t)key[0] - '!', 0, 65);
+    return lead == 65 ? starts.back() - 1 : starts[lead];
+  };
+  DfaBlockCover cover;
+  planDfaBlockCover(dfa.view(), starts.back(), 4096, floor, [](int32_t last) { return last + 3; }, cover);
+  int covered = 0;
+  for (const auto& piece : cover.pieces) covered += piece.end - piece.first;
+  EXPECT_EQ(49u, cover.pieces.size());
+  EXPECT_EQ(65 * 3 + 15 * 1 + 1 * 5, covered);
+}
+
+TEST_P(TermReadResolverTest, DfaCoverMatchesClassifiedTermsOnBothRoutes) {
+  auto specs = guideTerms(11'200);
+  std::mt19937 random(612);
+  for (size_t i = 0; i < specs.size(); ++i) {
+    auto lead = std::string_view("025BCDHKNRSTUbcdhknrstu")[random() % 23];
+    specs[i].name.insert(0, 1, lead);
+    specs[i].name.pop_back();
+  }
+  for (auto key : {"A!", "AA", "AB", "Nh", "Ni", "STAINKEA", "atain", "bgg", "bxxxxfoo",
+                   "bxxxxz0000", "byz0000", "nhl", "nice", "nike", "ntain", "stainkea", "ya", "z",
+                   "\xc3\xbf" "tain", "\xc4\x80" "tain", "\xff"}) {
+    specs.push_back({key, {{0, 1}}});
+  }
+  specs.push_back({std::string("\0tain", 5), {{0, 1}}});
+  for (int i = 1; i <= 4200; ++i) {
+    specs.push_back({std::format("bxxxxz{:06}", i), {{0, 1}}});
+    specs.push_back({std::format("byz{:06}", i), {{0, 1}}});
+  }
+  std::string longKey(PackedTerm::MAX_LEN, 'A');
+  specs.push_back({longKey, {{0, 1}}});
+  auto longPattern = "(" + longKey + "[bz]|z)";
+  // These keys exercise shared beginnings.
+  for (size_t i = 0; i < 40'000; ++i) {
+    auto name = std::format("prod-{:06}", 963000 + i);
+    if (i != 10151) name.append(170, (char)('a' + i % 26));
+    specs.push_back({std::move(name), {{0, 1}}});
+  }
+  // Force an exact live key, a shorter separator and a cut inside UTF-8.
+  for (auto [firstTerm, pad] : {std::pair{"ya", "xpad"}, {"z", "ybpad"}, {"\xc4\x80" "tain", "\xc1pad"}}) {
+    auto lower = std::ranges::count_if(specs, [&](const auto& spec) { return spec.name < firstTerm; });
+    while (lower % Postings::TERMS_BLOCK_SIZE) {
+      specs.push_back({std::format("{}{}", pad, lower++), {{0, 1}}});
+    }
+  }
+  std::ranges::sort(specs, {}, &RawTermSpec::name);
+  auto ram = std::make_shared<RAMDir>();
+  MemPool writerPool;
+  std::unique_ptr<SegmentCore> original;
+  buildRawField(*ram, writerPool, POSITIONED, specs, original);
+  auto& direct = original->rootReader();
+  const auto& directField = *direct.fieldInfo("f");
+  TermsEnum cuts(writerPool, direct, directField);
+  for (auto [separator, first] : {std::pair{"y", "ya"}, {"z", "z"}, {"\xc4", "\xc4\x80" "tain"}}) {
+    ASSERT_TRUE(cuts.seekCeil(separator));
+    EXPECT_EQ(first, (std::string_view)cuts.term());
+    EXPECT_EQ(cuts.blockForOrd((int32_t)cuts.ord()).ordinal, cuts.routeBlock(separator));
+  }
+  auto counts = counters();
+  StrictDirectory dir(ram, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, rawTermSnapshot(*original));
+  auto& postings = reader.segments().front().postingsReader();
+  const auto& record = *postings.fieldInfo("f");
+  ASSERT_GT(record.terms()->guideBytes, 0u);
+  auto cutoff = TermReadResolver::setSmallScanDictionaryBytesForTests(0);
+  auto restore = scope_guard([&] { TermReadResolver::setSmallScanDictionaryBytesForTests(cutoff); });
+  struct Pattern { const char* name; const char* text; bool regex; bool caseless; };
+  const Pattern cases[] = {
+      {"A1 linear cycle", "[ab]x*foo", true, false},
+      {"F1 class cycle", "[ab][a-y]*foo", true, false},
+      {"A2 F2 last child gap", "nike", false, true},
+      {"A3 F3 live endpoint", "[az]", true, false},
+      {"A5 F4 shortened separator", "[ay]a", true, false},
+      {"A6 intermediate prefixes", "AB", false, true},
+      {"A6 accepted empty root", "A*", true, false},
+      {"256-byte comparison key", longPattern.c_str(), true, false},
+      {"NI", "NI", false, true},
+      {"STAINKEA", "STAINKEA", false, true},
+      {"?tain*", "?tain*", false, false},
+      {"PROD-973151", "PROD-973151", false, true},
+      {"fixed beginning with a suffix", "prod-.*151", true, false},
+  };
+  for (bool guide : {false, true}) {
+    SmallRouting routing(guide ? 0 : UINT64_MAX);
+    SCOPED_TRACE(guide);
+    for (const auto& pattern : cases) {
+      SCOPED_TRACE(pattern.name);
+      counts->discardUnpinned();
+      record.terms()->guidedBytes = 0;
+      TestReadScope reads;
+      MemPool pool;
+      automaton::Budget work;
+      auto dfa = pattern.regex ? automaton::compileRegex(pattern.text, work)
+                               : automaton::compileWildcard(pattern.text, work, nullptr, pattern.caseless);
+      auto [prefix, start] = dfa.commonPrefixAndState();
+      auto suffix = dfa.commonSuffix();
+      ASSERT_EQ(automaton::ByteDfaKind::NORMAL, dfa.view().classify());
+      AutomatonQuery query("f", AutomatonQuery::Kind::REGEX, pattern.caseless, pattern.text, dfa.view(),
+                           automaton::ByteDfaKind::NORMAL, {}, {prefix, suffix, start});
+      TermFactsCache cache(pool, reader);
+      auto& field = *cache.getCachedFieldInfo("f");
+      std::string successor;
+      auto interval = query.dictionaryInterval(successor);
+      auto* automaton = query.dictionaryCover();
+      const TermsEnum::DictionaryView* supplied = nullptr;
+      if (automaton || !interval.whole()) {
+        SkipStatsScope stats;
+        supplied = cache.bindDictionaryScan(field, {interval, {}, automaton}).at(0);
+        ASSERT_NE(nullptr, supplied);
+        if (automaton) {
+          EXPECT_FALSE(supplied->pieces.empty());
+          RecordProperty(std::string(pattern.name) + (guide ? "_guide_floors" : "_trie_floors"),
+                         std::to_string(SkipStats::termCoverFloors));
+          RecordProperty(std::string(pattern.name) + (guide ? "_guide_pieces" : "_trie_pieces"),
+                         std::to_string(SkipStats::termCoverPieces));
+        }
+      } else {
+        EXPECT_FALSE(suffix.empty());
+        cache.bindDictionaries(field);
+      }
+      using Visit = std::tuple<std::string, int64_t, int32_t>;
+      struct Trace {
+        std::vector<Visit> classified, accepted;
+        int64_t visits;
+        bool limited;
+        bool operator==(const Trace&) const = default;
+      };
+      auto collect = [&](PostingsReader& source, const DecodedFieldRecord& fieldInfo,
+                         const TermsEnum::DictionaryView* view, int64_t limit) {
+        MemPool scratch;
+        TermsEnum cursor(scratch, source, fieldInfo, view);
+        DfaIntersectEnum scan(scratch, cursor, dfa.view(), {prefix, suffix, start});
+        MultiTermBudget allowance(MultiTermLimits{.maxTermsExamined = limit});
+        scan.setAllowance(allowance.scanAllowance());
+        Trace trace{};
+#ifndef NDEBUG
+        auto recordVisit = [&](std::string_view key, int64_t ord) {
+          trace.classified.emplace_back(key, ord, cursor.docFreq());
+        };
+        DfaIntersectEnum::VisitObserver observer{recordVisit};
+        auto* previous = std::exchange(DfaIntersectEnum::visitObserverForTests, &observer);
+        auto reset = scope_guard([&] { DfaIntersectEnum::visitObserverForTests = previous; });
+#endif
+        while (scan.next()) trace.accepted.emplace_back(scan.termView(), cursor.ord(), cursor.docFreq());
+        trace.visits = scan.termsVisited();
+        trace.limited = scan.stoppedAtVisitLimit();
+        return trace;
+      };
+      auto full = collect(direct, directField, nullptr, 0);
+      EXPECT_TRUE(full == collect(postings, record, supplied, 0));
+      for (auto limit : {full.visits - 1, full.visits, full.visits + 1}) {
+        if (limit <= 0) continue;
+        EXPECT_TRUE(collect(direct, directField, nullptr, limit) == collect(postings, record, supplied, limit));
+      }
+      if (supplied && supplied->pieces.size() > 1) {
+        const auto& first = supplied->pieces.front();
+        TermsEnum cursor(pool, postings, record, supplied);
+        ASSERT_TRUE(first.interval.upper);
+        std::string between(*first.interval.upper);
+        between += '\0';
+        ASSERT_LT(between, *supplied->pieces[1].interval.lower);
+        EXPECT_THROW(cursor.seekCeil(between), std::out_of_range);
+        for (int64_t ord = 0; ord < record.indexedTotals().numTerms; ++ord) {
+          if (cursor.blockForOrd((int32_t)ord).ordinal == first.endBlock) {
+            EXPECT_THROW(cursor.seekOrd(ord), std::out_of_range);
+            break;
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST_P(TermReadResolverTest, PinLimitedScanRetriesAnUnpublishedWindow) {
   SKIP_UNLESS_4K_CACHE_CHUNKS();
   Corpus corpus(1);
@@ -727,16 +941,23 @@ TEST_P(TermReadResolverTest, PinLimitedScanRetriesAnUnpublishedWindow) {
         record.terms()->dictionaryBlocks().location.filenum()));
     counts->discardUnpinned();
     const auto& key = corpus.large[400].name;
-    TermInterval interval{key, key};
+    auto pattern = "(" + key + "|z)";
+    automaton::Budget work;
+    auto dfa = automaton::compileRegex(pattern, work);
+    AutomatonQuery query("large_w", AutomatonQuery::Kind::REGEX, false, pattern, dfa.view(),
+                         automaton::ByteDfaKind::NORMAL, {}, {});
+    const auto* cover = interrupt ? &query : nullptr;
+    TermInterval interval = cover ? TermInterval{} : TermInterval{key, key};
     Declarations declared(reader);
-    declared.reads.dictionary(declared.planning, "large_w", interval);
+    declared.reads.dictionary(declared.planning, "large_w", interval, false, cover);
     auto& cache = *declared.cache;
     auto& field = *cache.getCachedFieldInfo("large_w");
     TermFactsCache* caches[] = {&cache};
     LuxirNode node;
+    auto ceiling = (cover ? 16 : 8) * CHUNK;
     {
       auto req = localReq(node.getSearchEngine());
-      req->setReadPinLimit(8 * CHUNK);
+      req->setReadPinLimit(ceiling);
       std::stop_source stop;
       req->control.setStopToken(stop.get_token());
       auto scope = req->makeReadScope();
@@ -766,22 +987,223 @@ TEST_P(TermReadResolverTest, PinLimitedScanRetriesAnUnpublishedWindow) {
         EXPECT_NO_THROW(resolve());
       }
       EXPECT_TRUE(injected);
-      EXPECT_EQ(nullptr, field.dictionaryView(0, interval));
+      EXPECT_EQ(nullptr, field.dictionaryView(0, interval, cover));
     }
     file->failureAt = TrackedSources::NO_FAILURE_BYTE;
     counts->discardUnpinned();
     auto req = localReq(node.getSearchEngine());
-    req->setReadPinLimit(8 * CHUNK);
+    req->setReadPinLimit(ceiling);
     auto scope = req->makeReadScope();
     ReadFrameBinding binding({&scope, &req->control});
-    auto view = cache.bindDictionaryScan(field, {interval, {}}).at(0);
+    auto view = cache.bindDictionaryScan(field, {interval, {}, cover}).at(0);
     ASSERT_NE(nullptr, view);
-    EXPECT_GT(view->firstBlock, 0);
+    if (cover) {
+      EXPECT_GT(view->pieces.size(), 1u);
+    } else {
+      EXPECT_GT(view->firstBlock, 0);
+    }
     TermsEnum cursor(declared.pool, postings, record, view);
     ASSERT_TRUE(cursor.seek(key));
     EXPECT_EQ(400, cursor.ord());
-    EXPECT_LE(req->readPinnedBytes(), 8 * CHUNK);
+    EXPECT_LE(req->readPinnedBytes(), ceiling);
   }
+}
+
+TEST_P(TermReadResolverTest, A7FullSpanCoverStillRequiresWholeRouting) {
+  auto specs = guideTerms(11'200);
+  auto ram = std::make_shared<RAMDir>();
+  MemPool writerPool;
+  std::unique_ptr<SegmentCore> original;
+  buildRawField(*ram, writerPool, POSITIONED, specs, original);
+  auto counts = counters();
+  StrictDirectory dir(ram, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, rawTermSnapshot(*original));
+  auto& postings = reader.segments().front().postingsReader();
+  const auto& record = *postings.fieldInfo("f");
+  ASSERT_GT(record.terms()->guideBytes, 0u);
+  counts->discardUnpinned();
+  SmallRouting routing(0);
+  LuxirNode node;
+  auto req = localReq(node.getSearchEngine());
+  req->setReadPinLimit(16 << 20);
+  auto scope = req->makeReadScope();
+  ReadFrameBinding frame({&scope, &req->control});
+  MemPool pool;
+  automaton::Budget work;
+  auto dfa = automaton::compileWildcard("???????q", work);
+  // With no floor calls, the remaining frontier covers the full dictionary.
+  auto previous = TermReadResolver::setCoverFloorCallsForTests(0);
+  auto restore = scope_guard([&] { TermReadResolver::setCoverFloorCallsForTests(previous); });
+  AutomatonQuery query("f", AutomatonQuery::Kind::WILDCARD, false, "???????q", dfa.view(),
+                       automaton::ByteDfaKind::NORMAL, {}, {});
+  TermFactsCache cache(pool, reader);
+  auto& field = *cache.getCachedFieldInfo("f");
+  auto* cover = cache.bindDictionaryScan(field, {{}, {}, &query}).at(0);
+  ASSERT_TRUE(cover && cover->pieces.size() == 1);
+  EXPECT_EQ(0, cover->pieces.front().firstBlock);
+  EXPECT_EQ(record.termBlockCount(), cover->pieces.front().endBlock);
+  EXPECT_EQ(nullptr, field.dictionaryView(0, {}));
+  cache.bindDictionaries(field);
+  auto* whole = field.dictionaryView(0, {});
+  ASSERT_NE(nullptr, whole);
+  EXPECT_EQ(record.termTrie().bytes, whole->trie.size());
+  EXPECT_EQ(record.terms()->dictionaryBytes, whole->blocks.size());
+}
+
+TEST_P(TermReadResolverTest, AbandonedCoverAttemptKeepsNoMemory) {
+  auto specs = guideTerms(11'200);
+  auto ram = std::make_shared<RAMDir>();
+  MemPool writerPool;
+  std::unique_ptr<SegmentCore> original;
+  buildRawField(*ram, writerPool, POSITIONED, specs, original);
+  auto counts = counters();
+  StrictDirectory dir(ram, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, rawTermSnapshot(*original));
+  counts->discardUnpinned();
+  auto cutoff = TermReadResolver::setSmallScanDictionaryBytesForTests(0);
+  auto restore = scope_guard([&] { TermReadResolver::setSmallScanDictionaryBytesForTests(cutoff); });
+  SmallRouting routing(UINT64_MAX);
+  MemPool pool;
+  automaton::Budget work;
+  // The first bind leaves the routing resident. The second then finds its
+  // pieces at once, misses their blocks and hands over to the batch.
+  auto bind = [&](size_t first, TermReadBatch* batch) {
+    auto lead = [&](size_t i) { return specs[i].name.substr(0, 4); };
+    auto pattern = std::format("({}|{}|{})x.*", lead(first), lead(first + 3000), lead(first + 6000));
+    auto dfa = automaton::compileRegex(pattern, work);
+    AutomatonQuery query("f", AutomatonQuery::Kind::REGEX, false, pattern, dfa.view(),
+                         automaton::ByteDfaKind::NORMAL, {}, {});
+    TestReadScope scope;
+    RequestMemTracker memory(1 << 20);
+    TermFactsCache cache(pool, reader, false, &memory, {}, batch);
+    auto& field = *cache.getCachedFieldInfo("f");
+    auto* cover = cache.bindDictionaryScan(field, {{}, {}, &query}).at(0);
+    EXPECT_TRUE(cover && cover->pieces.size() > 1);
+    return memory.bytes();
+  };
+  bind(0, nullptr);
+  bool missed = false;
+  TermReadBatch batch{.owner = &missed, .onMiss = [](void* owner, const TermReadBatch::Demand&) { *(bool*)owner = true; }};
+  auto retried = bind(1500, &batch);
+  EXPECT_TRUE(missed);
+  EXPECT_EQ(bind(1500, nullptr), retried);
+}
+
+TEST_P(TermReadResolverTest, A8DistinctDfaDemandsAndAnIntervalShareRouting) {
+  auto specs = guideTerms(48'000);
+  for (size_t i = 0; i < specs.size(); ++i) {
+    std::string_view prefix = i < 12000 ? "a" : i < 36000 ? "t" : i < 46800 ? "y" : "zz";
+    specs[i].name.resize(specs[i].name.size() - prefix.size());
+    specs[i].name.insert(0, prefix);
+  }
+  specs.insert(specs.begin() + 46800, {"z", {{0, 1}}});
+  specs.insert(specs.begin() + 12000, {"m", {{0, 1}}});
+  auto ram = std::make_shared<RAMDir>();
+  MemPool writerPool;
+  std::unique_ptr<SegmentCore> original;
+  buildRawField(*ram, writerPool, POSITIONED, specs, original);
+  auto sources = std::make_shared<TrackedSources>(ram, true, true);
+  auto counts = counters();
+  StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, rawTermSnapshot(*original));
+  counts->discardUnpinned();
+  auto cutoff = TermReadResolver::setSmallScanDictionaryBytesForTests(0);
+  auto restore = scope_guard([&] { TermReadResolver::setSmallScanDictionaryBytesForTests(cutoff); });
+  SmallRouting routing(UINT64_MAX);
+  auto& postings = reader.segments().front().postingsReader();
+  const auto& record = *postings.fieldInfo("f");
+  automaton::Budget work;
+  auto first = automaton::compileWildcard("m", work, nullptr, true);
+  auto second = automaton::compileWildcard("z", work, nullptr, true);
+  AutomatonQuery a("f", AutomatonQuery::Kind::MATCH, true, "m", first.view(),
+                   automaton::ByteDfaKind::NORMAL, {}, {});
+  AutomatonQuery b("f", AutomatonQuery::Kind::MATCH, true, "z", second.view(),
+                   automaton::ByteDfaKind::NORMAL, {}, {});
+  Declarations declared(reader);
+  auto interval = TermInterval{specs[15200].name, specs[15201].name};
+  auto& planning = declared.planning;
+  declared.reads.dictionary(planning, "f", interval);
+  declared.reads.dictionary(planning, "f", {}, false, &a);
+  declared.reads.dictionary(planning, "f", {}, false, &b);
+  declared.reads.term(planning, "f", specs[17600].name, TERM_STATS);
+  auto& cache = *declared.cache;
+  auto& field = *cache.getCachedFieldInfo("f");
+  TermFactsCache* caches[] = {&cache};
+  LuxirNode node;
+  auto req = localReq(node.getSearchEngine());
+  auto trieRange = postings.core().part(record.termTrie(), PartKind::TERM_TRIE).whole();
+  auto triePin = ReadScopeAccess::protectedRange(trieRange);
+  bool splitRouting = triePin && CHUNK == 4096;
+  if (splitRouting) req->setReadPinLimit(triePin->past - triePin->first);
+  auto scope = req->makeReadScope();
+  ReadFrameBinding frame({&scope, &req->control});
+  auto& direct = original->rootReader();
+  TermsEnum cursor(writerPool, direct, *direct.fieldInfo("f"));
+  auto lastBlock = cursor.blockPart(cursor.routeBlock("z")).slice;
+  auto bodyFile = sources->sources.at(Postings::getIndexFileName(postings.core().segmentName(),
+                                                                 lastBlock.location.filenum()));
+  bool injected = false, trieSettledFirst = false;
+  {
+    auto observe = [&](const Event& event) {
+      if (event.phase == Event::Phase::SETTLED && !event.frontier.empty()) {
+        trieSettledFirst |= std::ranges::all_of(event.frontier, [](const auto& slot) {
+          return slot.range.kind() == PartKind::TERM_TRIE;
+        }) && !event.results.front().error;
+      }
+      if (event.phase != Event::Phase::SEALED || injected) return;
+      for (const auto& slot : event.frontier) {
+        auto extent = slot.range.extent();
+        if (slot.range.kind() != PartKind::TERM_BLOCKS || extent.offset() > lastBlock.location.offset()
+            || extent.end() <= lastBlock.location.offset()) continue;
+        bodyFile->failureAt = lastBlock.location.offset();
+        injected = true;
+        break;
+      }
+    };
+    TermReadResolver::Observer observer(observe);
+    auto* old = TermReadResolver::setObserverForTests(&observer);
+    auto reset = scope_guard([&] { TermReadResolver::setObserverForTests(old); });
+    TermReadResolver::resolveDeclared(*currentReadScope(), caches, {}, nullptr, &declared.reads);
+  }
+  if (splitRouting) {
+    EXPECT_TRUE(trieSettledFirst);
+  }
+  EXPECT_TRUE(injected);
+  EXPECT_EQ(nullptr, field.dictionaryView(0, {}, &b));
+  bodyFile->failureAt = TrackedSources::NO_FAILURE_BYTE;
+  // The first scope still owns the products published before the failed read.
+  TestReadScope retryReads;
+  auto* va = field.dictionaryView(0, {}, &a);
+  auto* vb = cache.bindDictionaryScan(field, {{}, {}, &b}).at(0);
+  auto* vi = field.dictionaryView(0, interval);
+  ASSERT_TRUE(va && vb && vi);
+  EXPECT_NE(va, vb);
+  EXPECT_TRUE(vi->pieces.empty());
+  EXPECT_FALSE(va->pieces.empty());
+  EXPECT_FALSE(vb->pieces.empty());
+  EXPECT_EQ(nullptr, field.dictionaryView(0, {specs[16300].name, specs[16300].name}));
+  for (auto [key, view] : {std::pair{"m", va}, std::pair{"z", vb}}) {
+    TermsEnum cursor(declared.pool, postings, record, view);
+    EXPECT_TRUE(cursor.seek(key));
+  }
+  Similarity::TermStats stats;
+  EXPECT_TRUE(cache.lookupTermStats("f", specs[17600].name, stats));
+
+  Declarations bulk(reader);
+  std::deque<AutomatonQuery> queries;
+  for (int i = 0; i < 2048; ++i) {
+    auto& query = queries.emplace_back("f", AutomatonQuery::Kind::MATCH, true, "m", first.view(),
+                                      automaton::ByteDfaKind::NORMAL, std::string_view{}, DfaScanPlan{});
+    bulk.reads.dictionary(bulk.planning, "f", {}, false, &query);
+  }
+  TermFactsCache* many[] = {&*bulk.cache};
+  SkipStatsScope measured;
+  TermReadResolver::resolveDeclared(*currentReadScope(), many, {}, nullptr, &bulk.reads);
+  auto& bound = *bulk.cache->getCachedFieldInfo("f");
+  for (const auto& query : queries) EXPECT_TRUE(bound.dictionaryView(0, {}, &query));
+  EXPECT_EQ(2048u, bound.cold->dictionaryCovers[0]->size());
+  EXPECT_LT(SkipStats::termCoverFloors, 8 * (int64_t)queries.size());
+  EXPECT_LT(SkipStats::termScanIntervalComparisons, 50 * (int64_t)queries.size());
 }
 
 TEST(TermReadResolverPressureTest, ScanUsesItsReadPastTheCacheView) {
@@ -830,15 +1252,20 @@ TEST(TermReadResolverPressureTest, ScanUsesItsReadPastTheCacheView) {
 TEST_P(TermReadResolverTest, WindowKeepsOrdinalsAcrossShortMergedRuns) {
   CollectionHelper source;
   source.getIndexWriter()->setMergeFactor(100);
-  auto key = [](int ord) { return std::format("key{:03}", ord); };
-  for (auto [first, end] : {std::pair{0, 33}, std::pair{33, 73}}) {
+  auto key = [](int ord) {
+    if (ord == 32) return std::string("d");
+    if (ord == 225) return std::string("z");
+    if (ord < 32) return std::format("0{:03}", ord);
+    return std::format("e{:03}{}", ord, std::string(140, (char)('a' + ord % 26)));
+  };
+  for (auto [first, end] : {std::pair{0, 33}, std::pair{33, 226}}) {
     std::vector<Doc> docs;
     for (int i = first; i < end; ++i) {
       docs.push_back(flatdoc("id", std::to_string(i), "body_w", key(i)));
     }
     if (!first) {
       for (int i = 0; i < 600; ++i) {
-        docs.push_back(flatdoc("id", std::format("heavy{}", i), "body_w", "key032 key032 key032"));
+        docs.push_back(flatdoc("id", std::format("heavy{}", i), "body_w", "d d d"));
       }
     }
     ASSERT_TRUE(source.indexAll(docs, UpdateMessage::COMMIT).success);
@@ -871,7 +1298,8 @@ TEST_P(TermReadResolverTest, WindowKeepsOrdinalsAcrossShortMergedRuns) {
   MemPool pool;
   TermFactsCache cache(pool, reader);
   auto& field = *cache.getCachedFieldInfo("body_w");
-  auto view = cache.bindDictionaryScan(field, {{"key033", "key072"}, {}}).at(0);
+  auto low = key(33), high = key(72);
+  auto view = cache.bindDictionaryScan(field, {{low, high}, {}}).at(0);
   ASSERT_NE(nullptr, view);
   EXPECT_EQ(2, view->firstBlock);
   TermsEnum cursor(pool, postings, record, view);
@@ -881,6 +1309,23 @@ TEST_P(TermReadResolverTest, WindowKeepsOrdinalsAcrossShortMergedRuns) {
     EXPECT_EQ(key(i), (std::string_view)cursor.term());
   }
   EXPECT_THROW(cursor.seekOrd(32), std::out_of_range);
+
+  SCOPED_TRACE("A4 singleton landing and following step");
+  automaton::Budget work;
+  auto dfa = automaton::compileRegex("[az]", work);
+  AutomatonQuery query("body_w", AutomatonQuery::Kind::REGEX, false, "[az]", dfa.view(),
+                       automaton::ByteDfaKind::NORMAL, {}, {});
+  auto cover = cache.bindDictionaryScan(field, {{}, {}, &query}).at(0);
+  ASSERT_NE(nullptr, cover);
+  ASSERT_EQ(2u, cover->pieces.size()) << record.termBlockCount();
+  EXPECT_EQ(3, cover->pieces.front().endBlock);
+  TermsEnum supplied(pool, postings, record, cover);
+  DfaIntersectEnum scan(pool, supplied, dfa.view(), {});
+  ASSERT_TRUE(scan.next());
+  EXPECT_EQ("z", scan.termView());
+  EXPECT_EQ(225, supplied.ord());
+  EXPECT_FALSE(scan.next());
+  EXPECT_EQ(2, scan.termsVisited());
 }
 
 TEST_P(TermReadResolverTest, ColdTermDirectoryAndWarmRepeat) {

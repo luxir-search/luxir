@@ -593,27 +593,41 @@ TEST_F(ReadDeclarationTest, AutomatonScansAreVerifiedBeforeGeneratedReads) {
   automaton::Budget budget;
   auto prefixDfa = automaton::compileWildcard("0150*", budget);
   auto singleDfa = automaton::compileWildcard("0150", budget);
+  auto sparseDfa = automaton::compileWildcard("AB", budget, nullptr, true);
   AutomatonQuery prefix("body_w", AutomatonQuery::Kind::PREFIX, true, "0150", prefixDfa.view(),
                         automaton::ByteDfaKind::PREFIX, "0150", {});
   AutomatonQuery single("body_w", AutomatonQuery::Kind::MATCH, true, "0150", singleDfa.view(),
                         automaton::ByteDfaKind::SINGLE, "0150", {});
+  AutomatonQuery sparse("body_w", AutomatonQuery::Kind::MATCH, true, "AB", sparseDfa.view(),
+                        automaton::ByteDfaKind::NORMAL, {}, {});
+  AutomatonQuery other("body_w", AutomatonQuery::Kind::MATCH, true, "AB", sparseDfa.view(),
+                       automaton::ByteDfaKind::NORMAL, {}, {});
   prefix.validateLogical(planning);
   single.validateLogical(planning);
+  sparse.validateLogical(planning);
   {
     ReadVerification suppressed(false);
     ReadVerification::suppressForTests(QueryKind::AUTOMATON);
     suppressed.root(prefix, planning, 0);
     suppressed.root(single, planning, Query::NEED_SCORES);
+    suppressed.root(sparse, planning, Query::NEED_SCORES);
     EXPECT_THROW(context.createRootWeight(prefix, 0), std::logic_error);
     EXPECT_THROW(context.createRootWeight(single, Query::NEED_SCORES), std::logic_error);
+    EXPECT_THROW(context.createRootWeight(sparse, Query::NEED_SCORES), std::logic_error);
     ReadVerification::suppressForTests(std::nullopt);
   }
   {
     ReadVerification checked(false);
     checked.root(prefix, planning, 0);
     checked.root(single, planning, Query::NEED_SCORES);
+    checked.root(sparse, planning, Query::NEED_SCORES);
     EXPECT_NO_THROW(context.createRootWeight(prefix, 0));
     EXPECT_NO_THROW(context.createRootWeight(single, Query::NEED_SCORES));
+    EXPECT_NO_THROW(context.createRootWeight(sparse, Query::NEED_SCORES));
+    ReadVerification::RootScope root(sparse, planning, Query::NEED_SCORES, 1, false);
+    EXPECT_NE(nullptr, checked.check(planning, "body_w", {}, 0, {}, {}, &sparse));
+    EXPECT_THROW(checked.check(planning, "body_w", {}, 0, {}, {}, &other), std::logic_error);
+    EXPECT_THROW(checked.check(planning, "body_w", {}, TERM_DICTIONARY, {}), std::logic_error);
     EXPECT_GE(checked.countsFor(QueryKind::AUTOMATON).lookupsChecked, 4u);
     EXPECT_GT(checked.countsFor(QueryKind::AUTOMATON).lookupsExempt, 0u);
   }
@@ -744,7 +758,7 @@ TEST_F(ReadDeclarationTest, NestedAllRootAndChangedPlanningRestoreTheOuterDeclar
     NestedReads(Query& nested, Query::PlanningContext& other) : nested(nested), other(other) {}
   private:
     void record(Query::PlanningContext& planning, std::string_view,
-                std::optional<std::string_view> term, uint8_t, SegmentSet segments, TermInterval) override {
+                std::optional<std::string_view> term, uint8_t, SegmentSet segments, TermInterval, const AutomatonQuery*) override {
       if (!term) return;
       masks[{&planning, *term}] = segments;
       if (!std::exchange(entered, true)) {
