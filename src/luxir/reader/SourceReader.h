@@ -166,6 +166,7 @@ public:
 private:
   struct OpenFile {
     std::shared_ptr<InputFile> input;
+    std::atomic<bool>* readerFailed = nullptr;  // the reader's `failed`
     // Pins the whole file while `reader` views it; null when read by range.
     mutable std::unique_ptr<ResourceReadScope> whole;
     mutable OnceFlag parsed;
@@ -191,7 +192,7 @@ private:
   const int32_t maxDoc;
   mutable std::atomic<std::shared_ptr<InputFile>> mapInput;  // released once the map is read
   bool opened = true;                   // every handle taken at construction opened
-  mutable std::atomic<bool> failed{false};  // load() found the map or a file missing or unreadable
+  mutable std::atomic<bool> failed{false};  // the map or a file was found missing or unreadable
   // Source files opened at construction, by name, until load() claims them.
   mutable std::vector<std::pair<std::string, std::shared_ptr<InputFile>>> pending;
   mutable OnceFlag loaded;

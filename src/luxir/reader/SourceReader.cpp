@@ -100,6 +100,7 @@ void SourceReader::load() const {
     table.reserve(map->files.size());
     for (const auto& ref : map->files) {
       auto& file = *table.emplace_back(std::make_unique<OpenFile>());
+      file.readerFailed = &failed;
       auto it = std::ranges::find(pending, ref.name, &std::pair<std::string, std::shared_ptr<InputFile>>::first);
       if (it != pending.end()) file.input = it->second;
       else LOG_WARN("source map {} names {}, which its segment does not list", mapName, ref.name);
@@ -163,6 +164,7 @@ const source::FileReader* SourceReader::OpenFile::get(const std::string& name, R
     if (!reader) {
       LOG_WARN("source file {} is unreadable: {}", name, error);
       whole.reset();
+      readerFailed->store(true, std::memory_order_relaxed);
     }
   });
   ready.store(true, std::memory_order_relaxed);

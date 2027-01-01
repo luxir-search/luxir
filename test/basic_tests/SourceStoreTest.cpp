@@ -614,12 +614,9 @@ TEST_F(SourceStoreTest, reopenOverUnchangedFilesRetriesAFailedSourceReader) {
     auto missing = std::make_shared<IndexReader>(iw->dir);
     EXPECT_EQ(SourceReader::Status::UNREADABLE, fetch(*missing)) << name;
 
-    auto previous = missing;
-    if (isSourceMapFile(name)) {
-      replace(iw->dir, name, std::string(bytes->size(), 'x'));  // it opens and its first read fails
-      previous = std::make_shared<IndexReader>(iw->dir, missing.get());
-      EXPECT_EQ(SourceReader::Status::UNREADABLE, fetch(*previous)) << name;
-    }
+    replace(iw->dir, name, std::string(bytes->size(), 'x'));  // it opens and its first read fails
+    auto previous = std::make_shared<IndexReader>(iw->dir, missing.get());
+    EXPECT_EQ(SourceReader::Status::UNREADABLE, fetch(*previous)) << name;
 
     replace(iw->dir, name, std::string(bytes->begin(), bytes->end()));
     auto restored = std::make_shared<IndexReader>(iw->dir, previous.get());
