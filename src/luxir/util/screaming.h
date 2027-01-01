@@ -223,7 +223,7 @@ public:
   }
 
   void flip(index_type numWords = fixedNumWords) {
-    for (index_type i = 0; i<fixedNumWords; i++) {
+    for (index_type i = 0; i<numWords; i++) {
       words[i] = ~words[i];
     }
   }
@@ -377,6 +377,19 @@ private:
   }
 
 public:
+
+  // Flip the first numWords words. Bits past size() stay clear.
+  void flip(int32_t numWords) {
+    assert(numWords >= 0 && (uint32_t)numWords <= nwords);
+    OBS::flip(numWords);
+    if ((uint32_t)numWords == nwords && (nbits & 63) != 0) {
+      words[nwords - 1] &= (1ULL << (nbits & 63)) - 1;
+    }
+  }
+
+  void flip() {
+    flip((int32_t)nwords);
+  }
 
   void set(int32_t index) {
     assert(index < nbits);
