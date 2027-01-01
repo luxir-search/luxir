@@ -34,6 +34,12 @@
 #include "luxir/util/Signal.h"
 #include "luxir/util/TbbWorkers.h"
 
+extern "C" const char* __lsan_default_suppressions() {
+  // OpenSSL's per-thread error state and random generator can outlive the test workers.
+  return "leak:OSSL_ERR_STATE_new\n"
+         "leak:rand_new_drbg\n";
+}
+
 namespace absl {
 ABSL_NAMESPACE_BEGIN
 namespace log_internal {

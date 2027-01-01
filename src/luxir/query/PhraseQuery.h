@@ -14,7 +14,9 @@
 
 #include "ImpactsIndex.h"
 #include "PhraseAnchors.h"
+#include "PositionalCover.h"
 #include "Query.h"
+#include "TermQuery.h"
 #include "luxir/reader/NormsReader.h"
 #include "luxir/reader/PosEnum.h"
 #include "CatalogPredicates.h"
@@ -123,10 +125,11 @@ private:
 
   static EstimateCalculation estimate(
       std::span<const TermsEnum::PostingsState* const> states,
-      std::span<const std::string_view> queryTerms,
-      std::span<const int32_t> queryPositions, int32_t slop,
+      const PositionalSlots& slots, int32_t slop,
       bool disableSort, bool disableRepeatDedup,
       std::span<const uint8_t> multiSlots = {}) {
+    auto queryTerms = slots.keys;
+    auto queryPositions = slots.positions;
     assert(states.size() == queryTerms.size());
     assert(states.size() == queryPositions.size());
     EstimateCalculation result;
@@ -142,7 +145,8 @@ private:
     };
     auto sameSource = [&](int32_t a, int32_t b) {
       return !isMulti(a) && !isMulti(b)
-          && queryTerms[(size_t) a] == queryTerms[(size_t) b];
+          && (slots.facts.empty() ? queryTerms[(size_t)a] == queryTerms[(size_t)b]
+                                 : slots.facts[(size_t)a] == slots.facts[(size_t)b]);
     };
     auto byCost = [&](int32_t a, int32_t b) {
       const auto& sa = *states[(size_t) a];
@@ -154,7 +158,10 @@ private:
       if (queryTerms[(size_t) a] != queryTerms[(size_t) b]) {
         return queryTerms[(size_t) a] < queryTerms[(size_t) b];
       }
-      return isMulti(a) < isMulti(b);
+      if (isMulti(a) != isMulti(b)) return isMulti(a) < isMulti(b);
+      // An encoded pair and a word can have the same bytes. Facts include
+      // dictionary identity, so each source still has its own sort run.
+      return !slots.facts.empty() && std::less{}(slots.facts[(size_t)a], slots.facts[(size_t)b]);
     };
     result.slotOrder.resize(states.size());
     for (size_t i = 0; i < result.slotOrder.size(); i++) {
@@ -526,24 +533,34 @@ public:
 
   void declareReads(ReadDeclarer&, PlanningContext&, int32_t, float) const override;
 
-  Weight* createWeight(Context& context, int32_t flags,
-                       float multiplier = 1.0f) override;
-
   void visitImpl(QueryVisitor& visitor, Context& context, float boost) const override;
+
+  bool canUseCommonGrams() const {
+    return terms.size() >= 2 && slop == 0 && !anchors.any()
+        && (terms.size() != 2 || (positions[0] == 0 && positions[1] == 1))
+        && std::ranges::all_of(slotTerms, [](auto slot) { return slot.size() == 1; });
+  }
+
+  bool maySelectCachedPhraseStreams(const PlanningContext& planning) const {
+    return planning.topReader.hasCachedBaseImages() && planning.commonGrams && !storedSource && canUseCommonGrams();
+  }
 
   class Weight final : public Query::Weight {
     PhraseQuery& query;
     CachedFieldInfo* cachedFieldInfo;
-    std::span<CachedTermInfo*> cachedTermInfos;
+    PositionalSlots words;
+    PositionalCover cover;
     Query::Weight* storedWeight = nullptr;
     google::protobuf::Arena* arena = nullptr;
     bool omitPositions = false;
+    SegmentSet commonGramSegments = SegmentSet::empty();
+    TermQuery::Weight* commonGramWeight = nullptr;
 
     Query::Scorer* buildMarkedScorer(MemPool& pool, IndexReader::Segment& segment,
                                      const EstimateMemo& estimate);
 
     // Multi-term mode only: the indexed terms of each slot (terms absent from
-    // every segment dropped). cachedTermInfos is then unused.
+    // every segment dropped). The default slots then use union cursors.
     struct SlotTerm {
       std::string_view term;
       CachedTermInfo* info;
@@ -555,6 +572,17 @@ public:
     Similarity::BM25Scorer* simScorer = nullptr;
     Similarity::BM25Scorer* normFreeScorer = nullptr;  // segments without norms
 
+    friend class PhraseQuery;
+    void bindCommonGrams(bool selectStreams);
+
+    CachedTermInfo* wordFacts(size_t slot) const {
+      return words.facts.empty() ? slotTermInfos[slot][0].info : words.facts[slot];
+    }
+
+    const PositionalSlots& slotsFor(size_t segment) const {
+      return cover.slotsFor(words, segment);
+    }
+
     const DecodedFieldRecord* record(const IndexReader::Segment& segment) const {
       return cachedFieldInfo ? cachedFieldInfo->segInfos.at(segment.ord) : nullptr;
     }
@@ -562,9 +590,8 @@ public:
     Query::ScorerSupplier* storedSupplier(MemPool& targetPool, IndexReader::Segment& segment,
                                           Query::SupplierExecutionMode executionMode);
 
-    int64_t slotDocFreq(size_t slot, IndexReader::Segment& segment) const {
-      return slotTermInfos.empty() ? (int64_t)cachedTermInfos[slot]->docFreq(segment.ord)
-                                   : (int64_t)slotState(slot, segment).docFreq;
+    int64_t slotDocFreq(const PositionalSlots& slots, size_t slot, IndexReader::Segment& segment) const {
+      return slots.facts.empty() ? slotState(slot, segment).docFreq : slots.facts[slot]->docFreq(segment.ord);
     }
 
     // A multi-term slot's stats in one segment, summed over its terms. The
@@ -586,8 +613,9 @@ public:
     }
 
     EstimateCalculation estimateScorer(
-        IndexReader::Segment& segment, bool disableSort,
+        IndexReader::Segment& segment, const PositionalSlots& slots, bool disableSort,
         bool disableRepeatDedup) const {
+      if (&slots == &PositionalCover::absent) return {};
       const auto* info = record(segment);
       if (!info || !FieldType::hasPositions(info->flags) || (query.anchors.any() && !info->valueEnds())) return {};
       if (query.terms.empty()) {
@@ -596,13 +624,13 @@ public:
                 .approximationCost = info->docsWithField, .matchCost = 1.0f};
       }
       std::vector<const TermsEnum::PostingsState*> states;
-      states.reserve(query.getTerms().size());
-      if (slotTermInfos.empty()) {
-        for (const auto* termInfo : cachedTermInfos) {
+      states.reserve(slots.keys.size());
+      if (!slots.facts.empty()) {
+        for (const auto* termInfo : slots.facts) {
           states.push_back(termInfo->statsState((size_t)segment.ord));
         }
         return PhraseQuery::estimate(
-            states, query.getTerms(), query.getPositions(), query.getSlop(),
+            states, slots, query.getSlop(),
             disableSort, disableRepeatDedup);
       }
       std::vector<TermsEnum::PostingsState> summed;
@@ -616,14 +644,14 @@ public:
         states.push_back(state.docFreq > 0 ? &state : nullptr);
       }
       return PhraseQuery::estimate(
-          states, query.getTerms(), query.getPositions(), query.getSlop(),
+          states, slots, query.getSlop(),
           disableSort, disableRepeatDedup, multiSlots);
     }
 
 #ifndef NDEBUG
     template<class DocsT, class PosT>
     void assertConstructionMatchesEstimate(
-        IndexReader::Segment& segment, const EstimateMemo& estimate,
+        IndexReader::Segment& segment, const PositionalSlots& slots, const EstimateMemo& estimate,
         std::span<DocsT*> querySlotEnums,
         std::span<DocsT*> slotEnums,
         std::span<const int32_t> positions,
@@ -647,14 +675,14 @@ public:
       for (size_t i = 0; i < slotEnums.size(); i++) {
         int32_t ordinal = estimate.slotOrder[i];
         int32_t source = estimate.querySlotSources[(size_t) ordinal];
-        TermsEnum::PostingsState state = slotTermInfos.empty()
-            ? *cachedTermInfos[(size_t) source]->postingsStates[segment.ord]
+        TermsEnum::PostingsState state = !slots.facts.empty()
+            ? *slots.facts[(size_t) source]->statsState((size_t)segment.ord)
             : slotState((size_t) source, segment);
         assert(slotEnums[i] == querySlotEnums[(size_t) ordinal]);
         assert(slotEnums[i]->numDocs() == state.docFreq);
         assert(slotEnums[i]->totalTermFreq()
                == state.totalTermFreq);
-        assert(positions[i] == query.getPositions()[(size_t) ordinal]);
+        assert(positions[i] == slots.positions[(size_t) ordinal]);
         assert(ordinals[i] == ordinal);
       }
       assert(std::equal(slotGroup.begin(), slotGroup.end(),
@@ -672,8 +700,31 @@ public:
 #endif
 
   public:
-    Weight(Query::Context& context, PhraseQuery& query, int32_t flags, float multiplier)
-        : Query::Weight(context, query, flags), query(query) {
+    // A stored cover makes this a candidate for an extra ranking filter.
+    // A cold word-only filter is cheap only when its entire positional input
+    // fits the caller's small work budget.
+    bool cheapMembership(IndexReader::Segment& segment, int64_t positionsBudget) const {
+      size_t ord = (size_t)segment.ord;
+      bool residentOnly = inputFlags & TERM_STATS_ONLY;
+      if (commonGramSegments.test(ord)) return !residentOnly || !commonGramWeight || commonGramWeight->docsReady(ord);
+      auto& slots = slotsFor(ord);
+      bool paired = &slots != &words;
+      if (paired && !residentOnly) return true;
+      for (auto* word : slots.facts) {
+        const auto* facts = word->statsState(ord);
+        if (!facts) return true;
+        if (residentOnly
+            && (word->available(ord) & (TERM_DOCS | TERM_POSITIONS)) != (TERM_DOCS | TERM_POSITIONS)) return false;
+        if (!paired) {
+          if (facts->totalTermFreq > positionsBudget) return false;
+          positionsBudget -= facts->totalTermFreq;
+        }
+      }
+      return true;
+    }
+
+    Weight(Query::Context& context, PhraseQuery& query, int32_t flags, float multiplier, bool statsOnly = false)
+        : Query::Weight(context, query, flags), query(query), words{{}, query.terms, query.positions} {
       bool needScores = (flags & NEED_SCORES) != 0;
       if (!needScores) traits |= IS_CONSTANT_SCORING;
       // Only exact phrases prune on impacts, which is what an exact count
@@ -694,7 +745,7 @@ public:
 
       Similarity similarity(cachedFieldInfo->bm25);
       double idf = 0.0;
-      if (query.hasMultiTermSlots()) {
+      if (query.hasMultiTermSlots() && !statsOnly) {
         // Each slot weighs as one term whose docFreq is the sum of its
         // terms' (capped at the field's doc count), so expanding a prefix
         // to more terms does not inflate the phrase's IDF.
@@ -739,22 +790,24 @@ public:
       // With membership overlays, a term no segment can hold empties the phrase: ask for all of them
       // before the statistics lookups, which seek the others in each segment.
       // Not for multi-term slots (above): there a term is one of several.
-      for (std::string_view term : query.getTerms()) {
+      if (!(flags & TERM_STATS_ONLY)) for (std::string_view term : query.getTerms()) {
         if (context.termAbsentEverywhere(*cachedFieldInfo, term)) {
           cachedFieldInfo = nullptr;
           return;
         }
       }
 
-      cachedTermInfos = context.pool.make_span<CachedTermInfo*>(query.getTerms().size());
-      for (size_t i = 0; i < cachedTermInfos.size(); i++) {
-        cachedTermInfos[i] = context.getDeferredTermInfo(query, *cachedFieldInfo, query.getTerms()[i],
-            TERM_STATS | TERM_DOCS | (omitPositions ? 0 : TERM_POSITIONS) | (needScores ? FIELD_NORMS : 0));
-        if (cachedTermInfos[i] == nullptr) {
+      auto facts = context.pool.make_span<CachedTermInfo*>(query.getTerms().size());
+      words.facts = facts;
+      uint8_t products = statsOnly ? (uint8_t)TERM_STATS
+          : TERM_STATS | TERM_DOCS | (omitPositions ? 0 : TERM_POSITIONS) | (needScores ? FIELD_NORMS : 0);
+      for (size_t i = 0; i < facts.size(); i++) {
+        facts[i] = context.getDeferredTermInfo(query, *cachedFieldInfo, query.getTerms()[i], products);
+        if (facts[i] == nullptr) {
           cachedFieldInfo = nullptr;
           return;
         }
-        idf += similarity.idf(cachedFieldInfo->fieldStats, cachedTermInfos[i]->termStats);
+        idf += similarity.idf(cachedFieldInfo->fieldStats, facts[i]->termStats);
       }
       if (query.storedSource) {
         storedWeight = context.buildChildWeight(query, query.storedSource->conjunction, flags, multiplier);
@@ -775,26 +828,44 @@ public:
         IndexReader::Segment& segment, bool disableSort = false,
         bool disableRepeatDedup = false) const {
       return estimateScorer(
-          segment, disableSort, disableRepeatDedup).querySlotSources;
+          segment, slotsFor((size_t)segment.ord), disableSort, disableRepeatDedup).querySlotSources;
     }
 
     std::vector<int32_t> conjunctionOrderForTests(
         IndexReader::Segment& segment, bool disableSort = false,
         bool disableRepeatDedup = false) const {
       return estimateScorer(
-          segment, disableSort, disableRepeatDedup).conjunctionOrder;
+          segment, slotsFor((size_t)segment.ord), disableSort, disableRepeatDedup).conjunctionOrder;
     }
 
     Query::Scorer* buildScorer(
         MemPool& targetPool, IndexReader::Segment& segment,
-        const EstimateMemo& estimate) {
+        const PositionalSlots& slots, const EstimateMemo& estimate) {
       if (!estimate.nonempty) return nullptr;
       if (query.anchors.any()) return buildMarkedScorer(targetPool, segment, estimate);
-      if (slotTermInfos.empty()) {
+      cover.noteUse((size_t)segment.ord);
+      return buildPositionalScorer(targetPool, segment, slots, estimate);
+    }
+
+    // Typed text needs verification, exact match frequency, and the same
+    // candidate bounds and sample blocks as the positional phrase.
+    AnyScorer* createWordScorer(MemPool& targetPool, IndexReader::Segment& segment) {
+      assert(!query.anchors.any());
+      if (provenEmpty(segment)) return nullptr;
+      auto estimate = estimateScorer(segment, words, ScorerControls::disableSortForTests,
+                                     ScorerControls::disableRepeatDedupForTests);
+      if (!estimate.nonempty) return nullptr;
+      return buildPositionalScorer(targetPool, segment, words, *memoizeEstimate(targetPool, estimate));
+    }
+
+  private:
+    AnyScorer* buildPositionalScorer(MemPool& targetPool, IndexReader::Segment& segment,
+                                    const PositionalSlots& slots, const EstimateMemo& estimate) {
+      if (!slots.facts.empty()) {
         return assembleScorer<DocsPosEnum, PosEnum>(
-            targetPool, segment, estimate,
+            targetPool, segment, slots, estimate,
             [&](int32_t slot) -> std::pair<DocsPosEnum*, PosEnum*> {
-              DocsPosEnum* docsEnum = cachedTermInfos[(size_t) slot]
+              DocsPosEnum* docsEnum = slots.facts[(size_t) slot]
                   ->useDocsEnum<DocsEnumTier::POSITIONS>(targetPool, segment);
               assert(docsEnum != nullptr);
               if (docsEnum == nullptr) return {nullptr, nullptr};
@@ -802,7 +873,7 @@ public:
             });
       }
       return assembleScorer<UnionDocsPosEnum, UnionPosEnum>(
-          targetPool, segment, estimate,
+          targetPool, segment, slots, estimate,
           [&](int32_t slot) -> std::pair<UnionDocsPosEnum*, UnionPosEnum*> {
             auto subPos = targetPool.make_span<PosEnum*>(slotTermInfos[(size_t)slot].size());
             size_t count = 0;
@@ -834,12 +905,12 @@ public:
     // Wires per-slot cursors into a scorer per the estimate. openSlot(slot)
     // returns the docs and positions cursors of one source slot.
     template<class DocsT, class PosT, class OpenSlot>
-    Query::Scorer* assembleScorer(
+    AnyScorer* assembleScorer(
         MemPool& targetPool, IndexReader::Segment& segment,
-        const EstimateMemo& estimate, OpenSlot&& openSlot) {
+        const PositionalSlots& slots, const EstimateMemo& estimate, OpenSlot&& openSlot) {
       auto* fieldInfo = cachedFieldInfo->segInfos.at(segment.ord);
       assert(fieldInfo != nullptr);
-      size_t slotCount = query.getTerms().size();
+      size_t slotCount = slots.positions.size();
 
       auto querySlotEnums = targetPool.make_span<DocsT*>(slotCount);
       auto querySlotPosEnums = targetPool.make_span<PosT*>(slotCount);
@@ -879,7 +950,7 @@ public:
         int32_t ord = estimate.slotOrder[k];
         slotEnums[k] = querySlotEnums[(size_t) ord];
         slotPosEnums[k] = querySlotPosEnums[(size_t) ord];
-        positions[k] = query.getPositions()[(size_t) ord];
+        positions[k] = slots.positions[(size_t) ord];
         ordinals[k] = ord;
       }
 
@@ -896,7 +967,7 @@ public:
 
 #ifndef NDEBUG
       assertConstructionMatchesEstimate<DocsT, PosT>(
-          segment, estimate, querySlotEnums, slotEnums, positions, ordinals,
+          segment, slots, estimate, querySlotEnums, slotEnums, positions, ordinals,
           conjunctionEnums, slotGroup, groups);
 #endif
 
@@ -977,6 +1048,7 @@ public:
           (inputFlags & EXCLUSION_WINDOW_FILL) != 0);
     }
 
+  public:
     class Supplier final : public Query::ScorerSupplier {
       enum class ScorerArm : uint8_t {
         EMPTY,
@@ -986,6 +1058,7 @@ public:
 
       PhraseQuery::Weight& weight;
       IndexReader::Segment& segment;
+      const PositionalSlots& slots;
       std::array<EstimateMemo*, 4> estimateMemos{};
 
       template<class EstimateType>
@@ -1027,7 +1100,7 @@ public:
         EstimateMemo*& memo = estimateMemos[key];
         if (memo == nullptr) {
           EstimateCalculation estimate = weight.estimateScorer(
-              segment, planContext.phraseDisableSortForTests,
+              segment, slots, planContext.phraseDisableSortForTests,
               planContext.phraseDisableRepeatDedupForTests);
           memo = memoizeEstimate(planPool, estimate);
         }
@@ -1043,7 +1116,7 @@ public:
         Query::Scorer* buildScorer(MemPool& targetPool) override {
           if (arm == ScorerArm::EMPTY) return nullptr;
           Query::Scorer* scorer = supplier.weight.buildScorer(
-              targetPool, supplier.segment, estimate);
+              targetPool, supplier.segment, supplier.slots, estimate);
           assert(scorer != nullptr);
           return scorer;
         }
@@ -1068,8 +1141,8 @@ public:
         return plan;
       }
 
-      Supplier(PhraseQuery::Weight& weight, IndexReader::Segment& segment)
-          : weight(weight), segment(segment) {}
+      Supplier(PhraseQuery::Weight& weight, IndexReader::Segment& segment, const PositionalSlots& slots)
+          : weight(weight), segment(segment), slots(slots) {}
 
       int64_t cost() override {
         if (weight.cachedFieldInfo == nullptr) return 0;
@@ -1078,13 +1151,8 @@ public:
           return info && info->valueEnds() ? info->docsWithField : 0;
         }
         int64_t minCost = -1;
-        for (size_t i = 0; i < weight.slotTermInfos.size(); i++) {
-          int64_t c = weight.slotState(i, segment).docFreq;
-          if (c == 0) return 0;
-          if (minCost < 0 || c < minCost) minCost = c;
-        }
-        for (auto* termInfo : weight.cachedTermInfos) {
-          int64_t c = termInfo->docFreq(segment.ord);
+        for (size_t i = 0; i < slots.positions.size(); i++) {
+          int64_t c = weight.slotDocFreq(slots, i, segment);
           if (c == 0) return 0;
           if (minCost < 0 || c < minCost) minCost = c;
         }
@@ -1103,7 +1171,7 @@ public:
         }
         for (int32_t ordinal : estimate.conjunctionOrder) {
           int32_t source = estimate.querySlotSources[(size_t)ordinal];
-          out.push_back(weight.slotDocFreq((size_t)source, segment));
+          out.push_back(weight.slotDocFreq(slots, (size_t)source, segment));
         }
       }
 
@@ -1111,7 +1179,7 @@ public:
           const Query::PlanContext& buildContext) const override {
         if (buildContext.phraseDisableShapesForTests) return {};
         EstimateCalculation estimate = weight.estimateScorer(
-            segment, buildContext.phraseDisableSortForTests,
+            segment, slots, buildContext.phraseDisableSortForTests,
             buildContext.phraseDisableRepeatDedupForTests);
         return shapeFor(selectArm(estimate, buildContext));
       }
@@ -1143,16 +1211,24 @@ public:
     };
 
     CountShortcut countShortcutImpl(IndexReader::Segment& segment, DocSet* domain) override {
+      if (commonGramSegments.test((size_t)segment.ord)) {
+        auto count = commonGramWeight ? commonGramWeight->countShortcut(segment, domain)
+                                      : CountShortcut{0, CountHow::METADATA};
+        if (count.how == CountHow::METADATA) cover.noteUse((size_t)segment.ord);
+        return count;
+      }
+      const auto& slots = slotsFor((size_t)segment.ord);
+      if (&slots == &PositionalCover::absent) {
+        cover.noteUse((size_t)segment.ord);
+        return {0, CountHow::METADATA};
+      }
       const auto* info = record(segment);
       if (!info || (!FieldType::hasPositions(info->flags) && !storedWeight)) {
         return {0, CountHow::METADATA};
       }
       int64_t ceiling = query.terms.empty() ? info->docsWithField : segment.maxDoc();
-      for (auto* info : cachedTermInfos) {
-        ceiling = std::min<int64_t>(ceiling, info ? info->docFreq(segment.ord) : 0);
-      }
-      for (size_t i = 0; i < slotTermInfos.size(); i++) {
-        ceiling = std::min<int64_t>(ceiling, slotState(i, segment).docFreq);
+      for (size_t i = 0; i < slots.positions.size(); i++) {
+        ceiling = std::min(ceiling, slotDocFreq(slots, i, segment));
       }
       return countBound(segment, domain, ceiling);
     }
@@ -1160,11 +1236,25 @@ public:
     Query::ScorerSupplier* scorerSupplierImpl(
         MemPool& targetPool, IndexReader::Segment& segment,
         Query::SupplierExecutionMode executionMode) override {
+      if (commonGramSegments.test((size_t)segment.ord)) {
+        cover.noteUse((size_t)segment.ord);
+        return commonGramWeight ? commonGramWeight->scorerSupplier(targetPool, segment, executionMode) : nullptr;
+      }
       const auto* info = record(segment);
       if (info && !FieldType::hasPositions(info->flags)) {
         return storedWeight ? storedSupplier(targetPool, segment, executionMode) : nullptr;
       }
-      return targetPool.make<Supplier>(*this, segment);
+      const auto& slots = slotsFor((size_t)segment.ord);
+      if (&slots == &PositionalCover::absent) {
+        cover.noteUse((size_t)segment.ord);
+        return nullptr;
+      }
+      return targetPool.make<Supplier>(*this, segment, slots);
+    }
+
+    // Slots with several terms sum their postings states per supplier.
+    bool reopensCheaply() const noexcept override {
+      return slotTermInfos.empty() && !storedWeight && !query.anchors.any();
     }
 
     Query::Scorer* createScorerImpl(
@@ -1187,6 +1277,9 @@ public:
       return planContext;
     }
   };
+
+  Weight* createWeight(Context& context, int32_t flags, float multiplier = 1.0f) override;
+  Weight* createPositionalWeight(Context& context, int32_t flags, float multiplier = 1.0f);
 
   class ExactMatcher {
     int32_t pos = -1;
@@ -1687,7 +1780,7 @@ public:
     }
   };
 
-  // What every scorer of a phrase offers beyond others, whatever its slots read.
+  // The verification and frequency interface for a positional scorer.
   class AnyScorer : public Query::Scorer {
   public:
     // Sets the bits of the matches in [min, max), counted from base, and returns the next

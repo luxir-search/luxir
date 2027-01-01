@@ -192,7 +192,8 @@ most values need no escaping. Outside the exact-value forms above:
 
 - `:` separates the field name at the first colon only.
   `url_s:https://x.com/a?b=1` and `time_s:12:30:00` parse as expected.
-- `*` is a wildcard only at the end of a term. `mess*` is a prefix query;
+- A trailing `*` makes a prefix query. `mess*` matches terms starting
+  with `mess` and `year_i:19*` matches numeric values starting with `19`.
   `a*b` is the literal term `a*b`.
 - `~` after a quoted TEXT phrase sets phrase slop; after an unquoted term it
   is fuzzy only as a trailing `~` or `~N` (a whole number of edits).
@@ -320,12 +321,18 @@ Join comparisons with `AND` or `OR`, for example `year_i:(>=1960 AND <1970)`.
 
 ```
 title_t:mess*        terms starting with "mess"
+year_i:19*           numbers starting with "19", such as 19 and 1999
+price:19.50*        numbers starting with "19.50", such as 19.5 and 19.503
 title_t:dune~        fuzzy; edit distance chosen from the term length
 title_t:dune~1       fuzzy, one edit (maximum 2; ~0 means exact)
 year_i:*             documents with any value in the field
 exists(year_i)       the same existence query in function form
 *:*                  every document
 ```
+
+Numeric prefixes work on INT, FLOAT, DOUBLE, and DECIMAL columns. A decimal
+point fixes the size of the number. See [Prefix](query-reference.md#prefix)
+for the numeric spelling rules.
 
 `field:*` works on every indexed or column-stored field type and lowers to the
 structured `{"exists":{"field":"field"}}` query. A bare name tests the primary;

@@ -19,7 +19,13 @@
 #include "luxir/query/ExistsQuery.h"
 #include "luxir/query/DisMaxQuery.h"
 #include "luxir/query/ForcePrepareQuery.h"
+#include "luxir/query/DigitEdits.h"
+#include "luxir/query/FirstFoundQuery.h"
 #include "luxir/query/FuzzyQuery.h"
+#include "luxir/query/SimilarTerms.h"
+#include "luxir/reader/LimitedFuzzySeekEnum.h"
+#include "luxir/reader/SimilarRanges.h"
+#include "luxir/util/Signal.h"
 #include "luxir/query/GeoBoxQuery.h"
 #include "luxir/query/GeoDistanceQuery.h"
 #include "luxir/query/GeoPolygonQuery.h"
@@ -33,6 +39,7 @@
 #include "luxir/query/PrefixFrequency.h"
 #include "luxir/query/PrefixPair.h"
 #include "luxir/query/QueryStats.h"
+#include "luxir/query/ReadDeclarer.h"
 #include "luxir/query/TypoQuery.h"
 #include "luxir/query/RangeFieldQuery.h"
 #include "luxir/query/RescoreQuery.h"
@@ -240,6 +247,135 @@ Query::Weight* ForcePrepareQuery::createWeight(Context& context, int32_t flags,
                                                       multiplier);
 }
 
+namespace {
+
+template <typename Visit>
+void scanMatches(Query::Context& context, MemPool& scratch, CachedFieldInfo& cachedFieldInfo,
+                 std::span<const SimilarPattern> patterns, std::string_view field, std::string_view term, Visit&& visit) {
+  MultiTermBudget& budget = context.multiTermBudget();
+  size_t nSegs = context.numSegments();
+  for (size_t s = 0; s < nSegs; s++) {
+    pollReadRequest();
+    auto* fieldInfo = cachedFieldInfo.segInfos.at(s);
+    if (fieldInfo == nullptr) continue;
+    auto& segment = context.topReader.segments()[s];
+    int64_t expanded = 0;
+    for (const auto& pattern : patterns) {
+      TermsEnum te(scratch, segment.postingsReader(), *fieldInfo);
+      auto table = pattern.ignoresCase() ? TermHeadsSearch::Found{}
+          : context.termHeads().find(context.topReader, segment, *fieldInfo, te, pattern);
+      if (!visitSimilar(scratch, te, table.get(), pattern, budget.scanAllowance(), [&](const SimilarRange& range) {
+            visit(te, pattern, range, s, expanded);
+          })) {
+        budget.throwTermsExamined(std::format("fuzzy query '{}' on field '{}'", term, field));
+      }
+    }
+  }
+}
+
+} // namespace
+
+std::vector<FuzzyQuery::ExpansionCandidate> FuzzyQuery::collectCandidates(Context& context, MemPool& scratch,
+                                                   CachedFieldInfo& cachedFieldInfo) const {
+  SimilarPattern pattern(term, maxEdits, false, transpositions, prefixLength);
+  SimilarTerms similar(scratch);
+  // CONSTANT_SCORE has no cap of its own, so it answers to the operator's
+  // expansion limits as the other unselective expansions do.
+  bool allTerms = rewrite == FuzzyRewrite::CONSTANT_SCORE;
+  auto& budget = context.multiTermBudget();
+  scanMatches(context, scratch, cachedFieldInfo, std::span(&pattern, 1), field, term,
+              [&](TermsEnum& te, const SimilarPattern&, const SimilarRange& range, size_t, int64_t& expanded) {
+    expanded += range.hi - range.lo;
+    if (allTerms && expanded > budget.maxExpansions()) budget.throwTooManyExpansions(describe());
+    int64_t docFreqs = similar.add(te, range);
+    if (allTerms && !budget.chargePostings(docFreqs)) budget.throwPostings(describe());
+  });
+
+  std::vector<ExpansionCandidate> candidates;
+  candidates.reserve(similar.all().size());
+  for (const SimilarTerm& found : similar.all()) {
+    candidates.push_back({found.term, pattern.similarity(found.edits, found.term), found.stats[0]});
+  }
+  return candidates;
+}
+
+void FirstFoundQuery::NearestField::visit(Query::Context& context, std::function_ref<void(const Match&)> visit) const {
+  auto* fieldInfo = context.getCachedFieldInfo(name);
+  if (!fieldInfo) return;
+  context.bindDictionaries(*fieldInfo);
+  Signal::emit("nearestValueDictionaryScan");
+
+  // With a protected first letter, seek each equivalent literal lead and
+  // allow edits in its caseless tail. The dictionary ranges are disjoint.
+  std::vector<std::string> spellings;
+  if (protectFirst) {
+    size_t bytes = fuzzy_units::prefixBytes(term, 1);
+    auto lead = (const uint8_t*)term.data();
+    auto unit = bytes == 1 ? lead[0] : fuzzy_units::decodeSequence(lead, (int)bytes);
+    for (int32_t cp : automaton::caseAlternates((int32_t)unit)) {
+      uint8_t utf8[4];
+      int len = fuzzy_units::encode((uint32_t)cp, utf8);
+      spellings.emplace_back((const char*)utf8, (size_t)len).append(term.substr(bytes));
+    }
+  }
+  std::vector<SimilarPattern> patterns;
+  for (const auto& spelling : spellings) patterns.emplace_back(spelling, edits, false, true, 1, true);
+  if (patterns.empty()) patterns.emplace_back(term, edits, false, true, protectFirst ? 1 : 0, true);
+
+  MemPool scratch;
+  ReadRequestPoll poll;
+  scanMatches(context, scratch, *fieldInfo, patterns, name, term,
+              [&](TermsEnum& te, const SimilarPattern& pattern, const SimilarRange& range, size_t segment, int64_t&) {
+    assert(range.hi == range.lo + 1);
+    poll();
+    auto found = (std::string_view)te.term();
+    auto distance = protectDigits ? digitPreservingEdits(pattern, found) : std::optional(range.edits);
+    if (distance) visit({found, segment, *distance, te.docFreq()});
+  });
+}
+
+std::string_view SimpleQueryNearestField::fixedLead() const {
+  if (!lead.empty()) return lead;
+  return protectFirst ? term.substr(0, fuzzy_units::prefixBytes(term, 1)) : std::string_view{};
+}
+
+void FirstFoundQuery::NearestField::visit(Query::Context& context, std::span<const uint32_t> units,
+                                          LevenshteinLimits limits,
+                                          std::function_ref<void(int, const Match&)> visit) const {
+  auto lead = fixedLead();
+  int leadUnits = fuzzy_units::count(lead);
+  assert(lead.size() + tail().size() <= PackedTerm::MAX_LEN);
+  MemPool scratch;
+  LimitedFuzzyAutomaton automaton(lead, scratch, units, limits.positions.back(), limits);
+  automaton.start();
+  auto* fieldInfo = context.getCachedFieldInfo(name);
+  if (!fieldInfo) return;
+  context.bindDictionaries(*fieldInfo);
+  Signal::emit("nearestValueDictionaryScan");
+  auto& budget = context.multiTermBudget();
+  for (size_t segment = 0; segment < context.numSegments(); ++segment) {
+    pollReadRequest();
+    auto* info = fieldInfo->segInfos.at(segment);
+    if (!info || !info->terms()) continue;
+    auto guard = scratch.rewindScopeGuard();
+    TermsEnum dictionary(guard.pool(), context.topReader.segments()[segment].postingsReader(), *info);
+    LimitedFuzzySeekEnum walk(guard.pool(), dictionary, automaton);
+    walk.setAllowance(budget.scanAllowance());
+    ReadRequestPoll poll;
+    while (walk.next()) {
+      poll();
+      auto found = walk.termView();
+      walk.visitMatches([&](int end, int edits) {
+        auto distance = protectDigits ? digitPreservingEdits(units.first((size_t)end),
+            found.substr(fuzzy_units::prefixBytes(found, leadUnits)), limits.ends[(size_t)end], limits.positions)
+            : std::optional(edits);
+        if (distance) visit(end, {found, segment, *distance, dictionary.docFreq()});
+      });
+    }
+    if (walk.stoppedAtVisitLimit()) budget.throwTermsExamined(std::format("nearest values on field '{}'", name));
+  }
+}
+
 Query* FuzzyQuery::rewriteToDisjunction(Context& context) const {
   CachedFieldInfo* cachedFieldInfo = context.getCachedFieldInfo(getField());
   if (cachedFieldInfo == nullptr) return context.pool.make<MatchNoDocsQuery>();
@@ -402,9 +538,52 @@ Query::Weight* NumericPredicateQuery::createWeight(Context& context, int32_t fla
   }
 }
 
-Query::Weight* PhraseQuery::createWeight(Context& context, int32_t flags,
-                                         float multiplier) {
+PhraseQuery::Weight* PhraseQuery::createWeight(Context& context, int32_t flags, float multiplier) {
+  bool selectStreams = !(flags & TERM_STATS_ONLY) && maySelectCachedPhraseStreams(context.planningContext())
+      && context.topReader.field(field).hasCommonGrams();
+  auto* weight = context.pool.make<PhraseQuery::Weight>(context, *this, flags, multiplier,
+                                                        selectStreams || (flags & TERM_STATS_ONLY));
+  weight->bindCommonGrams(selectStreams);
+  return weight;
+}
+
+PhraseQuery::Weight* PhraseQuery::createPositionalWeight(Context& context, int32_t flags, float multiplier) {
   return context.pool.make<PhraseQuery::Weight>(context, *this, flags, multiplier);
+}
+
+void PhraseQuery::Weight::bindCommonGrams(bool selectStreams) {
+  if (!cachedFieldInfo || !context.planningContext().commonGrams || !query.canUseCommonGrams()) return;
+  bool residentOnly = inputFlags & TERM_STATS_ONLY;
+  if (cachedFieldInfo->staged() && !selectStreams && !residentOnly) return;
+  auto* grams = context.commonGramFacts(*cachedFieldInfo, residentOnly);
+  if (!grams || (grams->staged() && !selectStreams && !residentOnly)) return;
+  if (query.terms.size() > 2) {
+    if (words.facts.empty()) {
+      // A phrase built from term sets can still have a single term in each slot.
+      auto facts = context.retainedReadMemory().make_span<CachedTermInfo*>(query.terms.size());
+      for (size_t i = 0; i < facts.size(); ++i) facts[i] = wordFacts(i);
+      cover.plan(context, *cachedFieldInfo, {facts, words.keys, words.positions}, grams);
+    } else {
+      cover.plan(context, *cachedFieldInfo, words, grams, residentOnly, selectStreams ? &query : nullptr, needsScores());
+    }
+    return;
+  }
+  auto pair = context.prepareCommonGram(*grams, query.terms[0], *wordFacts(0),
+                                        query.terms[1], *wordFacts(1), context.consumers().entry, residentOnly);
+  if (pair.term && pair.field->staged()) {
+    if (!residentOnly) {
+      const StreamUse stats{pair.field, pair.term, pair.key, nullptr, TERM_STATS};
+      context.readCommonGramStats(std::span(&stats, 1));
+    }
+    if (!pair.term->termStats.docFreq) pair.term = nullptr;
+  }
+  commonGramSegments = pair.covered;
+  if (context.planningContext().profiles) cover.profilePair(context, *cachedFieldInfo, query.terms, pair);
+  if (selectStreams) cover.bindPairStreams(context, query, *cachedFieldInfo, words, needsScores(), pair);
+  if (pair.term) {
+    commonGramWeight = context.pool.make<TermQuery::Weight>(
+        context, query, inputFlags, *cachedFieldInfo, *pair.term, FieldBm25{simScorer, normFreeScorer});
+  }
 }
 
 std::vector<PhrasePrefixQuery::Expansion> PhrasePrefixQuery::expand(
@@ -584,10 +763,13 @@ Query::Weight* PhrasePrefixQuery::createWeight(
     Context& context, int32_t flags, float multiplier) {
   const auto& plan = logicalRewrite(context);
   if (auto* rewritten = plan.query) {
+    ReadEdge edge{ReadEdge::Role::CHILD, rewritten == limitFallback ? 1u : 0u};
 #ifndef NDEBUG
     if (context.logicalValidationActive()) rewritten->validateLogical(context.planningContext(), multiplier);
+    if (auto* verification = ReadVerification::active(); verification && rewritten != limitFallback && rewritten != openWord)
+      verification->declareGeneratedChild(*rewritten, context.planningContext(), flags, multiplier, edge);
 #endif
-    return context.buildChildWeight(*this, *rewritten, flags, multiplier);
+    return context.buildChildWeight(*this, *rewritten, flags, multiplier, edge);
   }
   auto* info = context.getCachedFieldInfo(field);
   if (!info) {

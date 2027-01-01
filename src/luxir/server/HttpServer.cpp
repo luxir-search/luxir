@@ -4274,6 +4274,7 @@ private:
     }
 
     state->batch->requestOwner = request;
+    state->batch->sourceBytes = request->sourceBytes;  // what node admission charges
     state->batch->proto = request->proto;
     state->batch->collectionName = state->group.collectionName;
     accountStreamSubmission(*state->batch, request->proto.docs.size(), request->proto.delete_ids.size());

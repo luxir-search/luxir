@@ -3,11 +3,14 @@
 
 #pragma once
 
+#include "CommonGramsMerge.h"
 #include "DestinationRuns.h"
 #include "luxir/reader/SegmentCore.h"
 #include "luxir/store/OperationReadScope.h"
 #include "luxir/store/ReadAdvice.h"
 #include "luxir/store/ReadScopeBinding.h"
+#include "luxir/store/cache/CacheOptions.h"
+#include "luxir/util/Metrics.h"
 #include "luxir/reader/OwnershipShape.h"
 #include <map>
 #include <set>
@@ -37,6 +40,7 @@
 #include "luxir/index/StringDictionaryWriter.h"
 #include "luxir/reader/SourceReader.h"
 #include "luxir/reader/OrdColReader.h"
+#include "luxir/schema/GeneratedFieldName.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/search/IndexReader.h"
 #include "luxir/util/ApiError.h"
@@ -136,12 +140,15 @@ class SegmentMerger {
     int32_t flags = 0;
     bool keepEnds = false;
     uint64_t analysisFingerprint = 0;
+    int32_t commonGrams = 0;
   };
 
   struct MergeFieldInfo {
     FieldRecordPtr record;
     int64_t emittedValues = 0;
-    Segment* seg;  // points to the segment that produced this.
+    Segment* seg;  // placement and liveness
+    PostingsReader* reader;  // dictionary and postings, in the same local row space
+    FieldRecordPtr grams = {};  // The record of its common word pairs, if any.
   };
 
   struct MergePoint {
@@ -338,6 +345,18 @@ class SegmentMerger {
         int64_t extra = std::max<int64_t>(0, bytes - (borrowed ? borrowed->bytes : 0));
         if (!ramGuard.tryResize(extra)) return false;
         logicalBytes = bytes;
+        return true;
+      }
+
+      // Optional work can take a larger cache share if it fits alongside the
+      // other running fields. Keep the charge until this batch releases it.
+      bool tryIncreasePins(int64_t bytes) {
+        if (bytes <= pins) return true;
+        const std::lock_guard<std::mutex> lock(driver->mutex);
+        auto extra = bytes - pins;
+        if (extra > driver->merger.pinLimit - driver->inFlightPins) return false;
+        driver->inFlightPins += extra;
+        pins = bytes;
         return true;
       }
 
@@ -984,11 +1003,16 @@ private:
   }
 
   void planFields(Space& space, std::vector<MergeAdmissionDriver::Batch>& batches) {
+    auto next = [](Segment& seg) {
+      while (seg.fieldCursor->next())
+        if (!isGeneratedField((std::string_view)seg.fieldCursor->name())) return true;
+      return false;
+    };
     auto fnameComp = [](const Segment& a, const Segment& b){ return b.fieldCursor->name() < a.fieldCursor->name(); };
     std::vector<Segment*> segPtrs;
     segPtrs.reserve(space.segs.size());
     for (auto& seg : space.segs) {
-      if (seg.fieldCursor && seg.fieldCursor->next()) segPtrs.push_back(&seg);
+      if (seg.fieldCursor && next(seg)) segPtrs.push_back(&seg);
     }
     IndirectPQ<Segment, decltype(fnameComp)> fieldPQ(segPtrs);
 
@@ -1004,9 +1028,10 @@ private:
         MergeFieldInfo& segField = batch.fields.emplace_back();
         segField.record = fieldPQ.top().fieldCursor->decode();
         segField.seg = &fieldPQ.top();
+        segField.reader = segField.seg->postingsReader;
 
         // increment to next field name and fix up heap
-        if (!fieldPQ.top().fieldCursor->next()) {
+        if (!next(fieldPQ.top())) {
           fieldPQ.removeTop();
         } else {
           fieldPQ.updateTop();
@@ -1051,6 +1076,13 @@ private:
         Signal::emit("storedFieldsMergePlan", &resource, &batch.cost, &batch.bootstrapStoredDictionary);
       }
       batch.pins = estimatePins(batch.fields, batch.plan);
+      if (batch.plan.commonGrams) {
+        auto name = commonGramName(batch.name);
+        for (auto& input : batch.fields) {
+          int32_t ordinal = input.reader->findOrdinal(name);
+          if (ordinal >= 0) input.grams = input.reader->decodeField(ordinal);
+        }
+      }
       batch.body = [this](MergeAdmissionDriver& driver, MergeAdmissionDriver::Batch& current,
                           MergeAdmissionDriver::BatchAdmission& admission) {
         mergeField(*current.space, current, driver, admission);
@@ -1143,6 +1175,10 @@ private:
     return hasOneDimensionalPoints(type, allFlags) || rebuildsNumericTerms(fields, type, allFlags);
   }
 
+  static int32_t gramDivisor(const FieldType* type) {
+    return type && type->type_ == FieldType::TEXT ? static_cast<const TextFieldType*>(type)->commonGrams : 0;
+  }
+
   // Over MergeFieldInfo or FieldCostSource: both name the record `record`.
   template <class Fields>
   static FieldMergePlan planFieldMerge(const Fields& fields, const FieldType* current, bool sourceHasEnds = false) {
@@ -1181,7 +1217,8 @@ private:
       if (current && current->type_ == type) flags = (flags & ~indexFlags) | (current->flags_ & indexFlags);
       else if (!allIndexed(fields)) flags &= ~FieldType::INDEX_DOCS_FREQS_POSITIONS;
     }
-    return {current, type, flags, keepEnds, fingerprint};
+    int32_t commonGrams = type == FieldType::TEXT && FieldType::hasPositions(flags) ? gramDivisor(current) : 0;
+    return {current, type, flags, keepEnds, fingerprint, commonGrams};
   }
 
   static int64_t pointValueBound(const MergeFieldInfo& field) {
@@ -1310,7 +1347,7 @@ private:
       OperationReadScope reads;
       ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
       MemPool pool;
-      TermsEnum terms(pool, *field.seg->postingsReader, *field.record, TermsEnum::Exact{});
+      TermsEnum terms(pool, *field.reader, *field.record, TermsEnum::Exact{});
       TermsEnum::OrdinalCursor block;
       for (int64_t i = 0; i < count; ++i) {
         terms.seekOrd(i, block);
@@ -1423,10 +1460,7 @@ private:
   }
 
   static int64_t dictionaryRoutingBytes(uint64_t terms, bool filesystemTemps, size_t longestTerm) {
-    auto blocks = ceilDiv(terms, (uint64_t)Postings::TERMS_BLOCK_SIZE);
-    return 3 * blocks * sizeof(uint64_t)
-        + TrieBuilder::encodedWorkspace(blocks, filesystemTemps, longestTerm)
-        + TextWriter::DictionaryRouting::guideWorkspace(blocks, filesystemTemps, longestTerm);
+    return (int64_t)TextWriter::routingWorkspace(terms, filesystemTemps, longestTerm);
   }
 
   static int64_t textAdmissionBytes(std::span<const FieldCostSource> fields, const FieldCostContext& context) {
@@ -2150,7 +2184,7 @@ private:
       if (!field->record->terms()) continue;
       OperationReadScope sample;
       ReadFrameBinding binding(ReadFrame::independent(&sample.scope));
-      TermsEnum terms(pool, *field->seg->postingsReader, *field->record, TermsEnum::Exact{});
+      TermsEnum terms(pool, *field->reader, *field->record, TermsEnum::Exact{});
       for (auto& block : terms.estimateTermBlocks(stride)) sourceBlocks.push_back(std::move(block));
     }
     if (sourceBlocks.empty()) return std::nullopt;
@@ -2241,10 +2275,6 @@ private:
     return plan;
   }
 
-  struct NoTermHook {
-    void operator()() const {}
-  };
-
   // Visit the contributors to each term in physical extent order. The visitor
   // consumes the current group before any of its dictionary states are reused.
   template<bool byOrdinal = false>
@@ -2279,12 +2309,12 @@ private:
       if (!field->record->terms()) continue;
       auto bounds = field->record->dictionaryBounds();
       if (bounds && boundsExcludeTermRange(*bounds, lower, true, upper, false)) continue;
-      bool cached = field->seg->postingsReader->core().isCached(field->record->terms()->dictionaryBlocks());
+      bool cached = field->reader->core().isCached(field->record->terms()->dictionaryBlocks());
       bool ordinal = byOrdinal || cached;
       if (cached) blocks[idx].window = readWindow;
       auto open = [&] {
-        if (ordinal) return TermsEnum(pool, *field->seg->postingsReader, *field->record, TermsEnum::Exact{});
-        return TermsEnum(pool, *field->seg->postingsReader, *field->record);
+        if (ordinal) return TermsEnum(pool, *field->reader, *field->record, TermsEnum::Exact{});
+        return TermsEnum(pool, *field->reader, *field->record);
       };
       auto& e = tenums.emplace_back(TermsEnumIdx{open(), idx, field->seg->extentBase(), ordinal});
       bool positioned;
@@ -2333,15 +2363,22 @@ private:
     }
   }
 
+  template<typename Filter = std::nullptr_t>
   int64_t priceTerms(std::span<MergeFieldInfo*> fields, int flags, const std::optional<std::string>& lower,
-                     const std::optional<std::string>& upper) const {
+                     const std::optional<std::string>& upper, Filter filter = nullptr) const {
     int64_t cost = 0;
     OperationReadScope reads;
     ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
     MemPool pool;
     bool resident = postingsWriter.getDirectory().privateTemps.empty();
     Signal::emit("mergePostingPriceWalk", &postingsWriter.getDirectory());
-    visitMergedTerms<true>(fields, lower, upper, pool, [&](PackedTerm, auto contributors) {
+    visitMergedTerms<true>(fields, lower, upper, pool, [&](PackedTerm term, auto contributors) {
+      if constexpr (!std::is_same_v<Filter, std::nullptr_t>) {
+        if (!filter(term)) {
+          contributors([](size_t, TermsEnum&) {});
+          return;
+        }
+      }
       size_t sources = 0, heads = 0;
       bool mixed = false;
       int64_t docs = 0, deltas = 0;
@@ -2470,7 +2507,7 @@ private:
   // run are pinned; the state then lasts until this source's next call.
   template<DocsEnumTier Tier>
   TermsEnum::PostingsState termPostings(TermsEnum& terms, MergeFieldInfo& field, PostingWindows& windows) const {
-    auto& core = field.seg->postingsReader->core();
+    auto& core = field.reader->core();
     if (!core.isCached(field.record->terms()->dictionaryBlocks())) return terms.postingsState();
     TermsEnum::PostingsFacts facts;
     terms.postingsFacts(facts);
@@ -2485,13 +2522,12 @@ private:
     return facts.state;
   }
 
-  // onTerm runs after each merged term is written.
-  template<DocsEnumTier Tier, bool Array = false, typename OnTerm = NoTermHook>
+  template<DocsEnumTier Tier, bool Array = false, bool CollectGrams = false, typename Filter = std::nullptr_t>
   void mergeTermsTier(TextWriter& textWriter, std::span<MergeFieldInfo*> compactFields, int64_t postingBytes,
                       OrdCollector* ordCollector, const std::optional<std::string>& lower,
                       const std::optional<std::string>& upper, MemPool& pool,
                       ReplayOrdMaps* ordMaps = nullptr,
-                      OnTerm onTerm = {}) {
+                      MergeGramCandidates* candidates = nullptr, Filter filter = {}) {
     bool competes = std::ranges::any_of(compactFields, [](const auto* field) {
       return field->seg->rootMap && field->seg->rootMap->kind != MergeOrder::Class::CONTIGUOUS;
     });
@@ -2508,16 +2544,33 @@ private:
     };
     std::vector<PostingWindows> windows(compactFields.size());
     visitMergedTerms(compactFields, lower, upper, pool, [&](PackedTerm term, auto contributors) {
+      if constexpr (!std::is_same_v<Filter, std::nullptr_t>) {
+        if (!filter(term)) {
+          contributors([](size_t, TermsEnum&) {});
+          return;
+        }
+      }
       int64_t termOrd = textWriter.startTerm(term);
       bool termCompetes = false;
+      const bool collectCoverage = CollectGrams && !candidates->exhausted()
+          && field_parts::CommonGrams::eligible((std::string_view)term);
       contributors([&](size_t i, TermsEnum& terms) {
-        const auto& seg = *compactFields[i]->seg;
+        const auto& input = *compactFields[i];
+        const auto& seg = *input.seg;
         if constexpr (Array) ordMaps->set(i, terms.ord(), (uint32_t)termOrd);
+        auto state = termPostings<Tier>(terms, *compactFields[i], windows[i]);
+        if constexpr (CollectGrams) {
+          if (collectCoverage) {
+            bool covered = field_parts::CommonGrams::covers(input.grams ? input.grams->commonGrams() : nullptr,
+                                                         state.totalTermFreq, (std::string_view)term);
+            candidates->observe(i, GramSourceTerm(state.termOrdinal, covered));
+          }
+        }
         if (competes) {
           termCompetes |= seg.rootMap->kind != MergeOrder::Class::CONTIGUOUS;
-          sources.push_back({termPostings<Tier>(terms, *compactFields[i], windows[i]), seg.rootMap, seg.ord});
+          sources.push_back({state, seg.rootMap, seg.ord});
         } else {
-          extent(termPostings<Tier>(terms, *compactFields[i], windows[i]), seg, (uint32_t)termOrd);
+          extent(state, seg, (uint32_t)termOrd);
         }
       });
       if (competes) {
@@ -2536,8 +2589,10 @@ private:
         Signal::emit("mergePostingStreams", &name, &value, &stats);
         sources.clear();
       }
-      textWriter.endTerm(term);
-      onTerm();
+      if constexpr (CollectGrams) {
+        auto [frequency, total] = textWriter.endTerm<true>(term);
+        if (collectCoverage) candidates->add(term, frequency, total);
+      } else textWriter.endTerm(term);
     });
     if constexpr (Tier == DocsEnumTier::POSITIONS) {
       auto blocks = textWriter.positionBlocksCopied();
@@ -2545,21 +2600,19 @@ private:
     }
   }
 
-  template<typename OnTerm = NoTermHook>
   void mergeTerms(TextWriter& textWriter, std::span<MergeFieldInfo*> compactFields,
                   int flags, int64_t postingBytes, OrdCollector* ordCollector,
                   const std::optional<std::string>& lower,
-                  const std::optional<std::string>& upper, MemPool& pool,
-                  OnTerm onTerm = {}) {
+                  const std::optional<std::string>& upper, MemPool& pool) {
     if (!FieldType::hasFreqs(flags)) {
-      mergeTermsTier<DocsEnumTier::DOCS, false, OnTerm>(
-          textWriter, compactFields, postingBytes, ordCollector, lower, upper, pool, nullptr, onTerm);
+      mergeTermsTier<DocsEnumTier::DOCS>(
+          textWriter, compactFields, postingBytes, ordCollector, lower, upper, pool);
     } else if (FieldType::hasPositions(flags)) {
-      mergeTermsTier<DocsEnumTier::POSITIONS, false, OnTerm>(
-          textWriter, compactFields, postingBytes, ordCollector, lower, upper, pool, nullptr, onTerm);
+      mergeTermsTier<DocsEnumTier::POSITIONS>(
+          textWriter, compactFields, postingBytes, ordCollector, lower, upper, pool);
     } else {
-      mergeTermsTier<DocsEnumTier::FREQS, false, OnTerm>(
-          textWriter, compactFields, postingBytes, ordCollector, lower, upper, pool, nullptr, onTerm);
+      mergeTermsTier<DocsEnumTier::FREQS>(
+          textWriter, compactFields, postingBytes, ordCollector, lower, upper, pool);
     }
   }
 
@@ -2842,6 +2895,131 @@ private:
     output.setColumn(column);
   }
 
+  void mergeCommonGrams(const Space& space, std::span<MergeFieldInfo*> inputs, IndexFieldInfo& output,
+                        TextNormsView norms, int32_t divisor, std::span<const MergeGramCandidates* const> candidates,
+                        MergeAdmissionDriver::BatchAdmission& admission, int64_t finishedPostingBytes) {
+    const auto fieldBytes = admission.ramBytes() - finishedPostingBytes;
+    admission.repriceRam(fieldBytes);
+    auto releasePairRam = scope_guard([&] { admission.repriceRam(fieldBytes); });
+    bool writingPairs = false;
+    try {
+      auto& directory = postingsWriter.getDirectory();
+      if (std::ranges::any_of(candidates, &MergeGramCandidates::exhausted)) {
+        omitCommonGrams(postingsWriter, output, MetricCounter::COMMON_GRAMS_INDEX_RAM,
+                       "indexing RAM budget for common gram candidates");
+        return;
+      }
+      const auto& totals = output.header.indexedTotals;
+      auto wordLimit = std::min(totals.numTerms, commonGramBufferedDivisor(divisor));
+      // Transient word table, membership table, one repair's word views and
+      // projected source records. Candidate coverage is already charged.
+      auto metadata = ramBudget.tryAcquireGuard(wordLimit * 160
+          + (int64_t)inputs.size() * MergeCostModel::TERM_RANGE_SOURCE_BYTES + MergeCostModel::LIGHT_BYTES);
+      if (!metadata) {
+        omitCommonGrams(postingsWriter, output, MetricCounter::COMMON_GRAMS_INDEX_RAM,
+                       "indexing RAM budget for common gram selection");
+        return;
+      }
+
+      MergeGramSelection selection(candidates, totals.sumTotalTermFreq, divisor);
+      auto admitPins = [&](int64_t bytes) { return admission.tryIncreasePins(bytes); };
+      bool deriveAll = Signal::emit("deriveAllCommonGrams", &directory) != nullptr;
+      std::vector<std::unique_ptr<CommonGramRepair>> repairs;
+      std::vector<MergeFieldInfo> pairFields;
+      for (size_t i = 0; i < inputs.size() && !selection.words.empty(); ++i) {
+        auto& input = *inputs[i];
+        auto& seg = *input.seg;
+        CommonGramLiveRows live{seg.rootMap ? seg.rootMap->live : nullptr, seg.remap};
+        auto repair = repairCommonGrams(ramBudget, postingsWriter, output, *input.reader, *input.record,
+                                       live, i, seg.ord, deriveAll, selection, admitPins);
+        if (repair) {
+          pairFields.push_back({repair->takeRecord(), 0, &seg, &repair->reader()});
+          repairs.push_back(std::move(repair));
+        }
+        if (!deriveAll && input.grams && input.grams->commonGrams() && input.grams->terms())
+          pairFields.push_back({std::move(input.grams), 0, &seg, input.reader});
+      }
+      if (selection.minTtf > INT64_MAX) {
+        omitCommonGrams(postingsWriter, output, MetricCounter::COMMON_GRAMS_REPRESENTATION,
+                       "common gram frequency limit overflow");
+        return;
+      }
+      if (pairFields.empty() || selection.words.empty()) {
+        writeCommonGramRecord(postingsWriter, output, {(int64_t)selection.minTtf, (uint32_t)selection.words.size()}, {});
+        return;
+      }
+
+      std::unordered_set<std::string_view> members;
+      members.reserve(selection.words.size());
+      size_t longest = 0;
+      for (const auto& word : selection.words) {
+        members.insert(word.word);
+        longest = std::max(longest, word.word.size());
+      }
+      auto keepPair = [&](PackedTerm term) { return commonGramPairCovered(term, members); };
+      std::vector<MergeFieldInfo*> fields;
+      fields.reserve(pairFields.size());
+      uint64_t termBound = 0;
+      int64_t pins = 0;
+      for (auto& input : pairFields) {
+        fields.push_back(&input);
+        termBound += input.record->indexedTotals().numTerms;
+        if (boundsPins() && input.reader->core().isCached(input.record->terms()->dictionaryBlocks()))
+          pins += termPins(*input.record);
+      }
+      termBound = std::min(termBound, (uint64_t)members.size() * members.size());
+      auto flags = FieldType::INDEX_DOCS_FREQS_POSITIONS | (output.header.flags & FieldType::OMIT_NORMS);
+      const bool disk = !directory.privateTemps.empty();
+      if (!admitPins(pins)) {
+        omitCommonGrams(postingsWriter, output, MetricCounter::COMMON_GRAMS_CACHE_PINS,
+                       "cache pin budget for common gram postings");
+        return;
+      }
+      OperationReadScope reads;
+      ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
+      MemPool pool;
+      Signal::emit("commonGramPairPricing", &directory);
+      if (!Postings::fitsTermBlocks(0, Postings::termBlockCount(termBound))) {
+        termBound = 0;
+        visitMergedTerms(fields, {}, {}, pool, [&](PackedTerm term, auto contributors) {
+          if (keepPair(term)) ++termBound;
+          contributors([](size_t, TermsEnum&) {});
+        });
+        if (!Postings::fitsTermBlocks(0, Postings::termBlockCount(termBound))) {
+          omitCommonGrams(postingsWriter, output, MetricCounter::COMMON_GRAMS_REPRESENTATION,
+                         "codec term block limit for common gram postings");
+          return;
+        }
+      }
+      auto encoder = commonGramOutputWorkspace(termBound, 1 + 2 * longest, space.maxDoc, disk);
+      auto placement = postingHeaderBound(fields, flags);
+      if (!admission.repriceRam(fieldBytes + encoder + placement)) {
+        if (placement) placement = priceTerms(fields, flags, {}, {}, keepPair);
+        if (!admission.repriceRam(fieldBytes + encoder + placement))
+          throw ResourceExhaustedError("indexing RAM budget for common gram postings");
+      }
+      // Once streams are open, propagate failures as in the parent term walk.
+      // Abandoning a spilled checkout would require retrying on fresh output.
+      writingPairs = true;
+      TextWriter text(postingsWriter);
+      text.startField(space.ordinal, output.header.name, flags, FieldType::TEXT);
+      text.boundMergeTrie();
+      // Impacts use the parent's lengths. The pair record has no norms of its own.
+      if (FieldType::hasNorms(FieldType::TEXT, flags)) text.setNorms(norms);
+      mergeTermsTier<DocsEnumTier::POSITIONS>(text, fields, placement, nullptr, {}, {}, pool, nullptr, nullptr, keepPair);
+      writeCommonGramRecord(postingsWriter, output, {(int64_t)selection.minTtf, (uint32_t)members.size()}, text.endField());
+    } catch (const ResourceExhaustedError& error) {
+      if (writingPairs) throw;
+      omitCommonGrams(postingsWriter, output, commonGramOmissionCause(error), error.what());
+    } catch (const cache::CacheFullError& error) {
+      if (writingPairs) throw;
+      omitCommonGrams(postingsWriter, output, MetricCounter::COMMON_GRAMS_CACHE_PINS, error.what());
+    } catch (const std::bad_alloc& error) {
+      if (writingPairs) throw;
+      omitCommonGrams(postingsWriter, output, MetricCounter::COMMON_GRAMS_ALLOCATION, error.what());
+    }
+  }
+
   class PartitionCoordinator {
     struct RangeOutput {
       TermRangePlan plan;
@@ -2849,6 +3027,7 @@ private:
       TextWriter::RangeResult result;
       field_parts::Slice docs;
       field_parts::Slice positions;
+      std::unique_ptr<MergeGramCandidates> gramCandidates;
 
       RangeOutput(TermRangePlan&& plan, int32_t ord)
         : plan(std::move(plan)),
@@ -2874,14 +3053,17 @@ private:
     std::atomic<int32_t> completed = 0;
     FieldMergePlan plan;
     int64_t postingBytes;
+    int64_t gramMinimum;
 
   public:
     PartitionCoordinator(SegmentMerger& merger, Space& space, MergeAdmissionDriver& driver,
                          std::vector<MergeFieldInfo>&& fields,
                          std::vector<TermRangePlan>&& plans, FieldMergePlan fieldPlan, int64_t postingBytes, int64_t rangeBytes)
       : merger(merger), space(space), driver(driver), lane{rangeBytes, MergeCostModel::TERM_RANGE_STREAMS},
-        fields(std::move(fields)), sourceField(*this->fields.front().record), sortedFields(space.segs.size()),
-        plans(std::move(plans)), normDocs(pool), plan(fieldPlan), postingBytes(postingBytes) {
+        fields(std::move(fields)),
+        sourceField(*this->fields.front().record), sortedFields(space.segs.size()),
+        plans(std::move(plans)), normDocs(pool), plan(fieldPlan), postingBytes(postingBytes),
+        gramMinimum(plan.commonGrams ? commonGramMinimumTtf() : 0) {
       for (auto& field : this->fields) sortedFields[(size_t)field.seg->ord] = &field;
       compactFields.reserve(this->fields.size());
       for (auto* field : sortedFields) {
@@ -2944,8 +3126,8 @@ private:
         batch.pins = rangePins;
         batch.name = std::string(std::string_view(sourceField.name)) + "#" + std::to_string(i);
         batch.body = [self, i](MergeAdmissionDriver&, MergeAdmissionDriver::Batch& current,
-                               MergeAdmissionDriver::BatchAdmission&) {
-          self->mergeRange(i, current.postingBytes);
+                               MergeAdmissionDriver::BatchAdmission& rangeAdmission) {
+          self->mergeRange(i, current.postingBytes, rangeAdmission);
         };
         batches.push_back(std::move(batch));
       }
@@ -2956,11 +3138,13 @@ private:
     }
 
   private:
-    void mergeRange(size_t rangeOrd, int64_t rangePostingBytes) {
+    void mergeRange(size_t rangeOrd, int64_t rangePostingBytes,
+                    MergeAdmissionDriver::BatchAdmission& rangeAdmission) {
       writeRange(rangeOrd, rangePostingBytes);
-      bool last = completed.fetch_add(1, std::memory_order_acq_rel) + 1
-          == (int32_t) outputs.size();
-      if (last) stitch();
+      // stitch() clears outputs, so read its size before counting this range.
+      auto ranges = (int32_t) outputs.size();
+      bool last = completed.fetch_add(1, std::memory_order_acq_rel) + 1 == ranges;
+      if (last) stitch(rangeAdmission, rangePostingBytes);
     }
 
     void writeRange(int32_t rangeOrd, int64_t rangePostingBytes) {
@@ -2980,8 +3164,15 @@ private:
       if (FieldType::hasNorms(sourceField.type, plan.flags)) {
         writer.setNorms(preparedNorms.textView());
       }
-      merger.mergeTerms(writer, compactFields, plan.flags, rangePostingBytes, nullptr,
-                        output.plan.lower, output.plan.upper, rangePool);
+      if (plan.commonGrams) {
+        output.gramCandidates = std::make_unique<MergeGramCandidates>(
+            merger.ramBudget, plan.commonGrams, gramMinimum, compactFields.size());
+        merger.mergeTermsTier<DocsEnumTier::POSITIONS, false, true>(writer, compactFields, rangePostingBytes,
+            nullptr, output.plan.lower, output.plan.upper, rangePool, nullptr, output.gramCandidates.get());
+      } else {
+        merger.mergeTerms(writer, compactFields, plan.flags, rangePostingBytes, nullptr,
+                          output.plan.lower, output.plan.upper, rangePool);
+      }
       output.result = writer.finishRange();
       termsOut.flush(true);
       Signal::emit("termRangeStreamsCheckedOut", &rangeOrd);
@@ -3069,8 +3260,13 @@ private:
       return written;
     }
 
-    void stitch() {
+    void stitch(MergeAdmissionDriver::BatchAdmission& rangeAdmission, int64_t rangePostingBytes) {
       auto written = stitchTerms();
+      std::vector<std::unique_ptr<MergeGramCandidates>> candidates;
+      if (plan.commonGrams) {
+        candidates.reserve(outputs.size());
+        for (auto& range : outputs) candidates.push_back(std::move(range->gramCandidates));
+      }
       outputs.clear();
       auto norms = NormsWriter::writeValues(pool, merger.postingsWriter, preparedNorms, normDocs);
       auto& field = merger.postingsWriter.addField(space.ordinal, sourceField.name);
@@ -3079,6 +3275,13 @@ private:
       field.header.typeParameters = sourceField.typeParameters;
       field.header.analysisFingerprint = plan.analysisFingerprint;
       field.setPostings(std::move(written));
+      if (plan.commonGrams) {
+        std::vector<const MergeGramCandidates*> ranges;
+        for (const auto& candidate : candidates) ranges.push_back(candidate.get());
+        field.setPresence(preparedNorms.presence);
+        merger.mergeCommonGrams(space, compactFields, field, preparedNorms.textView(),
+                               plan.commonGrams, ranges, rangeAdmission, rangePostingBytes);
+      }
       merger.installTextPresence(space, sortedFields, field, preparedNorms.presence, plan.keepEnds);
       if (norms) field.setNorms(*norms);
 
@@ -3191,20 +3394,38 @@ private:
     }
 
     if ((allFlags & FieldType::INDEX_DOCS) && !rebuildTerms) {
-      TextWriter textWriter(postingsWriter);
-      textWriter.startField(space.ordinal, outputFieldInfo);
-      if (textStorage && batch.plan.keepEnds) {
-        textWriter.collectFrequentTerms(preparedNorms.presence.docsWithField);
-      }
-      textWriter.boundMergeTrie();
-      if (hasImpactNorms) {
-        textWriter.setNorms(preparedNorms.textView());
-      }
+      auto writeParent = [&](auto candidates) {
+        TextWriter textWriter(postingsWriter);
+        textWriter.startField(space.ordinal, outputFieldInfo);
+        if (textStorage && batch.plan.keepEnds)
+          textWriter.collectFrequentTerms(preparedNorms.presence.docsWithField);
+        textWriter.boundMergeTrie();
+        if (hasImpactNorms) textWriter.setNorms(preparedNorms.textView());
 
-      mergeTerms(textWriter, compactFields, allFlags, batch.postingBytes,
-                 isOrdCol ? &ordCollector.value() : nullptr,
-                 std::nullopt, std::nullopt, pool);
-      outputFieldInfo.setPostings(textWriter.endField());
+        if constexpr (std::is_same_v<decltype(candidates), std::nullptr_t>) {
+          mergeTerms(textWriter, compactFields, allFlags, batch.postingBytes,
+                     isOrdCol ? &ordCollector.value() : nullptr,
+                     std::nullopt, std::nullopt, pool);
+        } else {
+          mergeTermsTier<DocsEnumTier::POSITIONS, false, true>(textWriter, compactFields, batch.postingBytes,
+              nullptr, {}, {}, pool, nullptr, candidates);
+        }
+        outputFieldInfo.setPostings(textWriter.endField());
+      };
+      if (batch.plan.commonGrams) {
+        MergeGramCandidates candidates(ramBudget, batch.plan.commonGrams, commonGramMinimumTtf(), compactFields.size());
+        {
+          OperationReadScope parentReads;
+          ReadFrameBinding binding(ReadFrame::independent(&parentReads.scope));
+          writeParent(&candidates);
+        }
+        const MergeGramCandidates* range = &candidates;
+        outputFieldInfo.setPresence(preparedNorms.presence);
+        mergeCommonGrams(space, compactFields, outputFieldInfo, preparedNorms.textView(),
+                         batch.plan.commonGrams, std::span(&range, 1), admission, batch.postingBytes);
+      } else {
+        writeParent(nullptr);
+      }
     }
 
     if (isOrdCol) {

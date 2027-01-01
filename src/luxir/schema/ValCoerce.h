@@ -93,6 +93,12 @@ inline std::string describe(const api::Val& val) {
                                        fieldName, describe(val), target), "invalid_value");
 }
 
+[[noreturn]] inline void throwParseNumber(std::string_view fieldName, std::string_view value,
+                                          std::string_view target) {
+  throw RequestError(fmt::format("field '{}': cannot parse '{}' as {}", fieldName, value, target),
+                     "invalid_value");
+}
+
 // int64 range bounds exactly representable as doubles: [-2^63, 2^63).
 inline constexpr double INT64_LO = -9223372036854775808.0;
 inline constexpr double INT64_HI = 9223372036854775808.0;
@@ -145,8 +151,7 @@ inline int64_t toInt64Scalar(T value, std::string_view fieldName) {
           "field '{}': cannot use '{}' as an integer (value is not integral)",
           fieldName, value), "invalid_value");
     }
-    throw RequestError(fmt::format(
-        "field '{}': cannot parse '{}' as an integer", fieldName, value), "invalid_value");
+    throwParseNumber(fieldName, value, "an integer");
   } else if constexpr (std::is_same_v<V, double> || std::is_same_v<V, float>) {
     api::Val val = scalarVal(value);
     throwCoerce(fieldName, val, "an integer (value is not integral)");
@@ -188,8 +193,7 @@ template<typename T>
 inline double toDoubleScalar(T value, std::string_view fieldName) {
   if (auto parsed = tryToDoubleScalar(value)) return *parsed;
   if constexpr (std::is_same_v<std::remove_cvref_t<T>, std::string_view>) {
-    throw RequestError(fmt::format(
-        "field '{}': cannot parse '{}' as a number", fieldName, value), "invalid_value");
+    throwParseNumber(fieldName, value, "a number");
   } else {
     api::Val val = scalarVal(value);
     throwCoerce(fieldName, val, "a number");

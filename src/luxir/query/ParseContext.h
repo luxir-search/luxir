@@ -24,6 +24,7 @@ class IndexReader;
 class LuxirNode;
 class SearchRequest;
 class Query;
+class FirstFoundQuery;
 
 // A named clause (api::Query.name) of one result list. Each list has its own
 // names: a TopDocs its query and filters, a Fusion its sources' and its own
@@ -45,6 +46,10 @@ struct TypedBox {
   bool instant = false;
   bool relaxes = false;    // the steps of the list are its own
   bool required = false;   // every result of the list matches it
+  std::span<const api::TypedValue> values = {};
+  std::span<FirstFoundQuery* const> choices = {};  // parallel to values when any reading needs a dictionary
+  std::optional<size_t> caretValue = {};
+  std::span<const size_t> joinedValues = {};
 };
 
 // Request-scoped context threaded through query parsing and building: the

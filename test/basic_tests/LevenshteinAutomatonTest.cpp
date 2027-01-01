@@ -386,6 +386,16 @@ TEST(LevenshteinAutomatonTest, SeeksIntoMultiByteTargets) {
   EXPECT_EQ(a.nextLiveByte(lead, 0xaa), LevenshteinAutomaton::DEAD);
 }
 
+TEST(LevenshteinAutomatonTest, SeeksIntoTruncatedSequence) {
+  Automaton am(bytes({0xe2, 0x82}), 0, false);
+  const auto& a = am.a;
+  auto lead = a.step(a.start(), 0xe2);
+  EXPECT_EQ(a.nextLiveByte(lead, 0x80), 0x82);
+  auto partial = a.step(lead, 0x82);
+  EXPECT_TRUE(a.isMatch(partial));
+  EXPECT_FALSE(a.isMatch(a.step(partial, 0xac)));
+}
+
 TEST(LevenshteinAutomatonTest, EdgeCases) {
   {
     Automaton am("", 1, false);
@@ -455,5 +465,111 @@ TEST(LevenshteinAutomatonTest, EdgeCases) {
     ASSERT_EQ(Seek::successor(a, "a", states.data(), liveDepth, buffer, outLen),
               Seek::Successor::JUMP);
     EXPECT_EQ(std::string(buffer, (size_t)outLen), "b");
+  }
+}
+
+namespace {
+
+std::vector<int> limitedRow(std::span<const uint32_t> q, std::string_view text,
+                            std::span<const uint8_t> limits) {
+  auto t = units(text);
+  for (auto& unit : t) unit = automaton::simpleCaseFold(unit);
+  constexpr int dead = 100;
+  std::vector<std::vector<int>> rows(t.size() + 1, std::vector<int>(q.size() + 1, dead));
+  for (size_t i = 0; i <= q.size(); i++) if (i <= limits[i]) rows[0][i] = (int)i;
+  for (size_t j = 1; j <= t.size(); j++) {
+    if (j <= limits[0]) rows[j][0] = (int)j;
+    for (size_t i = 1; i <= q.size(); i++) {
+      int value = std::min({rows[j - 1][i] + 1, rows[j][i - 1] + 1,
+                            rows[j - 1][i - 1] + (q[i - 1] != t[j - 1])});
+      if (i >= 2 && j >= 2 && q[i - 2] == t[j - 1] && q[i - 1] == t[j - 2]) {
+        int swap = rows[j - 2][i - 2] + 1;
+        if (swap <= limits[i - 1]) value = std::min(value, swap);
+      }
+      if (value <= limits[i]) rows[j][i] = value;
+    }
+  }
+  return std::move(rows.back());
+}
+
+void expectLimitedTrace(std::string_view query, std::string_view term, size_t rise,
+                        std::span<const uint8_t> ends) {
+  auto q = units(query);
+  for (auto& unit : q) unit = automaton::simpleCaseFold(unit);
+  std::vector<uint8_t> limits(q.size() + 1, 2);
+  std::fill_n(limits.begin(), rise, 1);
+  LimitedLevenshteinAutomaton a(q, 2, {limits, ends});
+  auto s = a.start();
+  for (size_t j = 0; j <= term.size(); j++) {
+    std::string prefix(term.substr(0, j));
+    SCOPED_TRACE("q=" + hex(query) + " t=" + hex(prefix) + " rise=" + std::to_string(rise));
+    auto row = limitedRow(q, prefix, limits);
+    std::vector<std::pair<int, int>> expected, actual;
+    for (size_t i = 0; i < row.size(); i++) if (ends[i] && row[i] <= ends[i]) expected.emplace_back((int)i, row[i]);
+    a.visitMatches(s, [&](int end, int edits) { actual.emplace_back(end, edits); });
+    EXPECT_EQ(expected, actual);
+    EXPECT_EQ(!expected.empty(), a.isMatch(s));
+    if (s.pendingLen == 0) {
+      EXPECT_EQ(*std::ranges::min_element(row) <= 2, a.canMatch(s));
+    }
+
+    // Finishing here or completing a pending unit must never be skipped.
+    auto live = [&](std::string_view candidate) { return std::ranges::min(limitedRow(q, candidate, limits)) <= 2; };
+    for (int b = 0; b < 256; b++) {
+      if (a.nextLiveByte(s, b) == b) continue;
+      std::string candidate = prefix + (char)b;
+      ASSERT_FALSE(live(candidate)) << "next byte " << b;
+      auto after = a.step(s, (uint8_t)b);
+      if (!after.pendingLen) continue;
+      size_t start = candidate.size() - after.pendingLen;
+      std::string_view waiting = std::string_view(candidate).substr(start);
+      auto check = [&](uint32_t unit) {
+        uint8_t encoded[4];
+        int length = fuzzy_units::encode(unit, encoded);
+        auto encodedText = std::string_view((const char*)encoded, (size_t)length);
+        if (encodedText.starts_with(waiting)) {
+          EXPECT_FALSE(live(candidate + std::string(encodedText.substr(waiting.size()))));
+        }
+      };
+      for (uint32_t unit : q) {
+        check(unit);
+        if (unit <= 0x10ffff) {
+          for (int32_t other : automaton::caseAlternates((int32_t)unit)) check((uint32_t)other);
+        }
+      }
+      // One arbitrary continuation also catches unrestricted substitutions.
+      std::string completed = candidate;
+      for (int i = after.pendingLen; i < fuzzy_units::sequenceLength(after.pending[0]); i++) {
+        uint8_t lo, hi;
+        fuzzy_units::continuationRange(after.pending[0], i, lo, hi);
+        completed += (char)lo;
+      }
+      EXPECT_FALSE(live(completed)) << "next byte " << b;
+    }
+    if (j < term.size()) s = a.step(s, (uint8_t)term[j]);
+  }
+}
+
+} // namespace
+
+TEST(LevenshteinAutomatonTest, PositionLimitsAndEndsMatchPlainTable) {
+  const std::vector<uint8_t> ends = {0, 0, 0, 0, 1, 0, 0, 2};
+  expectLimitedTrace("abcd ef", "xbc def", 5, ends);
+  expectLimitedTrace("abcd ef", "xbcd" + bytes({0xc3, 0xa9}) + "ef", 5, ends);
+  expectLimitedTrace("abcd ef", "xbcd" + bytes({0xe2, 0x82}) + "ef", 5, ends);
+
+  std::mt19937 rng(0x3d0b4321);
+  for (int i = 0; i < 64; i++) {
+    std::string q = randomPieces(rng, 8);
+    std::string t = i % 2 ? randomPieces(rng, 8) : q;
+    if (!t.empty()) t[rng() % t.size()] = (char)rng();
+    if (i % 3 == 0) t += "A";
+    if (i % 3 == 1 && t.size() > 1) std::swap(t[0], t[1]);
+    size_t count = units(q).size() + 1;
+    size_t rise = rng() % (count + 1);
+    std::vector<uint8_t> selected(count);
+    for (size_t end = 1; end < count; end++) if (rng() % 2) selected[end] = end < rise ? 1 : 2;
+    selected.back() = count - 1 < rise ? 1 : 2;
+    expectLimitedTrace(q, t, rise, selected);
   }
 }

@@ -592,6 +592,44 @@ TEST_F(SourceStoreTest, disablingSourceCanDiscardUnreadableMapWhenStoredCopiesEx
   EXPECT_TRUE(sourceFileNames(*readDurableIndexInfo(iw->dir)).empty());
 }
 
+// A reopen over unchanged files does not share a source reader that failed,
+// whether its open or its first read did.
+TEST_F(SourceStoreTest, reopenOverUnchangedFilesRetriesAFailedSourceReader) {
+  CollectionHelper helper;
+  auto iw = helper.getIndexWriter();
+  enableSource(helper);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a")}, UpdateMessage::COMMIT).success);
+  auto fetch = [](IndexReader& reader) {
+    SourceReader::Cursor cursor;
+    source::Record record;
+    return reader.segments()[0].source()->fetch(0, cursor, record);
+  };
+  for (const auto& file : manifestFiles(*readDurableIndexInfo(iw->dir))) {
+    if (!isSourceFile(file.name)) continue;
+    std::string name(file.name);
+    auto bytes = iw->dir.readAll(name);
+    ASSERT_TRUE(bytes.has_value());
+
+    iw->dir.deleteFile(name);  // its open fails
+    auto missing = std::make_shared<IndexReader>(iw->dir);
+    EXPECT_EQ(SourceReader::Status::UNREADABLE, fetch(*missing)) << name;
+
+    auto previous = missing;
+    if (isSourceMapFile(name)) {
+      replace(iw->dir, name, std::string(bytes->size(), 'x'));  // it opens and its first read fails
+      previous = std::make_shared<IndexReader>(iw->dir, missing.get());
+      EXPECT_EQ(SourceReader::Status::UNREADABLE, fetch(*previous)) << name;
+    }
+
+    replace(iw->dir, name, std::string(bytes->begin(), bytes->end()));
+    auto restored = std::make_shared<IndexReader>(iw->dir, previous.get());
+    EXPECT_EQ(SourceReader::Status::OK, fetch(*restored)) << name;
+    // A healthy one is shared.
+    auto again = std::make_shared<IndexReader>(iw->dir, restored.get());
+    EXPECT_EQ(restored->segments()[0].source(), again->segments()[0].source()) << name;
+  }
+}
+
 TEST_F(SourceStoreTest, maxFilesBoundsTheFilesASegmentReferences) {
   CollectionHelper helper;
   auto iw = helper.getIndexWriter();

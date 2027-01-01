@@ -48,6 +48,7 @@ class TermReadResolver {
   enum class BindResult { Done, NeedsBatch };
   static BindResult bindTerm(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field,
                        std::string_view term, CachedTermInfo& info, uint8_t products, SegmentSet segments);
+  static BindResult bindTerm(ReadScope& scope, TermFactsCache& cache, std::span<const StreamUse> products);
   static size_t tryProducts(ReadScope& scope, TermFactsCache& cache, TermReadUse& root);
   // A conjunction of exact terms reads by windows where its terms' whole docs
   // would not fit the pin ceiling, and publishes its matches there. A scored

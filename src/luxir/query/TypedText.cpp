@@ -28,11 +28,9 @@ FieldTypoPolicy FieldTypoOptions::resolve(const api::Typos* typos, std::optional
                                          std::string_view query) const {
   auto policy = defaults;
   auto& rules = policy.corrections;
-  if (typos) {
-    rules.off = typos->off;
-    if (typos->no_edit_words) policy.noEditWords = typos->no_edit_words->v;
-  }
-  rules.spacingOff = !fieldSpacing.value_or(spacing.value_or(instant || !rules.off));
+  if (typos && typos->no_edit_words) policy.noEditWords = typos->no_edit_words->v;
+  rules.off = !edits(typos);
+  rules.spacingOff = !spaces(typos, fieldSpacing);
   auto lengths = typos && typos->lengths ? typos->lengths->v : std::span<const int32_t>{};
   if (typos && typos->off && !lengths.empty()) {
     throw RequestError(std::format("{} 'typos' is off; write false alone or supply lengths to enable corrections", query));

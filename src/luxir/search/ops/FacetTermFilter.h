@@ -15,6 +15,7 @@
 #include <boost/unordered/unordered_flat_set.hpp>
 
 #include "luxir/query/TermPattern.h"
+#include "luxir/query/SimpleQueryInput.h"
 #include "luxir/search/OrdMapStr.h"
 
 namespace luxir {
@@ -34,6 +35,8 @@ struct FacetTermFilterSpec {
   // or before it when afterDescending.
   std::optional<std::string> after;
   bool afterDescending = false;
+  bool typeable = false;      // keeps only terms that somebody can type
+  bool rejectFitted = false;  // drops terms that stand for a longer value
 };
 
 // Which INT64 keys (encoded column values) of a numeric, date, or boolean
@@ -102,6 +105,8 @@ private:
   std::optional<TermPattern> excludeRegex;  // NORMAL patterns only
   uint32_t partition = 0;
   uint32_t numPartitions = 0;
+  bool typeable = false;
+  bool rejectFitted = false;
 
   static std::vector<Interval> intersect(std::span<const Interval> a, std::span<const Interval> b) {
     std::vector<Interval> out;
@@ -152,6 +157,54 @@ private:
     return Interval{*ord, *ord + 1};
   }
 
+  // Cover the DFA's leading branches with a bounded number of ord ranges.
+  // The DFA still tests each candidate term.
+  static std::vector<Interval> prefixCover(OrdMapStr& lookup, const TermPattern& pattern) {
+    constexpr size_t MAX_RANGES = 64;
+    struct Prefix {
+      std::string bytes;
+      automaton::ByteDfa::State state;
+    };
+    std::vector<Prefix> frontier{{pattern.literal, pattern.afterLiteral}}, next;
+    auto dfa = pattern.dfa.view();
+    while (true) {
+      size_t width = 0;
+      bool complete = true;
+      for (const auto& prefix : frontier) {
+        if (dfa.isMatch(prefix.state) || prefix.bytes.size() >= PackedTerm::MAX_LEN) {
+          width++;
+        } else {
+          complete = false;
+          for (auto edge : dfa.transitions(prefix.state)) width += (size_t)(edge.max - edge.min + 1);
+        }
+      }
+      if (complete || width > MAX_RANGES) break;
+      next.clear();
+      next.reserve(width);
+      for (const auto& prefix : frontier) {
+        if (dfa.isMatch(prefix.state) || prefix.bytes.size() >= PackedTerm::MAX_LEN) next.push_back(prefix);
+        else for (auto edge : dfa.transitions(prefix.state)) {
+          for (int byte = edge.min; byte <= edge.max; byte++) {
+            next.push_back({prefix.bytes + (char)byte, edge.dest});
+          }
+        }
+      }
+      frontier.swap(next);
+    }
+    std::vector<Interval> ranges;
+    for (const auto& prefix : frontier) {
+      auto interval = range(lookup.prefixRange(prefix.bytes));
+      if (interval.lo < interval.hi) ranges.push_back(interval);
+    }
+    std::ranges::sort(ranges, {}, &Interval::lo);
+    std::vector<Interval> cover;
+    for (auto interval : ranges) {
+      if (!cover.empty() && interval.lo <= cover.back().hi) cover.back().hi = std::max(cover.back().hi, interval.hi);
+      else cover.push_back(interval);
+    }
+    return cover;
+  }
+
 public:
   // Null when the filter keeps every ord, so unfiltered selection (and the
   // whole-index top-terms shortcut) stays in force.
@@ -159,6 +212,8 @@ public:
                                                int64_t numOrds) {
     if (numOrds == 0) return std::nullopt;
     FacetOrdFilter filter;
+    filter.typeable = spec.typeable;
+    filter.rejectFitted = spec.rejectFitted;
     filter.intervals.push_back({0, numOrds});
     if (spec.prefix) filter.keepOnly({range(lookup.prefixRange(*spec.prefix))});
     if (spec.regex) {
@@ -179,9 +234,7 @@ public:
             filter.keepOnly({range(lookup.prefixRange(pattern.literal))});
             break;
           case automaton::ByteDfaKind::NORMAL:
-            if (!pattern.literal.empty()) {
-              filter.keepOnly({range(lookup.prefixRange(pattern.literal))});
-            }
+            filter.keepOnly(prefixCover(lookup, pattern));
             filter.regex = std::move(pattern);
             break;
         }
@@ -266,7 +319,7 @@ public:
     return total;
   }
 
-  bool hasTermTier() const { return regex || excludeRegex || numPartitions != 0; }
+  bool hasTermTier() const { return typeable || regex || excludeRegex || numPartitions != 0; }
 
   bool containsOrd(int64_t ord) const {
     auto it = std::upper_bound(intervals.begin(), intervals.end(), ord,
@@ -276,6 +329,7 @@ public:
 
   // The term tier, for a term whose ord passed the ord tier.
   bool acceptsTerm(std::string_view term) const {
+    if (rejectFitted && PackedTerm::mayBeFitted(term)) return false;
     if (regex) {
       // The ord tier already holds every candidate to the literal prefix.
       automaton::ByteDfaView dfa = regex->dfa.view();
@@ -288,7 +342,7 @@ public:
     }
     if (excludeRegex && excludeRegex->dfa.matches(term)) return false;
     if (numPartitions != 0 && partitionHash(term) % numPartitions != partition) return false;
-    return true;
+    return !typeable || canQuoteTypedValue(term);
   }
 
   // Verdicts for a selection site that tests every candidate, with no page

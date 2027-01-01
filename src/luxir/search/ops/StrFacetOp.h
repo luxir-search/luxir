@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <mutex>
 #include <optional>
 #include <ranges>
 #include <string_view>
@@ -18,6 +19,10 @@
 #include "FacetKeyWalk.h"
 #include "FacetOp.h"
 #include "SkinnyCounter.h"
+#include "luxir/query/FirstFoundQuery.h"
+#include "luxir/query/MultiTermQuery.h"
+#include "luxir/query/ReadDeclarer.h"
+#include "luxir/query/SimpleQueryInput.h"
 #include "luxir/search/SearchOverrides.h"
 #include "SpanCounter.h"
 #include "FieldFacetPlanning.h"
@@ -137,6 +142,9 @@ class StrFacetOp : public FieldFacetReq {
   // term_filter resolved over this facet's global ords; FieldFacetReq's
   // termFilter points here. Unset when no filter (or one that keeps all).
   std::optional<FacetOrdFilter> resolvedTermFilter;
+  // For topTermsFillPage(), decided by the first segment that asks.
+  std::once_flag topTermsTested;
+  bool filteredTopTermsFillPage = false;
   // The global ords worth counting: all of them, or under a term filter the
   // span from its first range to its last, widened to the selected values.
   // Counters hold only these ords, indexed from counted.lo, and a segment
@@ -167,6 +175,7 @@ public:
     // segments' contribution by ignoring it, rather than subtracting it back
     // out before the replay recomputes it.
     int64_t topTermsMissing = 0;
+    int64_t segsWithoutTerms = 0;  // segments with no term to count, which any strategy allows
 
     template<typename Counter>
     static MergeableStrData* mergeSparse(MergeableStrData* a,
@@ -195,6 +204,8 @@ public:
       b->topTermsSegs = a->topTermsSegs;
       a->topTermsMissing += b->topTermsMissing;
       b->topTermsMissing = a->topTermsMissing;
+      a->segsWithoutTerms += b->segsWithoutTerms;
+      b->segsWithoutTerms = a->segsWithoutTerms;
 
       if (std::holds_alternative<std::monostate>(a->counts)) {
         return b;
@@ -360,6 +371,20 @@ public:
 
 
 public:
+  // The typed beginning of a menu, which the limits may refuse. If the list has
+  // read the same beginning, its answer holds.
+  struct PrefixAdmission {
+    MultiTermQuery* prefix;
+    Query::PlanningContext* planning;  // with the menu's allowance
+    std::span<FirstFoundQuery* const> choices;
+    Query::PlanningContext* listPlanning;  // where those choices were made
+  };
+  std::optional<PrefixAdmission> prefixAdmission;
+  std::optional<api::TypedFacetSpan> typed;
+
+  void declareOrdinalReads(ReadDeclarer& reads) const {
+    if (prefixAdmission) reads.undeclared(*prefixAdmission->prefix);
+  }
 
   StrFacetOp(SearchRequest& req, const std::shared_ptr<IndexReader>& view, const ReqFieldFacet& fieldFacet, std::string_view fieldName,
     std::string_view facetName, int64_t limit, int64_t minCount, bool missing,
@@ -371,9 +396,59 @@ public:
     enableExecutionProfile();
   }
 
+  // Whether the certified top terms hold a whole page. Under term_filter that
+  // takes `limit` listed terms that it keeps: no other term counts more.
+  bool topTermsFillPage() {
+    const auto& listed = ordMap->topTerms().entries;
+    if (termFilter == nullptr) return (int64_t)listed.size() >= limit;
+    if (otherCount) return false;
+    std::call_once(topTermsTested, [&] {
+      // Counting tests terms only behind the floor of the page, so a filter
+      // that refuses most listed terms should not pay for all of them here.
+      constexpr int MAX_TERM_TESTS = 256;
+      auto poolGuard = MemPool::threadLocalPoolGuard();
+      OrdMapStr labels(poolGuard.pool(), ordMap.get(), reader, segInfos);
+      int64_t kept = 0;
+      int tests = 0;
+      for (const auto& entry : listed) {
+        if (kept == limit || tests == MAX_TERM_TESTS) break;
+        if (!termFilter->containsOrd(entry.ord)) continue;
+        if (termFilter->hasTermTier()) {
+          tests++;
+          if (!termFilter->acceptsTerm(labels.ordToStr(entry.ord))) continue;
+        }
+        kept++;
+      }
+      filteredTopTermsFillPage = kept == limit;
+    });
+    return filteredTopTermsFillPage;
+  }
+
   // Bind the global map, selected term ordinals and ordinary bucket filter.
   void bindOrdinals() {
     assert(!ordinalsBound);
+    if (prefixAdmission) {
+      auto& admission = *prefixAdmission;
+      std::optional<bool> admitted;
+      for (const auto* choice : admission.choices) {
+        if (choice) admitted = choice->prefixAdmission(*admission.prefix, *admission.listPlanning);
+        if (admitted) break;
+      }
+      if (!admitted) {
+        try {
+          auto& context = *Query::Context::create(&req.arena, *admission.planning);
+          admission.prefix->findsAnyTerm(context);
+          admitted = true;
+        } catch (const ResourceExhaustedError& error) {
+          if (!MultiTermBudget::isLimit(error)) throw;
+          admitted = false;
+        }
+      }
+      if (!*admitted) {
+        typed.reset();
+        termFilterSpec->regex.emplace();  // No buckets are eligible after the refused prefix.
+      }
+    }
     ordMap = reader.getOrdMap(fieldName);
     if (!selectedStrings.empty() || termFilterSpec) {
       auto poolGuard = MemPool::threadLocalPoolGuard();
@@ -923,8 +998,10 @@ public:
         }
         assert(domainHandle.isDeliverable());
         input[(size_t)segnum] = std::move(domainHandle);
+        // The last segment may clear input, so read its size before counting this one.
+        auto segments = (int32_t)input.size();
         int32_t seen = gatheredDomainsSeen.fetch_add(1, std::memory_order_acq_rel) + 1;
-        if (seen == (int32_t)input.size()) calcAll(tg, input);
+        if (seen == segments) calcAll(tg, input);
         return;
       }
       if (thisOp().inlineAllCandidate) {
@@ -935,10 +1012,11 @@ public:
         }
         assert(domainHandle.isDeliverable());
         input[(size_t)segnum] = std::move(domainHandle);
+        auto segments = (int32_t)input.size();  // read first, as above
         int32_t seen = gatheredDomainsSeen.fetch_add(
             1, std::memory_order_acq_rel) + 1;
-        assert(seen <= (int32_t)input.size());
-        if (seen == (int32_t)input.size()) {
+        assert(seen <= segments);
+        if (seen == segments) {
           calcAll(tg, input);
           // Every feed op went inline, so no result child reads them.
           if (feedOps.empty()) input.clear();
@@ -1204,6 +1282,7 @@ public:
         bool found = info != nullptr;
         if (!found) {
           data.missing_num += domainSize;
+          data.segsWithoutTerms++;
           if (profile != nullptr) {
             profile->wire.cardinality = 0;
             profile->wire.strategy = "none";
@@ -1233,6 +1312,7 @@ public:
           firstTerm = terms.lo;
           segmentTerms = terms.hi - terms.lo;
           if (segmentTerms == 0 && !thisOp().missing) {
+            data.segsWithoutTerms++;
             if (profile != nullptr) {
               profile->wire.cardinality = globVals;
               profile->wire.strategy = "none";
@@ -1277,11 +1357,10 @@ public:
                 .docsWithField = fieldInfo.docsWithField,
                 .domainHasBitset = domainView.bits != nullptr,
                 .missingRequested = thisOp().missing,
-                .topTermsLegal = allowTopTerms && thisOp().termFilter == nullptr && thisOp().ordMap
+                .topTermsLegal = allowTopTerms && thisOp().ordMap
                     && thisOp().countOrder.countDescending()
                     && domainView.compCard == 0 && thisOp().reader.liveDocs() == thisOp().reader.maxDoc()
-                    && thisOp().limit >= 0
-                    && (int64_t)thisOp().ordMap->topTerms().entries.size() >= thisOp().limit,
+                    && thisOp().limit >= 0 && thisOp().topTermsFillPage(),
                 // The all-docs column reads every stored ord, including multiple ords per doc.
                 .columnWork = (double)(domainView.compCard == 0 ? fieldInfo.numValues : domainView.card),
                 // Forced string all-docs walk/column at one term per doc (2M): 7.6/10.2 ms.
@@ -1746,8 +1825,8 @@ public:
       auto missing_count = mergedData->missing_num;
 
       int64_t numSegments = (int64_t)thisOp().reader.segments().size();
-      bool allTopTerms =
-          numSegments > 0 && mergedData->topTermsSegs == numSegments;
+      bool allTopTerms = mergedData->topTermsSegs > 0
+          && mergedData->topTermsSegs + mergedData->segsWithoutTerms == numSegments;
       if (allTopTerms) {
         missing_count += mergedData->topTermsMissing;
       } else if (mergedData->topTermsSegs > 0) {
@@ -1823,17 +1902,16 @@ public:
         auto min = thisOp().otherCount ? 1 : std::max<int64_t>(thisOp().minCount, 1);
         bool shortcuts = thisOp().pageFloorShortcuts();
 
-        if (thisOp().termFilter != nullptr) {
-          // TOP_TERMS is never planned under a filter (countSegment).
-          assert(!allTopTerms);
-          collectFiltered(*mergedData, *thisOp().termFilter, min, shortcuts ? limit : -1, ordCounts);
-        } else if (allTopTerms) {
+        if (allTopTerms) {
           assert(thisOp().ordMap != nullptr);
+          // The sink applies term_filter.
           for (const auto& entry : thisOp().ordMap->topTerms().entries) {
             if (entry.df < min) break;
             if ((int64_t)ordCounts.size() == limit) break;
             ordCounts.add(entry.ord, entry.df);
           }
+        } else if (thisOp().termFilter != nullptr) {
+          collectFiltered(*mergedData, *thisOp().termFilter, min, shortcuts ? limit : -1, ordCounts);
         } else if (mapCounts) {
           for (auto& [val, count] : *mapCounts) {
             if (count >= min) {
@@ -1995,6 +2073,18 @@ public:
           [&](const auto& bucket) { return thisOp().label(bucket.pinned()
               ? thisOp().pinnedBuckets[bucket.pinIndex].key : labels.ordToStr(*bucket.key)); },
           [this](auto& buckets) { executeResultChildren(buckets); });
+      if (thisOp().typed) {
+        auto& out = *slotArm<api::FacetResult>(nullptr);
+        auto& mr = op.req.lastResponse->mr;
+        out.typed = thisOp().typed;
+        if (out.bucket_ids) {
+          auto labels = std::get<api::ColStr>(out.bucket_ids->kind).v;
+          auto* text = build::allocArray(out.text, labels.size(), mr);
+          std::ranges::transform(labels, text, [&](std::string_view value) {
+            return build::arenaStr(mr, quoteTypedValue(value));
+          });
+        }
+      }
     }
 
 

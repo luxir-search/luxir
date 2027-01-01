@@ -111,7 +111,7 @@ public:
   }
 
   static std::string epochString(uint64_t epoch) {
-    std::array<char, 13> text;
+    std::array<char, 13> text = {};
     auto [end, error] = std::to_chars(text.data(), text.data() + text.size(), epoch, 36);
     return std::string(text.data(), end);
   }

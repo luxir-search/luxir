@@ -38,32 +38,29 @@ struct Column {
   void set(int i, int cost) { costs[(size_t)(i - first)] = cost; }
 };
 
-} // namespace
-
-bool hasDecimalDigit(std::string_view text) {
-  while (!text.empty()) if (decimalDigit(takeUnit(text))) return true;
-  return false;
-}
-
-std::optional<int> digitPreservingEdits(const SimilarPattern& pattern, std::string_view term) {
-  if (!term.starts_with(pattern.exactLead())) return {};
-  term.remove_prefix(pattern.exactLead().size());
-  auto typed = pattern.units();
+template <bool Limited>
+std::optional<int> digitDistance(std::span<const uint32_t> typed, std::string_view term, int limit,
+                                 bool prefix, bool swaps, bool caseless, std::span<const uint8_t> positions = {}) {
   int length = (int)typed.size();
-  int limit = pattern.maxEdits();
+  auto allowed = [&](int cost, int i) {
+    if constexpr (Limited) return cost <= positions[(size_t)i] ? cost : OUTSIDE;
+    return cost;
+  };
   Column before, previous{.last = std::min(length, limit)}, next;
   previous.set(0, 0);
   for (int i = 1; i <= previous.last; ++i) {
-    previous.set(i, decimalDigit(typed[(size_t)i - 1]) ? OUTSIDE : std::min(OUTSIDE, 1 + previous.at(i - 1)));
+    int cost = decimalDigit(typed[(size_t)i - 1]) ? OUTSIDE : std::min(OUTSIDE, 1 + previous.at(i - 1));
+    previous.set(i, allowed(cost, i));
   }
   int best = previous.at(length);
   uint32_t lastUnit = fuzzy_units::NO_UNIT;
   for (int count = 1; !term.empty(); ++count) {
     if (count > length + limit) {
-      if (!pattern.isPrefix()) return {};
+      if (!prefix) return {};
       break;
     }
     uint32_t unit = takeUnit(term);
+    if (caseless) unit = automaton::simpleCaseFold(unit);
     bool insert = !decimalDigit(unit);
     next.first = std::max(0, count - limit);
     next.last = std::min(length, count + limit);
@@ -75,20 +72,38 @@ std::optional<int> digitPreservingEdits(const SimilarPattern& pattern, std::stri
         if (erase && i > next.first) cost = std::min(cost, 1 + next.at(i - 1));
         if (current == unit) cost = std::min(cost, previous.at(i - 1));
         else if (erase && insert) cost = std::min(cost, 1 + previous.at(i - 1));
-        if (pattern.transpositions() && i > 1 && current == lastUnit
+        if (swaps && i > 1 && current == lastUnit
             && typed[(size_t)i - 2] == unit && erase && insert) {
-          cost = std::min(cost, 1 + before.at(i - 2));
+          cost = std::min(cost, allowed(1 + before.at(i - 2), i - 1));
         }
       }
-      next.set(i, cost);
+      next.set(i, allowed(cost, i));
     }
-    best = pattern.isPrefix() ? std::min(best, next.at(length)) : next.at(length);
-    if (pattern.isPrefix() && best == 0) return 0;
+    best = prefix ? std::min(best, next.at(length)) : next.at(length);
+    if (prefix && best == 0) return 0;
     before = previous;
     previous = next;
     lastUnit = unit;
   }
   return best <= limit ? std::optional(best) : std::nullopt;
+}
+
+} // namespace
+
+bool hasDecimalDigit(std::string_view text) {
+  while (!text.empty()) if (decimalDigit(takeUnit(text))) return true;
+  return false;
+}
+
+std::optional<int> digitPreservingEdits(const SimilarPattern& pattern, std::string_view term) {
+  if (!term.starts_with(pattern.exactLead())) return {};
+  return digitDistance<false>(pattern.units(), term.substr(pattern.exactLead().size()), pattern.maxEdits(),
+                              pattern.isPrefix(), pattern.transpositions(), pattern.ignoresCase());
+}
+
+std::optional<int> digitPreservingEdits(std::span<const uint32_t> typed, std::string_view term,
+                                        int edits, std::span<const uint8_t> positions) {
+  return digitDistance<true>(typed, term, edits, false, true, true, positions);
 }
 
 } // namespace luxir

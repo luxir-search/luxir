@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstring>
 #include <format>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -14,10 +15,9 @@
 #include "FittedTerms.h"
 #include "MatchNoDocsQuery.h"
 #include "Query.h"
-#include "SimilarTerms.h"
 #include "TermQuery.h"
-#include "luxir/reader/SimilarRanges.h"
-#include "luxir/search/TermHeadsCache.h"
+#include "luxir/reader/LevenshteinAutomaton.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/util/MemPool.h"
 #include "CatalogPredicates.h"
 
@@ -170,41 +170,7 @@ private:
     return std::format("fuzzy query '{}' on field '{}'", term, field);
   }
 
-  std::vector<ExpansionCandidate> collectCandidates(Context& context, MemPool& scratch,
-                                                     CachedFieldInfo& cachedFieldInfo) const {
-    SimilarPattern pattern(term, maxEdits, false, transpositions, prefixLength);
-    SimilarTerms similar(scratch);
-    // CONSTANT_SCORE has no cap of its own, so it answers to the operator's
-    // expansion limits as the other unselective expansions do.
-    bool allTerms = rewrite == FuzzyRewrite::CONSTANT_SCORE;
-
-    MultiTermBudget& budget = context.multiTermBudget();
-    size_t nSegs = context.numSegments();
-    for (size_t s = 0; s < nSegs; s++) {
-      auto* fieldInfo = cachedFieldInfo.segInfos.at(s);
-      if (fieldInfo == nullptr) continue;
-      auto& segment = context.topReader.segments()[s];
-      TermsEnum te(scratch, segment.postingsReader(), *fieldInfo);
-      auto table = context.termHeads().find(context.topReader, segment, *fieldInfo, te, pattern);
-      int64_t expanded = 0;
-      bool complete = visitSimilar(scratch, te, table.get(), pattern, budget.scanAllowance(),
-                                   [&](const SimilarRange& range) {
-        expanded += range.hi - range.lo;
-        if (allTerms && expanded > budget.maxExpansions()) budget.throwTooManyExpansions(describe());
-        int64_t docFreqs = similar.add(te, range);
-        if (allTerms && !budget.chargePostings(docFreqs)) budget.throwPostings(describe());
-      });
-      // The scan reported its final visits when it finished.
-      if (!complete) budget.throwTermsExamined(describe());
-    }
-
-    std::vector<ExpansionCandidate> candidates;
-    candidates.reserve(similar.all().size());
-    for (const SimilarTerm& found : similar.all()) {
-      candidates.push_back({found.term, pattern.similarity(found.edits, found.term), found.stats[0]});
-    }
-    return candidates;
-  }
+  std::vector<ExpansionCandidate> collectCandidates(Context&, MemPool&, CachedFieldInfo&) const;
 
   void truncateCandidates(std::vector<ExpansionCandidate>& candidates) const {
     int matched = (int)candidates.size();

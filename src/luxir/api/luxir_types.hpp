@@ -152,7 +152,7 @@ namespace UpdateResponse_ { enum class Status { UNKNOWN = 0, OK = 1, PARTIAL = 2
 enum class VectorMetric { NONE = 0, L2 = 1, IP = 2, COSINE = 3, HAMMING = 4 };
 enum class VectorEncoding { F32 = 0, F16 = 1, BF16 = 2, SQ8 = 3, BIT = 4 };
 enum class DocFormat { DEFAULT = 0, ROWS = 1, COLUMNS = 2, ADAPTIVE = 3 };
-enum class RequestFlagBit { DATE_MODE_LOW_BIT = 0, DATE_MODE_HIGH_BIT = 1, INT64_STR_BIT = 2, ESTIMATE_COUNT_BIT = 3, DECIMAL_SCALED_BIT = 4 };
+enum class RequestFlagBit { DATE_MODE_LOW_BIT = 0, DATE_MODE_HIGH_BIT = 1, INT64_STR_BIT = 2, ESTIMATE_COUNT_BIT = 3, DECIMAL_SCALED_BIT = 4, DISABLE_COMMON_GRAMS_BIT = 5 };
 enum class ResponseFormat { ENVELOPE = 0, DOCS = 1 };
 enum class SelectionMode { ANY = 0, ALL = 1 };
 enum class FuzzyRewrite { TOP_TERMS_BLENDED_FREQS = 0, TOP_TERMS = 1, TOP_TERMS_BOOST = 2, CONSTANT_SCORE = 3 };
@@ -396,6 +396,7 @@ struct FieldDef {
   std::optional<std::int32_t> truncate_dims;                    // align 4
   std::optional<std::int32_t> depth_limit;                      // align 4
   std::optional<std::int32_t> ignore_above;                     // align 4
+  std::optional<std::int32_t> common_grams;
   std::optional<Metric> metric;                                 // align 4 (enum)
   std::optional<Encoding> encoding;                             // align 4 (enum)
   std::optional<MultiMode> multi;
@@ -597,6 +598,7 @@ struct FieldBytesStats {
   std::string_view field;
   std::string_view type;
   uint32_t segments = 0;
+  uint32_t common_gram_segments = 0;
   uint64_t bytes = 0;
   uint64_t terms_bytes = 0;
   uint64_t term_index_bytes = 0;
@@ -610,6 +612,8 @@ struct FieldBytesStats {
   uint64_t stored_bytes = 0;
   uint64_t vector_bytes = 0;
   uint64_t vector_index_bytes = 0;
+  uint64_t common_gram_pairs = 0;
+  uint64_t common_gram_words = 0;
   uint64_t docs = 0;
   uint64_t values = 0;
   uint64_t terms = 0;
@@ -911,6 +915,7 @@ struct ServiceStats {
   UpdateAdmissionStats update_admission;
   ActivityStats search;
   map_view<std::string_view, uint64_t> document_errors;
+  map_view<std::string_view, uint64_t> common_grams_omitted;
   HistogramStats search_execution;
   HistogramStats search_queue_wait;
   HistogramStats update_wait;
@@ -1610,10 +1615,28 @@ struct PinResult {
   DropReason dropped = DropReason::NONE;
   std::optional<int64_t> reserved;
 };
+namespace TypedValue_ {
+enum class Reading : int32_t { AS_TYPED = 0, BEGINNING = 1, OTHER_CASE = 2, NEAREST = 3,
+                               OPEN_END = 4, LEFT_OUT = 5, LIMITED = 6, NOT_FOUND = 7 };
+}
+struct TypedValue {
+  using Reading = TypedValue_::Reading;
+  int32_t start = 0;
+  int32_t end = 0;
+  std::string_view name;
+  Reading reading = Reading::AS_TYPED;
+  std::span<const std::string_view> values = {};
+};
+struct TypedFacetSpan {
+  int32_t start = 0;
+  int32_t end = 0;
+  std::string_view name;
+};
 struct DocList {                                                // needs Column (map by value)
   std::optional<std::int64_t> found;
   std::optional<std::int64_t> found_pinned;
   std::span<const PinResult> pins;
+  std::span<const TypedValue> typed_values = {};
   std::optional<std::int64_t> found_docs;
   std::optional<std::int64_t> found_groups;
   std::optional<std::int64_t> found_complete;
@@ -1637,6 +1660,8 @@ struct FacetResult {                                           // needs Column (
   int64_t offset = 0;
   std::optional<std::int64_t> sum_other_counts;
   ::hpp_proto::optional_indirect_view<Val> next_after;
+  std::optional<TypedFacetSpan> typed = {};
+  std::span<const std::string_view> text = {};
 };
 struct Val {                                                   // needs Map,ArrVal,Arr*,Vector,ArrVector,DocList,FacetResult
   std::variant<std::monostate, google::protobuf::NullValue, std::string_view, std::int64_t,
@@ -1695,8 +1720,12 @@ struct PluginOp {
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> params;
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> ops;
 };
-struct SearchOp {                                               // needs TopDocs,Fusion,FieldFacet,RangeFacet,QueryFacet,CompositeFacet,ExprOp,PluginOp,Domain
-  std::variant<std::monostate, TopDocs, Fusion, FieldFacet, RangeFacet, QueryFacet, CompositeFacet, ExprOp, PluginOp> kind;
+struct TypedFacet {
+  std::optional<int64_t> limit;
+};
+struct SearchOp {                                               // needs TopDocs,Fusion,FieldFacet,RangeFacet,QueryFacet,CompositeFacet,TypedFacet,ExprOp,PluginOp,Domain
+  std::variant<std::monostate, TopDocs, Fusion, FieldFacet, RangeFacet, QueryFacet, CompositeFacet, TypedFacet,
+               ExprOp, PluginOp> kind;
   std::optional<Domain> domain;
   uint64_t flags = 0;
   uint64_t flags_set = 0;
@@ -1804,16 +1833,18 @@ struct RescoreQuery {
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> vars;
   std::optional<float> min_score;
 };
-struct Qualifier {
-  std::span<const WeightedField> fields;
-  bool filter = false;
-};
 struct TypoLengths { std::span<const int32_t> v; };
 struct Typos {
   std::optional<TypoLengths> lengths;
   bool off = false;
   std::optional<ArrStr> no_edits = {};
   std::optional<ArrStr> no_edit_words = {};
+};
+struct Qualifier {
+  std::span<const WeightedField> fields;
+  bool filter = false;
+  std::optional<Typos> typos = {};
+  std::optional<bool> greedy = {};
 };
 struct Proximity {
   bool off = false;
@@ -2024,7 +2055,7 @@ struct DeleteRequest {                                         // needs CommitPa
 
 // ===================== trivial-destructibility checks =====================
 #define LUXIR_TD(M) static_assert(std::is_trivially_destructible_v<M>);
-LUXIR_TD(SearchRequest) LUXIR_TD(SearchOp) LUXIR_TD(ExprOp) LUXIR_TD(TopDocs)
+LUXIR_TD(SearchRequest) LUXIR_TD(SearchOp) LUXIR_TD(TypedFacet) LUXIR_TD(ExprOp) LUXIR_TD(TopDocs)
 LUXIR_TD(Diversify) LUXIR_TD(Collapse) LUXIR_TD(GroupComponent) LUXIR_TD(GroupKey) LUXIR_TD(GroupTable)
 LUXIR_TD(Fusion) LUXIR_TD(RrfFusion) LUXIR_TD(LinearFusion) LUXIR_TD(SourceNormalization) LUXIR_TD(SortSpec) LUXIR_TD(Query)
 LUXIR_TD(ExistsQuery)
@@ -2075,7 +2106,7 @@ LUXIR_TD(AllReplicas) LUXIR_TD(ReplicaRequirement) LUXIR_TD(ReplicationCatalog) 
                  std::string *error = nullptr);                                              \
   bool merge_json(M &, std::string_view json, std::pmr::memory_resource &arena,             \
                   std::string *error = nullptr);
-LUXIR_ENTRY(SearchRequest) LUXIR_ENTRY(SearchOp) LUXIR_ENTRY(ExprOp)
+LUXIR_ENTRY(SearchRequest) LUXIR_ENTRY(SearchOp) LUXIR_ENTRY(TypedFacet) LUXIR_ENTRY(ExprOp)
 LUXIR_ENTRY(Diversify) LUXIR_ENTRY(Collapse) LUXIR_ENTRY(GroupComponent)
 LUXIR_ENTRY(GroupKey) LUXIR_ENTRY(GroupTable)
 LUXIR_ENTRY(TopDocs) LUXIR_ENTRY(Fusion) LUXIR_ENTRY(RrfFusion) LUXIR_ENTRY(LinearFusion) LUXIR_ENTRY(SourceNormalization) LUXIR_ENTRY(SortSpec)

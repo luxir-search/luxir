@@ -1167,6 +1167,24 @@ canonical address text in the `s` arm.
 
 ### Match keys
 
+The box that supplies the match keys also supplies the list's `typed_values`.
+This array appears in the first batch when a filter value was read differently
+or a greedy qualifier joined its words, even on an empty list. Each entry
+gives the qualifier `name`, the `reading`
+(such as `beginning`, `open_end` or `left_out` in JSON), and `start` and `end`
+in Unicode code points of the original `q`. The span includes escapes and quotes.
+An open end marks just the upper end. A missing value has an empty span.
+For `other_case`, `values` lists the indexed spellings that the query searches.
+For `nearest`, `values` lists the closest indexed values. A correction that
+joins words reports the span of all the joined words.
+For `not_found`, no reading found a value in the index. A value read `as_typed`
+appears here when a greedy qualifier joined its words.
+An `instant_query` infers a beginning only while the caret is in or directly
+after the filter value. If the list tries the value as a beginning after an
+empty result, `typed_values` describes the reading used for the returned list.
+If a space finishes a value and it is `not_found`, the page can offer an
+explicit beginning such as `ni*` or show `typed_facet`.
+
 Three numbers say how a result has the text of an
 [`instant_query`](query-reference.md#instant-query) or a
 [`simple_query`](query-reference.md#simple-query):
@@ -1600,10 +1618,10 @@ POST /collections/books/_search?format=docs
 {"id":"b4","title_t":"Neuromancer"}
 ```
 
-Each line is one bare document. If a count was requested or warnings are present, a
-leading `_header_` record carries them. Multi-operation document streams use
-header markers to name the following operation, the first of which carries its
-count and warnings. The output pipes directly into
+Each document has its own line. A leading `_header_` record carries any requested
+count, warnings or `typed_values`. Multi-operation document streams use
+header markers to name the following operation. The first header for an operation
+carries its list metadata. The output pipes directly into
 the [NDJSON update endpoint](indexing.md#unbounded-ndjson-ingest), which
 recognizes and skips header lines.
 

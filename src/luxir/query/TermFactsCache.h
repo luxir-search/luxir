@@ -131,6 +131,16 @@ private:
   [[gnu::cold, gnu::noinline]] void checkAbsent(size_t segment, DocsEnumTier tier) const;
 };
 
+// Outside covered, use the two words. Inside covered, a missing dictionary
+// entry proves absence, including a field whose pair dictionary is empty.
+struct CachedFieldInfo;
+struct CommonGramLookup {
+  SegmentSet covered = SegmentSet::empty();
+  CachedTermInfo* term = nullptr;
+  CachedFieldInfo* field = nullptr;
+  std::string_view key = {};
+};
+
 struct CachedFieldInfo {
   struct ColdState {
     ReadDemand* requested = nullptr; // Field products independent of any term's presence.
@@ -188,7 +198,7 @@ struct StreamUse {
   std::string_view key;
   const SegmentUse* membership;
   uint8_t wanted;
-  SegmentSet segments = {}; // Field parts only: the segments that read them.
+  SegmentSet segments = {}; // Also narrowed by the final membership proof, if any.
 #ifndef NDEBUG
   const VerifiedRead* declaration = nullptr;
 #endif
@@ -199,6 +209,9 @@ struct StreamUse {
 #endif
     return term == other.term && field == other.field && membership == other.membership
         && segments == other.segments;
+  }
+  SegmentSet consumers(MemPool& pool) const {
+    return membership ? membership->consumers(pool).intersect(pool, segments) : segments;
   }
 };
 
@@ -266,6 +279,7 @@ struct TermReadUse {
 #ifndef NDEBUG
            , const VerifiedRead* declaration = nullptr
 #endif
+           , SegmentSet segments = {}
            ) {
     auto* membership = retain(pool);
     if (!membership) {
@@ -276,7 +290,7 @@ struct TermReadUse {
       }
       membership = retained;
     }
-    StreamUse stream{&field, term, key, membership, wanted};
+    StreamUse stream{&field, term, key, membership, wanted, segments};
 #ifndef NDEBUG
     stream.declaration = declaration;
 #endif
@@ -319,7 +333,8 @@ class TermFactsCache {
 
   size_t numSegments() const noexcept { return reader.segments().size(); }
   char* allocRetained(size_t bytes, size_t alignment = 1, std::string_view detail = "retained term facts");
-  // Charged segment-set words that live as long as the cache.
+public:
+  // Charged facts and segment-set words that live as long as the cache.
   struct RetainedWords {
     TermFactsCache& cache;
     template<class T>
@@ -328,6 +343,7 @@ class TermFactsCache {
     }
   };
 
+private:
   std::string_view ownKey(std::string_view key) {
     if (key.empty()) return {};
     auto* dest = pool.alloc(key.size());
@@ -403,6 +419,7 @@ public:
   // A conjunction of exact terms (the owner) binds none of its unscored
   // terms' streams in the segments it reads by windows.
   void bindProducts(TermReadUse& root);
+  void bindReadBatch(std::span<const StreamUse> products);
   // Sorted raw doc ids of the owner's conjunction in a windowed segment, or
   // null. With a scored lead, the lead's docs that every filter holds.
   DocSet* windowedDocs(const Query& owner, size_t segment) const {
@@ -415,9 +432,16 @@ public:
   void publishWindow(const Query& owner, size_t segment, std::vector<int32_t> docs);
   const IndexReader& ownerReader() const noexcept { return reader; }
 
+  CachedFieldInfo* commonGramFacts(const CachedFieldInfo& parent, bool residentOnly);
+  CommonGramLookup lookupCommonGramPair(CachedFieldInfo& field,
+      std::string_view first, const CachedTermInfo& firstFacts,
+      std::string_view second, const CachedTermInfo& secondFacts, SegmentSet consumers, bool residentOnly);
+
   /// Returns nullptr if the field is not found in any segment.
   CachedFieldInfo* getCachedFieldInfo(std::string_view field) {
-    auto [iter, inserted] = fieldInfoMap.try_emplace(field, pool, 4);
+    auto iter = fieldInfoMap.find(field);
+    bool inserted = iter == fieldInfoMap.end();
+    if (inserted) iter = fieldInfoMap.try_emplace(ownKey(field), pool, 4).first;
     CachedFieldInfo& result = iter->second;
     if (inserted || result.unresolved()) {
       try {
@@ -432,14 +456,17 @@ public:
 
 private:
   [[gnu::always_inline]] void resolveField(CachedFieldInfo& result, std::string_view field) {
-    result.segInfos = reader.field(field);
-    if (result.segInfos.exists()) {
-      result.fieldStats = result.segInfos.stats();
-      result.bm25 = reader.bm25(field);
-      if (hasCachedParts(result)) result.coldState(pool).staged = true;
-      else result.termsEnums = pool.make_span_zeroed<TermsEnum*>(numSegments());
-    }
+    auto segments = reader.field(field);
+    if (segments.exists()) initializeField(result, segments, reader.bm25(field));
     if (result.cold) result.cold->unresolved = false;
+  }
+
+  void initializeField(CachedFieldInfo& result, IndexReader::FieldSegments segments, Bm25Params bm25) {
+    result.segInfos = segments;
+    result.fieldStats = segments.stats();
+    result.bm25 = bm25;
+    if (hasCachedParts(result)) result.coldState(pool).staged = true;
+    else result.termsEnums = pool.make_span_zeroed<TermsEnum*>(numSegments());
   }
 
   bool hasCachedParts(const CachedFieldInfo& field);

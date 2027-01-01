@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "Schema.h"
+#include "luxir/schema/GeneratedFieldName.h"
 #include <set>
 #include "luxir/api/build.h"
 #include "luxir/api/luxir_index.hpp"
@@ -87,7 +88,7 @@ void Schema::inheritIntroductions(const Schema* previous) {
       auto* type = previous->getFieldTypePtr(name);
       // A concrete declaration may replace a compatible template instance.
       if (old != before.end()) {
-        auto split = name.rfind("__");
+        auto split = labelSplit(name);
         auto root = findRoot(name.substr(0, split == std::string::npos ? name.size() : split));
         if (old->second.properties == signature.properties
             || readsPluginData(root.owner ? root.owner->plugin.get() : nullptr, old->second, signature)) {
@@ -117,7 +118,7 @@ void Schema::inheritIntroductions(const Schema* previous) {
     // A field that is no longer declared can have the definition of a template from here on,
     // which may be older than the field's last one.
     const auto* old = definition(*previous, before, name);
-    auto root = findRoot(std::string_view(name).substr(0, name.rfind("__")));
+    auto root = findRoot(std::string_view(name).substr(0, labelSplit(name)));
     bool same = old && (old->properties == now->properties
                         || readsPluginData(root.owner ? root.owner->plugin.get() : nullptr, *old, *now));
     auto version = same ? previous->introductionVersion(name) : binding.version;

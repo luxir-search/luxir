@@ -193,7 +193,7 @@ TEST(AnyOfQueryBuilderTest, numericIntervalsCoalesceAndValueCountIsLimited) {
   auto* range = dynamic_cast<NumericPredicateQuery*>(builder.createAnyOfQuery(
       builder.canonicalizeFieldValues("num_i", ValueSequence(adjacent, "AnyOfQuery values"))));
   ASSERT_NE(nullptr, range);
-  EXPECT_FALSE(range->isExactSet());
+  EXPECT_FALSE(range->hasMultipleIntervals());
   EXPECT_TRUE(range->equals(NumericPredicateQuery("num_i", 44, 46)));
 
   // No arbitrary value-count limit: request size is the natural bound.

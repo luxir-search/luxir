@@ -20,6 +20,10 @@ struct CodepointFolder;
 // final sigma). Full mappings that change length (sharp s vs "SS") are not
 // alternates.
 
+// The scalar that stands for the case class of `cp`. Other values, such as
+// markers for invalid bytes, stay as they are.
+uint32_t simpleCaseFold(uint32_t cp);
+
 // The sorted class of `cp`, `cp` included, or an empty span when `cp` has no
 // other case form.
 std::span<const int32_t> caseAlternates(int32_t cp);

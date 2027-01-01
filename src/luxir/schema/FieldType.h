@@ -371,6 +371,7 @@ public:
   bool matchesPhrases() { return hasPositions() || storedPhrases; }
   bool offsets = true;  // Record position checkpoints beside stored text.
   bool endpos = false;  // Store exclusive value ends.
+  int32_t commonGrams = 0;  // Inverse frequency cutoff for adjacent pairs.
 
   // Positions jump by this between values of a multi-valued text field. The
   // gap discourages ordinary phrase matches but does not isolate values:
@@ -524,12 +525,8 @@ public:
 
 class ValueEndsFieldType final : public IntFieldType {
 public:
-  const std::string sourceLabel;
-
-  ValueEndsFieldType(std::string_view name, flag_type flags, std::string_view source)
-      : IntFieldType(name, flags), sourceLabel(source) {}
+  using IntFieldType::IntFieldType;
   KeyProjection keyProjection() const override { return KeyProjection::NONE; }
-  void signatureProps(SignatureProps& out) const override;
 };
 
 class DecimalFieldType : public FieldType {

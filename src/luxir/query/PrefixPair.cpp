@@ -7,6 +7,7 @@
 
 #include "ClosenessSource.h"
 #include "ImpactsIndex.h"
+#include "PositionalCover.h"
 #include "PostingsUnion.h"
 #include "QueryPrep.h"
 #include "luxir/reader/FilteredTermsEnum.h"
@@ -210,7 +211,7 @@ public:
   }
 };
 
-// The words of a phrase before the last one.
+// The positional slots of a phrase before the last word.
 class Literals {
   std::span<Literal*> literals;
   Literal* lead = nullptr;
@@ -258,10 +259,12 @@ class Literals {
   }
 
 public:
-  Literals(MemPool& pool, std::span<const State* const> states, std::span<const int32_t> positions)
+  Literals(MemPool& pool, std::span<const State* const> states,
+           std::span<const int32_t> positions, int32_t prefixPosition)
     : literals(pool.make_span<Literal*>(states.size())) {
+    assert(states.size() == positions.size());
     for (size_t i = 0; i < states.size(); i++) {
-      literals[i] = pool.make<Literal>(*states[i], positions.back() - positions[i]);
+      literals[i] = pool.make<Literal>(*states[i], prefixPosition - positions[i]);
       if (!lead || literals[i]->docs.numDocs() < lead->docs.numDocs()) lead = literals[i];
     }
   }
@@ -288,7 +291,8 @@ public:
       if (!all(doc)) continue;
       int32_t frequency = lead->docs.termFreq();
       if (eligible(doc, frequency)) {
-        // Each owed position uses a distinct position of the leading literal.
+        // Each owed position uses a distinct position of the leading list,
+        // whether it records a word or the first word of a pair.
         size_t needed = candidates.positions() + (size_t)frequency;
         if (needed > room) [[unlikely]] {
           if (!candidates.makeRoom(needed, most)) return doc;
@@ -485,7 +489,8 @@ class PairScorer final : public WindowScorer<PairScorer, Query::Scorer> {
     passed = 0;
     const auto start = from;
     const auto to = (int32_t)std::min((int64_t)from + span, (int64_t)maxDoc);
-    // Term frequency and the actual length reject others before their positions are read.
+    // The leading list's frequency bounds the owed positions, so its
+    // impacts and its frequency with the actual norm both bound the score.
     auto eligible = [&](int32_t doc, int32_t frequency) {
       return floor == 0 || bm25->score((float)frequency, norm(doc)) >= floor;
     };
@@ -648,16 +653,22 @@ std::unique_ptr<DocSet> readEnds(IndexReader::Segment& segment, const DecodedFie
 
 class QuoteWeight final : public Query::Weight {
   CachedFieldInfo& field;
-  std::span<const int32_t> positions;
+  int32_t prefixPosition;
   std::string_view prefix;
   std::span<const int32_t> upper;  // by segment, documents with the prefix
-  std::span<CachedTermInfo*> literals;
+  PositionalSlots words;
+  PositionalCover cover;
   const Similarity::BM25Scorer* sim = nullptr;
   const Similarity::BM25Scorer* normFree = nullptr;
 
   int64_t cost(IndexReader::Segment& segment) const {
+    const auto& slots = cover.slotsFor(words, (size_t)segment.ord);
+    if (&slots == &PositionalCover::absent) {
+      cover.noteUse((size_t)segment.ord);
+      return 0;
+    }
     int64_t most = upper[(size_t)segment.ord];
-    for (auto* term : literals) most = std::min(most, term ? (int64_t)term->docFreq(segment.ord) : 0);
+    for (auto* term : slots.facts) most = std::min(most, term ? (int64_t)term->docFreq(segment.ord) : 0);
     return most;
   }
 
@@ -705,17 +716,26 @@ public:
   QuoteWeight(Query::Context& context, const Query& owner, CachedFieldInfo& field,
       std::span<const std::string_view> terms, std::span<const int32_t> positions,
       std::string_view prefix, std::span<const int32_t> upper, int64_t prefixDocFreq, int32_t flags, float multiplier)
-    : Query::Weight(context, owner, flags), field(field), positions(positions), prefix(prefix), upper(upper),
-      literals(context.pool.make_span<CachedTermInfo*>(terms.size())) {
+    : Query::Weight(context, owner, flags), field(field), prefixPosition(positions.back()), prefix(prefix), upper(upper) {
+    assert(!terms.empty() && positions.size() == terms.size() + 1);
+    auto facts = context.pool.make_span<CachedTermInfo*>(terms.size());
+    words = {facts, terms, positions.first(terms.size())};
     if (!needsScores()) traits |= IS_CONSTANT_SCORING;
     Similarity similarity(field.bm25);
     double idf = 0;
+    bool selectStreams = context.topReader.hasCachedBaseImages() && context.planningContext().commonGrams
+        && field.segInfos.hasCommonGrams();
+    uint8_t products = selectStreams ? (uint8_t)TERM_STATS
+        : TERM_STATS | TERM_DOCS | TERM_POSITIONS | (needsScores() ? FIELD_NORMS : 0);
     for (size_t i = 0; i < terms.size(); i++) {
-      literals[i] = context.getDeferredTermInfo(owner, field, terms[i],
-          TERM_STATS | TERM_DOCS | TERM_POSITIONS | (needsScores() ? FIELD_NORMS : 0));
+      facts[i] = context.getDeferredTermInfo(owner, field, terms[i], products);
       if (needsScores()) {
-        if (auto* term = literals[i]) idf += similarity.idf(field.fieldStats, term->termStats);
+        if (auto* term = facts[i]) idf += similarity.idf(field.fieldStats, term->termStats);
       }
+    }
+    if (selectStreams || (terms.size() >= 2 && context.planningContext().commonGrams)) {
+      auto* grams = terms.size() >= 2 ? context.commonGramFacts(field) : nullptr;
+      cover.plan(context, field, words, grams, false, selectStreams ? &owner : nullptr, needsScores(), upper);
     }
     if (!needsScores()) return;
     idf += similarity.idf(field.fieldStats, {.docFreq = std::min(prefixDocFreq, field.fieldStats.docsWithField)});
@@ -727,16 +747,18 @@ public:
     if (cost(segment) == 0) return nullptr;
     const auto* record = field.segInfos.at(segment);
     if (!record || !FieldType::hasPositions(record->flags)) return nullptr;
+    const auto& slots = cover.slotsFor(words, (size_t)segment.ord);
     boost::container::small_vector<const State*, 8> states;
-    for (auto* literal : literals) {
+    for (auto* literal : slots.facts) {
       auto state = literal->boundPostings((size_t)segment.ord);
       if (!state || !*state) return nullptr;
       states.push_back(*state);
     }
-    auto* words = pool.make<Literals>(pool, std::span<const State* const>(states), positions);
+    auto* literals = pool.make<Literals>(pool, std::span<const State* const>(states), slots.positions, prefixPosition);
     bool hasNorms = sim && !CachedFieldInfo::normFree(*record);
     auto* norms = hasNorms ? pool.make<NormsReader>(segment.postingsReader(), *record) : nullptr;
-    return pool.make_scoped<PairScorer>(pool, segment, *record, prefix, *words, context.planningContext().memoryTracker,
+    cover.noteUse((size_t)segment.ord);
+    return pool.make_scoped<PairScorer>(pool, segment, *record, prefix, *literals, context.planningContext().memoryTracker,
                                         hasNorms ? sim : normFree, norms, allowsPruning());
   }
 
@@ -750,7 +772,8 @@ public:
   }
 };
 
-constexpr std::array<int32_t, 2> SPLIT_POSITIONS{0, 1};
+constexpr std::array<int32_t, 1> SPLIT_POSITIONS{0};
+constexpr int32_t SPLIT_PREFIX_POSITION = 1;
 
 class SplitReader final : public PrefixPair::Reader {
   // While the documents to read can still become few, windows may take so much of the price of all.
@@ -784,7 +807,8 @@ class SplitReader final : public PrefixPair::Reader {
     Windows(PrefixPair::Split& split, MemPool& pool, IndexReader::Segment& segment, const DecodedFieldRecord& record,
             const State& state)
       : memory(split.memory, (std::string_view)record.name, "prefix pair"),
-        literals(pool, std::array{&state}, SPLIT_POSITIONS), suffix(memory, segment, record, split.right),
+        literals(pool, std::array{&state}, SPLIT_POSITIONS, SPLIT_PREFIX_POSITION),
+        suffix(memory, segment, record, split.right),
         candidates(memory, false), matches(&memory) {}
   };
 
@@ -944,7 +968,7 @@ std::unique_ptr<DocSet> PrefixPair::read(IndexReader::Segment& segment, const De
   if (ranges.empty() || !terms.seek(left)) return result.build();
   const State state = terms.postingsState();
   std::array states{&state};
-  Literals literals(pool, states, SPLIT_POSITIONS);
+  Literals literals(pool, states, SPLIT_POSITIONS, SPLIT_PREFIX_POSITION);
   RequestMemResource memory(tracker, (std::string_view)field.name, "prefix pair");
   Candidates candidates(memory, false);
   const auto most = (size_t)positionsAtOnce(size);
@@ -1013,7 +1037,7 @@ void PrefixPair::checkQuote(const IndexReader& reader, IndexReader::Segment& seg
     lists[i] = &states[i];
     skipCount(SkipStats::quoteCheckLiteralLists);
   }
-  Literals literals(pool, lists, positions);
+  Literals literals(pool, lists, positions.first(terms.size()), positions.back());
   Candidates candidates(memory, false);
   const ClosenessLabel label{.shape = ClosenessLabel::Shape::PREFIX, .term = prefix, .second = {}, .words = {}};
   const std::array slot{PricedClosenessLabel{&label, 0}};

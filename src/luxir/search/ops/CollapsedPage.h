@@ -41,6 +41,7 @@ struct CollapsedPageSettings {
   // Row operation columns, computed for each emitted group head.
   std::span<const ExtraColumn> rowColumns = {};
   std::optional<int64_t> foundComplete = {};
+  std::span<const api::TypedValue> typedValues = {};
 };
 
 void emitCollapsedPage(const CollapsedPageSettings& settings,

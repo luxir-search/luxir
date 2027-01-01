@@ -4,6 +4,7 @@
 #include "SearchRequest.h"
 #include "luxir/query/QueryPruning.h"
 #include "luxir/query/ReadDeclarer.h"
+#include "luxir/api/RequestFlags.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/store/ReadScopeBinding.h"
 
@@ -72,6 +73,7 @@ Query::PlanningContext* SearchRequest::createPlanningContext(IndexReader& view) 
       FilterKeyContext{.schemaGen = schema->gen_, .timeZone = proto.time_zone,
                        .limitedScans = searchConfig.multiterm_max_terms_examined > 0},
       scoped ? scoped->uses : filterUses, &memoryTracker, proto.profile ? record : nullptr);
+  planning->commonGrams = !(flags & RequestFlags::DISABLE_COMMON_GRAMS);
   planning->pruning = pruning;
   planning->requestTermHeads = &similarTerms;
   planning->requestWordRows = &wordRows;
@@ -174,6 +176,25 @@ void SearchRequest::resolveRemainingTermReads(const TermReadBatch::Demand& initi
       }
     }
   }
+  resolveDeclaredTermReads(reads, &initiating);
+}
+
+void SearchRequest::lexicalReads(std::function_ref<void(ReadDeclarer&)> declare,
+                                 std::function_ref<void()> resolve) {
+  assert(round.stage == Stage::LOGICAL || round.stage == Stage::INACTIVE);
+  auto before = std::exchange(round.stage, Stage::LEXICAL_READS);
+  auto restore = scope_guard([&] { round.stage = before; });
+  checkTermRead(this);
+  if (reader->readFlags() & IndexReader::BASE) {
+    RequestMemResource projectionMemory(memoryTracker, "term reads", "lexical read projection");
+    ReadDeclarer reads(&projectionMemory);
+    declare(reads);
+    resolveDeclaredTermReads(reads);
+  }
+  resolve();
+}
+
+void SearchRequest::resolveDeclaredTermReads(const ReadDeclarer& reads, const TermReadBatch::Demand* initiating) {
   boost::container::small_vector<TermFactsCache*, 1> caches;
   if (termFacts) caches.push_back(&*termFacts);
   if (scopedStates) {
@@ -181,11 +202,14 @@ void SearchRequest::resolveRemainingTermReads(const TermReadBatch::Demand& initi
       if (state.termFacts) caches.push_back(&*state.termFacts);
     }
   }
-  TermReadResolver::resolveDeclared(readScope, {caches.data(), caches.size()}, checkpoint, &initiating, &reads);
+  if (!caches.empty()) {
+    TermReadResolver::resolveDeclared(readScope, {caches.data(), caches.size()},
+                                     {this, checkTermRead}, initiating, &reads);
+  }
 }
 
 OpRecord::OpRecord(SearchRequest& req, std::string_view name, MultiTermBudget* whole)
-    : req(req), name(name), budget(req.multiTermBudget.getLimits(), whole) {}
+    : req(req), name(name), budget(req.multiTermBudget.getLimits(), whole, whole ? std::string_view{} : opName()) {}
 
 ExecutionProfileOpState* OpRecord::addExecutionProfileOp(std::string_view name) {
   if (!req.proto.profile) return nullptr;
@@ -349,7 +373,11 @@ std::vector<api::Warning> SearchRequest::warnings(std::optional<std::string_view
   std::vector<api::Warning> out;
   for (const auto* record : records) {
     if (op && record != records.front() && record->name != *op) continue;
-    for (const auto& warning : record->warnings) {
+    for (auto warning : record->warnings) {
+      if (record->name != record->opName()) {
+        warning.message = build::arenaStr(lastResponse->mr,
+            std::format("op '{}': {}", record->opName(), warning.message));
+      }
       auto same = [&](const auto& other) { return other.code == warning.code && other.message == warning.message; };
       if (std::ranges::none_of(out, same)) out.push_back(warning);
     }
@@ -421,6 +449,23 @@ void SearchRequest::beginRound() {
 void SearchRequest::completeFinalResponse() noexcept {
   auto& response = lastResponse->proto;
   try {
+    for (auto& item : placed) {
+      auto& entry = item.second;
+      auto top = response.ops.find(entry.list);
+      if (!top) continue;
+      auto* docs = std::get_if<api::DocList>(&const_cast<api::Val*>(top->pointer())->kind);
+      if (!docs) continue;
+      auto* source = entry.result.docList();
+      if (!source) continue;
+      if (auto child = source->ops.find(entry.name)) {
+        // The list's backing array only has slots for children the list runs.
+        using Ops = decltype(docs->ops);
+        std::span<const Ops::value_type> joined;
+        auto* entries = build::allocArray(joined, docs->ops.size() + 1, lastResponse->mr);
+        *std::ranges::copy(docs->ops, entries).out = {entry.name, *child};
+        docs->ops = Ops(joined);
+      }
+    }
     Signal::emit("searchFinalize");
     fillExecutionProfile(*lastResponse);
     // Declared degradations ride on the final response (streaming responses

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "MatchKeys.h"
+#include "luxir/query/FirstFoundQuery.h"
 
 #include <algorithm>
 #include <format>
@@ -78,6 +79,31 @@ public:
 MatchKeys::MatchKeys(SearchRequest& req, std::string_view list, std::span<TypedBox> boxes)
     : req(req), list(list), boxes(req.requestPool.copy_span(boxes)), box(choose(this->boxes)) {}
 
+void MatchKeys::declareTypedValues(ReadDeclarer& reads) const {
+  if (!box) return;
+  for (const auto* choice : box->choices) if (choice) choice->declareReportReads(reads, *planning);
+}
+
+void MatchKeys::bindTypedValues() {
+  if (!box) return;
+  if (box->choices.empty()) {
+    values = box->values;
+    return;
+  }
+  auto resolved = req.requestPool.make_span<api::TypedValue>(box->values.size());
+  size_t reported = 0;
+  auto joined = box->joinedValues;
+  for (size_t i = 0; i < box->values.size(); ++i) {
+    auto value = box->values[i];
+    if (const auto* choice = box->choices[i]) choice->readReport(value, *planning, req.arena);
+    if (box->caretValue == i) caretReading = value.reading;
+    bool keep = !joined.empty() && joined.front() == i;
+    if (keep) joined = joined.subspan(1);
+    if (keep || value.reading != api::TypedValue::Reading::AS_TYPED) resolved[reported++] = value;
+  }
+  values = resolved.first(reported);
+}
+
 void MatchKeys::note(std::string_view text) const {
   if (req.resolvedFields) req.resolvedFields->push_back(std::format("op {}: {}", list, text));
 }
@@ -145,8 +171,8 @@ void MatchKeys::simplify(SortPlan& sort) const {
 }
 
 void MatchKeys::plan(Query::PlanningContext& planning) {
-  if (!used) return;
   this->planning = &planning;
+  if (!used) return;
   typed = box->query ? TypedPart::of(req.requestPool, *box->query) : TypedPart{.kind = TypedPart::Kind::ALL};
   req.addMaterializationStep<&MatchKeys::bind, &MatchKeys::declareReads>(*this);
 }

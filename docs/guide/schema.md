@@ -553,6 +553,7 @@ publication advances the schema generation.
 | `normalizer` | `string` only: a list of filter components applied to each whole value, with no tokenizer; see [STRING normalization and length](#string-normalization-and-length) |
 | `long_terms` | `string`, `text` (per token), and `id`: `hash128` (default), `truncate`, or `reject` for terms over 255 bytes after normalization/analysis; see [Long terms](#long-terms) |
 | `index_options` | `text` only: `positions` (default), `freqs`, or `docs`, what the postings record per term; see [Postings detail and norms](#postings-detail-and-norms) |
+| `common_grams` | Positive inverse frequency cutoff for storing [common word pairs](#common-word-pairs) on text fields with indexed positions |
 | `norms` | `text` only: keep per-document length norms for scoring; default `true`, always off at `docs`; see [Postings detail and norms](#postings-detail-and-norms) |
 | `offsets` | `text` only: store a sample of source offsets, one per 128 positions, beside long stored text; default `true`; see [Offsets for highlighting](#offsets-for-highlighting) |
 | `k1` | `text`, `string`, and `id`: BM25 term frequency saturation, finite and at least `0`, default `1.2`; see [BM25 parameters](#bm25-parameters) |
@@ -1154,12 +1155,12 @@ variant can record the ends of its own analysis. New collections enable this
 for `_name` and `_names`; set it explicitly for a field based on `_t`.
 Set `"endpos": false` to turn it off. Omitting it keeps the inherited setting.
 
-The read-only integer field `title__endpos` exposes the ends recorded for
+The read-only integer field `title__endpos_` exposes the ends recorded for
 `title`. For a single value it gives the number of analyzed positions,
 including holes left by removed words. Retrieve it with
-`"fields":["id","title__endpos"]`, or filter with `title__endpos:[0 TO 3]`
+`"fields":["id","title__endpos_"]`, or filter with `title__endpos_:[0 TO 3]`
 for titles with at most three positions. The end for variant `title__en` is
-`title__endpos_en`.
+`title__en__endpos_`.
 
 For several values, the ends are absolute positions. For `["a b","c d"]` the
 ends are `[2,104]`. Subtract the preceding end and 100 to get each later
@@ -1171,6 +1172,40 @@ marks or the end field (including `"fields":["title__*"]`) fail with `value_ends
 and asking you to reindex, until every live value is covered. If old segments
 lack indexed positions, build a new collection with positions and reindex
 into it.
+
+### Common word pairs
+
+Set `"common_grams": 1500` on a text field with indexed positions to speed up
+exact phrases made of everyday words, such as `"of the"`, and the finished
+words in an open quote while someone is typing. `1500` targets words that
+occur roughly once per 1,500 indexed words in the segment. A larger number
+covers more words. The setting must be a positive integer, inherits from the
+parent when omitted, and defaults to off.
+
+On articles, `1500` added about 6% to index size and 10 to 15% to indexing
+CPU. At `3000` those costs were about 10% and 17 to 22%. On millions of titles,
+`1500` added about 0.5% to the index and `3000` about 1%, with no measurable
+change in load time.
+
+New segments get pairs at flush. Existing segments pick them up as ordinary
+merges rewrite them with the option enabled. Searches use regular word
+positions where pairs are unavailable. Matches, exact counts, and phrase and
+open quote scores stay the same. A count requested as an estimate may become
+exact. Adding three or more clause scores can round differently in the last
+bit, which can affect hits right at a `min_score` cutoff.
+
+Inspect the stored pairs by naming `title__cgram_` explicitly, or
+`title__en__cgram_` for `title__en`. Each pair is one term, such as `of the`,
+and the field uses keyword analysis. Its contents can change when segments
+merge. Use a phrase on `title` to find all occurrences. The pair field shares
+its parent's document presence in segments that have a pair record.
+
+Check `_stats?field_bytes=true` for the pair field's storage and coverage. See
+[Per-field storage](operations.md#per-field-storage) for the counters. Set
+`"profile": true` on a search to see the selected word and pair slots under
+`common_grams` for each segment. An `absent` note gives the pair that proved
+there were no phrase matches. Use the search flag `disable_common_grams` to
+compare timings on the same index.
 
 ### BM25 parameters
 
@@ -1244,6 +1279,9 @@ is shown below, followed by the rules for inheritance and customization.
 ### Variant names and constraints
 
 Labels are ASCII: a letter first, then letters, digits, or single underscores.
+Labels ending in `_` are reserved for generated fields. A generated name is
+the name of the text it comes from plus `__endpos_` or `__cgram_`: `title__endpos_`
+for `title`, and `title__en__endpos_` for its variant `title__en`.
 `self` is reserved case-insensitively, and labels differing only by case
 collide. Label lookup otherwise uses the authored case. `__` is reserved in
 authored field names, template names, labels, and final document keys after
@@ -1252,8 +1290,8 @@ field mapping. It is only used in requests to select a representation.
 field.
 
 Physical names are limited to 127 bytes. With variants, a template's maximum
-instance name length is `127 - 2 - longest label length`. The `__self`
-selector is not a physical name and does not consume that budget.
+instance name length is `127 - 2 - longest label length`, counting generated
+labels too. The `__self` selector does not consume that budget.
 
 `multi`, `stored`, `stored_copy`, and `stored_resource` belong to the logical field. A variant
 may not set them or declare nested `variants` or `defaults`. There is one stored

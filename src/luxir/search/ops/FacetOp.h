@@ -38,6 +38,7 @@
 #include "luxir/search/ops/DomainIter.h"
 #include "luxir/search/ops/FacetKeyWalk.h"
 #include "luxir/search/ops/StrFacetReplay.h"
+#include "luxir/util/Signal.h"
 
 namespace luxir {
 
@@ -1285,7 +1286,8 @@ public:
   // domain per returned bucket that each metric walks again. That pays when
   // the returned buckets hold much of the domain: every bucket (no limit),
   // a value range within a few pages of the limit, or a sort by a metric,
-  // which already folds that metric in the count pass. Refittable.
+  // which already folds that metric in the count pass. Refittable. Otherwise
+  // the metrics wait for the returned buckets (foldResultChildren).
   static constexpr int64_t FUSED_METRICS_MAX_PAGES = 4;
 
   void init() override {
@@ -1474,8 +1476,8 @@ public:
     }
 
     // A key walk answers from the term dictionaries.
-    IndexReader::FieldSegments wholeColumn() override {
-      return keyWalk ? IndexReader::FieldSegments() : thisOp().segInfos;
+    void addReadAhead(NumericReadAhead& ahead, int32_t segnum, const typename SearchOp::Calculator::SegmentInput&) override {
+      if (!keyWalk) ahead.column((size_t)segnum, thisOp().numberFieldInfo(segnum));
     }
 
     void calc(FanoutScope* tg, int32_t segnum,
@@ -1567,8 +1569,29 @@ public:
     LUXIR_NOINLINE void addKeyedValues(MergeableFieldFacetInline& data, DocSet* domain,
                                        IntColReader& column, int32_t maxDoc, int64_t keyBase) {
       static constexpr size_t BATCH = InlineColumnBatch::MAX_DOCS;
+      static constexpr size_t FRAME = NumColumnFormat::BULK_SIZE;
+      static_assert(BATCH % FRAME == 0);
       std::array<int64_t, BATCH> keys;
       std::array<int32_t, BATCH> docs;
+      if (domain == nullptr && column.leafBounded()) {
+        // Every document has one value, at its own rank: decode whole frames.
+        for (int32_t first = 0; first < maxDoc;) {
+          size_t size = std::min(BATCH, (size_t)(maxDoc - first));
+          for (size_t at = 0; at < size; at += FRAME) {
+            uint32_t decoded = 0;
+            [[maybe_unused]] int64_t rank = column.decodeValueSubBlock(first + (int64_t)at, keys.data() + at, decoded);
+            assert(rank == first + (int64_t)at && decoded == std::min(FRAME, size - at));
+          }
+          for (size_t i = 0; i < size; i++) {
+            keys[i] -= keyBase;
+            docs[i] = first + (int32_t)i;
+          }
+          data.counts.addKeyedBatch(std::span<const int64_t>(keys.data(), size),
+                                    std::span<const int32_t>(docs.data(), size));
+          first += (int32_t)size;
+        }
+        return;
+      }
       size_t count = 0;
       forEachIntColValue(domain, column, maxDoc, data.missing_num,
           [&](int32_t docid, int64_t value) LUXIR_INLINE {
@@ -1705,10 +1728,184 @@ public:
       return true;
     }
 
+    // The returned buckets' metrics in one more pass over the facet's column,
+    // keyed by bucket (addKeyedBatch), instead of a domain per bucket that
+    // each metric walks: for bare-column metrics and a column with one value
+    // per document. Documents of other buckets are left out of the batches, so
+    // the metric columns are read for the returned ones only.
+    bool foldResultChildren(std::span<const SelectedFacetBucket<int64_t>> buckets, bool postings) {
+      auto& facet = thisOp();
+      if (forcedFacetSubOpInline != FacetSubOpInlineMode::AUTO
+          || forcedFacetFeedStrategy != FacetFeedStrategy::AUTO
+          || forcedFacetBucketDomainSource != FacetBucketDomainSource::AUTO
+          || disableKeyedInlineBatchesForTests) return false;
+      for (const auto& [name, child] : facet.subOps) {
+        unused(name);
+        if (!child->canInlineInBucket()
+            || !(child->inlinesAsColumnBatch() || child->inlinesAsSegmentColumnBatch())) return false;
+      }
+      auto segments = facet.reader.segments();
+      int64_t domainDocs = 0, selectedDocs = 0;
+      for (size_t segnum = 0; segnum < input.size(); segnum++) {
+        const auto* info = facet.numberFieldInfo((int32_t)segnum);
+        if (info != nullptr && info->numValues != info->docsWithField) return false;
+        DocSet* domain = input[segnum].get();
+        domainDocs += domain != nullptr ? domain->card() : segments[segnum].maxDoc();
+      }
+      for (const auto& bucket : buckets) selectedDocs += bucket.count;
+      // The postings of a small part of the domain read less than its column.
+      if (postings && 2 * selectedDocs < domainDocs) return false;
+
+      // The page holds the whole domain: every value may key the table itself,
+      // by its offset, and none needs a lookup.
+      static constexpr int64_t DIRECT_KEYS = 4096;
+      int64_t width = facet.useVector ? facet.globalMax - facet.globalMin + 1 : 0;
+      const bool direct = facet.useVector && width <= DIRECT_KEYS && selectedDocs >= domainDocs;
+      const int64_t slots = direct ? width : (int64_t)buckets.size();
+      // Each segment may hold a table until they merge. Where they do not fit,
+      // the bucket domains come in blocks that do.
+      auto& tracker = facet.req.memoryTracker;
+      if (tracker.ceiling() != 0) {
+        size_t stride = sizeof(int64_t);
+        for (const auto& [name, child] : facet.subOps) {
+          unused(name);
+          stride = saturatingAdd(stride, child->inlineEntryBytes());
+        }
+        size_t bytes = saturatingMultiply(FacetEntryTable::residentBytes(stride, slots), std::max<size_t>(1, input.size()));
+        if (bytes > (tracker.ceiling() - std::min(tracker.ceiling(), tracker.bytes())) / 2) return false;
+      }
+
+      // Otherwise the slot of each value, or -1. A value selected twice shares
+      // one. By offset where filling that table is little beside the pass.
+      const bool byOffset = facet.useVector && !direct && width <= std::max(DIRECT_KEYS, domainDocs / 8);
+      std::vector<int32_t> slotOfOffset;
+      boost::unordered_flat_map<int64_t, int32_t> slotOfValue;
+      if (byOffset) slotOfOffset.assign((size_t)width, -1);
+      auto slotAt = [&](int64_t value) LUXIR_INLINE -> int32_t {
+        if (byOffset) return slotOfOffset[(size_t)(value - facet.globalMin)];
+        auto found = slotOfValue.find(value);
+        return found == slotOfValue.end() ? -1 : found->second;
+      };
+      auto held = [&](int64_t value) {
+        return !facet.useVector || (value >= facet.globalMin && value <= facet.globalMax);
+      };
+      for (size_t i = 0; !direct && i < buckets.size(); i++) {
+        int64_t value = buckets[i].key;
+        if (!held(value) || slotAt(value) >= 0) continue;
+        if (byOffset) slotOfOffset[(size_t)(value - facet.globalMin)] = (int32_t)i;
+        else slotOfValue.emplace(value, (int32_t)i);
+      }
+
+      std::vector<std::pair<const std::string_view, SearchOp*>> children;
+      for (const auto& [name, child] : facet.subOps) children.emplace_back(name, child);
+      std::unique_ptr<MergeableFieldFacetInline> folded;
+      SegmentMergeDriver<MergeableFieldFacetInline> folds(input.size(),
+          [&](std::unique_ptr<MergeableFieldFacetInline> data) { folded = std::move(data); });
+      folds.setCreator([&] { return this->createInlineData(children, slots); });
+      folds.setOrdered();
+      auto foldSegment = [&](size_t segnum) {
+        Signal::emit("facetFoldSegment");
+        folds.contribute(segnum, [&](MergeableFieldFacetInline& data) {
+          DocSet* domain = input[segnum].get();
+          typename FieldFacetReq::Calc::InlineSegmentScope scope(data.inlineCalcs, (int32_t)segnum);
+          data.counts.initialize(domain ? domain->card() : segments[segnum].maxDoc(), false, false);
+          facet.withIntColumn(domain, (int32_t)segnum, data.missing_num, [&](IntColReader& column, int32_t maxDoc) {
+            if (direct && data.counts.acceptsKeyedBatches()) {
+              addKeyedValues(data, domain, column, maxDoc, facet.globalMin);
+            } else if (direct) {
+              auto offsetOf = [&](int64_t value) LUXIR_INLINE { return (int32_t)(value - facet.globalMin); };
+              foldSlots(data, domain, column, maxDoc, offsetOf);
+            } else {
+              foldSlots(data, domain, column, maxDoc, slotAt);
+            }
+          });
+        });
+      };
+      if (input.empty()) folds.completeEmpty();
+      else {
+        auto fold = [&](FanoutScope* scope) {
+          task_group_fanout(scope, input.size(), FanoutKind::EXHAUSTIVE,
+              [&](size_t segnum) { return FanoutSize{fanoutDomainUnits(segments[segnum], input[segnum]), 0}; },
+              [&](size_t segnum) { return [&foldSegment, segnum] { foldSegment(segnum); }; });
+        };
+        if (facet.req.tg != nullptr && fanoutCallerStartsAtBack(facet.req.tg)) {
+          FanoutScope scope = facet.req.tg->child();
+          fold(&scope);
+          scope.join();
+        } else {
+          fold(nullptr);
+        }
+      }
+
+      // A canceled fan-out leaves segments out, and the tables unmerged. The
+      // request has failed: nothing reads these buckets.
+      if (folded == nullptr) return true;
+      if (profileRun) {
+        for (auto& piece : profileRun->pieces) piece.details.emplace_back("result-feed=fused-columns");
+      }
+      folded->counts.finalize(false);
+      std::vector<char*> entryOfSlot((size_t)slots, nullptr);
+      folded->counts.forEachEntry([&](int64_t slot, char* entry) { entryOfSlot[(size_t)slot] = entry; });
+      std::vector<char*> states;
+      std::vector<int64_t> counts;
+      for (const auto& bucket : buckets) {
+        int32_t slot = !held(bucket.key) ? -1
+            : direct ? (int32_t)(bucket.key - facet.globalMin) : slotAt(bucket.key);
+        char* entry = slot < 0 ? nullptr : entryOfSlot[(size_t)slot];
+        states.push_back(entry ? entry + sizeof(int64_t) : nullptr);
+        counts.push_back(entry ? loadUnaligned<int64_t>(entry) : 0);
+      }
+      for (auto* calc : folded->inlineCalcs) calc->fillResult(states, counts);
+      return true;
+    }
+
+    template <typename SlotAt>
+    LUXIR_NOINLINE void foldSlots(MergeableFieldFacetInline& data, DocSet* domain,
+                                  IntColReader& column, int32_t maxDoc, SlotAt& slotAt) {
+      static constexpr size_t BATCH = InlineColumnBatch::MAX_DOCS;
+      // A metric that takes no batches in this segment folds per document.
+      const bool batches = data.counts.acceptsKeyedBatches();
+      std::array<int64_t, BATCH> slots;
+      std::array<int32_t, BATCH> docs;
+      size_t count = 0;
+      auto flush = [&] {
+        if (count == 0) return;
+        if (batches) {
+          data.counts.addKeyedBatch(std::span<const int64_t>(slots.data(), count),
+                                    std::span<const int32_t>(docs.data(), count));
+        } else {
+          for (size_t i = 0; i < count; i++) data.counts.add(slots[i], docs[i]);
+        }
+        count = 0;
+      };
+      auto take = [&](int32_t doc, int64_t value) LUXIR_INLINE {
+        int32_t slot = slotAt(value);
+        slots[count] = slot;
+        docs[count] = doc;
+        count += slot >= 0;
+        if (count == BATCH) flush();
+      };
+      if (domain == nullptr && column.leafBounded()) {
+        // Every document has one value, at its own rank: decode whole frames.
+        std::array<int64_t, NumColumnFormat::BULK_SIZE> values;
+        for (int32_t first = 0; first < maxDoc;) {
+          uint32_t decoded = 0;
+          [[maybe_unused]] int64_t rank = column.decodeValueSubBlock(first, values.data(), decoded);
+          assert(rank == first && decoded != 0);
+          for (uint32_t i = 0; i < decoded; i++) take(first + (int32_t)i, values[i]);
+          first += (int32_t)decoded;
+        }
+      } else {
+        forEachIntColValue(domain, column, maxDoc, data.missing_num, take);
+      }
+      flush();
+    }
+
     void executeResultChildren(std::span<const SelectedFacetBucket<int64_t>> buckets) {
       if (thisOp().subOps.empty() || buckets.empty()) return;
       if (replayResultChildren(buckets)) return;
       bool postings = postingsBucketDomains(buckets);
+      if (foldResultChildren(buckets, postings)) return;
       if (profileRun) {
         for (auto& piece : profileRun->pieces) {
           piece.details.emplace_back("result-feed=bucket-domains");
@@ -2668,9 +2865,7 @@ public:
         assert(input[i].isDeliverable());
         input[i].assertScope(op.view->segments()[i]);
       }
-      if (auto column = this->wholeColumn(); column.exists()) {
-        readColumnsAhead(op.req, *op.view, {&column, 1}, domains);
-      }
+      this->readAhead(domains);
       prepareAndDispatch(tg);
     }
   };
@@ -2955,6 +3150,20 @@ public:
     return info && numericIdentityPoints(*info) && valuesAreDocuments(*info) ? info : nullptr;
   }
 
+  // Visits the ascending edges `visit` produces as countPoints meets them
+  // within a range of values: its two ends, and the edges between them.
+  static void visitClipped(const std::optional<PointsReader::ValueRange>& clip, NumericReadAhead::Edge edge,
+                           auto&& visit) {
+    if (!clip) return visit([&](int64_t value) { return edge(value); });
+    if (!edge(clip->lo)) return;
+    bool more = true;
+    visit([&](int64_t value) {
+      if (value <= clip->lo) return true;
+      return value <= clip->hi && (more = edge(value));
+    });
+    if (more && clip->hi != std::numeric_limits<int64_t>::max()) edge(clip->hi + 1);
+  }
+
   // Counts a segment's buckets from its points fences, over the documents
   // with a value in `range` (null: every document). A document in a range has
   // a value, so only the unclipped count has missing ones.
@@ -2962,12 +3171,14 @@ public:
                    const PointsReader::ValueRange* range) {
     auto& segment = reader.segments()[(size_t)segnum];
     auto pool = MemPool::threadLocalPoolGuard();
-    IntColReader column(segment.postingsReader(), info);
-    PointsReader points(segment.postingsReader(), info);
-    if (points.pointCount() != (uint64_t)column.numValues()) {
+    luxir::ColumnRange window;
+    // Under a pin limit nothing is read ahead: one read of all leaves is better than one per edge.
+    PointsReader points(segment.postingsReader(), info, req.hasReadPinLimit() ? nullptr
+                        : PointsReader::windowIfCached(segment.postingsReader(), info, window));
+    if (points.pointCount() != (uint64_t)info.numValues) {
       throw std::runtime_error("IntFacetRangeReq: points/column value count mismatch");
     }
-    if (!range) data.missing_num += segment.maxDoc() - column.docsWithField();
+    if (!range) data.missing_num += segment.maxDoc() - info.docsWithField;
     auto residuals = pool.pool().make_span<uint32_t>(points.maxPointsPerLeaf());
     auto raw = pool.pool().make_span<int64_t>(points.maxPointsPerLeaf());
     PointsReader::OrdinalCursor ordinals(points, range, residuals, raw);
@@ -2978,6 +3189,19 @@ public:
       ordinal = next;
     }
     skipCount(SkipStats::rangeFacetPointsArms);
+  }
+
+  // Adds what counting a segment reads: the points its buckets' edges cut
+  // where countPoints counts it, else its column. `edges` names the edges for
+  // a range of the column's values.
+  using RangeEdges = std::function_ref<NumericReadAhead::Edges(const DecodedFieldRecord&, const PointsReader::ValueRange*)>;
+  void addCountReads(NumericReadAhead& ahead, int32_t segnum, const DecodedFieldRecord* points,
+                     const Calculator::SegmentInput& input, bool takesRange, RangeEdges edges) {
+    if (points && ((input.everyDoc && inputDomain == nullptr) || takesRange)) {
+      ahead.pointsBetween((size_t)segnum, *points, edges(*points, takesRange ? &input.range->values : nullptr));
+      return;
+    }
+    ahead.column((size_t)segnum, numberFieldInfo(segnum));
   }
 
   std::vector<size_t> emittedBuckets(
@@ -3037,7 +3261,18 @@ public:
       return (IntFacetRangeReq&)this->getOp();
     }
 
-    IndexReader::FieldSegments wholeColumn() override { return rangeOp().segInfos; }
+    void addReadAhead(NumericReadAhead& ahead, int32_t segnum, const SearchOp::Calculator::SegmentInput& input) override {
+      auto& range = rangeOp();
+      const auto* points = !Distinct && hasBuckets() ? range.pointsFacetInfo(segnum) : nullptr;
+      range.addCountReads(ahead, segnum, points, input, input.range && this->takesColumnRange(segnum, *input.range),
+          [&](const DecodedFieldRecord&, const PointsReader::ValueRange* clip) -> NumericReadAhead::Edges {
+            return [fences = range.fences, clip = clip ? std::optional(*clip) : std::nullopt](NumericReadAhead::Edge edge) {
+              visitClipped(clip, edge, [&](auto next) {
+                for (int64_t fence : fences) if (!next(fence)) return;
+              });
+            };
+          });
+    }
 
     bool hasBuckets() { return rangeOp().fences.front() < rangeOp().fences.back(); }
 

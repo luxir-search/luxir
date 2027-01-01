@@ -5,6 +5,7 @@
 
 #include "luxir/analysis/TextTokenWalk.h"
 #include "luxir/reader/SkipStats.h"
+#include "luxir/schema/GeneratedFieldName.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/search/Similarity.h"
 #include "luxir/store/ReadScopeBinding.h"
@@ -28,7 +29,7 @@ std::unique_ptr<StoredWords> StoredWords::open(const IndexReader& reader, IndexR
   auto name = std::string_view(field.name);
   const auto* type = schema.getFieldTypePtr(name);
   if (!type || type->type() != FieldType::TEXT || type->isPluginOutput()) return nullptr;
-  auto source = name.substr(0, name.rfind("__"));
+  auto source = name.substr(0, labelSplit(name));
   const auto* kept = schema.getFieldTypePtr(source);
   if (!kept || !kept->hasStoredPhraseSource() || flattenedType(kept) || kept->isPluginOutput()) return nullptr;
   const auto& text = static_cast<const TextFieldType&>(*type);

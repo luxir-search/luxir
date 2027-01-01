@@ -253,6 +253,10 @@ void checkHeader(const Errors& errors, const FieldRecordHeader& header, int32_t 
   if (parts.has(FieldPart::FREQUENT_TERMS) && header.columnKind() != ColumnKind::VALUE_ENDS) {
     errors.invalid("frequent terms without text value ends");
   }
+  if (parts.has(FieldPart::GRAM_LIMIT) && (type != FieldType::TEXT || !FieldType::hasPositions(flags)
+      || FieldType::hasNorms(type, flags))) {
+    errors.invalid("common grams require positional text without own norms");
+  }
 
   auto storage = FieldType::storage(type);
   bool lexical = storage == FieldType::Storage::TERMS || storage == FieldType::Storage::TEXT;
@@ -413,6 +417,12 @@ public:
       if (!FieldType::hasPositions(header.flags)) io.invalid("positions without position indexing");
       extents.add(io, run.positions);
     }
+  }
+
+  void gramLimit(const Errors& io, const CommonGrams& grams) {
+    if (grams.minTtf <= 0) io.invalid("common gram frequency limit");
+    if ((uint64_t)header.indexedTotals.numTerms > (uint64_t)grams.numWords * grams.numWords)
+      io.invalid("common gram totals");
   }
 
   void part(const Errors& io, const NumberColumn& column) {
@@ -840,7 +850,7 @@ constexpr size_t descriptorBytes() {
 constexpr std::array partBytes{
     descriptorBytes<Terms>(), size_t(0), descriptorBytes<Points>(), descriptorBytes<Norms>(),
     descriptorBytes<Stored>(), descriptorBytes<Slice>(), descriptorBytes<Slice>(), descriptorBytes<Slice>(),
-    descriptorBytes<Slice>(), descriptorBytes<Slice>()
+    descriptorBytes<Slice>(), descriptorBytes<Slice>(), descriptorBytes<CommonGrams>()
 };
 static_assert(partBytes.size() == NUM_PARTS);
 
@@ -943,6 +953,13 @@ void outputParts(Writer& out, const IndexFieldInfo& field, PartChecks* checks) {
   if (parts.has(FieldPart::FILTER)) outputSlice(out, checks, FieldPart::FILTER, field.idFilter);
   if (parts.has(FieldPart::FREQUENT_TERMS))
     outputSlice(out, checks, FieldPart::FREQUENT_TERMS, field.frequentTerms);
+  if (parts.has(FieldPart::GRAM_LIMIT)) {
+    if (checks) checks->gramLimit(out, field.commonGrams);
+    else {
+      out.writeVarUInt((uint64_t)field.commonGrams.minTtf);
+      out.writeVarUInt(field.commonGrams.numWords);
+    }
+  }
 }
 
 } // namespace
@@ -1131,6 +1148,12 @@ FieldRecordPtr FieldRecordCodec::decode(std::span<const char> bytes, int32_t max
   if (parts.has(FieldPart::OWNERS)) read(FieldPart::OWNERS);
   if (parts.has(FieldPart::FILTER)) read(FieldPart::FILTER);
   if (parts.has(FieldPart::FREQUENT_TERMS)) read(FieldPart::FREQUENT_TERMS);
+  if (parts.has(FieldPart::GRAM_LIMIT)) {
+    auto& grams = layout.place<CommonGrams>(base, FieldPart::GRAM_LIMIT);
+    grams.minTtf = (int64_t)in.readVarUInt(INT64_MAX);
+    grams.numWords = (uint32_t)in.readVarUInt(UINT32_MAX);
+    checks.gramLimit(in, grams);
+  }
   checks.finish(in);
   in.requireEnd();
   return record;

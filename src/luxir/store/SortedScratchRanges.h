@@ -6,8 +6,8 @@
 
 namespace luxir {
 
-// Each sealed range contains records with a fixed-width comparison head. Each cursor advances
-// through its range once; callers own the file and define the record order.
+// Each sealed range contains records with a fixed-width comparison head.
+// Callers own the file and define the record order.
 class SortedScratchRanges {
   struct Range {
     uint64_t offset, end;
@@ -35,6 +35,15 @@ class SortedScratchRanges {
   const ScratchBytes* file = nullptr;
   size_t width = 0;
 
+  void openHeads(auto less) {
+    heads.reserve(ranges.size());
+    for (auto& range : ranges) {
+      range.ensure(*file, width);
+      heads.push_back(&range);
+    }
+    std::ranges::make_heap(heads, [&](Range* a, Range* b) { return less(b->head(), a->head()); });
+  }
+
 public:
   static constexpr size_t directoryBytes() { return sizeof(Range) + sizeof(Range*); }
   void reserve(size_t count) { ranges.reserve(count); }
@@ -51,15 +60,27 @@ public:
   void open(const ScratchBytes& sealed, size_t recordBytes, size_t bufferBytes, auto less) {
     file = &sealed;
     width = recordBytes;
-    heads.reserve(ranges.size());
     for (auto& range : ranges) {
       size_t bytes = (size_t)std::min<uint64_t>(bufferBytes / width * width, range.end - range.offset);
       assert(bytes >= width);
       range.buffer.resize(bytes);
-      range.ensure(*file, width);
-      heads.push_back(&range);
     }
-    std::ranges::make_heap(heads, [&](Range* a, Range* b) { return less(b->head(), a->head()); });
+    openHeads(less);
+  }
+
+  // After consuming a file made entirely of consecutive runs, reconstruct
+  // each start from the preceding end.
+  void rewindContiguous(auto less) {
+    assert(heads.empty());
+    assert(!ranges.empty() && ranges.back().end == file->size());
+    uint64_t begin = 0;
+    for (auto& range : ranges) {
+      assert(range.offset == range.end);
+      range.offset = begin;
+      range.pos = range.valid = 0;
+      begin = range.end;
+    }
+    openHeads(less);
   }
 
   // Consume the payload while the winning range is still at the heap root.

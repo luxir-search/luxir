@@ -9,6 +9,10 @@ key. It needs no index of its own: it searches the text fields that are there. T
 page builds a film search with it, from the fields to the code in the browser. How
 misspelled words are found has a page of its own, [Typo tolerance](typo-tolerance.md).
 
+People can also type
+[alternatives, groups, phrases, exclusions and named fields](#precise-searches-that-forgive-typos).
+Completion and typo tolerance keep working in such a search.
+
 ## Try it
 
 Index a few films:
@@ -107,6 +111,157 @@ is how the list changes while someone types:
 - Words count more if they stand together as typed, begin the title, or are all of it.
 - The unfinished word can match as a whole word or as a beginning. `dont` can
   find `Don't` and `bladeru` can find `Blade Runner`.
+
+## Precise searches that forgive typos
+
+The box takes more than a list of words. Alternatives, groups, phrases, exclusions and
+named fields can all be combined, and **words in groups, alternatives and named fields are
+still completed and corrected**. People who know exactly what they want can say so, and
+don't have to spell it right:
+
+```text
+(blaed | fugitve) -genre:drama actor:"harrison fo
+```
+
+This asks for `blade` or `fugitive`, but no dramas, with an actor whose name goes on from
+`harrison fo`. It has two typos, and a quote that is still open:
+
+```http
+POST /collections/films/_search
+
+{
+  "query": {
+    "instant_query": {
+      "q": "(blaed | fugitve) -genre:drama actor:\"harrison fo",
+      "fields": ["title_name","cast_names"],
+      "qualifiers": {
+        "title": {"fields": ["title_name"]},
+        "actor": {"fields": ["cast_names"]},
+        "genre": {"fields": ["genre_ss"],"filter": true},
+        "year": {"fields": ["year_i"],"filter": true}
+      },
+      "popularity": {"field": "votes_i","reference": 100000}
+    }
+  },
+  "fields": ["title_name"]
+}
+```
+
+```json
+{
+  "docs": [
+    {
+      "title_name": "The Fugitive"
+    },
+    {
+      "title_name": "Blade Runner"
+    }
+  ]
+}
+```
+
+The list keeps up while such a search is typed. It shows films after every key of this
+one, and the same two are in front from the `f` of `fugitve` on. More of what people can
+type, with the same request:
+
+| Typed | First results |
+|---|---|
+| `blaed -trinity` | *Blade Runner*, *Blade Runner 2049* |
+| `"blade runner" \| fugitve` | *Blade Runner*, *The Fugitive*, *Blade Runner 2049* |
+| `(blaed runer) \| (hary sally)` | *When Harry Met Sally*, *Blade Runner*, *Blade Runner 2049* |
+| `actor:(harison \| goslin) blade` | *Blade Runner 2049*, *Blade Runner*, *The Fugitive* |
+| `title:harry actor:cai` | *Harry Brown* |
+| `genre:thriller -blade har` | *Harry Brown*, *The Fugitive* |
+| `year:(1982 \| 2017) blaed` | *Blade Runner*, *Blade Runner 2049* |
+| `year:1980..1989 genre:thr* blade` | *Blade Runner* |
+
+- **Groups work before you close them.** `(blade | fug` looks for `blade` or a
+  word that begins with `fug`. `-(blade | fug` excludes `blade` and the word
+  `fug` as typed. A closing `)` finishes the last word when the caret follows it.
+- **Only names need a setting.** `qualifiers` lists the names that people can type, and what
+  each one searches. Without it, `actor:ford` is ordinary text, so no field is open to the
+  box by accident. Everything else works in every `instant_query`.
+- **A name can forgive or filter.** `actor` searches a text field, so `actor:har` completes and
+  `actor:harison` is corrected. `genre` and `year` have `"filter": true`. With a string
+  field, `genre:thr` finds thrillers if there is no exact `thr` in any letter case
+  and the caret is in or directly after `thr`. Typing a space finishes the value.
+  Use `genre:thr*` to ask for a beginning explicitly, or `year:1980..1989` for a range. Numbers and dates
+  filter even if you leave out `"filter": true`. With years from 1982 to 2019,
+  `year:19` finds the years in the 1900s. `year:1982` finds that exact year.
+  `released:2012-04-1` finds dates from April 10 through 19.
+  A greedy string filter takes the longest complete value it finds. `brand:calvin klein jeans`
+  searches for Calvin Klein and the word `jeans`. Use quotes to set the boundary
+  yourself, as in `brand:"amazon" fire tv`.
+- **What is meant exactly stays exact.** Closed quotes, exclusions and patterns
+  such as `run*` are [never corrected](typo-tolerance.md#what-is-never-corrected).
+  In a text phrase with an open quote, the last word can complete. An open quote
+  in a string filter holds one value. A closed string filter can still match
+  in another letter case. A name with `"typos": true` can find the
+  closest string values if the typed value, other letter cases and beginnings
+  find nothing. A greedy filter corrects values of several words too:
+  `brand:calven klein jeans` can find Calvin Klein and leave `jeans` as a
+  search word.
+- **`+` keeps a word.** A list with few results goes on with films that lack a word.
+  `+harison blaed` allows that for `blaed` only.
+- **Nobody has to know any of this.** The signs mean something only where a word begins or
+  ends, so `rock-n-roll` and `c++` are words, and no input is a syntax error.
+
+[`simple_query`](query-reference.md#simple-query) reads the same syntax for a search that
+is sent when it is complete, and corrects words too with `"typos": true`. Its reference
+lists everything that can be typed, and [Qualifiers](query-reference.md#qualifiers) says
+how names work in detail.
+
+## Show matching values in a drop-down
+
+Add a `typed_facet` to the list's `ops` when the user is typing a brand,
+category, or another value held in one string field.
+
+```json
+{
+  "ops": {
+    "films": {
+      "top_docs": {
+        "query": {
+          "instant_query": {
+            "q": "blade genre:sc",
+            "fields": ["title_name"],
+            "qualifiers": {"genre": {"fields": ["genre_s"], "filter": true}}
+          }
+        },
+        "ops": {"genres": {"typed_facet": {"limit": 5}}}
+      }
+    }
+  }
+}
+```
+
+The menu matches the start of a value, ignoring letter case. At `genre:`
+it can show any genre in the suggestion domain. At `genre:sc` it can show
+`sci-fi`. A value in the menu comes with a count of the documents that
+have it in that domain. In this example the domain comes from `blade` and
+the list filters. The menu allows every correction of the other words, so
+its count can exceed the list's `found` after you choose a value.
+On a collapsed list, the hit count is in groups and the menu counts documents.
+
+There is no menu for ranges or `*` values, or when the name searches several
+fields, a field without a column, or a nested or flattened field.
+
+Use the `typed.start` and `typed.end` code-point offsets to replace the value
+with the bucket's `text`, including its quotes. The quoted value is exact.
+When a greedy qualifier joins words, the menu matches from the start of the
+value up to the caret and replaces the whole joined value.
+If there is a `typed` span and no buckets, show an empty menu. If there is
+no span, close the menu.
+
+To offer genres across the collection, add this `domain` beside the op's
+`typed_facet`:
+
+```json
+{"query": {"all": true}, "apply_parent_filters": true}
+```
+
+The `all` query replaces the search box's context. Keep
+`apply_parent_filters` so the menu still uses list filters such as a tenant filter.
 
 ## Choose the fields
 
@@ -383,8 +538,10 @@ the one for the results page.
 
 When few documents have every word, the list goes on with documents that lack
 one, and then two. A plain word can be missing, including the unfinished one.
-Each result still needs a scoring match. A required phrase or group can supply
-it, so `"blade runner" paperback` can show films with that phrase alone.
+Each result still needs a scoring match. A required phrase or a group such as
+`+(blade runner)` can supply it, so `"blade runner" paperback` can show films
+with that phrase alone. `(blade runner) paperback` can give up words just like
+`blade runner paperback`.
 
 ```http
 POST /collections/films/_search
@@ -425,7 +582,8 @@ It is left out if counting stopped early (`count_limit`) before it came to such 
 ## Filters and facets
 
 A click on a facet belongs into [`selected`](faceting.md#easy-multi-select-with-selected),
-as on any page. For people who prefer to type, `qualifiers` gives names a meaning:
+as on any page. People who prefer to type can use the
+[names in `qualifiers`](#precise-searches-that-forgive-typos), and both work together:
 
 ```http
 POST /collections/films/_search
@@ -472,8 +630,29 @@ POST /collections/films/_search
 }
 ```
 
-While the value is still missing, as in `blade year:`, the name is left out of the
-search and the list stays. A name that is not in `qualifiers` is a word like any
+While the caret is just after `blade year:` or `blade year:>`, the query leaves
+the year out. On a numeric filter, `price:-` or `price:.` at the caret
+also leaves the value out. At the caret, `price:19` matches 19 exactly within
+the field's bounds. Outside the bounds it matches values that start with 19.
+While a string value is being typed, the filter can take another word as part
+of its beginning. It does so if the continuation is more common than the
+shorter complete value in the index. A space after `brand:calvin` can keep
+Calvin Klein visible. Set `"greedy": false` on the qualifier to keep each
+unquoted value to one word.
+Joined corrections use whole values. A shorter value that already matches
+can be extended by a correction only if the corrected values start with it
+and occur in more documents.
+If the first reading of a bare number or string gives an empty list, the
+list tries its beginning before relaxing words, even with `"relax": false`.
+For example, `gaming laptop price:19` can find gaming laptops at 190 even
+when an ordinary laptop costs 19. See [Filter values](query-reference.md#filter-values)
+for the rules on range ends, quoted values and where the list can try again.
+Type `price:19.5*` to ask for a prefix directly. The list's
+[`typed_values`](searching.md#match-keys) tells the page when a value was
+left out, read as a beginning, or found in another letter case. If a value
+is `not_found` after a space, the page can offer `ni*` or show the value menu.
+A name that is
+not in `qualifiers` is a word like any
 other: `terminator: dark fate` finds the film. Conditions that no user may remove,
 such as a tenant or "in stock", belong into the
 [`filter`](query-reference.md#filters-routing-and-domains) of the request, not into
@@ -537,6 +716,7 @@ trying another value needs no change to the index.
 | `disableTypoToleranceOnWords` | none | `disableOnWords` | `no_edit_words` in `typos` |
 | `allowTyposOnNumericTokens` | `enable_typos_for_numerical_tokens`, `enable_typos_for_alpha_numerical_tokens` | `disableOnNumbers` | `no_edits` in `typos` |
 | `queryType` | `prefix` | `prefixSearch` | `prefix` |
+| `advancedSyntax`: phrases and excluded words | phrases and excluded words, always on | phrases and excluded words, always on | always on, and also [alternatives, groups and named fields](#precise-searches-that-forgive-typos) |
 | synonym records | `synonym_sets` | `synonyms` | [`synonyms`](typo-tolerance.md#synonyms) |
 | `minProximity`, the `proximity` criterion | part of `_text_match`, `prioritize_token_position` | the `proximity` rule, `proximityPrecision` | [`proximity`](query-reference.md#words-close-together) |
 | `removeWordsIfNoResults` | `drop_tokens_threshold` | `matchingStrategy` | `relax` |

@@ -64,6 +64,11 @@ that value when used as a query literal.
 
 ## Request flags and literal units
 
+In `simple_query` and `instant_query`, a four-digit date value such as `2012`
+means the whole calendar year, including when quoted. `released:2012-04` means
+April and `released:>2012-04` starts in May. Other query forms read a bare
+integer as epoch ticks in the field's unit or the request's literal unit.
+
 The request and each operation wrapper accept a `flags` array with one date
 mode. Subops inherit it unless they name a replacement:
 

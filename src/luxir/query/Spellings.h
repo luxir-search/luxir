@@ -20,6 +20,7 @@ namespace luxir {
 
 struct SpellingChoice;
 class MultiTermQuery;
+class PhraseQuery;
 struct CountedSplit;
 
 struct TypedSynonym {
@@ -136,7 +137,7 @@ struct TypedWords {
     bool off = false;
     bool spacingOff = false;
 
-    bool operator==(const Corrections&) const = default;
+    auto operator<=>(const Corrections&) const = default;
   };
 
   struct Factors {
@@ -163,10 +164,13 @@ struct TypedWords {
     // not split: that costs most, and changes nothing.
     int64_t splitCount = 1000;
     int64_t splitShare = 800;
-    // Two very common halves can bury a rare typed word. Above max(splitCount,
-    // live documents / commonSplitShare), require this many times the word's live frequency.
+    // Two very common halves can bury a rare typed word. A field that has both in more than
+    // max(splitCount, live documents / commonSplitShare) gets the split only if some field has
+    // the pair in commonSplitRatio times the word's live frequency. No other field gets it either
+    // if both have fewer than commonSplitLetters letters: "isa" is not every title with "is a".
     int64_t commonSplitShare = 20;
     int64_t commonSplitRatio = 1000;
+    int64_t commonSplitLetters = 3;
     // The same for the first word and the beginning of the second. There all documents count
     // that have a word beginning with what was typed.
     int64_t begunSplitCount = 10;
@@ -303,10 +307,8 @@ struct Spelling {
     std::span<const int32_t> positions;
   };
   Slots slots(MemPool& pool) const;
-  // SPLIT, NEIGHBORS: finds the documents, if it is not begun. The scorers of its weight are of
-  // the class PhraseQuery::AnyScorer.
-  Query& query(Query::Context& context, std::string_view field) const;
-  Query::Weight& phrase(Query::Context& context, std::string_view field) const;
+  // SPLIT, NEIGHBORS: finds the documents, if it is not begun.
+  PhraseQuery& query(Query::Context& context, std::string_view field) const;
 };
 
 // The spellings of typed words, chosen once for a whole reader: every segment,
@@ -353,10 +355,16 @@ struct Spelling {
 // "the" ten times chance is every second document. Alone its frequency says less: many right words
 // are ten times as rare as one that is a letter away.
 //
-// A finished split of a word that is somewhere needs commonSplitRatio times as many live
-// documents as the word if both halves clear the commonSplitShare threshold in the same field.
-// Not so while it is typed: "thema" is more often the beginning of "the matrix" than a word.
-// The first sample can rule that out above the sample limit, as for likely corrections.
+// A finished split of a word that is somewhere is not searched in the fields in which both halves
+// clear the commonSplitShare threshold: "asan" is not every text with "as an". The others keep it:
+// "oldman" finds a title with "old man", however common the two are in descriptions. Not if both
+// halves have fewer than commonSplitLetters letters: a short field seldom has "is" and "a" in so
+// many documents, yet the pair says as little there. Whether a space is missing, and where, is
+// about the word: there all fields count. All fields keep the split if one of them has the pair in
+// commonSplitRatio times as many live documents as the word.
+// None of this holds while the word is typed: "thema" is more often the beginning of "the matrix"
+// than a word. Above the sample limit the first sample can rule out that the ratio is reached, as
+// for likely corrections. The common fields then count by that sample.
 // Where all documents fit, only exact counts or bounds decide. Larger pairs use estimates,
 // which can change with the layout of the segments. A refused winner has no runner-up.
 //

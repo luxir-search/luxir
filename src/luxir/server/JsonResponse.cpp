@@ -555,6 +555,31 @@ void appendPinResults(std::string& out, std::span<const luxir::api::PinResult> p
   });
 }
 
+void appendTypedSpan(std::string& out, const auto& value) {
+  out += R"("start":)";
+  appendInt<false>(out, value.start);
+  out += R"(,"end":)";
+  appendInt<false>(out, value.end);
+  out += R"(,"name":)";
+  appendJsonString(out, value.name);
+}
+
+void appendTypedValues(std::string& out, std::span<const luxir::api::TypedValue> values) {
+  appendArray(out, values, [&](const auto& value) {
+    out += '{';
+    appendTypedSpan(out, value);
+    out += R"(,"reading":)";
+    constexpr std::string_view names[] = {"as_typed", "beginning", "other_case", "nearest",
+                                           "open_end", "left_out", "limited", "not_found"};
+    appendJsonString(out, names[(size_t)value.reading]);
+    if (!value.values.empty()) {
+      out += R"(,"values":)";
+      appendArray(out, value.values, [&](auto text) { appendJsonString(out, text); });
+    }
+    out += '}';
+  });
+}
+
 // Members shared by a named DocList and an unwrapped shorthand response.
 template <bool Int64Str>
 void appendDocListMembers(std::string& out, const luxir::api::DocList& docs) {
@@ -590,6 +615,11 @@ void appendDocListMembers(std::string& out, const luxir::api::DocList& docs) {
   if (!docs.pins.empty()) {
     out += R"("pins":)";
     appendPinResults<Int64Str>(out, docs.pins);
+    out += ',';
+  }
+  if (!docs.typed_values.empty()) {
+    out += R"("typed_values":)";
+    appendTypedValues(out, docs.typed_values);
     out += ',';
   }
   out += R"("docs":)";
@@ -639,6 +669,10 @@ void appendFacetResult(std::string& out, const luxir::api::FacetResult& facet) {
     else out += "null";
     out += R"(,"count":)";
     appendInt<Int64Str>(out, facet.counts[i]);
+    if (i < facet.text.size()) {
+      out += R"(,"text":)";
+      appendJsonString(out, facet.text[i]);
+    }
     for (const auto& [name, val] : facet.ops) {
       out += ',';
       appendJsonString(out, name);
@@ -648,6 +682,11 @@ void appendFacetResult(std::string& out, const luxir::api::FacetResult& facet) {
     out += '}';
   }
   out += ']';
+  if (facet.typed) {
+    out += R"(,"typed":{)";
+    appendTypedSpan(out, *facet.typed);
+    out += '}';
+  }
   if (facet.missing.has_value()) {
     out += R"(,"missing":)";
     appendInt<Int64Str>(out, *facet.missing);
@@ -854,11 +893,12 @@ bool frameDocRun(const DocRun& run, DocLinesState& state,
   bool haveFoundGroups = firstForOp && docs.found_groups.has_value();
   bool haveFoundPinned = firstForOp && docs.found_pinned.has_value();
   bool havePins = firstForOp && !docs.pins.empty();
+  bool haveTypedValues = firstForOp && !docs.typed_values.empty();
   bool haveWarnings = firstForOp && !warnings.empty();
   bool haveRequestId = !state.anyHeaderEmitted && !state.requestId.empty();
   // Multi-op framing: any change of op needs a marker for attribution.
   bool needMarker = state.multiOp && (firstForOp || run.op != state.currentOp);
-  bool haveContent = haveFound || haveFoundDocs || haveFoundGroups || haveFoundPinned || havePins
+  bool haveContent = haveFound || haveFoundDocs || haveFoundGroups || haveFoundPinned || havePins || haveTypedValues
       || haveWarnings || haveRequestId;
   if (run.body.empty() && !haveContent) return false;  // nothing to say
 
@@ -910,6 +950,12 @@ bool frameDocRun(const DocRun& run, DocLinesState& state,
       if (!first) marker += ',';
       marker += R"("pins":)";
       appendPinResults<Int64Str>(marker, docs.pins);
+      first = false;
+    }
+    if (haveTypedValues) {
+      if (!first) marker += ',';
+      marker += R"("typed_values":)";
+      appendTypedValues(marker, docs.typed_values);
       first = false;
     }
     if (haveWarnings) {

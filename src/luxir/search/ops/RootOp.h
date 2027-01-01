@@ -42,6 +42,10 @@ public:
       : SearchOp::Calculator(op, parent, slot, numSlots, structural) {}
 
     luxir::api::Val* getTargetForSub(SearchResponse* resp, SearchOp& sub) override {
+      if (auto found = op.req.placed.find(sub.name); found != op.req.placed.end()) {
+        assert(resp == op.req.lastResponse);
+        return &found->second.result;
+      }
       // Top-level ops map: one Val per op of the request, whatever this round runs.
       return build::opsSlot(resp->proto.ops, op.req.proto.ops.size(), sub.name, resp->mr);
     }

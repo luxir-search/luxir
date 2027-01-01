@@ -7,6 +7,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -454,11 +455,23 @@ public:
     return found;
   }
 
+  // How many parts (DomainPart) a segment's domain is folded in, each into a
+  // state of its own, merged in document order. It depends only on the domain,
+  // never on the schedule: a floating sum rounds by its parts.
+  int32_t domainParts(IndexReader::Segment& segment, DocSet* domain) const {
+    if (aggregate.hasIndirectStates || segment.maxDoc() / 3 < segmentPartDocs) return 1;
+    int32_t parts = (domain ? domain->card() : segment.maxDoc()) / segmentPartDocs;
+    return parts < 3 ? 1 : parts;
+  }
+
   // Try the field record first, then the column index. Only a contributing
   // partial leaf or inconclusive bound needs the value payload. A filtered
   // rank walk requires a dense scalar column, where ranks equal doc ids.
+  // With recordOnly, only the field record. A part of a null domain leaves the
+  // record to such a call, which answers for the whole segment.
   bool accumulateColumnRanges(AggregateAccumulator& accumulator, uint32_t index,
-                              IndexReader::Segment& segment, DocSet* domain) {
+                              IndexReader::Segment& segment, DocSet* domain,
+                              DomainPart part = {}, bool recordOnly = false) {
     const AggregateProducer& producer = aggregate.producers[index];
     const ValueNode& root = producer.input->root();
     // A value count takes the column shape route (accumulateValueCounts).
@@ -481,9 +494,11 @@ public:
 
     size_t summarized = 0;
     const auto* bounds = info->scalarBounds();
-    if (!domain && bounds && accumulator.addColumnRange(
+    if (!domain && bounds && part.whole() && accumulator.addColumnRange(
             index, column.columnType, {bounds->min, bounds->max}, info->numValues, std::nullopt)) {
       summarized = NumColumnFormat::LeafMeta::leafCount(info->numValues);
+    } else if (recordOnly) {
+      return false;
     } else {
       IntColReader::Index reader(segment.postingsReader(), *info);
       const auto& leaves = reader.leafMeta();
@@ -522,7 +537,7 @@ public:
       };
       int64_t buffer[Batch::BATCH];
       Visitor visitor{{buffer, consume}, accumulator, index, column.columnType, leaves, summarized};
-      walkIntColZones(domain, leaves, [&]() -> const NumColumn& { return reader.openValues(); }, visitor);
+      walkIntColZones(domain, leaves, [&]() -> const NumColumn& { return reader.openValues(); }, visitor, part);
       if (visitor.count) visitor.flush();
     }
     if (aggregateExecutionStatsForTests) {
@@ -569,7 +584,7 @@ public:
 
     void accumulateColumn(AggregateAccumulator& accumulator,
                           BoundAggregateInput& binding, DocSet* domain,
-                          int32_t maxDoc) {
+                          int32_t maxDoc, DomainPart part) {
       // The root column, or the column a single-value reducer reads.
       const ValueNode& root = binding.producer->input->nodes[binding.columnNode];
       BoundValueNode& bound = binding.values->nodes[binding.columnNode];
@@ -578,11 +593,12 @@ public:
         if (bound.column) {
           forEachIntColBatch(domain, *bound.column, maxDoc, missing, [&](std::span<const int64_t> batch) {
             accumulator.addRawBatch(binding.producerIndex, batch, binding.columnType);
-          });
+          }, part);
         }
         return;
       }
 
+      assert(part.whole());  // a distinct count's state is indirect
       if (bound.stringColumn == nullptr || bound.stringColumn->ords == nullptr) return;
       int64_t numOrds = thisOp().fields[binding.producerIndex].ords->numOrds();
       size_t maxSetBytes = disableCardinalityOrdSetsForTests ? 0 : MAX_ORD_SET_BYTES;
@@ -626,13 +642,14 @@ public:
     // include a count, share one walk of the column. Marks what it fed.
     void accumulateColumnWalks(AggregateAccumulator& accumulator, MemPool& pool,
                                IndexReader::Segment& segment, DocSet* domain,
-                               std::vector<char>& done) {
+                               std::vector<char>& done, DomainPart part) {
       std::vector<ColumnWalk::Reader> values;
       for (const ColumnWalk& walk : thisOp().columnWalks) {
         values.clear();
         for (const ColumnWalk::Reader& reader : walk.values) {
+          if (done[reader.producer]) continue;
           if (domain == nullptr
-              && thisOp().accumulateColumnRanges(accumulator, reader.producer, segment, nullptr)) {
+              && thisOp().accumulateColumnRanges(accumulator, reader.producer, segment, nullptr, part)) {
             done[reader.producer] = 1;
           } else {
             values.push_back(reader);
@@ -642,7 +659,7 @@ public:
         // shape (accumulateValueCounts).
         if (values.empty() || (walk.counts.empty() && values.size() < 2)) continue;
         accumulateColumnWalk(accumulator, walk.columnType, values, walk.counts,
-                             pool, segment, domain, done);
+                             pool, segment, domain, done, part);
       }
     }
 
@@ -658,7 +675,7 @@ public:
                               std::span<const ColumnWalk::Reader> values,
                               std::span<const ColumnWalk::Reader> counts, MemPool& pool,
                               IndexReader::Segment& segment, DocSet* domain,
-                              std::vector<char>& done) {
+                              std::vector<char>& done, DomainPart part) {
       const ExprStatsOp& op = thisOp();
       auto bind = [&](const ColumnWalk::Reader& reader) -> BoundValueNode& {
         return op.aggregate.producers[reader.producer].input->bind(
@@ -750,11 +767,11 @@ public:
             && !disableColumnBatchWalkForTests && arrayCoversLeaf(domain, maxDoc)) {
           // A batch walk takes array domains doc by doc, past covered leaves.
           walkIntColZones(domain, column.leafMeta(),
-                          [&]() -> const NumColumn& { return column.valueColumn(); }, visitor);
+                          [&]() -> const NumColumn& { return column.valueColumn(); }, visitor, part);
           if (visitor.count) visitor.flush();
         } else {
           int64_t missing = 0;
-          forEachIntColBatches(domain, column, maxDoc, missing, visitor);
+          forEachIntColBatches(domain, column, maxDoc, missing, visitor, part);
         }
         if (aggregateExecutionStatsForTests && visitor.summarized) {
           aggregateExecutionStatsForTests->summaryLeaves.fetch_add(
@@ -808,13 +825,13 @@ public:
 
     void accumulateExpression(AggregateAccumulator& accumulator,
                               BoundAggregateInput& binding, DocSet* domain,
-                              int32_t maxDoc) {
+                              int32_t maxDoc, DomainPart part) {
       if (!binding.scalar()) {
         forEachDomainDoc(domain, maxDoc, [&](int32_t doc) {
           binding.forEachValue(doc, [&](const ValueResult& value) {
             accumulator.add(binding.producerIndex, value);
           });
-        });
+        }, part);
         return;
       }
       std::array<int32_t, BATCH_SIZE> docs;
@@ -829,11 +846,118 @@ public:
             std::span<const ScalarValueResult>(results.data(), count));
         count = 0;
       };
+      if (domain == nullptr) {
+        for (auto [doc, end] = part.docs(maxDoc); doc < end;) {
+          count = (size_t)std::min(end - doc, (int32_t)docs.size());
+          for (size_t i = 0; i < count; i++) docs[i] = doc++;
+          flush();
+        }
+        return;
+      }
       forEachDomainDoc(domain, maxDoc, [&](int32_t doc) {
         docs[count++] = doc;
         if (count == docs.size()) flush();
-      });
+      }, part);
       if (count != 0) flush();
+    }
+
+    // One thread's walks over a segment's domain: its bindings serve several
+    // parts, taken in document order.
+    class SegmentWalk {
+      Calc& calc;
+      IndexReader::Segment& segment;
+      DocSet* domain;
+      decltype(MemPool::threadLocalPoolGuard()) poolGuard = MemPool::threadLocalPoolGuard();
+      std::vector<std::optional<BoundAggregateInput>> bindings;
+
+    public:
+      SegmentWalk(Calc& calc, IndexReader::Segment& segment, DocSet* domain)
+          : calc(calc), segment(segment), domain(domain),
+            bindings(calc.thisOp().aggregate.producers.size()) {}
+
+      // Feeds a part of the domain to every producer but those in `done`.
+      void accumulate(AggregateAccumulator& accumulator, DomainPart part, std::vector<char> done) {
+        try {
+          auto& op = calc.thisOp();
+          MemPool& pool = poolGuard.pool();
+          int32_t maxDoc = segment.maxDoc();
+          if (!op.columnWalks.empty()) {
+            done.resize(op.aggregate.producers.size());
+            calc.accumulateColumnWalks(accumulator, pool, segment, domain, done, part);
+          }
+          for (uint32_t i = 0; i < op.aggregate.producers.size(); i++) {
+            if (!done.empty() && done[i]) continue;
+            if (op.accumulateColumnRanges(accumulator, i, segment, domain, part)) continue;
+            auto& binding = bindings[i];
+            if (!binding) binding = bindAggregateInput(op.aggregate.producers[i], i, pool, segment, op.fields[i]);
+            if (binding->valueCounts != nullptr) {
+              // Mostly from the column shape, so the first part counts it all.
+              if (part.index == 0) calc.accumulateValueCounts(accumulator, *binding, domain, maxDoc);
+            } else if (binding->columnScan
+                && !(disableOrdinalAggregateBatchesForTests
+                     && binding->producer->input->root().type == ValueType::COLUMN_ONLY)) {
+              calc.accumulateColumn(accumulator, *binding, domain, maxDoc, part);
+            } else {
+              calc.accumulateExpression(accumulator, *binding, domain, maxDoc, part);
+            }
+          }
+        } catch (const ValueEvaluationError&) {
+          accumulator.fail(AggregateFailure::VALUE_EVALUATION);
+        }
+      }
+    };
+
+    // Folds a large domain in parts, on several threads where the request's
+    // fan-out finds that worthwhile.
+    void accumulateParts(FanoutScope* tg, AggregateAccumulator& accumulator,
+                         IndexReader::Segment& segment, DocSet* domain, int32_t parts) {
+      const AggregateProgram& program = thisOp().aggregate;
+      std::vector<char> done(program.producers.size());
+      if (domain == nullptr) {
+        for (uint32_t i = 0; i < done.size(); i++) {
+          done[i] = thisOp().accumulateColumnRanges(accumulator, i, segment, nullptr, {}, true);
+        }
+      }
+      std::deque<AggregateAccumulator> states;
+      for (int32_t i = 0; i < parts; i++) states.emplace_back(program);
+      SegmentWalk own(*this, segment, domain);
+      if (!fanoutCallerStartsAtBack(tg)) {
+        for (int32_t i = 0; i < parts; i++) own.accumulate(states[(size_t)i], {i, parts}, done);
+      } else {
+        // The caller starts at the last child: list the parts last first, so
+        // that every thread walks forward.
+        struct Parts {
+          Calc& calc;
+          IndexReader::Segment& segment;
+          DocSet* domain;
+          SegmentWalk& own;
+          std::deque<AggregateAccumulator>& states;
+          const std::vector<char>& done;
+          FanoutScope& scope;
+
+          DomainPart part(size_t child) const {
+            return {(int32_t)(states.size() - 1 - child), (int32_t)states.size()};
+          }
+          void run(SegmentWalk& walk, size_t child) const {
+            walk.accumulate(states[(size_t)part(child).index], part(child), done);
+          }
+          auto operator()(size_t child) {
+            return [this, child] { run(own, child); };
+          }
+          auto share(size_t begin, size_t end) {
+            return [*this, begin, end] {
+              SegmentWalk walk(calc, segment, domain);
+              for (size_t child = end; child-- > begin && !scope.canceled();) run(walk, child);
+            };
+          }
+        };
+        FanoutScope scope = tg->child();
+        Parts makeTask{*this, segment, domain, own, states, done, scope};
+        task_group_fanout(&scope, (size_t)parts, FanoutKind::EXHAUSTIVE,
+            [&](size_t) { return FanoutSize{1, 0}; }, makeTask);
+        scope.join();
+      }
+      for (auto& state : states) AggregateAccumulator::merge(&accumulator, &state);
     }
 
   public:
@@ -879,48 +1003,29 @@ public:
 
     void calc(FanoutScope* tg, int32_t segnum,
               DomainHandle domainHandle) override {
-      unused(tg);
       assert(domainHandle.isDeliverable());
       if (segnum == -1) {
         driver.completeEmpty();
         return;
       }
 
+      auto& segment = thisOp().view->segments()[(size_t)segnum];
+      DocSet* domain = domainHandle.get(segment);
+      int32_t parts = thisOp().domainParts(segment, domain);
       auto accumulate = [&](AggregateAccumulator& accumulator) {
-        try {
-          auto poolGuard = MemPool::threadLocalPoolGuard();
-          MemPool& pool = poolGuard.pool();
-          auto& segment = thisOp().view->segments()[(size_t)segnum];
-          auto* domain = domainHandle.get(segment);
-          int32_t maxDoc = segment.maxDoc();
-          std::vector<char> done;
-          if (!thisOp().columnWalks.empty()) {
-            done.assign(thisOp().aggregate.producers.size(), 0);
-            accumulateColumnWalks(accumulator, pool, segment, domain, done);
-          }
-          for (uint32_t i = 0; i < thisOp().aggregate.producers.size(); i++) {
-            if (!done.empty() && done[i]) continue;
-            if (thisOp().accumulateColumnRanges(accumulator, i, segment, domain)) continue;
-            auto binding = bindAggregateInput(thisOp().aggregate.producers[i], i,
-                                              pool, segment, thisOp().fields[i]);
-            if (binding.valueCounts != nullptr) {
-              accumulateValueCounts(accumulator, binding, domain, maxDoc);
-            } else if (binding.columnScan
-                && !(disableOrdinalAggregateBatchesForTests
-                     && binding.producer->input->root().type == ValueType::COLUMN_ONLY)) {
-              accumulateColumn(
-                  accumulator, binding, domain, maxDoc);
-            } else {
-              accumulateExpression(
-                  accumulator, binding, domain, maxDoc);
-            }
-          }
-        } catch (const ValueEvaluationError&) {
-          accumulator.fail(AggregateFailure::VALUE_EVALUATION);
-        }
+        if (parts == 1) SegmentWalk(*this, segment, domain).accumulate(accumulator, {}, {});
+        else accumulateParts(tg, accumulator, segment, domain, parts);
       };
       if constexpr (Ordered) driver.contribute((size_t)segnum, accumulate);
       else driver.contribute(accumulate);
+    }
+
+    void addReadAhead(NumericReadAhead& ahead, int32_t segnum, const SegmentInput& input) override {
+      if (!input.range || !takesColumnRange(segnum, *input.range)) return;
+      ahead.pointsBetween((size_t)segnum, *thisOp().rangeExtremesInfo((size_t)segnum, input.range->field),
+          [range = input.range->values](NumericReadAhead::Edge edge) {
+            if (edge(range.lo) && range.hi != std::numeric_limits<int64_t>::max()) edge(range.hi + 1);
+          });
     }
 
     // min and max of the column a range filters: the range's first and last
@@ -933,7 +1038,10 @@ public:
       auto accumulate = [&](AggregateAccumulator& accumulator) {
         auto& segment = thisOp().view->segments()[(size_t)segnum];
         auto pool = MemPool::threadLocalPoolGuard();
-        PointsReader points(segment.postingsReader(), *thisOp().rangeExtremesInfo((size_t)segnum, range.field));
+        const auto& info = *thisOp().rangeExtremesInfo((size_t)segnum, range.field);
+        luxir::ColumnRange window;
+        PointsReader points(segment.postingsReader(), info,
+                            PointsReader::windowIfCached(segment.postingsReader(), info, window));
         auto found = points.extremesIn(range.values, pool.pool().make_span<uint32_t>(points.maxPointsPerLeaf()),
                                        pool.pool().make_span<int64_t>(points.maxPointsPerLeaf()));
         skipCount(SkipStats::rangeExtremePointsArms);

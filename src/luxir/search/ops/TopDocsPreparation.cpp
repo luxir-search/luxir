@@ -32,7 +32,7 @@ bool addToSoleRange(const Query& query, const NumericPredicateQuery*& sole) {
           [&](const Query& clause) { return addToSoleRange(clause, sole); });
     case QueryKind::NUMERIC_PREDICATE: {
       const auto& range = static_cast<const NumericPredicateQuery&>(query);
-      if (sole || range.isExactSet() || range.forcedArm || range.getHi() < range.getLo()) return false;
+      if (sole || range.hasMultipleIntervals() || range.forcedArm || range.getHi() < range.getLo()) return false;
       sole = &range;
       return true;
     }
@@ -57,7 +57,7 @@ bool constrainsOnlyRangesOf(const Query& query, std::string_view field,
           [&](const Query& clause) { return constrainsOnlyRangesOf(clause, field, range); });
     case QueryKind::NUMERIC_PREDICATE: {
       const auto& clause = static_cast<const NumericPredicateQuery&>(query);
-      if (clause.getField() != field || clause.isExactSet() || clause.forcedArm) return false;
+      if (clause.getField() != field || clause.hasMultipleIntervals() || clause.forcedArm) return false;
       Query::ValueEnvelope values{clause.getLo(), clause.getHi()};
       range = range ? range->intersect(values) : values;
       return true;
@@ -338,9 +338,15 @@ void TopDocsReq::declareReads(ReadDeclarer& reads) const {
   int32_t membership = Query::membershipWeightFlags(selected.requestFlags);
   int32_t ranking = Query::rankingWeightFlags(selected.requestFlags);
   bool separateFilters = buildsFilterWeights();
+  matchKeys->declareTypedValues(reads);
   if (pins) for (const auto& id : pins->indexedIds()) reads.term(planning, "id", id, TERM_DOCS);
   if (preparation.quoteCountQuery) {
     reads.independentRoot(*preparation.quoteCountQuery, planning, membership, {WeightRole::QUOTE_COUNT});
+  }
+  if (reads.tracksOccurrences()) {
+    int32_t flags = membership | (view->hasCachedBaseImages() ? Query::TERM_STATS_ONLY : 0);
+    for (size_t i = 0; i < preparation.quoteLeads.size(); ++i)
+      reads.independentRoot(*preparation.quoteLeads[i], planning, flags, {WeightRole::QUOTE_LEAD, i});
   }
   if (!selected.omitMainWeight) {
     reads.independentRoot(*query, planning, selected.mainWeightFlags, {WeightRole::MAIN});
@@ -408,6 +414,7 @@ void TopDocsReq::materialize() {
   }
   auto* weight = omitMainWeight
       ? nullptr : qcontext->createRootWeight(*query, mainWeightFlags, {WeightRole::MAIN});
+  matchKeys->bindTypedValues();
   Query::Weight* variantMembershipWeight = nullptr;
   if (preparation.routedFilters) {
     assert(weight != nullptr);
@@ -659,7 +666,7 @@ void TopDocsReq::materialize() {
       && !weight->needsPrepare() && !weight->isConstantScoring()) {
     topCount = rowsToKeep;
   }
-  if (step && step->any() && step->step == 0 && topCount > 0 && !collapse && !diversify) {
+  if (step && ListStep::mayOpen(step->gates) && step->step == 0 && topCount > 0 && !collapse && !diversify) {
     stepDocs = req.requestPool.make_span<segdoc>((size_t)std::min(step->enough, view->maxDoc()));
   }
 
@@ -667,6 +674,7 @@ void TopDocsReq::materialize() {
     quoteCountWeight = qcontext->createRootWeight(*preparation.quoteCountQuery,
         Query::membershipWeightFlags(requestFlags), {WeightRole::QUOTE_COUNT});
   }
+  if (!preparation.quoteLeads.empty()) buildQuoteLeads(*qcontext, requestFlags);
   weightContext = qcontext;
   this->weight = weight;
   this->variantMembershipWeight = variantMembershipWeight;

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "Schema.h"
+#include "GeneratedFieldName.h"
 #include "luxir/query/Synonyms.h"
 #include "luxir/reader/Space.h"
 #include "luxir/util/log.h"
@@ -58,6 +59,7 @@ struct ResolvedField {
   std::optional<bool> norms;
   std::optional<bool> offsets;
   std::optional<bool> endpos;
+  std::optional<int32_t> commonGrams;
   std::optional<bool> storedPhrases;
   std::optional<ApiDateUnit> dateUnit;
   std::optional<int32_t> scale;
@@ -158,11 +160,22 @@ static std::string foldName(std::string_view name) {
   return folded;
 }
 
-bool Schema::validVariantLabel(std::string_view label) {
+static bool validSingleLabel(std::string_view label) {
   if (label.empty() || label.contains("__") || foldName(label) == "self") return false;
   char c = label.front();
   if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) return false;
   return std::ranges::all_of(label, isIdChar);
+}
+
+bool Schema::validDeclaredVariantLabel(std::string_view label) {
+  return !isGeneratedLabel(label) && validSingleLabel(label);
+}
+
+bool Schema::validVariantLabel(std::string_view label) {
+  auto split = labelSplit(label);
+  if (split == label.npos) return validSingleLabel(label);
+  auto generated = label.substr(split + 2);
+  return validDeclaredVariantLabel(label.substr(0, split)) && isGeneratedLabel(generated) && validSingleLabel(generated);
 }
 
 IndexSortPtr indexSortFromManifest(std::span<const api::IndexSortKey> wire, const IndexSortPtr& previous) {
@@ -183,7 +196,7 @@ IndexSortPtr indexSortFromManifest(std::span<const api::IndexSortKey> wire, cons
     } else if (type != FieldType::STRING && !FieldType::isNumericColumn(type)) return {};
 
     auto name = raw.field;
-    auto split = name.rfind("__");
+    auto split = labelSplit(name);
     auto root = name.substr(0, split);
     if (name.size() > 127 || name.contains('.') || root == "id" || root == "_version_" ||
         !Schema::validFieldName(root) || (split != name.npos && !Schema::validVariantLabel(name.substr(split + 2)))) return {};
@@ -285,8 +298,10 @@ static ResolvedField physicalSettings(std::string_view name, const api::FieldDef
   }
   r.norms = def.norms ? def.norms : parentResolved.norms;
   r.offsets = def.offsets ? def.offsets : parentResolved.offsets;
-  if (r.type == FieldClass::TEXT)
+  if (r.type == FieldClass::TEXT) {
     r.endpos = def.endpos ? def.endpos : parentResolved.endpos;
+    r.commonGrams = def.common_grams ? def.common_grams : parentResolved.commonGrams;
+  }
   r.storedPhrases = def.stored_phrases ? def.stored_phrases : parentResolved.storedPhrases;
   r.dateUnit = def.unit ? def.unit : parentResolved.dateUnit;
   if (r.dateUnit && *r.dateUnit != ApiDateUnit::MS && *r.dateUnit != ApiDateUnit::NS) {
@@ -542,6 +557,10 @@ static void validateDirectProps(const SourceEntry& entry, const ResolvedField& r
   std::string name(entry.name);
   if (def.endpos && (!r.hasType || r.type != FieldClass::TEXT))
     throw SchemaError("endpos is only valid for text fields (field: " + name + ")");
+  if (def.common_grams && (!r.hasType || r.type != FieldClass::TEXT))
+    throw SchemaError("common_grams is only valid for text fields (field: " + name + ")");
+  if (def.common_grams && *def.common_grams <= 0)
+    throw SchemaError("common_grams must be a positive integer (field: " + name + ")");
   if (r.pluginType && !r.hasType) {
     // A plugin-typed field's physical settings belong to its type's outputs.
     if (def.index || def.column || def.stored || def.stored_copy || def.stored_resource
@@ -763,6 +782,8 @@ struct FieldCompiler {
     IndexOptions indexOptions = r.indexOptions.value_or(IndexOptions::POSITIONS);
     if (r.endpos.value_or(false) && (index != IndexMode::MATCH || indexOptions != IndexOptions::POSITIONS))
       throw SchemaError("endpos requires indexed positions (field: " + std::string(name) + ")");
+    if (r.commonGrams && (index != IndexMode::MATCH || indexOptions != IndexOptions::POSITIONS))
+      throw SchemaError("common_grams requires indexed positions (field: " + std::string(name) + ")");
     if (indexOptions == IndexOptions::DOCS && r.norms.value_or(false)) {
       throw SchemaError("norms: true is unsupported at index_options docs (field: " + std::string(name) + ")");
     }
@@ -898,6 +919,7 @@ struct FieldCompiler {
         text->storedPhrases = r.storedPhrases.value_or(false);
         text->offsets = r.offsets.value_or(true);
         text->endpos = r.endpos.value_or(false);
+        text->commonGrams = r.commonGrams.value_or(0);
         ft = std::move(text);
         break;
       }
@@ -1613,8 +1635,9 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
       boost::unordered_flat_set<std::string> labels;
       for (const auto& [label, view] : owned.variants->entries) {
         std::string name = logical->name + "__" + std::string(label);
-        if (!validVariantLabel(label)) {
-          throw SchemaError("invalid variant label '" + std::string(label) + "' on field: " + logical->name);
+        if (!validDeclaredVariantLabel(label)) {
+          throw SchemaError("invalid variant label '" + std::string(label) + "' on field: " + logical->name
+              + (label.ends_with('_') ? ". Trailing underscores are reserved for generated fields" : ""));
         }
         if (!labels.insert(foldName(label)).second) {
           throw SchemaError("duplicate or case-colliding variant label: " + name);
@@ -1702,28 +1725,34 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
       if (!typeBindings->primary.empty()) logical->primaryOp = typeBindings->primary;
     }
     logical->maxPhysicalRootLength = logical->maxRootLength;
-    auto projectEnds = [&](std::string label, std::string_view sourceLabel, FieldType& type) {
-      if (type.type() != FieldType::TEXT || type.isPluginOutput()
-          || !static_cast<const TextFieldType&>(type).endpos) return;
-      auto name = logical->name + "__" + label;
-      for (const auto& [other, variant] : logical->variants) {
-        if (foldName(other) == foldName(label))
-          throw SchemaError("value ends variant collides with '" + other + "' on field: " + logical->name);
-      }
-      if (!validVariantLabel(label) || name.size() > PackedTerm::MAX_LEN)
-        throw SchemaError("generated value ends field name exceeds its label or name limits: " + name);
+    auto project = [&](std::string name, auto makeType) {
+      auto label = name.substr(logical->name.size() + 2);
+      if (name.size() > PackedTerm::MAX_LEN)
+        throw SchemaError("generated field name exceeds its name limit: " + name);
       if (e.isTemplate) {
         if (label.size() > 124)
-          throw SchemaError("value ends variant label cannot fit a template instance: " + name);
-        logical->maxRootLength = std::min(logical->maxRootLength, 127 - 2 - label.size());
+          throw SchemaError("generated variant label cannot fit a template instance: " + name);
+        logical->maxRootLength = std::min(logical->maxRootLength, MAX_FIELD_NAME_BYTES - 2 - label.size());
       }
-      auto flags = FieldType::COLUMN_STORED | FieldType::DERIVED
-          | (type.flags_ & (FieldType::MULTI_VALUED | FieldType::MULTI_ARRAY));
-      logical->variants.emplace(std::move(label), std::make_shared<ValueEndsFieldType>(name, flags, sourceLabel));
+      logical->variants.emplace(std::move(label), makeType(name));
     };
-    projectEnds("endpos", "self", *logical->primary);
+    auto projectText = [&](FieldType& type) {
+      if (type.type() != FieldType::TEXT || type.isPluginOutput()) return;
+      auto& text = static_cast<const TextFieldType&>(type);
+      if (text.endpos) project(valueEndsName(type.name()), [&](std::string_view name) {
+        auto flags = FieldType::COLUMN_STORED | FieldType::DERIVED
+            | (type.flags_ & (FieldType::MULTI_VALUED | FieldType::MULTI_ARRAY));
+        return std::make_shared<ValueEndsFieldType>(name, flags);
+      });
+      if (text.commonGrams) project(commonGramName(type.name()), [](std::string_view name) {
+        auto flags = FieldType::INDEX_DOCS_FREQS_POSITIONS | FieldType::OMIT_NORMS
+            | FieldType::DERIVED | FieldType::OUTPUT_EXPLICIT;
+        return std::make_shared<TextFieldType>(name, flags, "keyword");
+      });
+    };
+    projectText(*logical->primary);
     for (const auto& [label, type] : logical->variants)
-      if (type->type() == FieldType::TEXT) projectEnds("endpos_" + label, label, *type);
+      if (!isGeneratedLabel(label)) projectText(*type);
 
     logical->plugin = std::move(plugin);
     // Abstract variant prototypes are kept only in their logical template.
@@ -1886,7 +1915,7 @@ const std::shared_ptr<FieldType>* Schema::findPhysical(std::string_view name) co
   }
   // Generated names are resolved root-first. Never suffix-match their tails.
   if (name.size() > PackedTerm::MAX_LEN) return nullptr;
-  auto split = name.rfind("__");
+  auto split = labelSplit(name);
   if (split == std::string_view::npos) return findRoot(name).primary;
   auto label = name.substr(split + 2);
   if (!validVariantLabel(label)) return nullptr;
@@ -1894,7 +1923,7 @@ const std::shared_ptr<FieldType>* Schema::findPhysical(std::string_view name) co
   if (!root.owner) return nullptr;
   auto variant = root.owner->variants.find(label);
   if (variant == root.owner->variants.end()) return nullptr;
-  if (name.size() > MAX_FIELD_NAME_BYTES && !dynamic_cast<ValueEndsFieldType*>(variant->second.get()))
+  if (name.size() > MAX_FIELD_NAME_BYTES && !isGeneratedLabel(label))
     return nullptr;
   return &variant->second;
 }
@@ -1903,7 +1932,7 @@ static ResolvedFieldHandle handle(std::string_view root, std::string_view label,
                                    FieldType& type, const LogicalField* owner) {
   std::string physicalName(root);
   if (label != "self") {
-    size_t limit = dynamic_cast<ValueEndsFieldType*>(&type) ? (size_t)PackedTerm::MAX_LEN : MAX_FIELD_NAME_BYTES;
+    size_t limit = isGeneratedLabel(label) ? (size_t)PackedTerm::MAX_LEN : MAX_FIELD_NAME_BYTES;
     if (root.size() + 2 + label.size() > limit) {
       throw RequestError("Generated field name exceeds " + std::to_string(limit) + " bytes: "
                          + physicalName + "__" + std::string(label), "invalid_field_name");
@@ -1960,7 +1989,7 @@ std::optional<ResolvedFieldHandle> Schema::resolveKeyPath(std::string_view name,
 
 ResolvedFieldHandle Schema::resolveFor(std::string_view name, OpClass op) const {
   if (auto keyPath = resolveKeyPath(name, op)) return std::move(*keyPath);
-  auto split = name.rfind("__");
+  auto split = labelSplit(name);
   auto rootName = split == std::string_view::npos ? name : name.substr(0, split);
   if (!validFieldName(rootName)) {
     throw RequestError("Invalid field or selector root: " + std::string(name), "invalid_field_name");
@@ -2071,8 +2100,8 @@ std::vector<std::string> Schema::searchableFields(
     std::span<const std::string_view> physicalNames, std::string_view path) const {
   std::set<std::string_view> roots;
   auto addRoot = [&](std::string_view name) {
-    if (name.empty() || name[0] == '_' || spaceParentPath(name.substr(0, name.rfind("__"))) != path) return;
-    roots.insert(name.substr(0, name.rfind("__")));
+    if (name.empty() || name[0] == '_' || spaceParentPath(name.substr(0, labelSplit(name))) != path) return;
+    roots.insert(name.substr(0, labelSplit(name)));
   };
   for (const auto& [name, type] : fieldTypeMap) addRoot(name);
   for (auto name : physicalNames) addRoot(name);

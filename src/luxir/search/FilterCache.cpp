@@ -580,19 +580,28 @@ const FilterCache::Fact* FilterCache::Use::loadFact() {
   return factPin.get();
 }
 
-void FilterCache::Use::storeFact(std::shared_ptr<const Fact> fact) {
-  if (!entry || fact->ramBytesUsed() > cache->maxEntryBytes()) return;
-  {
-    std::lock_guard lock(entry->mutex);
-    // A publication lets go of the facts of older readers after it has set its version.
-    if (!entry->resident || factVersion() < entry->factVersion
-        || readerVersion < cache->publishedReaderVersion.load(std::memory_order_acquire)) return;
-    cache->chargeFact(*entry, fact->ramBytesUsed());
-    entry->fact = fact;
-    entry->factVersion = factVersion();
-    touchEpoch(entry->lastUsed, epoch);
-  }
+void FilterCache::Use::pinFact(std::shared_ptr<const Fact> fact) {
+  assert(!factPin);
   factPin = std::move(fact);
+}
+
+void FilterCache::Use::storeFact(std::shared_ptr<const Fact> fact) {
+  factPin = fact;
+  if (!cache || !cache->enabled() || key.bytes().size() > cache->maxEntryBytes()
+      || fact->ramBytesUsed() > cache->maxEntryBytes()
+      || readerVersion < cache->publishedReaderVersion.load(std::memory_order_acquire)) return;
+
+  // A fact can earn a metadata entry without admitting a document set.
+  auto destination = entry ? entry : cache->findOrCreateEntry(key, scope_);
+  {
+    std::lock_guard lock(destination->mutex);
+    if (!destination->resident || factVersion() < destination->factVersion
+        || readerVersion < cache->publishedReaderVersion.load(std::memory_order_acquire)) return;
+    cache->chargeFact(*destination, fact->ramBytesUsed());
+    destination->fact = std::move(fact);
+    destination->factVersion = factVersion();
+    touchEpoch(destination->lastUsed, epoch);
+  }
   cache->maybeSweep();
 }
 
@@ -857,15 +866,18 @@ bool FilterCache::Use::admitReaderStable() {
     }
   }
   readerAdmissionRecordedLanes |= pendingLanes;
-  if (entry != nullptr) return false;
-  entry = cache->findEntry(key);
-  if (entry != nullptr) {
-    // Entry existence is proof of prior admission.
-    admitted = true;
-    return false;
+  bool created = false;
+  if (entry == nullptr) {
+    entry = cache->findEntry(key);
+    if (entry == nullptr && admitted) {
+      entry = cache->findOrCreateEntry(key, scope_);
+      created = true;
+    }
   }
-  if (admitted) entry = cache->findOrCreateEntry(key, scope_);
-  return entry != nullptr;
+  if (entry == nullptr) return false;
+  if (admitted) cache->admit(*entry);
+  else admitted = entry->admitted.load(std::memory_order_relaxed);
+  return created;
 }
 
 FilterCache::ReaderProbe FilterCache::Use::probeReaderStable(
@@ -921,7 +933,7 @@ FilterCache::ReaderProbe FilterCache::Use::probeReaderStable(
           != cache->publishedReaderVersion.load(
               std::memory_order_acquire);
     }
-    if (entry == nullptr) {
+    if (!admitted) {
       stateLock.unlock();
       ordinaryReaderUse(false);
       return {};
@@ -1634,6 +1646,12 @@ FilterCache::findEntry(const FilterKey& key) {
   return result;
 }
 
+void FilterCache::admit(FilterEntry& entry) {
+  if (!entry.admitted.load(std::memory_order_relaxed) && !entry.admitted.exchange(true, std::memory_order_relaxed)) {
+    counter.admissions.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
 std::shared_ptr<FilterCache::FilterEntry>
 FilterCache::findOrCreateEntry(const FilterKey& key, FilterKeyScope scope) {
   for (;;) {
@@ -1663,7 +1681,6 @@ FilterCache::findOrCreateEntry(const FilterKey& key, FilterKeyScope scope) {
     bool inserted = entries.try_emplace_or_cvisit(
         key, candidate, [&](const auto& item) { result = item.second; });
     if (inserted) {
-      counter.admissions.fetch_add(1, std::memory_order_relaxed);
       Signal::emit("filterCacheEntryInserted", this);
       // clear visits every group under its lock. If it passed this group
       // before insertion, that lock handoff makes its zero visible here.
@@ -1930,15 +1947,18 @@ void FilterCache::observeAdmissionLane(Use& use, AdmissionLane lane) {
     admittedNow = admissionFor(lane).record(use.key.hash());
   }
   use.admitted = admittedNow || use.admitted;
-  if (use.entry != nullptr) return;
-  auto entry = findEntry(use.key);
-  if (entry == nullptr && use.admitted) entry = findOrCreateEntry(use.key, use.scope_);
-  if (entry == nullptr) return;
-  if (entry->scope != use.scope_) {
-    throw std::logic_error("FilterCache key reused with different scope");
+  if (use.entry == nullptr) {
+    auto entry = findEntry(use.key);
+    if (entry == nullptr && use.admitted) entry = findOrCreateEntry(use.key, use.scope_);
+    if (entry == nullptr) return;
+    if (entry->scope != use.scope_) {
+      throw std::logic_error("FilterCache key reused with different scope");
+    }
+    use.entry = std::move(entry);
   }
-  use.entry = std::move(entry);
-  use.slotsByOrd = alignSlots(use.entry, use.readerSegments);
+  if (use.admitted) admit(*use.entry);
+  else if (!use.entry->admitted.load(std::memory_order_relaxed)) return;
+  if (use.slotsByOrd.empty()) use.slotsByOrd = alignSlots(use.entry, use.readerSegments);
 }
 
 std::shared_ptr<const FilterCache::SegmentValue> FilterCache::publish(

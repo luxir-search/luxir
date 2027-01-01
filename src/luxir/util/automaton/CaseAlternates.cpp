@@ -60,6 +60,11 @@ auto lowerBound(const CaseClasses& classes, int32_t cp) {
 
 } // namespace
 
+uint32_t simpleCaseFold(uint32_t cp) {
+  if (cp < 128) return cp - 'A' < 26 ? cp + ('a' - 'A') : cp;
+  return cp <= 0x10ffff ? (uint32_t)una::codepoint::to_simple_casefold((char32_t)cp) : cp;
+}
+
 std::span<const int32_t> caseAlternates(int32_t cp) {
   const CaseClasses& classes = CaseClasses::get();
   auto it = lowerBound(classes, cp);

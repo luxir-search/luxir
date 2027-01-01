@@ -29,6 +29,8 @@ class MatchKeys {
   TypedPart typed = {};
   Query::PlanningContext* planning = nullptr;
   const MatchCounts* counts = nullptr;
+  std::span<const api::TypedValue> values = {};
+  api::TypedValue::Reading caretReading = api::TypedValue::Reading::AS_TYPED;
   bool used = false;
 
 public:
@@ -43,6 +45,10 @@ public:
   // Whether documents of the list can lack words that were typed: relaxing leaves them out, or
   // the documents need not match the query, and lack all then.
   bool hasMissing() const { return box && (box->instant || !box->required); }
+  std::span<const api::TypedValue> typedValues() const { return values; }
+  api::TypedValue::Reading readingAtCaret() const { return caretReading; }
+  void declareTypedValues(ReadDeclarer&) const;
+  void bindTypedValues();
   // Whether keys come before a sort that names none. Not with collapse.sort: `byMetrics`.
   bool comeFirst(bool byMetrics) const;
   // The key as a clause of a sort, and as a value in one.

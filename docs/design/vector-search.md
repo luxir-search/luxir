@@ -836,13 +836,15 @@ the next round's entries. When scanning has finished, the same check runs on
 the terminal cost alone: a slot whose survivors would cost more to read than
 an exact scan of it (about 27% of its vectors at 1024 dimensions) completes
 instead. This is a cost rule, not a regret bound. Explicit probe pins disable completion, and idle
-slots never trigger it. Completion removes the slot from allocation,
-recomputes effort over the active IVF slots, and runs one exact top-k pass over
+slots never trigger it. Completion removes the slot from allocation, keeps the
+initial scan fraction, recomputes coverage and the examined and bounded targets
+over the remaining IVF slots, and runs one exact top-k pass over
 the slot's full domain without pooled exclusions. The slot's interval records
 are dropped, since the exact pass supersedes them, and their lower-bound
 witnesses stay valid. In document mode only the completed slot's
 approximate candidates are retracted: nominees never evict across slots, so the
-active pool continues and deepens only if it falls short. Group admission can
+active pool continues and deepens only if it falls short. The remaining slots
+may still owe another breadth round to reach the scan fraction. Group admission can
 evict another slot's members, so in group mode the active bounded pool starts
 a fresh epoch with covered lists rescanned and exclusions reopened. Profiles
 add the completion round, reason and costs; work counters include the
@@ -869,11 +871,17 @@ the live count is exact: it rides along with the segment's cached
 rank-liveness bitmap, which is rebuilt per delete generation in time
 proportional to the deleted docs (for a dense single-valued field the bitmap
 simply borrows the liveDocs bits). Filtered flat-scanned segments with deletions use a
-cheap upper bound for their live count instead. It contributes only to the whole-index reference breadth; the IVF
+cheap upper bound for their live count instead. It contributes only to the
+whole-index reference breadth and to the filter's selectivity; the IVF
 allocation denominator uses exact live counts.
 
 With default probes, the initial fraction expands by `s^(-1/4)`, where
-`s` is the eligible-vector fraction over the searched IVF slots. Default effort
+`s` is the eligible share of the field's live vectors over all segments,
+including segments without a match and exact slots. `N` below counts the same
+vectors, so effort does not depend on where the eligible vectors are stored: a
+filter whose matches fill a few segments scans the fraction it would scan after
+a merge. For the same reason, matches held mostly by exact slots lower the
+expansion of the IVF slots. Default effort
 scans about `N^(-1/4)` of an index (`sqrt(N)` lists, `sqrt` of them probed), and
 the same rule applied to the `sN` eligible vectors gives the exponent. On SIFT
 1M and miracl 1M it keeps independent-filter recall at or above unfiltered

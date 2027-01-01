@@ -39,8 +39,9 @@ private:
   int limit;
   bool beginning;
   bool swaps;
-  // Where each unit occurs in the tail, one bit per position. Set for tails of
-  // at most WORD_UNITS units.
+  bool caseless;
+  // Where each unit occurs in the tail, one bit per position, and in caseless
+  // patterns its other letter cases too. Set for tails of at most WORD_UNITS units.
   std::array<uint64_t, 128> asciiPositions{};
   std::vector<std::pair<uint32_t, uint64_t>> otherPositions;
 
@@ -105,23 +106,30 @@ private:
 
 public:
   explicit SimilarPattern(std::string_view text, int maxEdits, bool prefix = false,
-                          bool transpositions = true, int exactUnits = 0)
+                          bool transpositions = true, int exactUnits = 0, bool caseless = false)
       : text(text), lead(text.substr(0, fuzzy_units::prefixBytes(text, exactUnits))),
         all(text.size()), leadCount((size_t)fuzzy_units::count(lead)), limit(maxEdits),
-        beginning(prefix), swaps(transpositions) {
+        beginning(prefix), swaps(transpositions), caseless(caseless) {
     assert(maxEdits >= 0 && maxEdits <= MAX_EDITS);
     all.resize((size_t)fuzzy_units::decode(text, all.data()));
+    if (caseless) {
+      for (size_t i = leadCount; i < all.size(); i++) all[i] = foldUnit(all[i]);
+    }
     auto tail = units();
     if (tail.size() > WORD_UNITS) return;
-    for (size_t i = 0; i < tail.size(); i++) {
-      uint64_t bit = 1ull << i;
-      if (tail[i] < 128) {
-        asciiPositions[tail[i]] |= bit;
-        continue;
+    auto occurs = [&](uint32_t unit, uint64_t bit) {
+      if (unit < 128) {
+        asciiPositions[unit] |= bit;
+        return;
       }
-      auto known = std::ranges::find(otherPositions, tail[i], &std::pair<uint32_t, uint64_t>::first);
+      auto known = std::ranges::find(otherPositions, unit, &std::pair<uint32_t, uint64_t>::first);
       if (known != otherPositions.end()) known->second |= bit;
-      else otherPositions.emplace_back(tail[i], bit);
+      else otherPositions.emplace_back(unit, bit);
+    };
+    for (size_t i = 0; i < tail.size(); i++) {
+      occurs(tail[i], 1ull << i);
+      if (!caseless || tail[i] > 0x10ffff) continue;
+      for (int32_t other : automaton::caseAlternates((int32_t)tail[i])) occurs((uint32_t)other, 1ull << i);
     }
   }
 
@@ -133,10 +141,14 @@ public:
   int maxEdits() const { return limit; }
   bool isPrefix() const { return beginning; }
   bool transpositions() const { return swaps; }
+  bool ignoresCase() const { return caseless; }
+  uint32_t foldUnit(uint32_t unit) const {
+    return caseless ? automaton::simpleCaseFold(unit) : unit;
+  }
 
   // Reads the pattern's units, so it must not outlive the pattern.
   LevenshteinAutomaton automaton() const {
-    return LevenshteinAutomaton(units(), limit, beginning, swaps);
+    return LevenshteinAutomaton(units(), limit, beginning, swaps, caseless);
   }
 
   // The token's distance, or none when it is above the pattern's edits.

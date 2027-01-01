@@ -554,12 +554,13 @@ public:
     bool tracksCardinality(size_t segmentOrd) const { return segmentSlot(segmentOrd) != nullptr; }
     std::optional<TermFreqStats> loadPrefixTerms(size_t segmentOrd) const;
     void storePrefixTerms(size_t segmentOrd, const TermFreqStats& terms);
-    // What an earlier request has found out, for as long as this Use lives. For the thread
-    // that has the registry.
+    // Facts stay pinned by this Use. Only the registry's thread reads or writes them.
     const Fact* loadFact();
-    // Whether a fact can be kept, once it was not there.
+    // Whether a fact can be kept without making a cache entry for it.
     bool takesFact() const { return entry != nullptr; }
+    // Replacing a fact invalidates pointers borrowed from this Use.
     void storeFact(std::shared_ptr<const Fact> fact);
+    void pinFact(std::shared_ptr<const Fact> fact);  // for this request only
 
     // Look only pins existing membership. Acceptance has the same hit and
     // request-local deduplication effects as probe(), including late hits.
@@ -872,6 +873,7 @@ private:
     const size_t metadataCharge;
     size_t slotsCharge = 0;
     bool resident = true;
+    std::atomic<bool> admitted{false};  // May hold sets. Until then it is only there for a fact.
     std::atomic<bool> readerValueEverPublished{false};
     // Protected by mutex. factCharge is a share of the metadata like slotsCharge.
     std::shared_ptr<const Fact> fact;
@@ -1001,6 +1003,7 @@ private:
   static std::shared_ptr<const SegmentValue> lookSegmentValue(
       const std::shared_ptr<SegmentSlot>& slot,
       const SegmentIdentity& identity);
+  void admit(FilterEntry& entry);
   std::shared_ptr<FilterEntry> findOrCreateEntry(const FilterKey& key,
                                                  FilterKeyScope scope);
   // Under the entry's mutex, while it is resident.

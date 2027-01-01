@@ -12,6 +12,7 @@
 #include "luxir/query/FieldResolver.h"
 #include "luxir/query/ListPhraseMatcher.h"
 #include "luxir/reader/PosEnum.h"
+#include "luxir/schema/GeneratedFieldName.h"
 #include "luxir/search/Collector.h"
 #include "luxir/search/HighlightFragments.h"
 #include "luxir/search/SearchRequest.h"
@@ -350,6 +351,8 @@ public:
       control.check();
       std::optional<const TermsEnum::PostingsState*> state;
       for (auto* info : term.infos) if ((state = info->boundPostings(segment))) break;
+      // A cached phrase can leave its original words unbound after using pairs.
+      // Analyze the returned rows to avoid fetching the full word lists.
       if (!state) return HighlightPath::UNBOUND;
       if (!*state) continue;
       if (!(*state)->hasPositions) return HighlightPath::NO_POSITIONS;
@@ -429,8 +432,8 @@ class Highlighter final : public HitDecorator, private QueryVisitor {
   Variant* target(std::string_view physical) {
     req.control.check();
     auto* type = req.schema->physical(physical);
-    if (!isText(type)) return {};
-    auto root = physical.substr(0, physical.rfind("__"));
+    if (!isText(type) || isGeneratedField(physical)) return {};
+    auto root = physical.substr(0, labelSplit(physical));
     if (spaceParentPath(root) != path || !isStoredText(req.schema->physical(root))) return {};
     auto it = fields.find(root);
     if (it == fields.end()) {

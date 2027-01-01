@@ -40,8 +40,9 @@ void TopDocsReq::fillDiversifyResponse(CalcBase& calc, MergeableCollector& data)
   auto extra = extraColumns();
   auto emit = [&](auto& collector) {
     auto docs = pageRows(collector.sort(), pageEnd);
-    auto target = [&](SearchResponse* response) -> api::DocList& {
+    auto target = [&, values = typedValues()](SearchResponse* response) mutable -> api::DocList& {
       auto& list = *calc.slotArm<api::DocList>(response);
+      emitBatchMetadata(list.typed_values, *response, std::exchange(values, {}));
       if (reportCount) list.found_groups = collector.groups->totalGroups();
       list.found_complete = calc.foundComplete();
       return list;

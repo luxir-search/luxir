@@ -118,8 +118,8 @@ TEST_F(ListPhraseMatcherTest, randomMatchesAgainstPostingsAndBruteForce) {
     Query::Context context(index.pool, *index.reader);
     PhraseQuery query = multi ? PhraseQuery(index.pool, field.name, slots, offsets, slop)
                               : PhraseQuery(field.name, terms, offsets, slop);
-    auto* weight = query.createWeight(context, Query::NEED_SCORES);
-    auto* scorer = weight->createScorer(index.pool, context.topReader.segments()[0]);
+    auto* weight = query.createPositionalWeight(context, Query::NEED_SCORES);
+    auto* scorer = weight->createWordScorer(index.pool, context.topReader.segments()[0]);
     auto frequencies = multi ? readFrequencies<UnionDocsPosEnum, UnionPosEnum>(scorer, documents.size(), slop)
                              : readFrequencies(scorer, documents.size(), slop);
 

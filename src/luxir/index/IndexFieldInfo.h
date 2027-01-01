@@ -64,6 +64,7 @@ struct IndexFieldInfo {
   field_parts::Slice owners;  // Monotonic owner doc per vector value.
   field_parts::Slice idFilter;  // Membership filter over a root ID dictionary.
   field_parts::Slice frequentTerms;  // Summary of terms above the local cutoff.
+  field_parts::CommonGrams commonGrams;
 
   void setBounds(field_parts::Bounds value) {
     if (std::holds_alternative<std::monostate>(value)) return;

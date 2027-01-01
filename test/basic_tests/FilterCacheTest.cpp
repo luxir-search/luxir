@@ -4764,6 +4764,28 @@ TEST(FilterCacheTest, factsStayWithTheirReader) {
   EXPECT_EQ(0u, cache.metadataBytesUsed());
 }
 
+// The entry of a fact is no reason to keep a set as well.
+TEST(FilterCacheTest, factsAdmitNoSets) {
+  FilterCacheConfig config = testConfig();
+  config.admissionThreshold = 3;
+  FilterCache cache(config);
+  std::array segments{FilterCache::SegmentIdentity{1, 100}};
+  cache.onReaderPublished(1, 1, segments);
+  for (auto scope : {FilterKeyScope::SEGMENT_STABLE, FilterKeyScope::READER_STABLE}) {
+    FilterKey key("scope-" + std::to_string((int)scope));
+    auto admissions = cache.counters().admissions;
+    for (int i = 0; i < 3; i++) {
+      FilterCache::UseRegistry request(cache, 1, 1, segments);
+      auto* use = request.get(key, scope);
+      EXPECT_EQ(i > 0, use->loadFact() != nullptr);
+      if (i == 0) use->storeFact(std::make_shared<Number>(7));
+      EXPECT_EQ(i == 2, use->wasAdmitted());
+    }
+    EXPECT_EQ(admissions + 1, cache.counters().admissions);
+  }
+  cache.validateForTest();
+}
+
 // A set is not given up for facts, however long nobody has asked for it.
 TEST(FilterCacheTest, factsGoBeforeSets) {
   FilterCacheConfig config = testConfig();

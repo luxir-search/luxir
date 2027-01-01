@@ -5,6 +5,7 @@
 
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <format>
 #include <limits>
@@ -18,10 +19,14 @@
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
+#include "test/SchemaBuilder.h"
 #include "luxir/query/BooleanQuery.h"
 #include "luxir/query/ConstantScoreQuery.h"
+#include "luxir/query/ParseContext.h"
 #include "luxir/query/PrefixQuery.h"
+#include "luxir/query/ProtobufQueryParser.h"
 #include "luxir/query/QueryBuilder.h"
+#include "luxir/query/QueryPrep.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/schema/Schema.h"
@@ -546,9 +551,10 @@ TEST_F(PrefixQueryTest, lazyRoutingPinsPruningLeadAndDecodeVolume) {
   EXPECT_EQ(eager.wordBlocks, eagerUnfilled.wordBlocks);
 }
 
-// QueryBuilder validates that prefix queries only run on term-backed fields.
 TEST_F(PrefixQueryTest, fieldTypeValidation) {
   auto schema = Schema::createDefaultSchema();
+  schema->fieldTypeMap["no_column"] = std::make_shared<IntFieldType>("no_column", FieldType::INDEX_DOCS);
+  schema->fieldTypeMap["interval"] = std::make_shared<RangeFieldType>("interval", FieldType::INT);
   MemPool pool;
   QueryBuilder builder(pool, *schema, CoerceContext{});
 
@@ -556,7 +562,12 @@ TEST_F(PrefixQueryTest, fieldTypeValidation) {
   EXPECT_NE(builder.createPrefixQuery("foo_w", "ab"), nullptr);   // TEXT
   EXPECT_NE(builder.createPrefixQuery("id", "d"), nullptr);       // ID
   EXPECT_THROW(builder.createPrefixQuery("foo_sc", "ab"), std::runtime_error);  // STRING column only
-  EXPECT_THROW(builder.createPrefixQuery("foo_i", "1"), std::runtime_error);  // INT: no terms
+  EXPECT_NE(builder.createPrefixQuery("foo_i", "1"), nullptr);   // INT column
+  EXPECT_THROW(builder.createPrefixQuery("no_column", "1"), RequestError);
+  for (auto field : {"foo_dt", "foo_b", "foo_ip", "foo_p", "interval"}) {
+    EXPECT_THROW(builder.createPrefixQuery(field, "1"), RequestError) << field;
+  }
+  EXPECT_THROW(builder.createPrefixQuery("foo_i", "1.2"), RequestError);
 }
 
 // End-to-end coverage for protobuf parsing, query building, and execution.
@@ -640,6 +651,206 @@ TEST_F(PrefixQueryE2ETest, stringField) {
   EXPECT_EQ(prefixCount("color_s", "redd"), 1);  // only reddish -> d2
   EXPECT_EQ(prefixIds("color_s", "blue"), (std::vector<std::string>{"d3"}));
   EXPECT_EQ(prefixIds("color_s", "re"), (std::vector<std::string>{"d1", "d2", "d4"}));
+}
+
+namespace {
+
+using FieldClass = api::FieldDef::FieldClass;
+
+// Expand the formatter's shortest text to plain decimal for the text oracle.
+template<typename T>
+std::string floatText(T value) {
+  if (!std::isfinite(value)) return {};
+  std::string text = fmt::format("{}", value);
+  size_t e = text.find('e');
+  if (e == std::string::npos) return text;
+  int exponent = std::stoi(text.substr(e + 1));
+  text.resize(e);
+  size_t start = text.starts_with('-') ? 1 : 0;
+  size_t point = text.find('.');
+  int whole = (int)((point == std::string::npos ? text.size() : point) - start) + exponent;
+  if (point != std::string::npos) text.erase(point, 1);
+  if (whole <= 0) text.insert(start, "0." + std::string((size_t)(-whole), '0'));
+  else if ((size_t)whole < text.size() - start) text.insert(start + (size_t)whole, 1, '.');
+  else text.resize(start + (size_t)whole, '0');
+  return text;
+}
+
+bool matchesNumericText(std::string_view text, std::string_view prefix) {
+  if (prefix.empty()) return true;
+  std::string needle(prefix.starts_with('+') ? prefix.substr(1) : prefix);
+  if (needle.starts_with('.')) needle.insert(0, 1, '0');
+  if (needle.starts_with("-.")) needle.insert(1, 1, '0');
+  if (text.empty()) return false;
+  if (needle.find('.') == std::string::npos) return text.starts_with(needle);
+  std::string padded(text);
+  if (padded.find('.') == std::string::npos) padded += '.';
+  if (padded.size() < needle.size()) padded.resize(needle.size(), '0');
+  return padded.starts_with(needle);
+}
+
+template<typename T, typename ToText>
+void checkNumericPrefixes(FieldClass type, const std::vector<T>& values, ToText toText,
+                          const std::vector<std::string>& prefixes) {
+  auto collection = fmt::format("numeric_prefix_{}", (int)type);
+  CollectionHelper helper(collection);
+  SchemaBuilder schema;
+  for (bool multi : {false, true}) {
+    auto& field = schema.field(multi ? "values" : "value");
+    field.type = type;
+    field.index = api::FieldDef::IndexMode::NONE;
+    field.column = true;
+    field.multi = multi ? api::FieldDef::MultiMode::ARRAY : api::FieldDef::MultiMode::SINGLE;
+    if (type == FieldClass::DECIMAL) field.scale = 2;
+  }
+  schema.set(helper.collection());
+  auto second = [&](size_t i) { return (i + values.size() / 2) % values.size(); };
+  std::vector<Doc> docs{flatdoc("id", "missing")};
+  std::vector<std::string> text;
+  // The update helper uses float arrays for dense vectors. A double array
+  // holds the same FLOAT values exactly and goes through numeric ingestion.
+  using ArrayElement = std::conditional_t<std::is_same_v<T, float>, double, T>;
+  for (size_t i = 0; i < values.size(); i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "value", values[i],
+                          "values", std::vector<ArrayElement>{values[i], values[second(i)]}));
+    text.push_back(toText(values[i]));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+
+  for (bool multi : {false, true}) {
+    for (const auto& prefix : prefixes) {
+      SCOPED_TRACE(fmt::format("{} multi={} prefix={}", (int)type, multi, prefix));
+      std::vector<size_t> want;
+      for (size_t i = 0; i < text.size(); i++) {
+        if (matchesNumericText(text[i], prefix) || (multi && matchesNumericText(text[second(i)], prefix))) {
+          want.push_back(i);
+        }
+      }
+      auto req = localReq(helper.getSearchEngine());
+      req->collection(collection).topDocs("q").prefixQuery(multi ? "values" : "value", prefix)
+          .fields({"id"}).limit((int)docs.size());
+      req->execute(false);
+      ASSERT_OK(req);
+      std::vector<size_t> got;
+      for (const auto& doc : req->getAllDocs()) {
+        const auto& id = std::get<std::string>(*find(doc, "id"));
+        ASSERT_NE("missing", id);
+        got.push_back(std::stoull(id));
+      }
+      std::ranges::sort(got);
+      ASSERT_EQ(want, got);
+    }
+  }
+}
+
+std::vector<int64_t> fixedSamples(int unit) {
+  std::vector<int64_t> values{INT64_MIN, INT64_MIN + 1, INT64_MAX - 1, INT64_MAX, 0, 1, -1};
+  auto addNeighbors = [&](const __int128 end) {
+    for (int offset = -1; offset <= 1; offset++) {
+      __int128 value = end + offset;
+      if (value >= INT64_MIN && value <= INT64_MAX) values.push_back((int64_t)value);
+    }
+  };
+  for (__int128 power = unit; power <= INT64_MAX; power *= 10) {
+    for (int coefficient : {-20, -19, 19, 20}) addNeighbors(coefficient * power);
+  }
+  for (int end : {1900, 1950, 1951, 1990, 1991, -1991, -1990, -1951, -1950, 99, 100, -99, -100}) {
+    addNeighbors(end);
+  }
+  std::mt19937_64 rng(29);
+  for (int i = 0; i < 300; i++) values.push_back((int64_t)rng());
+  return values;
+}
+
+template<typename T>
+void checkFloatingPrefixes(FieldClass type) {
+  using Limits = std::numeric_limits<T>;
+  const T infinity = Limits::infinity();
+  std::vector<T> values{0, -T(0), infinity, -infinity, Limits::quiet_NaN(), Limits::max(), -Limits::max()};
+  auto addNeighbors = [&](T end) {
+    for (T value : {std::nextafter(end, -infinity), end, std::nextafter(end, infinity)}) {
+      values.push_back(value);
+      values.push_back(-value);
+    }
+  };
+  for (int power = 0; power <= Limits::max_exponent10; power++) {
+    for (int coefficient : {1, 2, 19, 20}) {
+      auto text = fmt::format("{}e{}", coefficient, power);
+      T end;
+      auto result = std::from_chars(text.data(), text.data() + text.size(), end);
+      if (result.ec == std::errc()) addNeighbors(end);
+    }
+  }
+  for (T end : {Limits::denorm_min(), Limits::min(), (T)0.5, (T)1.0000015, (T)1.0000000000000002,
+                (T)19.5, (T)19.503, (T)19.51, (T)19.9, (T)20.0}) addNeighbors(end);
+  std::mt19937_64 rng(12);
+  using Bits = std::conditional_t<std::is_same_v<T, float>, uint32_t, uint64_t>;
+  for (int i = 0; i < 250; i++) {
+    T value = std::bit_cast<T>((Bits)rng());
+    if (std::isfinite(value)) values.push_back(value);
+  }
+  checkNumericPrefixes(type, values, floatText<T>,
+      {"", "1", "-1", "19", "-19", "19.", "19.9", "-19.9", "19.50", "19.500", "-19.50",
+       "0", "-0", "0.", "-0.", "+.5", "-.5", "01", "1.0000015", "1.0000000000000002",
+       "1.000000000000000200000000000000000000", "1.000000000000000200000000000000000001",
+       "0." + std::string(370, '0'), floatText(Limits::denorm_min()), floatText(Limits::max())});
+}
+
+} // namespace
+
+TEST_F(PrefixQueryTest, numericIntAndDecimalText) {
+  checkNumericPrefixes(FieldClass::INT, fixedSamples(1), [](int64_t v) { return std::to_string(v); },
+      {"", "19", "+19", "-19", "0", "-0", "00", "019", "9223372036854775807", "-9223372036854775808",
+       "9223372036854775808", std::string(400, '9')});
+  std::vector<std::string> decimals;
+  for (int64_t scaled : fixedSamples(100)) {
+    std::string text = std::to_string(scaled);
+    size_t sign = text.starts_with('-') ? 1 : 0;
+    if (text.size() - sign < 3) text.insert(sign, 3 - (text.size() - sign), '0');
+    text.insert(text.size() - 2, 1, '.');
+    decimals.push_back(std::move(text));
+  }
+  checkNumericPrefixes(FieldClass::DECIMAL, decimals, [](const std::string& v) { return v; },
+      {"", "19", "-19", "19.", "19.9", "19.50", "19.500", "19.501", "-19.50",
+       "0", "-0", "-0.00", ".5", "+.5", "-.5", "019", "92233720368547758.07", "-92233720368547758.08"});
+}
+
+TEST_F(PrefixQueryTest, numericFloatingText) {
+  checkFloatingPrefixes<float>(FieldClass::FLOAT);
+  checkFloatingPrefixes<double>(FieldClass::DOUBLE);
+}
+
+TEST_F(PrefixQueryTest, numericExpressionOptionsAndErrors) {
+  LuxirConfig config;
+  config.search.multiterm_min_prefix_length = 5;
+  LuxirNode node(config);
+  CollectionHelper helper(node);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "year_i", 19), flatdoc("id", "b", "year_i", 1999),
+      flatdoc("id", "c", "year_i", -1999), flatdoc("id", "d", "year_i", 20),
+      flatdoc("id", "e")}, UpdateMessage::COMMIT).success);
+  for (auto [text, count] : {std::pair("year_i:19*", 2), {"year_i:-19*", 1}, {"year_i:*", 4},
+                            {"prefix(19, field=year_i, max_expansions=-1)", 2}}) {
+    auto req = localReq(helper.getSearchEngine());
+    req->collection("main").topDocs("q").exprQuery(text).countLimit();
+    req->execute(false);
+    ASSERT_OK(req);
+    EXPECT_EQ(count, req->getMatchCount());
+  }
+  for (int options : {INT32_MIN, -1, 0, 1, INT32_MAX}) {
+    auto req = localReq(helper.getSearchEngine());
+    auto& cur = req->collection("main").topDocs("q").prefixQuery("year_i", "19", options).countLimit();
+    std::get<api::PrefixQuery>(cur.rawQuery().kind).case_insensitive = true;
+    req->execute(false);
+    ASSERT_OK(req);
+    EXPECT_EQ(2, req->getMatchCount());
+  }
+  for (auto text : {"1e1", "1.1", "--1", "+", ".", " 19", "xx"}) {
+    auto req = localReq(helper.getSearchEngine());
+    req->collection("main").topDocs("q").prefixQuery("year_i", text);
+    req->execute(false);
+    EXPECT_FALSE(req->ok());
+    EXPECT_NE(std::string::npos, req->errorMsg().find("as an integer"));
+  }
 }
 
 // Docs a capped prefix query matches in one segment, in iteration order, plus
@@ -972,6 +1183,70 @@ TEST(PrefixQueryCacheTest, segmentsWithoutWordsAreRemembered) {
       EXPECT_EQ(i < 2 ? 3 : (int) count, SkipStats::multitermExpansions) << word << " " << i;
     }
   }
+}
+
+TEST_F(PrefixQueryTest, numericPrefixReusesSegmentsAfterNewExtremes) {
+  CollectionHelper helper;
+  auto writer = helper.getIndexWriter();
+  auto cache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0, .admissionThreshold = 1});
+  writer->snapshots.readers.filterCache = cache;
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "year_i", 19), flatdoc("id", "b", "year_i", 20)},
+                             UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "c", "year_i", 190), flatdoc("id", "d", "year_i", 200)},
+                             UpdateMessage::COMMIT).success);
+  auto count = [&](std::string_view prefix, bool box = false) -> int64_t {
+    auto reader = writer->snapshots.readers.getReader();
+    auto schema = helper.collection().getSchema();
+    MemPool pool;
+    google::protobuf::Arena arena;
+    auto* query = [&]() -> Query* {
+      if (!box) return QueryBuilder(pool, *schema, CoerceContext{}).createPrefixQuery("year_i", prefix);
+
+      api::Query wire;
+      if (!api::read_json(wire, R"({"simple_query":{
+          "q":"year:19*","fields":["body_w"],"qualifiers":{"year":{"fields":["year_i"]}}}})", pool)) {
+        ADD_FAILURE() << "invalid box request";
+        return nullptr;
+      }
+      ParseView view(*schema, nullptr, &reader);
+      ParseContext context(pool, *schema, arena, CoerceContext{}, "q", nullptr, &view);
+      auto* filter = dynamic_cast<BooleanQuery*>(ProtobufQueryParser(context).parse(wire));
+      if (!filter || filter->getFilter().size() != 1) {
+        ADD_FAILURE() << "expected one filter leaf";
+        return nullptr;
+      }
+      return filter->getFilter().front();
+    }();
+    EXPECT_NE(nullptr, query);
+    if (!query) return -1;
+    EXPECT_EQ(QueryKind::NUMERIC_PREDICATE, query->getKind());
+    Query::Context ctx(pool, *reader);
+    auto* use = ctx.getFilterUse(*query);
+    auto* weight = query->createWeight(ctx, 0);
+    int64_t docs = 0;
+    for (auto& segment : reader->segments()) {
+      EXPECT_NE(nullptr, QueryPrep::filterSupplier(
+          pool, *weight, use, *reader, segment, QueryPrep::FilterSupplierMode::EXHAUSTIVE_CLAUSE));
+      auto* set = use ? use->rawDocSet((size_t)segment.ord) : nullptr;
+      EXPECT_NE(nullptr, set);
+      if (set) docs += set->card();
+    }
+    return docs;
+  };
+  EXPECT_EQ(2, count("19"));
+  EXPECT_EQ(2, count("19"));
+  EXPECT_EQ(2, count("19", true));
+  auto before = cache->counters();
+  ASSERT_GT(before.hits, 0u);
+
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "e", "year_i", INT64_MIN),
+      flatdoc("id", "f", "year_i", 1900), flatdoc("id", "g", "year_i", INT64_MAX)},
+      UpdateMessage::COMMIT).success);
+  EXPECT_EQ(3, count("19", true));
+  auto afterBox = cache->counters();
+  EXPECT_GE(afterBox.hits, before.hits + 2);
+  EXPECT_EQ(3, count("+19"));
+  EXPECT_GE(cache->counters().hits, afterBox.hits + 2);
 }
 
 // A clause whose alternatives match nothing in the segment is read by windows

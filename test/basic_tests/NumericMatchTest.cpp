@@ -38,14 +38,15 @@ std::vector<std::string> queryIds(CollectionHelper& helper, std::string_view fie
   auto& top = req->collection("main").topDocs("q").fields({"id"}).limit(100).countLimit();
   if (kind == 0) top.matchQuery(field, lo);
   else if (kind == 1) {
-    auto& any = top.rawQuery().kind.emplace<api::AnyOfQuery>();
-    any.field = api::build::arenaStr(top.mr(), field);
-    auto* sequence = api::build::allocMessage<api::Val>(top.mr());
-    auto& values = sequence->kind.emplace<api::ArrVal>();
-    auto* stored = api::build::allocArray(values.v, 2, top.mr());
-    stored[0].kind = lo;
-    stored[1].kind = hi;
-    any.values = sequence;
+    const std::array<std::string, 2> values = {std::string(lo), std::string(hi)};
+    top.rawQuery() = qb::anyOf(top.mr(), field, values);
+  } else if (kind == 3) {
+    auto& mr = top.mr();
+    auto exact = [&](std::string_view value) {
+      auto* bound = qb::valStr(mr, value);
+      return qb::range(mr, field, bound, nullptr, bound, nullptr);
+    };
+    top.rawQuery() = qb::boolean(mr, {}, {exact(lo), exact(hi)}, {}, {});
   } else {
     top.rawQuery() = qb::range(top.mr(), field, qb::valStr(top.mr(), lo), nullptr,
                                qb::valStr(top.mr(), hi), nullptr);
@@ -120,7 +121,10 @@ TEST_F(NumericMatchTest, modesAgreeAcrossFlushDeleteAndMerge) {
         }
         for (auto [lo, hi] : {std::pair{"-9", "99"}, {"-2", "1"}, {"-0", "0"}, {"2", "6"}}) {
           for (int kind : {1, 2}) {
-            auto expected = queryIds(helper, "n", kind, lo, hi);
+            auto expected = queryIds(helper, "n", kind == 1 ? 3 : 2, lo, hi);
+            if (kind == 1) {
+              EXPECT_EQ(expected, queryIds(helper, "n", kind, lo, hi));
+            }
             EXPECT_EQ(expected, queryIds(helper, "r", kind, lo, hi));
             EXPECT_EQ(expected, queryIds(helper, "m", kind, lo, hi));
           }

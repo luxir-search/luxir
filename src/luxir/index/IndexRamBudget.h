@@ -311,6 +311,11 @@ public:
       return true;
     }
 
+    // Optional work alongside this reservation, including while it drains.
+    std::optional<Guard> tryAcquireAdditional(int64_t amount) const {
+      return budget ? budget->tryAcquireGuard(amount) : std::optional<Guard>(std::in_place);
+    }
+
     // Unconditionally resizes this reservation, overdrawing the cap like
     // forceAcquire.  Returns true when the pool is over its cap afterwards
     // (never when uncapped), so a resync plus the over-budget check costs a

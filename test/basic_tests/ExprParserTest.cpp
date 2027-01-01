@@ -448,6 +448,7 @@ TEST_F(ExprParserTest, rangeErrors) {
 TEST_F(ExprParserTest, prefixAndFuzzy) {
   EXPECT_EQ("mess", asPrefix(*parse("title:mess*")).prefix);
   EXPECT_EQ("stat", asPrefix(*parse("status:stat*")).prefix);
+  EXPECT_EQ("10", asPrefix(*parse("count:10*")).prefix);
 
   const auto& f = asFuzzy(*parse("title:dune~"));
   EXPECT_EQ("dune", f.term);
@@ -463,7 +464,6 @@ TEST_F(ExprParserTest, decorationErrors) {
   // old Lucene float similarity: a teaching error, not a silent literal
   expectContains(parseErr("title:roam~0.8"), "whole number of edits");
   expectContains(parseErr("count:10~1"), "Fuzzy query is not supported on int field");
-  expectContains(parseErr("count:10*"), "Prefix query is not supported on int field");
   expectContains(parseErr("title:ab*~1"), "cannot combine '*' and '~'");
 }
 

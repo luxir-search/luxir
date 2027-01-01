@@ -14,6 +14,7 @@
 #include <variant>
 #include <vector>
 
+#include <boost/container/small_vector.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
 
 #include "luxir/analysis/Analyzer.h"
@@ -674,24 +675,19 @@ public:
             field));
       }
       auto encoded = values.numerics();
-      auto intervals = pool.make_span<PointsReader::ValueRange>(encoded.size());
-      size_t intervalCount = 0;
+      boost::container::small_vector<PointsReader::ValueRange, 8> intervals;
       for (int64_t value : encoded) {
-        if (intervalCount != 0
-            && intervals[intervalCount - 1].hi
-                != std::numeric_limits<int64_t>::max()
-            && value == intervals[intervalCount - 1].hi + 1) {
-          intervals[intervalCount - 1].hi = value;
+        if (!intervals.empty() && (uint64_t)value - (uint64_t)intervals.back().hi == 1) {
+          intervals.back().hi = value;
         } else {
-          intervals[intervalCount++] = {value, value};
+          intervals.push_back({value, value});
         }
       }
-      // Members without a gap are a range, which compares and prices better.
-      if (intervalCount == 1) {
-        return pool.make<NumericPredicateQuery>(field, intervals[0].lo, intervals[0].hi);
+      if (intervals.size() == 1) {
+        return pool.make<NumericPredicateQuery>(field, intervals.front().lo, intervals.front().hi);
       }
       return pool.make<NumericPredicateQuery>(
-          field, encoded, intervals.first(intervalCount), NumericPredicateQuery::makeMemberBits(pool, encoded));
+          field, pool.copy_span(std::span(intervals.data(), intervals.size())), &pool);
     }
 
     assert(values.termBacked());
@@ -721,7 +717,8 @@ public:
     return text;
   }
 
-  // Build a prefix query over term-backed fields. The prefix is normalized
+  // Numeric columns match the beginning of a value's decimal text.
+  // For term-backed fields the prefix is normalized
   // (not tokenized) for analyzed TEXT fields and normalized for STRING; ID is verbatim;
   // the field and prefix views must outlive the returned query.
   // maxExpansions 0 expands every matching term; a positive value keeps the
@@ -734,27 +731,7 @@ public:
   }
 
   Query* createPrefixQuery(const ResolvedFieldHandle& target, std::string_view prefix,
-                           int32_t maxExpansions = 0, bool caseInsensitive = false) {
-    if (maxExpansions < 0) {
-      throw std::runtime_error(std::format(
-          "Prefix query max_expansions must not be negative (got {})", maxExpansions));
-    }
-    auto field = poolCopy(target.physicalName);
-    FieldType& fieldType = *target.fieldType;
-    fieldType.requireCapability(FieldType::PREFIX | (caseInsensitive ? FieldType::PATTERN : 0u),
-                                "Prefix query", field);
-    if (!fieldType.indexed()) {
-      throw std::runtime_error(std::format(
-          "Prefix query requires an indexed field: {}", field));
-    }
-    prefix = normalizeLiteral(target, prefix, false);
-    checkLiteralPrefix("Prefix", field, prefix, prefix.size() - target.flatPrefix.size());
-    if (caseInsensitive) {
-      return makeCaseInsensitiveTerm(AutomatonQuery::Kind::PREFIX, target, field,
-                                     prefix, 1.0f, maxExpansions);
-    }
-    return pool.make<PrefixQuery>(field, PackedTerm::fitPrefix(fieldType.longTerms, prefix), maxExpansions);
-  }
+                           int32_t maxExpansions = 0, bool caseInsensitive = false);
 
   // With `caseInsensitive`, literals (after field folding) and, for regex,
   // character classes also accept their simple Unicode case alternates.
@@ -795,6 +772,15 @@ public:
   std::string_view normalizePrefix(const ResolvedFieldHandle& target, std::string_view prefix) {
     return PackedTerm::fitPrefix(target.fieldType->longTerms,
                                  normalizeLiteral(target, prefix, false));
+  }
+
+  // The same normalized literal and automaton as a caseless prefix query.
+  // A menu cannot open on a prefix outside the lengths of admissible values.
+  std::optional<TermPattern> compileCaselessPrefix(const ResolvedFieldHandle& target, std::string_view prefix) {
+    prefix = normalizeLiteral(target, prefix, false);
+    if (prefix.empty() || prefix.size() > PackedTerm::MAX_LEN
+        || (minLiteralPrefix > 0 && prefix.size() < (size_t)minLiteralPrefix)) return {};
+    return caseTermPattern(target, escapeCaseTerm(prefix, true), true);
   }
 
 private:
@@ -901,22 +887,29 @@ private:
                                      compiled.fittedPolicy, maxExpansions);
   }
 
-  // Expand simple Unicode case from the supplied literal without field
-  // normalization. Prefix adds the wildcard after escaping the literal.
-  Query* makeCaseInsensitiveTerm(AutomatonQuery::Kind kind, const ResolvedFieldHandle& target,
-                                 std::string_view field, std::string_view term, float boost = 1.0f,
-                                 int32_t maxExpansions = 0) {
+  static std::string escapeCaseTerm(std::string_view term, bool prefix) {
     std::string escaped;
     escaped.reserve(term.size());
     for (char c : term) {
       if (c == '*' || c == '?' || c == '\\') escaped.push_back('\\');
       escaped.push_back(c);
     }
-    bool prefix = kind == AutomatonQuery::Kind::PREFIX;
     if (prefix) escaped.push_back('*');
+    return escaped;
+  }
+
+  TermPattern caseTermPattern(const ResolvedFieldHandle& target, std::string_view escaped, bool prefix) {
+    return compilePattern(prefix ? "Prefix" : "Match", target, escaped, nullptr, true, automaton::compileWildcard);
+  }
+
+  // The literal is already normalized. Only its Unicode case varies here.
+  Query* makeCaseInsensitiveTerm(AutomatonQuery::Kind kind, const ResolvedFieldHandle& target,
+                                 std::string_view field, std::string_view term, float boost = 1.0f,
+                                 int32_t maxExpansions = 0) {
+    bool prefix = kind == AutomatonQuery::Kind::PREFIX;
+    auto escaped = escapeCaseTerm(term, prefix);
     Query* query = makeAutomatonQuery(kind, field, escaped, true,
-        compilePattern(prefix ? "Prefix" : "Match", target, escaped, nullptr, true,
-                       automaton::compileWildcard), maxExpansions);
+        caseTermPattern(target, escaped, prefix), maxExpansions);
     return boost == 1.0f ? query : pool.make<BoostQuery>(query, boost);
   }
 

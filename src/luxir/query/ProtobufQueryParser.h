@@ -31,6 +31,9 @@ namespace luxir {
 
 class MemPool;
 class Query;
+class FirstFoundQuery;
+class IndexReader;
+class RowRelation;
 class Schema;
 class ValueProgram;
 struct ParseContext;
@@ -38,9 +41,20 @@ struct RowReduction;
 struct ValueResult;
 struct ResolvedFieldHandle;
 struct SimpleQueryNode;
+struct SimpleQueryReadings;
+struct SimpleQueryResult;
 struct SimpleQueryOptions;
+struct GreedyQualifierRun;
+struct GreedyNearestFields;
+struct TypedBox;
 class TypoSteps;
 
+struct TypedFacetQuery {
+  Query* query = nullptr;
+  std::optional<api::TypedFacetSpan> typed;
+  std::string_view field;
+  std::string_view prefix;
+};
 
 // The search REQUEST proto tree is a NON-OWNING concrete view (luxir::api::*) over the
 // kept-alive request bytes (see SearchRequest.h: ReqProto = luxir::api::SearchRequest).
@@ -53,6 +67,7 @@ class ProtobufQueryParser {
   MemPool& pool;      // = context.pool (the parsed query tree's storage)
   Schema& schema;     // = context.schema
   TypoSteps* relaxing = nullptr;  // where the typed words of an instant_query go
+  std::span<FirstFoundQuery*> typedChoices = {};
 
   Query* parseMatch(const luxir::api::Match& matchQuery, const ResolvedFieldHandle& target);
   Query* parseAnyOf(const luxir::api::AnyOfQuery& anyOfQuery, const ResolvedFieldHandle& target);
@@ -84,9 +99,15 @@ class ProtobufQueryParser {
   // Request is a SimpleQuery or an InstantQuery.
   template <class Request> SimpleQueryOptions typedOptions(const Request& request, std::string_view query);
   Query* parseSimpleQuery(const luxir::api::SimpleQuery& sq, StepSlot steps);
+  struct InstantSettings;
+  InstantSettings instantSettings(const luxir::api::InstantQuery& iq);
   Query* parseInstantQuery(const luxir::api::InstantQuery& iq, StepSlot steps);
-  Query* parseTyped(std::string_view q, const SimpleQueryOptions& options, StepSlot steps = {});
+  SimpleQueryResult lowerTyped(std::string_view q, const SimpleQueryOptions&);
+  void resolveGreedy(std::span<GreedyQualifierRun>, GreedyNearestFields);
+  Query* parseTyped(const SimpleQueryResult& result, TypedBox* box, bool searchBox, StepSlot steps = {});
   Query* parse(const SimpleQueryNode& node, StepSlot steps = {});
+  struct JoinSource;
+  Query* parseReadings(const SimpleQueryReadings& reads, const JoinSource* join);
   Query* parseExpr(const luxir::api::ExprQuery& exprQuery, const luxir::api::Query& node, StepSlot steps);
   Query* parseConstantScore(const luxir::api::ConstantScoreQuery& constantScoreQuery, StepSlot steps);
   Query* parseToParent(const luxir::api::ToParentQuery& query);
@@ -102,6 +123,7 @@ class ProtobufQueryParser {
   Query* parseRankFeature(const luxir::api::RankFeatureQuery& query, const ResolvedFieldHandle& target);
   Query* parsePlugin(const luxir::api::PluginQuery& query, StepSlot steps);
 
+  JoinSource joinSource(IndexReader& source, IndexReader& destination);
   template <class Lower> Query* inPath(std::string_view path, RowReduction reduction, Lower&& lower);
   template <class Leaf, class Lower> Query* parseLeaf(const Leaf& leaf, Lower&& lower);
 
@@ -121,6 +143,7 @@ public:
   static std::string_view getString(const luxir::api::Val& val);
 
   Query* parse(const luxir::api::Query& pquery, StepSlot steps = {});
+  TypedFacetQuery parseTypedFacet(const luxir::api::InstantQuery& iq);
 };
 
 } // luxir

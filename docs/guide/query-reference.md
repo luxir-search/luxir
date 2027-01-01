@@ -355,15 +355,15 @@ no indexed expansion, matches nothing. The expression form is
 {"prefix":{"field":"title_t","prefix":"mess"}}
 ```
 
-`prefix` is an indexed-term prefix, not a wildcard expression. Text fields
-apply their multi-term normalization/folding but do not tokenize it; STRING
-uses its normalizer if present, and ID uses the bytes verbatim. An empty prefix
-matches documents with at least one indexed term for the field.
+`prefix` matches a literal beginning on indexed terms or numeric columns.
+TEXT fields apply multi-term normalization without tokenizing. STRING uses
+its normalizer if present, and ID uses the bytes verbatim. An empty term
+prefix matches documents with at least one indexed term for the field.
 
 | Field | Meaning |
 |---|---|
-| `field` | Indexed term field. Required. |
-| `prefix` | Literal prefix, including any `*`, `?`, or backslashes. Required. |
+| `field` | Indexed TEXT, STRING, or ID field, or an INT, FLOAT, DOUBLE, or DECIMAL column. Required. |
+| `prefix` | Literal prefix. On term fields, `*`, `?`, and backslashes are literal characters. Required. |
 | `case_insensitive` | After normalization, also match other simple Unicode case forms. Default `false`. |
 | `max_expansions` | Unset or `0`: every term with the prefix. Any positive `N` (no upper bound): in each segment, only the `N` terms with the highest document frequency (ties keep the lower term). |
 
@@ -381,6 +381,25 @@ through a case-alternating automaton. TEXT, STRING, and ID are supported, and
 queries are constant-scoring. `max_expansions` selects by document frequency
 across the accepted case variants. The expression form is
 `prefix(err, field=body_w, case_insensitive=true)`.
+
+On a numeric column, `{"prefix":{"field":"year_i","prefix":"19"}}` finds
+19, 190 through 199, 1900 through 1999, and so on. Any value in a
+multi-valued field can match. An empty prefix matches documents with a value.
+
+Type decimal digits with an optional sign. A decimal point fixes the size
+of the number, so `19.` finds values from 19 up to but excluding 20.
+`.5` is shorthand for `0.5`. INT accepts whole digits only. No number is
+written with extra zeros in front, so `019` finds nothing.
+
+FLOAT and DOUBLE use the shortest decimal that reads back as the stored
+value, written without an exponent and padded with zeros as needed after
+the point. For example, `19.50` finds 19.5 and 19.503. Negative zero
+matches `-0`. Nonempty prefixes skip NaN and infinities. DECIMAL uses
+the field's scale. Extra fractional digits can match only when they are zeros.
+
+Numeric prefixes accept any `max_expansions` value and ignore it and
+`case_insensitive`. Term expansion limits, including the minimum prefix
+length, do not apply to numeric columns.
 
 ## Wildcard
 
@@ -519,7 +538,7 @@ can also change when a table is built.
 | `too_many_expansion_postings` | The summed docFreq of selected terms exceeds the configured request-wide estimate limit. This counts estimated postings, not postings decoded; fuzzy's scored rewrite does not count toward it. |
 | `pattern_prefix_too_short` | An unbounded prefix, wildcard, or regex query has fewer literal leading bytes than the configured minimum. This rule looks only at the normalized pattern, never the index or cache. `simple_query` searches a shorter prefix as a word instead. |
 
-A prefix query with `max_expansions` keeps at most that many terms per segment.
+A term prefix query with `max_expansions` keeps at most that many terms per segment.
 The selected count is subject to any configured `too_many_expansions` cap, and
 its scan counts toward any configured terms-examined budget. The sampling pass
 behind an estimated `found` reuses the search's expansions, so it adds nothing
@@ -688,7 +707,7 @@ applies when the rescore is a non-scoring filter. In the expression form:
 | `analyzer` | Optional [registered analyzer name](#query-time-analyzer) for term and phrase clauses on text fields. Other fields and prefix and fuzzy clauses are unaffected. |
 | `typos` | `true` also finds [other spellings](#typos) of plain words. Off by default. |
 | `spacing` | Allows splits, joins and changes to marks. Unset follows the letter corrections enabled in each field. |
-| `optional_between` | [Words that may be missing between their neighbors](#optional-between-its-neighbors), as a list. Unset is `["and"]` if letter corrections are on, for the query or in any of its fields, and otherwise none. |
+| `optional_between` | [Words that may be missing between their neighbors](#optional-between-its-neighbors), as a list. Unset is `["and"]` for words searched in text fields with letter corrections enabled, and otherwise none. |
 
 What can be typed:
 
@@ -699,18 +718,21 @@ What can be typed:
 | `-dune` | only documents without it |
 | `dune \| messiah` | either one, whatever the `operator` |
 | `"dune messiah"`, `"dune messiah"~2` | the phrase, exactly or with up to two positions of slop |
-| `( ... )` | a group, which counts as one clause |
+| `( ... )` | a group. An opening `(` without a closing `)` groups everything to the end. |
 | `mess*` | words that begin so |
 | `mesiah~`, `mesiah~1` | similar words, by default with edits for the length of the word, `2` at most |
 | `title_t:dune`, `title_t:"dune messiah"`, `title_t:( ... )` | a value, a phrase or a group in one field, if `qualifiers` has the name |
+| `year:>=2010`, `year:1980..1989` | years at least 2010, or from 1980 through 1989 |
+| `genre:thr*`, `year:19*` | filter values beginning with `thr` or with the digits `19` |
 | `title_t:*` | documents with any value in such a field |
 | `*`, `*:*` | every document |
 
 `+`, `-` and `|` mean something only at the beginning of the input, after a space
 or after `(`, so `rock-n-roll`, `c++` and `dune|messiah` are words, and `|` needs
-a space before it. A quote opens a phrase only there too, or after a sign or a
-name. `*` and `~` count at the end of a word. A `\` makes the next character text;
-the characters that can need one are `+ - | ( ) * ~ :`, the quote delimiters and
+a space before it. One sign can touch the `|`, as in `dune |-messiah`. A quote
+opens a phrase at those same boundaries, or after a `|`, a sign, or a name.
+`*` and `~` count at the end of a word. A `\` makes the next character text;
+the characters that can need one are `+ - | ( ) * ~ : < > .`, the quote delimiters and
 `\` itself. Input with every one of them escaped is searched as words: `\*:\*`
 is not every document.
 
@@ -730,8 +752,14 @@ the space. With `"operator": "and"`, `dune | messiah herbert` therefore means
 dune | (messiah herbert)
 ```
 
-A `-` clause beside a `|` stays an exclusion, and the `|` reaches through it:
+A `-` clause beside a `|` still excludes, and the `|` reaches through it:
 `dune | -messiah | herbert` needs `dune` or `herbert`, and excludes `messiah`.
+
+With `"operator": "and"`, an unsigned group without a name or an adjacent `|`
+counts the same as its members. `(dune messiah) herbert` needs all three words,
+and `dune (| herbert)` needs both words. `min_match` has no effect under `and`,
+including on `dune | messiah` by itself. With `"operator": "or"`, a group counts
+as one clause even before its closing `)` is typed.
 
 Such a name right before parentheses searches the group in that field. A name
 inside wins, and a sign before the name is for the whole group:
@@ -778,6 +806,11 @@ and `*` in a name matches any characters:
 {"simple_query": {"q": "dune color_attr:red", "fields": ["title_t"], "qualifiers": ["title_t","*_attr"]}}
 ```
 
+The value must touch the colon. With `title_t` declared, `title_t: dune` searches
+for `dune` in the usual fields. The name is left out, and `simple_query`
+warns. An empty phrase or group, such as `title_t:""` or `title_t:()`, also
+leaves the name out.
+
 `["*"]` allows every queryable field, for a tool whose users know the schema. The
 long form says what each name does, and can define names of your own:
 
@@ -798,12 +831,11 @@ long form says what each name does, and can define names of your own:
 ```
 
 - `fields` is what a name of your own searches, and `t:*` finds documents with a
-  value in any of these fields. They follow the same rules as the top-level
-  `fields`: words, prefixes, fuzzy words and phrases all work, a field can have a
-  weight, and numbers and dates need `filter`. Without `fields` the entry stands
-  for the schema's field with the typed name, which can be of any type that
-  matches a value.
-- `"filter": true` matches an exact value instead, in any of the fields, which
+  value in any of these fields. A name for fields that can search words follows
+  the same rules as the top-level `fields`, including weights. A name for fields
+  that can only match values, such as numbers and dates, filters automatically.
+  Without `fields` the entry stands for the schema's field with the typed name.
+- `"filter": true` matches a whole value in any of the fields, which
   can also be numbers, dates or strings but have no weights. In a text field it
   matches all the terms of the value, or their phrase if the value is quoted and
   the field can match phrases. It restricts the results without scoring them,
@@ -812,6 +844,20 @@ long form says what each name does, and can define names of your own:
   `year:1965 | year:1966`, which is one filter. A value that no document can
   have, such as one that is too long for the field, finds nothing. Only a value
   without a word in a text field, such as a stop word, is left out as everywhere.
+- `"typos": true` on a string filter lets `brand:IBM` find `ibm` when the exact
+  value is absent, even below the edit length or with edits disabled for that
+  word. If earlier readings find nothing, `brand:NKIE` can find `Nike` and every
+  value tied for closest. A filter with
+  `typos` needs a string field and cannot have a text field beside it. Under a
+  pattern such as `*_attr` it means something for the string fields only. On a name
+  that searches text, the name's settings take precedence over the field's settings,
+  then the query's. Settings that do not fit are an error of every request, also
+  while nobody types the name.
+- `"greedy": true` lets a string filter take following plain words as part of
+  a value. Every field must be an indexed, unflattened STRING field. This is
+  the default for eligible `instant_query` qualifiers. `simple_query` requires
+  explicit opt-in. With `"typos": true`, the filter can also correct joined
+  values. See [Filter values](#filter-values) for how the run is chosen.
 
 Beside any other clause, `|` makes a filter an ordinary alternative that adds no
 score: `dune | year:1965` finds either. `-year:1965` excludes the documents that
@@ -822,7 +868,7 @@ the filters beside that say nothing: `+dune | year:1965` needs `dune`.
 
 A filter has no vote of its own in `min_match`, but it can give the vote of the
 alternatives that it is one of. They are together one clause, whatever the
-`operator`. With `"min_match": 2`:
+`operator`. With the default `"operator": "or"` and `"min_match": 2`:
 
 | Input | Needs |
 |---|---|
@@ -831,9 +877,30 @@ alternatives that it is one of. They are together one clause, whatever the
 | `dune \| year:1965 herbert` | `herbert`, and `dune` or the year |
 | `dune \| year:1965 messiah \| kind:book` | one from each pair, so the two filters alone are enough |
 
-A value that none of the fields can read, such as `year:dune`, is literal text
-with a warning, and so is a filter's value with `*` or `~` behind it, such as
-`year:196*`.
+Names whose fields are all integers, floating point numbers, decimals or dates
+take `>`, `>=`, `<`, `<=` and `..` ranges. `price:-5..5` includes both ends. `price:10..*` and
+`price:10..` have only a lower bound. `price:..10` and `price:*..10` have only
+an upper bound. One value must satisfy both ends, even on a field with several
+values. A reversed range finds nothing. Quotes keep the text together as one
+literal value.
+
+A date covers all that it leaves open: `released:2012` is the whole year,
+`released:2012-04` is April, `released:<=2012` includes December, and
+`released:>2012-04` starts in May. See [Dates](dates.md#request-flags-and-literal-units).
+
+A trailing `*` on a string or ID filter matches values beginning with those
+letters, using the field's normalization. String filters ignore letter case
+in the beginning. ID filters use the letters as typed. On INT, FLOAT, DOUBLE,
+and DECIMAL filters, the star uses the [numeric prefix](#prefix) rules.
+`year:19*` includes `19`, `190` through `199`, and `1900` through `1999`.
+`price:19.5*` finds values such as `19.5` and `19.55`. The minimum prefix
+length applies to term fields only.
+
+A value that the fields cannot read, such as `year:dune`, becomes literal text.
+`simple_query` warns. The same rule applies to `year:1965~1` and to a trailing
+`*` on a filter that cannot search a beginning. `year:1965~0` matches `1965`.
+[Instant query](#instant-query) can read a number or date as a beginning, or
+leave out a value that is still being typed.
 
 If several entries fit a typed name, one of your own comes first, then the name
 itself, then the longest pattern, and of equally long ones the first in byte
@@ -859,6 +926,11 @@ filters of those that end in `_s`.
 With `"typos": true`, plain words also find words that are spelled a little
 differently in the index. [Typo tolerance](typo-tolerance.md) shows it with examples,
 and which fields to use.
+
+On a string qualifier filter, `typos` uses the lengths for a word that is nowhere
+(one edit from 4 characters, two from 7). The same lengths and protections can be
+set on the name. A hyphen can count as one edit, so `genre:scifi` can find `sci-fi`.
+The filter keeps only the nearest values and lists them in `typed_values`.
 
 | Typed | Also finds | Share of the score |
 |---|---|---|
@@ -944,7 +1016,8 @@ A field entry in either query can set its own `typos`. When omitted, the
 field uses the query's settings. The field replaces only the members it supplies.
 A list replaces the whole list, and an empty list clears it. `false` turns letter
 corrections off in the field. `true` or an object turns them on, even if the
-query has `"typos": false`. Exact completions follow the prefix setting.
+query has `"typos": false`. Exact completions follow the prefix setting. The same
+settings on every field and on the query give the same results and scores.
 
 `spacing` controls splits, joins and changes to marks. A field's value takes
 precedence over the query's. If neither is set, `instant_query` enables spacing
@@ -1057,7 +1130,8 @@ complete ends. Shares and the field factor must be between 0 and 1.
 
 `instant_query` is for a search box that shows results while someone types. It
 reads the syntax of [`simple_query`](#simple-query), with defaults that suit most
-boxes as they are. [Instant search](instant-search.md) builds a page with it.
+boxes as they are. [Instant search](instant-search.md) builds a page with it, and
+shows [searches that combine the syntax with typos](instant-search.md#precise-searches-that-forgive-typos).
 
 ```json
 {
@@ -1077,10 +1151,10 @@ boxes as they are. [Instant search](instant-search.md) builds a page with it.
 | Credit for [words close together](#words-close-together) | off | on |
 | Fields without weights | count the same | count 1, 1/3, 1/5 and so on, in their order |
 | `"` that is not closed | is ignored | begins a phrase that goes to the end |
-| `-` before a digit, or at the very beginning | excludes | is part of the word: `-10an fitting` |
+| `-` before a digit, before `.` and a digit, or at the very beginning | excludes | is part of the word, as in `-10an fitting` or `price:(-.1)` |
 | Nothing to search for, such as `""` or `&` | finds nothing | finds every document, with score `1` |
 | Only filters and exclusions | score `0` | score `1`, so `popularity` and `recency` order them |
-| A name in `qualifiers` without a value at the end, such as `shoes brand:` | is text | is left out, as the value is still to come |
+| A name in `qualifiers` without a value, such as `shoes brand:` | is left out with a warning | is left out |
 | Syntax that cannot apply | is text, with a warning | is text |
 
 At the very beginning, `-` still excludes what only a syntax can mean: a quote, a
@@ -1092,7 +1166,7 @@ group, a word with `*` or `~`, or `name:` with a name that `qualifiers` has.
 | `fields` | As in `simple_query`, but without weights the order says which field counts more: `["title_t","cast_t","description_t"]` is `title_t^1`, `cast_t^0.33`, `description_t^0.2`. Put the most important field first, usually the title. As soon as one field has a weight, those without one count `1`: `["title_t","cast_t^2"]` is `title_t^1`, `cast_t^2`. [`?explain=resolved`](http-api.md#explain-modes) shows the weights. |
 | `qualifiers`, `analyzer` | As in `simple_query`. The weights of a qualifier's `fields` follow the rule for `fields` here. |
 | `operator` | `and` (default) or `or`. |
-| `prefix` | `true` by default. With `false` every word is finished. A field entry such as `{"field":"sku_t","prefix":false}` makes the word at the caret finished in that field. If several entries name the same field, an explicit `false` wins. On the query, `{"typos": true}` allows both whole-word and beginning corrections at the caret, `{"typos": "whole"}` only allows whole-word corrections, and `{"typos": false}` keeps the letters as typed in every field. |
+| `prefix` | `true` by default. With `false` every word is finished and the query reads numbers, dates and booleans as typed. A field entry such as `{"field":"sku_t","prefix":false}` makes the word at the caret finished in that field. If several entries name the same field, an explicit `false` wins. On the query, `{"typos": true}` allows both whole-word and beginning corrections at the caret, `{"typos": "whole"}` only allows whole-word corrections, and `{"typos": false}` keeps the letters as typed in every field. |
 | Field `prefix.length_weight` | TEXT fields only. A number from `0` to `1` scales BM25 `b` for every completion. `0` ignores length, `0.5` gives it half its usual weight, and `1` gives it the same weight as for a finished word. `"adaptive"` needs `popularity`. While the input is one unfinished word, such as `har`, it uses the number of documents that have the typed letters as a word, divided by the estimated number that have a word beginning with them, but at most `0.5`. For anything else it uses `0.5`: several words, `year:1999 har`, an open quote, and input that the field's analyzer splits, such as `spider-m`. Conflicting entries for the same field are an error. |
 | `caret` | An offset in Unicode code points from the start of `q`. Unset or past the end uses the end. Negative offsets are an error. With `prefix:false` the caret has no effect. |
 | `typos` | Letter corrections. `true` (default), `false`, or [length and protection settings](#typos). |
@@ -1110,10 +1184,10 @@ in `simple_query`, by the operator's [expansion limits](#expansion-limits). Wron
 settings fail it.
 
 Inside or directly after a word, the caret makes that whole word unfinished, so
-`ultra` finds `ultrasonic`. Behind a space or a closing quote or parenthesis there
-is no unfinished word. A word after the caret is finished. Filter qualifiers
-match exact values. Given `typos.lengths` apply as written to the word at the
-caret too. With default lengths a corrected beginning needs one more letter
+`ultra` and `(ultra` find `ultrasonic`. Behind a space or a closing quote or parenthesis there
+is no unfinished word. A word after the caret is finished. Given
+`typos.lengths` apply as written to the word at the caret too. With default
+lengths a corrected beginning needs one more letter
 than a whole-word correction. The word at the caret also gets the usual
 whole-word corrections, splits and marks. The query's `prefix.typos` only
 changes letter corrections at the caret. For `bladr`, `true` can find
@@ -1152,6 +1226,11 @@ holds the phrase. If a field lacks positions, its analysis cannot provide
 the typed places, or the server limits multi-term expansions, the quote uses
 phrase scores.
 
+For a small score-ranked page, the search can check the phrase in its
+top word-ranked candidates first. It can make one wider pass before
+searching the full phrase. Stored common word pairs can narrow the candidates
+using the finished portion of the quote.
+
 Facets beside the hits of an open quote can also count documents that have the
 quoted words but not the phrase. With `count_limit: -1` the list and its facets
 count the phrase alone.
@@ -1161,10 +1240,105 @@ always matches as a regular phrase.
 `U+201C`, `U+201D`, `U+201E`, `U+201F`, `U+00AB`, `U+00BB` and `U+FF02` can
 also open or close a phrase in any combination with each other or `"`.
 
-Prefer `simple_query` where people know the syntax and expect it to do exactly
-what it says, where a page shows warnings about it, where any of the words is
+### Filter values
+
+Filter qualifiers take exact values, ranges and explicit beginnings as in
+`simple_query`. An implicit beginning is available only while the caret is in
+or directly after the value and uses the whole token. An explicit `*` works
+anywhere. For a string filter, the query tries the exact value across the
+name's fields, then the same value in other letter case, then, where a
+beginning is available, any value starting with those letters in any case.
+
+Greedy string filters take the longest run of plain words that forms a
+value in any of the qualifier's fields. `brand:Calvin klein` can take
+Calvin Klein even when Calvin is also a brand. Quotes, signs, ranges,
+operators, and group boundaries stop the run. Joined words belong to
+the filter and the list reports their full span in `typed_values`.
+
+While the caret is in or directly after the last word, or in the space after
+it, the run can also match a beginning. A beginning can extend a shorter
+whole value only when its summed dictionary document frequency is higher.
+Counts include case variants and retained deleted documents, and sum across
+the qualifier's fields. A tie or a server limit keeps the whole value.
+An empty-list retry keeps the chosen span.
+
+With `"typos": true`, `brand:calven klein jeans` can correct to Calvin Klein
+and leave `jeans` as a search word. The filter prefers fewer edits, then
+more words. An admitted beginning keeps its span. A shorter whole value can
+be extended by a correction only if the closest corrected values start with
+that value and a space and have a higher summed document frequency.
+
+The edit lengths count the entire run, spaces included. Before the second
+length, the editable part can spend at most one edit, unless its first word
+alone meets that length. Digit and first-letter protections still apply, and
+`no_edit_words` can protect any word in the editable part or the whole run.
+Corrections match whole values, including at the caret.
+
+The choice asks the whole index, including terms outside the request's filters.
+ID fields take the typed letters for both the exact and beginning readings.
+A closed quote can use other letter case, but allows neither an inferred
+beginning nor edits. An exclusion or `"prefix": false` also turns off inferred
+beginnings. Qualifier typo correction can still apply to finished bare values. If an
+implicit expansion reaches a server limit, the query uses the exact value
+and the list reports `limited`.
+The automatic string readings apply when the fields that can read the value
+are all indexed string or ID fields. Flattened keys use literal values.
+
+At the caret with `prefix` on, numeric filters read an INT, FLOAT, DOUBLE, or DECIMAL
+as typed when it falls within the field's bounds. If the bounds are unknown,
+a readable number also stays exact. Outside the bounds, it is a
+[numeric prefix](#prefix). A spelling accepted only as a prefix uses that
+reading too. A finished number outside the bounds is reported as `not_found`.
+A lone `-` or `.` at the caret leaves the value out.
+An unfinished upper end below the least value can extend to the highest
+point of the prefix within the bounds, keeping its comparison.
+`price:100..5` searches from 100 up while the upper end is below 100.
+
+If a root list has no matches with a plain string or numeric value at the
+caret, it tries once with the value as a beginning, before relaxing words.
+The list uses the new reading in any later rounds, even if that try is empty.
+Filters, selected facets, `min_score` and collapse count toward this decision.
+It works with `"relax": false`. Range ends, dates, booleans, quoted values and
+exclusions keep their usual readings. Filters, optional clauses, nested
+lists, fusion sources and lists with more than one box use the index-wide
+reading at the caret.
+
+`released:2012-04-1` covers April 10 through 19. An unfinished date in a range
+supplies the widest end of its window. `active:F` matches false. A closed
+quote, an exclusion, or `"prefix": false` keeps these values as typed.
+While the caret is in or just after an unreadable value such as `year:>`, the
+query leaves that clause and its adjoining pipes out. A name that searches any
+text field keeps the value. The list reports changes in
+[`typed_values`](searching.md#match-keys).
+
+Prefer `simple_query` where nothing should be corrected, completed or left out
+unless asked for, where a page shows warnings about the syntax, where any of the words is
 enough and `min_match` sets how many, or where the fields are stemmed and other
 spellings would not help.
+
+### Suggestions for a filter value
+
+Put `{"typed_facet":{"limit":5}}` in the `ops` of a root `top_docs` whose
+query is a direct `instant_query`. Use one menu per list, without a list
+`domain` or `min_score`. The limit defaults to 5. Use 0 for no buckets or a
+negative limit for all matching values, which can be very many.
+
+The caret, in code points, must be in or at the end of a value for a name
+that searches one local indexed STRING field with a column. An empty value
+after the colon or an opening group counts. The menu also works with
+`"prefix": false`. Patterns and ranges close it.
+
+The suggestion domain uses the other parts of the box with corrections
+allowed and all required words present. The value at the caret is treated
+as true. If it is in an exclusion, the enclosing exclusion is left out.
+List filters and routed selections still apply. A menu `domain.filter`
+narrows this context, and a `domain.query` replaces it.
+Counts describe documents with each value in that context. They can differ
+from the total hit count after selecting a value, for example beside `|`.
+
+The result has a `typed` span when the menu is open, even if no value starts
+with the prefix. Each bucket has `text` for the exact replacement. See the
+[drop-down example](instant-search.md#show-matching-values-in-a-drop-down).
 
 ### Score factors
 

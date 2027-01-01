@@ -229,6 +229,33 @@ void Query::Context::bindStagedFieldNorms(const Query& owner, CachedFieldInfo& f
   }
 }
 
+void Query::Context::bindSelectedStreams(const Query& owner, std::span<StreamUse> products) {
+  // Like a deferred word bind, an independent or standalone use binds here.
+  auto* pending = waitsForTermReads(owner) && !useReads->independent ? useReads : nullptr;
+  bool defer = pending && (pending->holdsProducts() || pending->windowOwner);
+  auto members = pending && !defer ? pending->use.consumers(pool) : consumerSegments;
+  for (auto& product : products) {
+#ifndef NDEBUG
+    auto term = product.term ? std::optional{product.key} : std::nullopt;
+    if (verifyReadDeclarationsForTests) product.declaration = checkRead(product.field->segInfos.name(), term, product.wanted);
+#endif
+    if (defer) {
+      pending->add(pool, *product.field, product.term, product.key, product.wanted
+#ifndef NDEBUG
+                   , product.declaration
+#endif
+                   , product.segments);
+    } else {
+      product.segments = product.segments.intersect(retainedReadMemory(), members);
+#ifndef NDEBUG
+      if (product.declaration && (!useReads || !useReads->independent))
+        product.declaration->checkProducts(product.wanted, product.segments);
+#endif
+    }
+  }
+  if (!defer) termFacts.bindReadBatch(products);
+}
+
 Query::Weight* Query::Context::buildPreparationFilter(Query& query, int32_t flags, ReadEdge edge) {
   if (hasCatalogRestriction() || (topReader.hasCachedBaseImages() && query.getKind() != QueryKind::TERM)) {
 #ifndef NDEBUG

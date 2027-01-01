@@ -42,6 +42,11 @@ public:
   // The budget counts toward `whole` as well.
   OpRecord(SearchRequest& req, std::string_view name, MultiTermBudget* whole);
 
+  std::string_view opName() const {
+    auto separator = name.find('/');
+    return separator == std::string_view::npos ? name : name.substr(separator + 1);
+  }
+
   void warnOnce(std::string_view code, std::string_view message) override;
 
   ExecutionProfileOpState* addExecutionProfileOp(std::string_view name);

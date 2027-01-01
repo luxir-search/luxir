@@ -190,6 +190,7 @@ public:
     // False, with nothing changed, when the range's uncovered part does not fit.
     // Constant time when a file's ranges come in ascending order.
     bool add(const ReadRange& range);
+    uint64_t remainingBytes() const noexcept { return remaining; }
   };
 
   // Check protected geometry without enrolling the file's cache owner.

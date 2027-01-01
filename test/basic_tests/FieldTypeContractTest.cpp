@@ -55,13 +55,13 @@ TEST_F(FieldTypeContractTest, operationCapabilities) {
       {std::make_shared<IpFieldType>("ip"), terms & ~(F::PREFIX | F::PATTERN | F::FUZZY | F::FREE_TEXT | F::TERM_FILTER), "10.0.0.1"},
       {std::make_shared<TextFieldType>("text"), text},
       {std::make_shared<StoredFieldType>("bin"), 0},
-      {std::make_shared<IntFieldType>("int"), numeric | F::COLLAPSE},
-      {std::make_shared<FloatFieldType>("float"), numeric},
-      {std::make_shared<DoubleFieldType>("double"), numeric},
+      {std::make_shared<IntFieldType>("int"), numeric | F::COLLAPSE | F::PREFIX},
+      {std::make_shared<FloatFieldType>("float"), numeric | F::PREFIX},
+      {std::make_shared<DoubleFieldType>("double"), numeric | F::PREFIX},
       {std::make_shared<IdFieldType>("id"), terms},
       {std::make_shared<VectorFieldType>("vector", 3), 0},
       {std::make_shared<DateFieldType>("date"), numeric | F::COLLAPSE},
-      {std::make_shared<DecimalFieldType>("decimal", 2), numeric | F::COLLAPSE},
+      {std::make_shared<DecimalFieldType>("decimal", 2), numeric | F::COLLAPSE | F::PREFIX},
       {std::make_shared<GeoPointFieldType>("geo"), F::VALUE_EXPR}};
   CollectionHelper helper;
   auto schema = Schema::createDefaultSchema();

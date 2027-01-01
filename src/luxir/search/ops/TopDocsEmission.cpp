@@ -4,10 +4,6 @@
 #include "TopDocsReq.h"
 #include "CollapsedPage.h"
 #include "luxir/query/AllQuery.h"
-#include "luxir/query/PrefixPair.h"
-#include "luxir/query/SimpleQueryLowering.h"
-
-#include <array>
 
 namespace luxir {
 namespace {
@@ -26,12 +22,6 @@ ExtraColumn pinColumn(auto rows) {
   }};
 }
 
-void emitPinResults(api::DocList& list, SearchResponse& response, std::span<const api::PinResult> results) {
-  if (results.empty()) return;
-  if (response.last) list.pins = results;
-  else std::ranges::copy(results, build::allocArray(list.pins, results.size(), response.mr));
-}
-
 // A ranked source supplies member rows and exact keys/totals. Selection is
 // complete; enrichment and streaming preserve the same page/group protocol.
 template <bool Pinned = false, typename RankedSource>
@@ -40,11 +30,12 @@ void emitPage(const CollapsedPageSettings& settings,
               std::optional<int64_t> addedGroups = {}, int64_t addedDocs = 0,
               std::span<api::PinResult> pinResults = {}) {
   auto& qr = settings.owner;
-  auto getDocList = [&calc, addedGroups, results = std::span<const api::PinResult>(pinResults)](
+  auto getDocList = [&calc, addedGroups, values = settings.typedValues, results = std::span<const api::PinResult>(pinResults)](
       SearchResponse* resp) mutable -> api::DocList& {
     auto& list = *calc.slotArm<api::DocList>(resp);
     list.found_pinned = addedGroups;
-    emitPinResults(list, *resp, std::exchange(results, {}));
+    emitBatchMetadata(list.pins, *resp, std::exchange(results, {}));
+    emitBatchMetadata(list.typed_values, *resp, std::exchange(values, {}));
     return list;
   };
   DocEmission emission = calc.onlyInFinalResponse() ? DocEmission::FINAL_RESPONSE : DocEmission::STREAM;
@@ -314,7 +305,7 @@ void emitPage(const CollapsedPageSettings& settings,
     &settings.sort);
 }
 CollapsedPageSettings pageSettings(TopDocsReq& op, TopDocsReq::CalcBase& calc) {
-  return {op, *op.collapse, *op.topDocsProto.collapse, op.sortPlan,
+  CollapsedPageSettings settings{op, *op.collapse, *op.topDocsProto.collapse, op.sortPlan,
       op.headSort, op.groupOps, op.topDocsProto.fields, op.topDocsProto.batch_size,
       op.topDocsProto.offset, op.pageEnd, op.reportCount, op.topDocsProto.get_scores,
       op.topDocsProto.document_format,
@@ -323,6 +314,8 @@ CollapsedPageSettings pageSettings(TopDocsReq& op, TopDocsReq::CalcBase& calc) {
       calc.memberReplay ? std::span<const DomainHandle>(calc.memberReplay->domains)
                         : std::span<const DomainHandle>{}, calc.pageGroups, false,
       [](SearchOp::Calculator& base) { static_cast<TopDocsReq::CalcBase&>(base).memberReplay.reset(); }};
+  settings.typedValues = op.typedValues();
+  return settings;
 }
 }  // namespace
 
@@ -345,6 +338,7 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
       auto& docListProto = *calc.slotArm<luxir::api::DocList>(nullptr);
       docListProto.offset = qr.topDocsProto.offset;
       docListProto.pins = pinResults;
+      docListProto.typed_values = typedValues();
       // found is opt-in (see emitDocsResponse): only populate it when the
       // count was requested, so an empty index matches the non-empty contract.
       if (qr.reportCount) {
@@ -383,12 +377,13 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
     }
     auto complete = calc.foundComplete();
     if (complete) *complete += addedComplete;
-    auto getDocList = [&calc, added, complete, results = std::span<const api::PinResult>(pinResults)](
+    auto getDocList = [&calc, added, complete, values = typedValues(), results = std::span<const api::PinResult>(pinResults)](
         SearchResponse* resp) mutable -> luxir::api::DocList& {
       auto& list = *calc.slotArm<luxir::api::DocList>(resp);
       list.found_complete = complete;
       list.found_pinned = added;
-      emitPinResults(list, *resp, std::exchange(results, {}));
+      emitBatchMetadata(list.pins, *resp, std::exchange(results, {}));
+      emitBatchMetadata(list.typed_values, *resp, std::exchange(values, {}));
       return list;
     };
     DocEmission emission = calc.onlyInFinalResponse()
@@ -485,6 +480,7 @@ void TopDocsReq::fillMetricGroupResponse(CalcBase& calc) {
   } else {
     auto& list = *calc.slotArm<api::DocList>(nullptr);
     list.offset = topDocsProto.offset;
+    list.typed_values = typedValues();
     if (reportCount) { list.found = 0; list.found_docs = 0; }
   }
 }
@@ -599,104 +595,25 @@ void TopDocsReq::handOnFirst(CalcBase& calc) {
   step->first = docs;
 }
 
-bool TopDocsReq::finishOpenQuote(CalcBase& calc) {
-  constexpr auto depth = ListStep::OpenQuote::DEPTH;
-  assert(step && step->step == 0 && !step->triedOpenQuote && topCount == depth);
-  auto* merged = calc.collectorMerger.getData();
-  assert(!merged || merged->scoreCollector);
-  auto* collector = merged ? merged->scoreCollector.get() : nullptr;
-  auto rows = collector ? collector->pq.release() : std::vector<TopDocsCollector::ScoreDoc>{};
-  auto asked = (int64_t)rows.size();
-  std::ranges::sort(rows, [](const auto& a, const auto& b) { return a.doc < b.doc; });
-
-  int64_t confirmed = 0;
-  std::array<bool, depth> matches{};
-  std::array<int32_t, depth> docs{};
-  for (size_t first = 0; first < rows.size();) {
-    int32_t ord = rows[first].doc.segment();
-    size_t end = first + 1;
-    while (end < rows.size() && rows[end].doc.segment() == ord) ++end;
-    auto& segment = view->segments()[(size_t)ord];
-    for (const auto& target : openQuote->typed.fields) {
-      size_t size = 0;
-      for (size_t i = first; i < end; ++i) {
-        if (!matches[i]) docs[size++] = rows[i].doc.docId();
-      }
-      if (size == 0) break;
-      const auto* field = view->field(target.name).at(segment);
-      if (!field) continue;
-      const auto& phrase = openQuote->phrase[(size_t)target.group];
-      size_t at = first;
-      PrefixPair::checkQuote(*view, segment, *field, phrase.terms.first(phrase.terms.size() - 1),
-          phrase.positions, phrase.terms.back(), std::span(docs).first(size), *req.wordRows, req.memoryTracker,
-          [&](int32_t doc) {
-            while (rows[at].doc.docId() < doc) ++at;
-            matches[at] = true;
-            ++confirmed;
-          });
-    }
-    first = end;
-  }
-
-  int64_t countLimit = topDocsProto.count_limit.value_or(0);
-  bool exactCount = countLimit == -1;
-  int64_t bound = std::max<int64_t>(countLimit, 0);
-  bool exhausted = asked < depth;
-  bool hasChildren = !topDocsProto.ops.empty();
-  // An exhausted heap has every phrase hit. With exact-count children it
-  // can hand on the page once the hits also close every step gate.
-  bool taken = exhausted ? (!hasChildren || confirmed >= (exactCount ? step->enough : asked))
-                         : confirmed >= std::max({rowsToKeep, step->enough, bound});
-  if (taken && !exhausted && quoteCountWeight
-      && (quoteCountWeight->needsPrepare() || quoteCountWeight->consumesDomain())) taken = false;
-  bool countPhrase = taken && exactCount && (!exhausted || hasChildren);
-  if (quoteRun && !quoteRun->pieces.empty()) {
-    auto& piece = quoteRun->pieces.front();
-    piece.wire.kind = "open_quote";
-    piece.details.push_back(std::format("tried with {} candidates, confirmed {}, {}",
-        asked, confirmed, countPhrase ? "page taken, counting phrase" : taken ? "taken" : "retry with phrase"));
-    piece.complete = true;
-  }
-  if (countPhrase) {
-    auto* saved = arenaCreate<std::array<ListStep::QuoteRow, depth>>(req.arena);
-    auto kept = std::span(*saved).first((size_t)confirmed);
-    size_t next = 0;
-    for (size_t i = 0; i < rows.size(); ++i) {
-      if (matches[i]) kept[next++] = {rows[i].doc, rows[i].score};
-    }
-    step->confirmedQuoteRows = kept;
-  }
-  if (!taken || countPhrase) {
-    step->triedOpenQuote = true;
-    req.runAgain(*step);
-    return true;
-  }
-  if (collector) {
-    collector->reset();
-    for (size_t i = 0; i < rows.size(); ++i) {
-      if (matches[i]) collector->collect(rows[i].doc.segment(), rows[i].doc.docId(), rows[i].score);
-    }
-    collector->countIncomplete = !exhausted && (bound > 0 || quoteCountWeight);
-    if (!exhausted && quoteCountWeight) {
-      size_t next = 0;
-      for (auto& segment : view->segments()) {
-        int64_t seen = 0;
-        while (next < rows.size() && rows[next].doc.segment() == segment.ord) {
-          if (matches[next++]) ++seen;
-        }
-        req.control.check();
-        auto release = scope_guard([&]() noexcept { quoteCountWeight->releaseSegmentState(segment); });
-        FilterCache::UseRegistry::SegmentScope cacheTiming(*planning.filterUses, (size_t)segment.ord);
-        auto pool = MemPool::threadLocalPoolGuard();
-        calc.estimateSegmentCount(pool.pool(), segment, *quoteCountWeight, segment.liveDocSet(), *collector, seen);
-      }
-    }
-  }
-  return false;
-}
-
 bool TopDocsReq::endStep(CalcBase& calc) {
   if (openQuote) stepRun = step->record->addQueryProfile(name);
+  auto recordStep = [&](std::string detail) {
+    if (!stepRun || stepRun->pieces.empty()) return;
+    auto& piece = stepRun->pieces.front();
+    piece.wire.kind = "step";
+    piece.details.push_back(std::move(detail));
+    piece.complete = true;
+  };
+  if (step->caretRetry && fewerThan(calc, 1)) {
+    using Reading = api::TypedValue::Reading;
+    auto reading = matchKeys->readingAtCaret();
+    if (reading == Reading::AS_TYPED || reading == Reading::OTHER_CASE) {
+      recordStep("step 0: no results with the whole caret value");
+      step->caretBeginning = true;
+      req.runAgain(*step);
+      return true;
+    }
+  }
   bool few = step->enough > 0 && fewerThan(calc, step->enough);
   std::string_view reason;
   bool empty = false;
@@ -747,14 +664,12 @@ bool TopDocsReq::endStep(CalcBase& calc) {
   }
   if (again && !counted && !empty) reason = "always";
   if (stepRun && !stepRun->pieces.empty()) {
-    auto& piece = stepRun->pieces.front();
-    piece.wire.kind = "step";
     std::string detail = std::format("step {}", step->step);
+    if (step->caretBeginning) detail += " with the caret value as a beginning";
     if (again) detail += reason.empty()
         ? std::format(": fewer than {} {}", step->enough, collapse ? "groups" : "documents")
         : std::format(": {}", reason);
-    piece.details.push_back(std::move(detail));
-    piece.complete = true;
+    recordStep(std::move(detail));
   }
   if (!again) return false;
   if (step->step == 0) {

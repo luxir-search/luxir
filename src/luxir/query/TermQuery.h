@@ -214,17 +214,17 @@ public:
 
   class Weight final : public Query::Weight {
   protected:
-    TermQuery& query;
     luxir::CachedFieldInfo* cachedFieldInfo = nullptr;
     luxir::CachedTermInfo* cachedTermInfo = nullptr;
     FieldBm25 bm25;
     const luxir::Similarity::FeatureScorer* featureScorer = nullptr; // sparse_vector fields
     float boost;
     bool sparse = false;
+    bool frontierBound = true;
   public:
     Weight(Context& context, TermQuery& query, int32_t flags, float multiplier)
-            : Query::Weight(context, query, flags), query(query),
-              boost(multiplier * query.getBoost()) {
+            : Query::Weight(context, query, flags),
+              boost(multiplier * query.getBoost()), frontierBound(query.shouldUseFrontierBound()) {
       bool needScores = (flags & NEED_SCORES) != 0;
       // Filter-style terms match normally but always score 0.
       if (!needScores) traits |= IS_CONSTANT_SCORING;
@@ -236,7 +236,7 @@ public:
         cachedTermInfo = context.getDeferredTermInfo(query, *cachedFieldInfo, query.getTerm(),
             TERM_STATS | TERM_DOCS | ((needScores && !sparse) ? FIELD_NORMS : 0));
       }
-      if (needScores && sparse && cachedTermInfo != nullptr) featureScorer = makeFeatureScorer(context);
+      if (needScores && sparse && cachedTermInfo != nullptr) featureScorer = makeFeatureScorer(context, query);
       // Only set up the BM25 sim scorer when this clause's score is actually
       // read. FuzzyQuery injects blended stats per clause, so those scorers are
       // weight-local; normal term queries keep sharing the cached scorer.
@@ -247,9 +247,20 @@ public:
       }
     }
 
+    // A projected posting list can use another query's score function and
+    // the original field's norms. The multiplier is already in the scorer.
+    Weight(Context& context, const Query& owner, int32_t flags, CachedFieldInfo& normsField,
+           CachedTermInfo& postings, FieldBm25 scorer)
+        : Query::Weight(context, owner, flags), cachedFieldInfo(&normsField),
+          cachedTermInfo(&postings), bm25(scorer), boost(1.0f) {
+      if (!needsScores()) traits |= IS_CONSTANT_SCORING;
+    }
+
+    bool docsReady(size_t segment) const { return !cachedTermInfo || (cachedTermInfo->available(segment) & TERM_DOCS); }
+
     // The default saturation pivot is the weight whose code is the term's mean
     // code over the reader's segments, as Lucene's computePivotFeatureValue.
-    const luxir::Similarity::FeatureScorer* makeFeatureScorer(Context& context) {
+    const luxir::Similarity::FeatureScorer* makeFeatureScorer(Context& context, const TermQuery& query) {
       using Fn = luxir::Similarity::FeatureFunction::Kind;
       auto fn = query.getFeature();
       if (fn.kind == Fn::LINEAR) {
@@ -284,13 +295,13 @@ public:
 
       if (sparse) {
         return targetPool.make<TermQuery::Scorer>(targetPool, *docsEnum, nullptr, featureScorer, boost,
-                                                  query.shouldUseFrontierBound());
+                                                  frontierBound);
       }
 
       auto [normsReader, simScorer] = bm25.at(targetPool, segment, *cachedFieldInfo);
       return targetPool.make<TermQuery::Scorer>(targetPool, *docsEnum, normsReader,
                                                 simScorer, boost,
-                                                query.shouldUseFrontierBound());
+                                                frontierBound);
     }
 
     // A missing term is empty under any domain; otherwise docFreq is exact
@@ -443,6 +454,8 @@ public:
       unused(executionMode);
       return targetPool.make<Supplier>(*this, segment);
     }
+
+    bool reopensCheaply() const noexcept override { return true; }
 
   };
 

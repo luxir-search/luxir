@@ -2009,6 +2009,14 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
 
 }
 
+// A streaming batch has an arena of its own.
+template <class T>
+void emitBatchMetadata(std::span<const T>& member, SearchResponse& response, std::span<const T> values) {
+  if (values.empty()) return;
+  if (response.last) member = values;
+  else std::ranges::copy(values, build::allocArray(member, values.size(), response.mr));
+}
+
 // Streams a final ranked list of (segdoc, score) pairs back to the client as
 // one or more SearchResponses.  Both TopDocsReq and FusionOp use this (via
 // emitDocsResponse below) after their own ranking is complete.  The caller's

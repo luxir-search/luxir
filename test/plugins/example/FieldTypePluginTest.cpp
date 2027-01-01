@@ -138,6 +138,18 @@ TEST_F(FieldTypePluginTest, registration) {
   EXPECT_THROW(local.add("Bad-Name", maker), std::invalid_argument);
   local.add("mine", maker);
   EXPECT_THROW(local.add("mine", maker), std::invalid_argument);
+  class IntegerOutput final : public PluginFieldType {
+  public:
+    IntegerOutput() { outputs.push_back({"cgram_", R"({"type":"int"})"}); }
+    void index(const api::Val& value, OutputSink& sink) const override { sink.add(0, value); }
+  };
+  local.add("integer_output", [](const FieldTypeContext&) { return std::make_unique<IntegerOutput>(); });
+  try {
+    local.make(api::AnalyzerComponent{.name = "integer_output", .params = {}});
+    FAIL() << "declared a reserved output label";
+  } catch (const std::invalid_argument& e) {
+    EXPECT_TRUE(std::string_view(e.what()).contains("reserved for generated fields")) << e.what();
+  }
   local.freeze();
   EXPECT_THROW(local.add("later", maker), std::logic_error);
 }
@@ -315,6 +327,21 @@ TEST_F(FieldTypePluginTest, missingTypeWarnsOnLoad) {
   auto result = add(helper, {R"({"id":"1","p":{"a":1,"b":2}})", R"({"id":"2","title":"t"})"});
   ASSERT_EQ(1, result.total_errors);
   EXPECT_EQ("unavailable_field_type", result.errors[0].code);
+}
+
+// The word pairs of a text field are not data of the plugin type beside it.
+TEST_F(FieldTypePluginTest, commonGramsDoNotGuardChanges) {
+  auto text = [](int scale) {
+    return std::format(R"({{"fields":{{"p":{{"type":"text","common_grams":100,"ignore_malformed":true,
+        "plugin_type":{{"name":"example_pair","params":{{"scale":{}}}}}}}}}}})", scale);
+  };
+  CollectionHelper helper(*LuxirTest::luxirNode, "ft_grams");
+  setSchema(helper, text(1));
+  ASSERT_EQ(0, add(helper, {R"({"id":"1","p":"red fox"})"}).total_errors);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_TRUE(reader->hasPhysicalField("p__cgram_"));
+  EXPECT_FALSE(reader->hasPhysicalField("p__a"));
+  setSchema(helper, text(2));
 }
 
 // The definitions a field's data was written with persist with the schema.

@@ -174,13 +174,13 @@ template <class Visit>
 bool visitSimilar(MemPool& pool, TermsEnum& te, const TermHeads* table, const SimilarPattern& pattern,
                   ScanAllowance* allowance, Visit&& visit) {
   if (te.numTerms() == 0) return true;
-  bool exact = pattern.maxEdits() == 0;
+  bool exact = pattern.maxEdits() == 0 && !pattern.ignoresCase();
   if (exact && pattern.isPrefix()) return similar::visitExactBeginning(te, pattern, allowance, visit);
   if (exact && allowance == nullptr) {
     if (te.seek(pattern.getText())) visit(SimilarRange{te.ord(), te.ord() + 1, 0});
     return true;
   }
-  if (table != nullptr && TermHeads::helps(pattern)) {
+  if (table != nullptr && !pattern.ignoresCase() && TermHeads::helps(pattern)) {
     return similar::visitHeads(te, *table, pattern, allowance, visit);
   }
   FuzzySeekEnum walk(pool, te, pattern);

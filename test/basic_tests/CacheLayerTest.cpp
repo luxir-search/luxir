@@ -182,23 +182,30 @@ TEST(CacheLayerConfigurationTest, HeadroomOptionsExposeTheEffectiveGapAndForcedR
   }
 }
 
-TEST(CacheLayerConfigurationTest, MergeGapOptionReachesTheCacheAndLocalSourcesDeclareNoGap) {
-  auto path = std::filesystem::temp_directory_path() / ("luxir-cache-gap-" + newUuid());
+TEST(CacheLayerConfigurationTest, ReadOptionsReachTheCacheAndTheFsReadPool) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-cache-read-" + newUuid());
   auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
   {
     auto config = cachedConfig("fs", path.string());
     CLI::App app; config.addOptions(app);
-    app.parse("--store.option cache.merge-gap-bytes=1MiB");
+    app.parse("--store.option cache.max-read-bytes=64KiB --store.option cache.merge-amplification=2"
+              " --store.option cache.merge-gap-bytes=1MiB --store.option cache.io-threads=2");
     LuxirNode node(config, LuxirNode::Mode::PULL);
     populate(node);
     query(node, CollectionId::of("main"));
-    EXPECT_NE(std::string::npos, node.collections().storage().describe().find("merge-gap-bytes=1048576]"));
+    EXPECT_NE(std::string::npos, node.collections().storage().describe().find(
+        "max-read-bytes=65536,merge-amplification=2,merge-gap-bytes=1048576,io-threads=2]"));
     auto dir = node.getCollection("main")->getShard()->getDirectory();
-    EXPECT_EQ(0u, dir->openSource("STATE")->shape().gapBytes);  // Local reads keep the ratio alone.
+    auto source = dir->openSource("STATE");
+    EXPECT_EQ(2u, source->shape().concurrency);
+    EXPECT_EQ(0u, source->shape().gapBytes);  // Local reads keep the ratio alone.
   }
-  auto config = cachedConfig();
-  config.store.options["cache"]["merge-gap-bytes"] = "2GiB";
-  EXPECT_THROW((LuxirNode(config, LuxirNode::Mode::PULL)), std::invalid_argument);
+  for (auto [key, value] : {std::pair{"max-read-bytes", "0"}, {"max-read-bytes", "2GiB"}, {"merge-amplification", "0.5"},
+                            {"merge-gap-bytes", "2GiB"}, {"io-threads", "0"}}) {
+    auto config = cachedConfig();
+    config.store.options["cache"][key] = value;
+    EXPECT_THROW((LuxirNode(config, LuxirNode::Mode::PULL)), std::invalid_argument) << key << "=" << value;
+  }
 }
 
 TEST(CacheLayerConfigurationTest, PinLimitIsConfiguredSeparatelyFromHeapAndStorageLimits) {

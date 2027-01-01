@@ -11,8 +11,10 @@
 #include <stdint.h>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 #include "luxir/util/luxir_util.h"
+#include "luxir/util/automaton/CaseAlternates.h"
 
 namespace luxir {
 
@@ -129,13 +131,23 @@ inline int encode(uint32_t u, uint8_t* out) {
 
 } // namespace fuzzy_units
 
+struct LevenshteinLimits {
+  // Indexed by the number of pattern units consumed, including position zero.
+  std::span<const uint8_t> positions;
+  // A zero leaves the position unmarked.
+  std::span<const uint8_t> ends;
+  // All copies of a dictionary automaton report to the same scan.
+  int* reach = nullptr;
+};
+
 // Banded Levenshtein automaton for maxEdits <= 2 over code-point units, with
 // optional transpositions (optimal string alignment: an adjacent swap is one
 // edit, as in Lucene's LevenshteinAutomata(withTranspositions)). It is driven
 // one byte at a time: the bytes of an unfinished UTF-8 sequence wait in the
 // state and the distance rows advance only when a unit completes. Bytes still
 // waiting when the term ends count as invalid units.
-class LevenshteinAutomaton final {
+template <bool Limited>
+class BasicLevenshteinAutomaton final {
 public:
   static constexpr int DEAD = -1;
 
@@ -156,6 +168,14 @@ private:
   int n;
   bool prefixMode;
   bool transpositions;
+  bool caseless;
+  struct NoLimits {};
+  [[no_unique_address]] std::conditional_t<Limited, LevenshteinLimits, NoLimits> limits;
+
+  int positionLimit(int i) const {
+    if constexpr (Limited) return limits.positions[(size_t)i];
+    return k;
+  }
 
   uint8_t dead() const { return (uint8_t)(k + 1); }
 
@@ -191,7 +211,13 @@ private:
     if (i < 0 || i > n) return;
     int idx = index(s, i);
     if (idx < 0 || idx > 2 * k) return;
-    s.cells[idx] = clamp(v);
+    if constexpr (Limited) {
+      bool live = v <= positionLimit(i);
+      s.cells[idx] = live ? (uint8_t)v : dead();
+      if (live && limits.reach && i > *limits.reach) *limits.reach = i;
+    } else {
+      s.cells[idx] = clamp(v);
+    }
   }
 
   int minCell(const State& s) const {
@@ -202,12 +228,20 @@ private:
 
   // Every unit keeps the state live: no need to know which.
   bool wideOpen(const State& s) const {
+    if constexpr (Limited) {
+      for (int i = std::max(0, (int)s.j - k); i <= std::min(n, (int)s.j + k); i++) {
+        int v = cell(s, i);
+        if (v < positionLimit(i) || (i < n && v < positionLimit(i + 1))) return true;
+      }
+      return false;
+    }
     return s.prefixMatched || minCell(s) < k;
   }
 
   // Advance the distance rows by one complete unit.
   State consume(const State& s, uint32_t c) const {
     assert(s.j < UINT16_MAX);
+    if (caseless) c = automaton::simpleCaseFold(c);
     State d;
     d.last = c;
     d.j = (uint16_t)(s.j + 1);
@@ -229,7 +263,13 @@ private:
         int del = cell(d, i - 1) + 1;
         v = std::min({sub, ins, del});
         if (transpositions && i >= 2 && c == query[i - 2] && s.last == query[i - 1]) {
-          v = std::min(v, prevCell(s, i - 2) + 1);
+          int swap = prevCell(s, i - 2) + 1;
+          // A swap spends its edit before the second position is reached.
+          if constexpr (Limited) {
+            if (swap <= positionLimit(i - 1)) v = std::min(v, swap);
+          } else {
+            v = std::min(v, swap);
+          }
         }
       }
       setCell(d, i, v);
@@ -267,14 +307,28 @@ private:
   // a query unit at a cell already at k, or the second half of a swap.
   template <typename F>
   LUXIR_INLINE void forEachLiveUnit(const State& s, F&& f) const {
+    auto emit = [&](uint32_t u) {
+      if (caseless && u <= 0x10ffff) {
+        auto alternates = automaton::caseAlternates((int32_t)u);
+        if (!alternates.empty()) {
+          for (int32_t alternate : alternates) f((uint32_t)alternate);
+          return;
+        }
+      }
+      f(u);
+    };
     int lo = std::max(0, (int)s.j - k);
     int hi = std::min(n - 1, (int)s.j + k);
     for (int i = lo; i <= hi; i++) {
-      if (cell(s, i) == k) f(query[i]);
+      if constexpr (Limited) {
+        if (cell(s, i) <= positionLimit(i + 1)) emit(query[i]);
+      } else {
+        if (cell(s, i) == k) emit(query[i]);
+      }
     }
     if (!transpositions || s.j == 0) return;
     for (int i = std::max(2, (int)s.j + 1 - k); i <= std::min(n, (int)s.j + 1 + k); i++) {
-      if (query[i - 1] == s.last && prevCell(s, i - 2) < k) f(query[i - 2]);
+      if (query[i - 1] == s.last && prevCell(s, i - 2) < positionLimit(i - 1)) emit(query[i - 2]);
     }
   }
 
@@ -291,9 +345,8 @@ private:
     return answer;
   }
 
-  // The next byte either continues the waiting sequence toward a live unit,
-  // or breaks it (the waiting bytes settle as invalid units) and begins a new
-  // unit from there.
+  // Try completing the waiting sequence and settling its bytes as invalid units.
+  // A continuation can still be invalid if the sequence remains unfinished.
   LUXIR_NOINLINE int nextLivePending(const State& s, int b0) const {
     uint8_t lo, hi;
     fuzzy_units::continuationRange(s.pending[0], (int)s.pendingLen, lo, hi);
@@ -313,7 +366,7 @@ private:
     }
     State settled = flush(s);
     int other = nextLiveSettled(settled, b0);
-    if (other != DEAD && other >= (int)lo && other <= (int)hi) {
+    if (other >= (int)lo && other <= (int)hi && (int)s.pendingLen + 1 == fuzzy_units::sequenceLength(s.pending[0])) {
       other = nextLiveSettled(settled, (int)hi + 1);
     }
     if (other != DEAD && (answer == DEAD || other < answer)) answer = other;
@@ -343,11 +396,20 @@ private:
 public:
   // `query` holds the n units of the fuzzy term and must outlive the
   // automaton and its copies.
-  LevenshteinAutomaton(std::span<const uint32_t> query, int maxEdits,
-                       bool prefixMode = false, bool transpositions = true)
+  BasicLevenshteinAutomaton(std::span<const uint32_t> query, int maxEdits,
+                            bool prefixMode = false, bool transpositions = true, bool caseless = false)
+    requires (!Limited)
     : query(query.data()), k(maxEdits), n((int)query.size()), prefixMode(prefixMode),
-      transpositions(transpositions) {
+      transpositions(transpositions), caseless(caseless) {
     assert(k >= 0 && k <= 2);
+  }
+
+  BasicLevenshteinAutomaton(std::span<const uint32_t> query, int maxEdits, LevenshteinLimits limits)
+    requires Limited
+    : query(query.data()), k(maxEdits), n((int)query.size()), prefixMode(false),
+      transpositions(true), caseless(true), limits(limits) {
+    assert(k >= 1 && k <= 2);
+    assert(limits.positions.size() == query.size() + 1 && limits.ends.size() == limits.positions.size());
   }
 
   State start() const {
@@ -383,12 +445,27 @@ public:
 
   bool isMatch(const State& s) const {
     if (s.pendingLen != 0) [[unlikely]] return isMatch(flush(s));
+    if constexpr (Limited) {
+      for (int i = std::max(0, (int)s.j - k); i <= std::min(n, (int)s.j + k); i++) {
+        if (limits.ends[(size_t)i] && cell(s, i) <= limits.ends[(size_t)i]) return true;
+      }
+      return false;
+    }
     return prefixMode ? s.prefixMatched : cell(s, n) <= k;
   }
 
-  int matchDistance(const State& s) const {
+  int matchDistance(const State& s) const requires (!Limited) {
     if (s.pendingLen != 0) [[unlikely]] return matchDistance(flush(s));
     return prefixMode ? (int)s.bestPrefixDist : cell(s, n);
+  }
+
+  template <typename Visit>
+  void visitMatches(const State& state, Visit&& visit) const requires Limited {
+    auto s = state.pendingLen == 0 ? state : flush(state);
+    for (int i = std::max(0, (int)s.j - k); i <= std::min(n, (int)s.j + k); i++) {
+      int distance = cell(s, i);
+      if (limits.ends[(size_t)i] && distance <= limits.ends[(size_t)i]) visit(i, distance);
+    }
   }
 
   // Units in the bytes stepped so far, waiting bytes counted one each.
@@ -407,5 +484,8 @@ public:
   }
 
 };
+
+using LevenshteinAutomaton = BasicLevenshteinAutomaton<false>;
+using LimitedLevenshteinAutomaton = BasicLevenshteinAutomaton<true>;
 
 } // namespace luxir

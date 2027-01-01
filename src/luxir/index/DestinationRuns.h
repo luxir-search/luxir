@@ -1,16 +1,18 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <memory_resource>
 #include "luxir/store/SortedScratchRanges.h"
 
 namespace luxir {
 
-// Headers carry a destination and an offset used only in the resident batch.
+// Headers carry an ordering key and may hold an offset used only in the resident batch.
 // A sealed range stores the projected header immediately followed by its body.
-template<class Record, size_t width = sizeof(Record)>
+template<class Record, size_t width = sizeof(Record), auto key = &Record::dest, class Order = std::nullptr_t>
 class DestinationRuns {
 public:
   struct Plan {
+    static constexpr size_t GROW_RESIDENT = SIZE_MAX;  // The record allocator admits each growth.
     size_t rows, bodyBytes, ranges, readWorkspace, writeBytes;
 
     static Plan make(size_t count, size_t bytes, size_t rowLimit, size_t byteLimit, bool resident,
@@ -35,19 +37,25 @@ public:
 private:
   std::string_view consumer;
   Plan plan;
-  std::vector<Record> records;
+  std::pmr::vector<Record> records;
   std::vector<char> bodies;
   SortedScratchRanges ranges;
   ScratchBytes file;
   size_t index = 0;
+  [[no_unique_address]] Order order;
 
-  static bool less(const char* a, const char* b) {
-    int32_t x, y;
-    memcpy(&x, a, sizeof(x));
-    memcpy(&y, b, sizeof(y));
-    return x < y;
+  static Record load(const char* bytes) {
+    Record record{};
+    memcpy(&record, bytes, width);
+    return record;
   }
-  void sort() { std::ranges::sort(records, {}, &Record::dest); }
+  static bool less(const char* a, const char* b) {
+    return std::invoke(key, load(a)) < std::invoke(key, load(b));
+  }
+  void sort() {
+    if constexpr (std::is_same_v<Order, std::nullptr_t>) std::ranges::sort(records, {}, key);
+    else order(records);
+  }
   void writeRun(auto emit) {
     if (ranges.size() >= plan.ranges)
       throw ResourceExhaustedError(std::format("{} requires at least {} runs; permitted fan-in is {}",
@@ -72,9 +80,10 @@ private:
   }
 
 public:
-  DestinationRuns(const std::filesystem::path& path, Plan plan, std::string_view consumer)
-      : consumer(consumer), plan(plan), file(path, 0, plan.writeBytes) {
-    records.reserve(plan.rows);
+  DestinationRuns(const std::filesystem::path& path, Plan plan, std::string_view consumer,
+                  std::pmr::memory_resource* memory = std::pmr::new_delete_resource(), Order order = {})
+      : consumer(consumer), plan(plan), records(memory), file(path, 0, plan.writeBytes), order(std::move(order)) {
+    if (plan.rows != Plan::GROW_RESIDENT) records.reserve(plan.rows);
     bodies.reserve(plan.bodyBytes);
     ranges.reserve(plan.ranges);
   }
@@ -100,29 +109,32 @@ public:
     }
   }
   void finish(auto sealed) {
-    if (plan.ranges) {
+    if (ranges.size()) {
       flush();
-      std::vector<Record>().swap(records);
+      std::pmr::vector<Record>(records.get_allocator()).swap(records);
       std::vector<char>().swap(bodies);
       file.finish();
       sealed(file);
-      if (ranges.size()) ranges.open(file, width, std::min<size_t>(4096, plan.readWorkspace / ranges.size()), less);
+      ranges.open(file, width, std::min<size_t>(4096, plan.readWorkspace / ranges.size()), less);
     } else sort();
   }
-  Record head() const {
-    if (!plan.ranges) return records.at(index);
-    Record r{};
-    memcpy(&r, ranges.head(), width);
-    return r;
+  void rewind() {
+    if (ranges.size()) ranges.rewindContiguous(less);
+    else index = 0;
   }
-  bool empty() const { return plan.ranges ? ranges.empty() : index == records.size(); }
+  Record head() const {
+    return ranges.size() ? load(ranges.head()) : records.at(index);
+  }
+  bool empty() const { return ranges.size() ? ranges.empty() : index == records.size(); }
   size_t runCount() const { return ranges.size(); }
   uint64_t scratchBytes() const { return file.size(); }
+  // Fixed-width records with no payloads.
+  uint64_t fixedRecordCount() const { return ranges.size() ? file.size() / width : records.size(); }
 
   void pop(auto consume) {
     auto r = head();
     size_t length = r.payloadBytes();
-    if (plan.ranges) ranges.pop(length, consume, less);
+    if (ranges.size()) ranges.pop(length, consume, less);
     else {
       if constexpr (requires { r.offset; })
         if (length) consume(std::span<const char>(bodies.data() + r.offset, length));

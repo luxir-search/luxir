@@ -202,6 +202,8 @@ public:
   bool exclusive() const override { return mode == Mode::EXCLUSIVE && lock.has_value(); }
   bool sharedReads() override { return mode == Mode::SHARED; }
   std::string diskPath() const override { return basePath.string(); }
+  // Threads of the positional read pool, before the first source is opened.
+  void setReadThreads(uint32_t count) { reads->setThreads(count); }
   // This node's private root, or empty when the factory does not own it.
   std::string nodePrivatePath() const { return unowned ? std::string() : privatePath.string(); }
   std::shared_ptr<Directory> directory(StorageRoot root, std::string_view relative, ViewOptions options = {}) override {

@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "luxir/api/build.h"
+#include "luxir/reader/LevenshteinAutomaton.h"
 #include "luxir/util/Cursor.h"
 
 namespace luxir {
@@ -55,16 +56,6 @@ class InputParser {
   std::string buf;  // the token or phrase being read, without escapes
   std::vector<Unit> units;
 
-  // Whether a '(' is closed depends on the quotes behind it (a ')' inside "..."
-  // closes nothing), and what a quote does depends on whether that '(' opens a
-  // group.  So each '(' is taken for a group until the end of the input proves
-  // that nothing closes it; the input then reads again with it as an extraneous
-  // character.  Two or three reads are enough for almost everything.  Input that
-  // is made to need more than MAX_READS loses all its groups.
-  static constexpr int MAX_READS = 8;
-  std::vector<size_t> open;   // the '(' read and not closed so far
-  std::vector<bool> ignored;  // by position: a '(' that nothing closes
-
 public:
   InputParser(std::string_view q, std::pmr::memory_resource& arena, SimpleQuerySyntax syntax)
       : syntax(syntax), arena(arena), cur(q) {
@@ -83,17 +74,8 @@ public:
       add({.kind = Kind::ALL, .raw = {first, first + 1}});
       return std::move(units);
     }
-    for (int reads = 1;; reads++) {
-      readRange(0);
-      if (open.empty()) return std::move(units);
-      ignored.resize(cur.size());
-      for (size_t paren : open) ignored[paren] = true;
-      if (reads + 1 == MAX_READS) ignored.assign(cur.size(), true);
-      open.clear();
-      units.clear();
-      dropWaiting();
-      cur.seek(first);
-    }
+    readRange(0);
+    return std::move(units);
   }
 
 private:
@@ -119,50 +101,57 @@ private:
                                                 : api::build::arenaStr(arena, buf);
   }
 
-  // Reads the whole input, or a group up to its ')'.  Returns whether it holds a
-  // unit that says something, as anything with a name: does.
+  // Reads the whole input, or a group up to its ')' or the end of the input.
+  // Returns whether it holds a unit that says something, as anything with a name: does.
   //
   // '+' '-' '|' are operators only at a clause boundary: the start of the
   // range, just after whitespace, or just after an opening '('.  Anywhere
   // else they are ordinary term bytes (see tokenFinished), so `+foo`/`-foo`
   // is a modifier but `a+b`/`c++`/`a|b` is one literal token, and only the
-  // FIRST leading sign is a modifier (`+-foo` = require the term "-foo").
-  // A quote opens a phrase at a boundary OR right after that one sign
-  // (-"a b" prohibits the phrase); anywhere else it is a term byte.
+  // FIRST leading sign is a modifier (`+-foo` = require the term "-foo"). One
+  // sign can also follow a boundary '|'. A quote opens a phrase at a boundary
+  // or after either operator (-"a b" prohibits the phrase).
   // Several '|' in a row are one.
   // Whitespace re-opens a boundary and drops a sign that never reached a unit.
   bool readRange(int depth) {
-    size_t outside = open.size();
+    size_t open = 0;  // excess '(' take their own ')' before the containing group can close
     bool any = false;
     bool atBoundary = true;
-    bool afterOp = false;  // one operator consumed; a value may follow
+    bool afterPipe = false;
+    bool afterSign = false;
     while (!cur.atEnd()) {
       size_t pos = cur.position();
       char c = cur.peek();
-      bool quoteOpens = std::exchange(afterOp, false) || atBoundary;
-      if (atBoundary && (c == '+' || c == '-' || c == '|')) {
+      bool signOpens = std::exchange(afterPipe, false) || atBoundary;
+      bool quoteOpens = std::exchange(afterSign, false) || signOpens;
+      if ((atBoundary && c == '|') || (signOpens && (c == '+' || c == '-'))) {
         if (c == '|') {
           while (cur.peekAt(1) == '|') cur.advance();
           add({.kind = Kind::PIPE, .raw = {pos, cur.position() + 1}});
+          afterPipe = true;
         } else {
           sign = c == '+' ? Sign::REQUIRED : Sign::PROHIBITED;
           waitingStart = pos;
+          afterSign = true;
         }
         cur.advance();
         atBoundary = false;
-        afterOp = true;
         continue;
       }
       if (c == '(') {
         // An extraneous '(' and a group without content leave the boundary
         // as it was.
-        if (readGroup(depth)) {
+        if (!canOpenGroup(depth)) {
+          open++;
+          cur.advance();
+          add({.kind = Kind::TOO_DEEP, .raw = {pos, cur.position()}});
+        } else if (readGroup(depth)) {
           any = true;
           atBoundary = false;
         }
       } else if (c == ')') {
         // Extraneous, or of a '(' beyond the depth limit: neutral for the boundary
-        if (open.size() > outside) open.pop_back();
+        if (open > 0) open--;
         else if (depth > 0) break;
         cur.advance();
       } else if (size_t quote = quoteOpens ? quoteLen(cur, c) : 0) {
@@ -172,7 +161,7 @@ private:
         cur.advance(n);
         atBoundary = true;
       } else {
-        any |= readToken(depth);
+        any |= readToken(depth, quoteOpens);
         if (!groupHead.empty()) continue;
         atBoundary = false;
       }
@@ -184,33 +173,18 @@ private:
   // At '('.  Returns whether a group with content was read.
   bool readGroup(int depth) {
     size_t start = cur.position();
-    bool group = atGroup(depth);
     cur.advance();
-    if (isIgnored(start)) return false;
-    open.push_back(start);
-    if (!group) {
-      add({.kind = Kind::TOO_DEEP, .raw = {start, start + 1}});
-      return false;
-    }
     size_t at = units.size();
     add({.kind = Kind::GROUP, .raw = {start, start}, .head = groupHead});
     bool any = readRange(depth + 1) || !units[at].head.empty();
-    if (cur.atEnd()) return any;  // not closed: the input reads again
     units[at].value = {start + 1, cur.position()};
     units[at].members = units.size() - at - 1;
-    cur.advance();
+    cur.consume(')');
     units[at].raw.end = cur.position();
-    open.pop_back();
     return any;
   }
 
-  bool isIgnored(size_t paren) const { return !ignored.empty() && ignored[paren]; }
-
-  // Whether readGroup() will find a group at the cursor.
-  bool atGroup(int depth) const {
-    if (cur.atEnd() || cur.peek() != '(' || isIgnored(cur.position())) return false;
-    return depth + 1 < SIMPLE_QUERY_LEVELS || cur.peekAt(1) == ')';
-  }
+  static bool canOpenGroup(int depth) { return depth + 1 < SIMPLE_QUERY_LEVELS; }
 
   // At a quote that may open a phrase.
   bool readPhrase(size_t opening) {
@@ -226,6 +200,7 @@ private:
   // quote without a partner has the rest of the input, or is extraneous: the
   // cursor then stands after it, and what follows reparses as tokens.
   std::optional<Unit> readQuoted(size_t opening) {
+    size_t quoteStart = cur.position();
     cur.advance(opening);
     size_t start = cur.position();
     buf.clear();
@@ -239,6 +214,7 @@ private:
       if (size_t closing = escaped ? 0 : quoteLen(cur, c)) {
         Unit phrase{.kind = Kind::PHRASE, .value = {start, cur.position()}, .text = readSince(start)};
         cur.advance(closing);
+        phrase.quote = {quoteStart, cur.position()};
         if (cur.consume('~')) readSlop(phrase);
         return phrase;
       }
@@ -246,7 +222,8 @@ private:
       buf.push_back(c);
     }
     if (syntax.searchBox) {
-      return Unit{.kind = Kind::PHRASE, .openQuote = true, .value = {start, cur.position()}, .text = readSince(start)};
+      return Unit{.kind = Kind::PHRASE, .openQuote = true, .value = {start, cur.position()},
+                  .quote = {quoteStart, cur.position()}, .text = readSince(start)};
     }
     cur.seek(start);
     return std::nullopt;
@@ -299,24 +276,25 @@ private:
     return scan.atEnd() || tokenFinished(scan);
   }
 
-  // After the '~' of a word.  A number no int can hold counts as 0.
+  // After the '~' of a word. Filters can only take a zero that was typed.
   std::optional<int32_t> readEdits() {
     std::string_view digits = restOfToken();
     if (digits.empty()) return std::nullopt;
     int32_t edits = 0;
     auto [last, error] = std::from_chars(digits.data(), digits.data() + digits.size(), edits);
-    return error == std::errc() ? edits : 0;
+    return error == std::errc() ? edits : -1;
   }
 
   // Whether the sign before the token in buf is a '-' of the token itself.
   bool minusIsText() const {
     if (!syntax.searchBox || sign != Sign::PROHIBITED) return false;
-    return waitingStart == first || (buf[0] >= '0' && buf[0] <= '9');
+    auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    return waitingStart == first || digit(buf[0]) || (buf[0] == '.' && buf.size() > 1 && digit(buf[1]));
   }
 
   // Returns whether the token says something.  The name: of a group does not
   // yet: it waits for the group.
-  bool readToken(int depth) {
+  bool readToken(int depth, bool quoteOpens) {
     size_t start = cur.position();
     size_t valueStart = start;
     size_t headSize = 0;  // in buf, up to and including the first unescaped ':'
@@ -325,6 +303,8 @@ private:
     bool escaped = false;
     bool star = false;
     bool fuzzy = false;
+    bool dot = false;
+    Unit::RangeSyntax tokenRange, valueRange;
     buf.clear();
     while (!cur.atEnd()) {
       char c = cur.peek();
@@ -332,6 +312,8 @@ private:
         if (c == '\\') {
           escaped = true;
           star = false;
+          dot = false;
+          tokenRange.lastStar = valueRange.lastStar = false;
           cur.advance();
           continue;
         }
@@ -360,12 +342,27 @@ private:
         }
         star = c == '*' && !buf.empty();
       }
+      auto markRange = [&](Unit::RangeSyntax& marks, size_t begin) {
+        using Comparison = Unit::RangeSyntax::Comparison;
+        marks.lastStar = !escaped && c == '*';
+        if (buf.size() == begin) {
+          marks.firstStar = marks.lastStar;
+          if (!escaped && c == '>') marks.comparison = cur.peekAt(1) == '=' ? Comparison::GTE : Comparison::GT;
+          if (!escaped && c == '<') marks.comparison = cur.peekAt(1) == '=' ? Comparison::LTE : Comparison::LT;
+        } else if (!escaped && c == '.' && dot && marks.separator == Unit::RangeSyntax::NO_SEPARATOR) {
+          marks.separator = buf.size() - begin - 1;
+          marks.separatorAt = cur.position() - 1;
+        }
+      };
+      markRange(tokenRange, 0);
+      if (headSize > 0 && buf.size() >= headSize) markRange(valueRange, headSize);
+      dot = !escaped && c == '.';
       escaped = false;
       buf.push_back(c);
       cur.advance();
     }
     if (buf.empty()) return false;
-    if (headSize == buf.size() && !quoteDropped && atGroup(depth)) {
+    if (headSize == buf.size() && !quoteDropped && cur.peek() == '(' && canOpenGroup(depth)) {
       groupHead = readSince(start);
       waitingStart = std::min(waitingStart, start);
       return false;
@@ -380,10 +377,11 @@ private:
     if (minus && headSize == 0) {
       start = valueStart = waitingStart;
       buf.insert(buf.begin(), '-');
+      if (tokenRange.separator != Unit::RangeSyntax::NO_SEPARATOR) tokenRange.separator++;
       dropWaiting();
     }
 
-    Unit unit{.kind = Kind::WORD, .minusUnlessNamed = minus && headSize > 0,
+    Unit unit{.kind = Kind::WORD, .minusUnlessNamed = minus && headSize > 0, .quoteCanOpen = quoteOpens,
               .value = {valueStart, cur.position()}, .token = readSince(start)};
     if (fuzzy) {
       unit.kind = Kind::FUZZY;
@@ -398,6 +396,8 @@ private:
     unit.raw = {start, cur.position()};
     unit.head = unit.token.substr(0, headSize);
     unit.text = unit.token.substr(headSize);
+    unit.tokenRange = tokenRange;
+    unit.valueRange = valueRange;
     add(unit);
     return true;
   }
@@ -452,6 +452,42 @@ bool typeableName(std::string_view name) {
     if (std::string_view("*:()\\").contains(c) || quoteLen(scan, c) || scan.wsLen() > 0) return false;
   }
   return true;
+}
+
+size_t typedValuePrefixBytes(std::string_view raw) {
+  size_t size = 0;
+  bool escaped = false;
+  for (char c : raw) {
+    escaped = !escaped && c == '\\';
+    if (!escaped) size++;
+  }
+  return size;
+}
+
+bool canQuoteTypedValue(std::string_view value) {
+  if (value.empty()) return false;
+  for (size_t i = 0; i < value.size();) {
+    const int width = fuzzy_units::sequenceAt(value, i);
+    if (width == 0) return false;
+    const auto lead = (uint8_t)value[i];
+    if (lead < 0x20 || lead == 0x7f || (lead == 0xc2 && (uint8_t)value[i + 1] < 0xa0)) return false;
+    i += (size_t)width;
+  }
+  return true;
+}
+
+std::string quoteTypedValue(std::string_view value) {
+  std::string quoted;
+  quoted.reserve(value.size() + 2);
+  quoted.push_back('"');
+  Cursor scan(value);
+  for (; !scan.atEnd(); scan.advance()) {
+    char c = scan.peek();
+    if (c == '\\' || quoteLen(scan, c)) quoted.push_back('\\');
+    quoted.push_back(c);
+  }
+  quoted.push_back('"');
+  return quoted;
 }
 
 SimpleQueryInput parseSimpleQueryInput(std::string_view q, std::pmr::memory_resource& arena,

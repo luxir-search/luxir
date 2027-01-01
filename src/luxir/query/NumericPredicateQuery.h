@@ -39,11 +39,11 @@
 
 namespace luxir {
 
-// Numeric predicate over the doc-order numeric column: either one inclusive
-// range or an exact sorted value set. Every numeric field type stores an
+// Numeric predicate over the doc-order numeric column: a union of inclusive
+// intervals. Every numeric field type stores an
 // order-preserving encoded int64 (INT raw, FLOAT/DOUBLE Lucene sortable bits,
 // DATE epoch units), so pruning and comparisons happen in encoded space. A
-// document matches when any value satisfies the range or set.
+// document matches when any value is in an interval.
 class NumericPredicateQuery final : public Query {
 public:
   enum class ScorerArm : uint8_t {
@@ -60,12 +60,13 @@ public:
 
 private:
   std::string_view field;
-  PointsReader::ValueRange envelope;
+  using Interval = PointsReader::ValueRange;
+  Interval envelope;
   // hi - lo, so matchesValue's range test is one subtract and one compare.
   // An empty range (hi < lo) wraps; every scorer entry point rejects it first.
   uint64_t envelopeWidth;
-  std::span<const int64_t> exactValues;
-  std::span<const PointsReader::ValueRange> exactIntervals;
+  // Empty for a single interval, which is stored in envelope.
+  std::span<const Interval> setIntervals;
   // Bit v - envelope.lo tells whether v is in the set (makeMemberBits); empty
   // for a set too wide for it, which searches its intervals.
   std::span<const uint64_t> memberBits;
@@ -75,6 +76,43 @@ private:
   // equals()/hash() ignore this: BooleanQuery dedups by equals(), and cache
   // lifetime must not change membership.
   FilterKeyScope filterKeyScope = FilterKeyScope::SEGMENT_STABLE;
+
+  // Instruction prices for testing one decoded word by interval and for
+  // testing one decoded value by the table or by interval search.
+  static constexpr double MASK_INTERVAL_WORD_INSTRUCTIONS = 32;
+  static constexpr double MEMBER_BITS_VALUE_INSTRUCTIONS = 18;
+  static constexpr double SEARCH_STEP_VALUE_INSTRUCTIONS = 12;
+  // Mapping an interval into the slots of a DICT, ALP or patched block searches
+  // its payload, which costs more than comparing the decoded values of the
+  // block with that interval. The decode is worth as much as about this many.
+  static constexpr size_t CODEC_SLOT_INTERVALS = 8;
+
+  static size_t firstInterval(std::span<const Interval> intervals, int64_t min) {
+    return (size_t)(std::lower_bound(intervals.begin(), intervals.end(), min,
+        [](const Interval& interval, int64_t value) { return interval.hi < value; })
+        - intervals.begin());
+  }
+
+  // A zone can start in a gap and can intersect more than one interval.
+  static LUXIR_NOINLINE std::span<const Interval> sliceIntervals(
+      std::span<const Interval> intervals, int64_t min, int64_t max) {
+    size_t first = firstInterval(intervals, min);
+    size_t end = max == INT64_MAX ? intervals.size()
+        : (size_t)screaming::gallopLowerBound((int64_t)first, (int64_t)intervals.size(), max + 1,
+            [&](int64_t at) { return intervals[(size_t)at].lo; });
+    return intervals.subspan(first, end - first);
+  }
+
+  static float valueMatchCost(size_t count) {
+    return count <= 1 ? 1.0f : (float)(std::bit_width(count) + 1);
+  }
+
+  bool usesRangeMasks(size_t count) const {
+    if (count <= 1) return true;
+    double valueWork = memberBits.empty() ? SEARCH_STEP_VALUE_INSTRUCTIONS * valueMatchCost(count)
+                                        : MEMBER_BITS_VALUE_INSTRUCTIONS;
+    return (double)count * MASK_INTERVAL_WORD_INSTRUCTIONS <= 64 * valueWork;
+  }
 
 public:
   bool recoverableAsPredicate() const noexcept override { return true; }
@@ -91,32 +129,33 @@ public:
     : Query(QueryKind::NUMERIC_PREDICATE), field(field), envelope{lo, hi},
       envelopeWidth((uint64_t)hi - (uint64_t)lo), filterKeyScope(filterKeyScope) {}
 
-  NumericPredicateQuery(std::string_view field,
-                        std::span<const int64_t> exactValues,
-                        std::span<const PointsReader::ValueRange> intervals,
-                        std::span<const uint64_t> memberBits = {})
+  // The intervals are nonempty, sorted, disjoint and nonadjacent.
+  NumericPredicateQuery(std::string_view field, std::span<const Interval> intervals,
+                        MemPool* pool = nullptr)
     : Query(QueryKind::NUMERIC_PREDICATE), field(field),
-      envelope{exactValues.front(), exactValues.back()},
+      envelope{intervals.front().lo, intervals.back().hi},
       envelopeWidth((uint64_t)envelope.hi - (uint64_t)envelope.lo),
-      exactValues(exactValues), exactIntervals(intervals), memberBits(memberBits) {
-    assert(exactValues.size() > 1);
-    assert(!intervals.empty());
-    assert(std::is_sorted(exactValues.begin(), exactValues.end()));
-    assert(std::adjacent_find(exactValues.begin(), exactValues.end())
-           == exactValues.end());
+      setIntervals(intervals.size() > 1 ? intervals : std::span<const Interval>()) {
+    assert(std::ranges::all_of(intervals, [](const Interval& i) { return i.lo <= i.hi; }));
+    assert(std::adjacent_find(intervals.begin(), intervals.end(), [](const Interval& a, const Interval& b) {
+      return a.hi >= b.lo || (uint64_t)b.lo - (uint64_t)a.hi == 1;
+    }) == intervals.end());
+    if (pool && hasMultipleIntervals()) memberBits = makeMemberBits(*pool, intervals);
   }
 
-  // The memberBits of a set of ascending values, none when they span more than
+  // The memberBits of a union of intervals, none when they span more than
   // MAX_MEMBER_BITS: 8 KB, which stays in the first-level cache and costs
   // little to clear beside a filter.
   static constexpr uint64_t MAX_MEMBER_BITS = 1 << 16;
-  static std::span<const uint64_t> makeMemberBits(MemPool& pool, std::span<const int64_t> values) {
-    uint64_t width = (uint64_t)values.back() - (uint64_t)values.front();
+  static std::span<const uint64_t> makeMemberBits(MemPool& pool, std::span<const Interval> intervals) {
+    uint64_t base = (uint64_t)intervals.front().lo;
+    uint64_t width = (uint64_t)intervals.back().hi - base;
     if (width >= MAX_MEMBER_BITS) return {};
     auto bits = pool.make_span_zeroed<uint64_t>((size_t)(width / 64 + 1));
-    for (int64_t value : values) {
-      uint64_t at = (uint64_t)value - (uint64_t)values.front();
-      bits[(size_t)(at / 64)] |= 1ULL << (at % 64);
+    FixedBitSet members(bits.data(), (int32_t)(width + 1));
+    for (auto interval : intervals) {
+      PointsMaterialize::setRun(members, (int32_t)((uint64_t)interval.lo - base),
+                                (int32_t)((uint64_t)interval.hi - base + 1));
     }
     return bits;
   }
@@ -125,17 +164,12 @@ public:
     const auto& rhs = static_cast<const NumericPredicateQuery&>(other);
     if (field != rhs.field
         || envelope.lo != rhs.envelope.lo || envelope.hi != rhs.envelope.hi
-        || exactValues.size() != rhs.exactValues.size()
-        || exactIntervals.size() != rhs.exactIntervals.size()
-        || !std::equal(exactValues.begin(), exactValues.end(),
-                       rhs.exactValues.begin())) {
+        || setIntervals.size() != rhs.setIntervals.size()) {
       return false;
     }
     return std::equal(
-        exactIntervals.begin(), exactIntervals.end(),
-        rhs.exactIntervals.begin(),
-        [](const PointsReader::ValueRange& a,
-           const PointsReader::ValueRange& b) {
+        setIntervals.begin(), setIntervals.end(), rhs.setIntervals.begin(),
+        [](const Interval& a, const Interval& b) {
           return a.lo == b.lo && a.hi == b.hi;
         });
   }
@@ -144,14 +178,9 @@ public:
     uint64_t value = mixHash(Query::hashImpl(), field);
     value = mixHash(value, envelope.lo);
     value = mixHash(value, envelope.hi);
-    value = mixSampledSequence(
-        value, exactValues,
-        [](uint64_t seed, int64_t exact) {
-          return mixHash(seed, exact);
-        });
     return mixSampledSequence(
-        value, exactIntervals,
-        [](uint64_t seed, const PointsReader::ValueRange& interval) {
+        value, setIntervals,
+        [](uint64_t seed, const Interval& interval) {
           seed = mixHash(seed, interval.lo);
           return mixHash(seed, interval.hi);
         });
@@ -178,29 +207,111 @@ public:
                     float multiplier) const override;
   int64_t getLo() const { return envelope.lo; }
   int64_t getHi() const { return envelope.hi; }
-  bool isExactSet() const { return !exactValues.empty(); }
-  std::span<const int64_t> getExactValues() const { return exactValues; }
-  std::span<const PointsReader::ValueRange> intervals() const {
-    return exactIntervals.empty()
-        ? std::span<const PointsReader::ValueRange>(&envelope, 1)
-        : exactIntervals;
+  bool hasMultipleIntervals() const { return !setIntervals.empty(); }
+  bool usesRangeMasks() const { return usesRangeMasks(setIntervals.size()); }
+  std::span<const Interval> intervals() const {
+    return hasMultipleIntervals() ? setIntervals : std::span<const Interval>(&envelope, 1);
   }
 
+  std::span<const Interval> intervalsIn(int64_t min, int64_t max) const {
+    if (hasMultipleIntervals()) return sliceIntervals(setIntervals, min, max);
+    return intersects(min, max) ? intervals() : std::span<const Interval>();
+  }
+
+  static NumColumnFormat::LeafMeta::RangeSummary summarize(
+      const NumColumnFormat::LeafMeta& leaves, std::span<const Interval> active) {
+    assert(!active.empty());
+    if (active.size() == 1) return leaves.summarizeRange(active.front().lo, active.front().hi);
+    return summarizeSet(leaves, active);
+  }
+
+private:
+  static NumColumnFormat::LeafMeta::RangeSummary summarizeLeaves(
+      const NumColumnFormat::LeafMeta& leaves, std::span<const Interval> active, int64_t leafCount) {
+    constexpr int64_t LEAF = NumColumnFormat::LEAF_ZONE_SIZE;
+    int64_t tail = leaves.numValues() - (leafCount - 1) * LEAF;
+    NumColumnFormat::LeafMeta::RangeSummary result;
+    int64_t interval = 0, end = (int64_t)active.size();
+    for (int64_t rank = 0; rank < leafCount; rank++) {
+      int64_t leaf = leaves.leafByMinAscending(rank);
+      auto zone = leaves.leafZone(leaf);
+      interval = screaming::gallopLowerBound(interval, end, zone.min,
+          [&](int64_t i) { return active[(size_t)i].hi; });
+      int64_t count = leaf == leafCount - 1 ? tail : LEAF;
+      if (interval == end || active[(size_t)interval].lo > zone.max) {
+        result.outside += count;
+      } else if (active[(size_t)interval].lo <= zone.min && zone.max <= active[(size_t)interval].hi) {
+        result.insideLower += count;
+      }
+    }
+    result.insideUpper = result.insideLower;
+    return result;
+  }
+
+  static LUXIR_NOINLINE NumColumnFormat::LeafMeta::RangeSummary summarizeSet(
+      const NumColumnFormat::LeafMeta& leaves, std::span<const Interval> active) {
+    int64_t leafCount = leaves.numLeafZones();
+    if (leafCount == 0) return {};
+    // If the band common to all leaves contains both a matchable and a
+    // nonmatchable value, every leaf crosses the predicate.
+    int64_t commonMin = leaves.leafZone(leaves.leafByMinAscending(leafCount - 1)).min;
+    int64_t commonMax = leaves.leafZone(leaves.leafByMaxDescending(leafCount - 1)).max;
+    if (commonMin <= commonMax) {
+      size_t first = firstInterval(active, commonMin);
+      if (first < active.size() && active[first].lo <= commonMax
+          && (active[first].lo > commonMin || active[first].hi < commonMax)) return {};
+    }
+
+    // A range summary makes four boundary searches. Once those would probe
+    // more zones than a sweep reads, use the minimum index to visit each leaf
+    // once and keep a forward cursor in the intervals.
+    size_t probes = 4 * std::bit_width((uint64_t)leafCount);
+    if (active.size() > (size_t)leafCount / probes) return summarizeLeaves(leaves, active, leafCount);
+
+    auto envelope = leaves.summarizeRange(active.front().lo, active.back().hi);
+    int64_t possible = 0;
+    int64_t maxPossible = leaves.numValues() - envelope.outside;
+    NumColumnFormat::LeafMeta::RangeSummary result;
+    for (auto interval : active) {
+      auto part = leaves.summarizeRange(interval.lo, interval.hi);
+      // Inside populations are disjoint. A crossing leaf can be possible for
+      // several intervals, so the envelope still bounds the possible total.
+      possible += std::min(maxPossible - possible, leaves.numValues() - part.outside);
+      result.insideLower += part.insideLower;
+      result.insideUpper += std::min(maxPossible - result.insideUpper, part.insideUpper);
+    }
+    result.outside = leaves.numValues() - possible;
+    return result;
+  }
+
+  static LUXIR_INLINE bool matchesIntervals(std::span<const Interval> intervals, int64_t value) {
+    // The first interval to end at or after value, or the last one. Neither
+    // the search nor its test branches on the value, which a scan mispredicts.
+    const Interval* found = intervals.data();
+    for (size_t size = intervals.size(); size > 1;) {
+      size_t half = size / 2;
+      found += half * (size_t)(found[half - 1].hi < value);
+      size -= half;
+    }
+    return (uint64_t)value - (uint64_t)found->lo <= (uint64_t)found->hi - (uint64_t)found->lo;
+  }
+
+public:
   // The range test is inlined into every per-value loop; the exact-set
   // search stays out of line. One unsigned compare: a short-circuit lower
   // bound mispredicts on about half the values of an interior range.
   LUXIR_INLINE bool matchesValue(int64_t value) const {
-    if (exactValues.empty()) {
+    if (!hasMultipleIntervals()) {
       return (uint64_t)value - (uint64_t)envelope.lo <= envelopeWidth;
     }
-    return matchesExact(value);
+    return matchesSet(value);
   }
 
   LUXIR_INLINE bool inEnvelope(int64_t value) const {
     return (uint64_t)value - (uint64_t)envelope.lo <= envelopeWidth;
   }
 
-  LUXIR_NOINLINE bool matchesExact(int64_t value) const {
+  LUXIR_NOINLINE bool matchesSet(int64_t value) const {
     if (!memberBits.empty()) {
       uint64_t at = (uint64_t)value - (uint64_t)envelope.lo;
       bool inside = at <= envelopeWidth;
@@ -209,38 +320,21 @@ public:
     // Most values miss a set that spans little of the column, which this branch
     // predicts.
     if ((uint64_t)value - (uint64_t)envelope.lo > envelopeWidth) return false;
-    // The first interval to end at or after value, or the last one. Neither
-    // the search nor its test branches on the value, which a scan mispredicts.
-    const PointsReader::ValueRange* found = exactIntervals.data();
-    for (size_t size = exactIntervals.size(); size > 1;) {
-      size_t half = size / 2;
-      found += half * (size_t)(found[half - 1].hi < value);
-      size -= half;
-    }
-    return (uint64_t)value - (uint64_t)found->lo <= (uint64_t)found->hi - (uint64_t)found->lo;
+    return matchesIntervals(setIntervals, value);
   }
 
   bool intersects(int64_t min, int64_t max) const {
-    if (exactValues.empty()) {
+    if (!hasMultipleIntervals()) {
       return !(max < envelope.lo || envelope.hi < min);
     }
-    auto found = std::lower_bound(
-        exactIntervals.begin(), exactIntervals.end(), min,
-        [](const PointsReader::ValueRange& interval, int64_t target) {
-          return interval.hi < target;
-        });
-    return found != exactIntervals.end() && found->lo <= max;
+    size_t found = firstInterval(setIntervals, min);
+    return found < setIntervals.size() && setIntervals[found].lo <= max;
   }
 
   bool covers(int64_t min, int64_t max) const {
-    if (exactValues.empty()) return envelope.lo <= min && max <= envelope.hi;
-    auto found = std::lower_bound(
-        exactIntervals.begin(), exactIntervals.end(), min,
-        [](const PointsReader::ValueRange& interval, int64_t target) {
-          return interval.hi < target;
-        });
-    return found != exactIntervals.end()
-        && found->lo <= min && max <= found->hi;
+    if (!hasMultipleIntervals()) return envelope.lo <= min && max <= envelope.hi;
+    size_t found = firstInterval(setIntervals, min);
+    return found < setIntervals.size() && setIntervals[found].lo <= min && max <= setIntervals[found].hi;
   }
 
   // A matching doc has a value inside a range or equal to a set member, so
@@ -260,22 +354,17 @@ public:
     return proof::numericMatch(view, field, [this](int64_t min, int64_t max) { return intersects(min, max); });
   }
 
-  float valueMatchCost() const {
-    if (!isExactSet()) return 1.0f;
-    return (float)(std::bit_width(exactIntervals.size()) + 1);
-  }
+  float valueMatchCost() const { return valueMatchCost(setIntervals.size()); }
   FilterKeyScope appendFilterKey(FilterKeyBuilder& out,
                                  const FilterKeyContext& ctx) const override {
     out.appendKind(kind);
     unused(ctx);
-    out.appendByte(exactValues.empty() ? 0 : 1);
     out.appendString(field);
-    if (exactValues.empty()) {
-      out.appendInt64(envelope.lo);
-      out.appendInt64(envelope.hi);
-    } else {
-      out.appendSize(exactValues.size());
-      for (int64_t value : exactValues) out.appendInt64(value);
+    auto ranges = intervals();
+    out.appendSize(ranges.size());
+    for (auto range : ranges) {
+      out.appendInt64(range.lo);
+      out.appendInt64(range.hi);
     }
     return forcedArm ? FilterKeyScope::UNCACHEABLE : filterKeyScope;
   }
@@ -283,18 +372,86 @@ public:
   Query::Weight* createWeight(Context& context, int32_t flags,
                               float multiplier = 1.0f) override;
 
+private:
+  // Bit i reports whether values[i] is in the range. Short chunks occur at
+  // the ends of the decoded data or a window, and only their own lanes are read.
+  static LUXIR_INLINE uint64_t rangeMask(const int64_t* values, uint32_t n,
+                                       uint64_t lower, uint64_t width) {
+    if (n == 64) [[likely]] {
+#if defined(__AVX512F__)
+      const auto base = _mm512_set1_epi64((int64_t)lower);
+      const auto span = _mm512_set1_epi64((int64_t)width);
+      uint64_t bits = 0;
+#pragma GCC unroll 8
+      for (uint32_t i = 0; i < 64; i += 8) {
+        auto delta = _mm512_sub_epi64(_mm512_loadu_si512(values + i), base);
+        bits |= (uint64_t)_mm512_cmple_epu64_mask(delta, span) << i;
+      }
+      return bits;
+#elif defined(__AVX2__)
+      constexpr uint64_t sign = 1ULL << 63;
+      const auto base = _mm256_set1_epi64x((int64_t)(lower ^ sign));
+      const auto span = _mm256_set1_epi64x((int64_t)(width ^ sign));
+      uint64_t outside = 0;
+      for (uint32_t i = 0; i < 64; i += 4) {
+        auto delta = _mm256_sub_epi64(_mm256_loadu_si256((const __m256i*)(values + i)), base);
+        outside |= (uint64_t)_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(delta, span))) << i;
+      }
+      return ~outside;
+#else
+      uint64_t bits = 0;
+      for (uint32_t i = 0; i < 64; i++) bits |= (uint64_t)((uint64_t)values[i] - lower <= width) << i;
+      return bits;
+#endif
+    }
+    uint64_t bits = 0;
+#pragma GCC novector
+    for (uint32_t i = 0; i < n; i++) bits |= (uint64_t)((uint64_t)values[i] - lower <= width) << i;
+    return bits;
+  }
+
+  static LUXIR_NOINLINE uint64_t intervalMask(
+      const int64_t* values, uint32_t n, std::span<const Interval> intervals) {
+    uint64_t bits = 0;
+    for (auto [lo, hi] : intervals) bits |= rangeMask(values, n, (uint64_t)lo, (uint64_t)hi - (uint64_t)lo);
+    return bits;
+  }
+
+  // A lightly occupied candidate word can decode just the named values.
+  static constexpr int DENSE_CANDIDATE_BITS = 8;
+
+  static double candidateWordCount(const Query::Demand& demand, int32_t maxDoc) {
+    int64_t span = std::clamp<int64_t>(demand.span, 0, maxDoc);
+    return (double)((span + 63) / 64);
+  }
+
+  // Charge and use masks when the lead is expected to fill enough of each
+  // word. Earlier clauses can reduce that density below the lead's own yield.
+  static bool denseCandidateWords(const Query::Demand& demand, double words) {
+    double needed = DENSE_CANDIDATE_BITS * words;
+    return words > 0 && (double)demand.candidates >= needed
+        && (demand.expectedCandidates < 0 || demand.expectedCandidates >= needed);
+  }
+
+public:
   // PredicateScorer is the sparse two-phase verifier and, when instantiated
   // with IntColReader::Iterator, the benchmark's full column-scan baseline.
   template <class ColIter>
   class PredicateScorer final : public Query::ConstantScorer {
     static constexpr bool kBulk = std::is_same_v<ColIter, IntColReader::Iterator>;
-    IntColReader& reader;
+    enum class DenseTest : uint8_t { NONE, RANGE, INTERVALS };
+    // The bulk iterator owns an aligned decode buffer. Keep scorer state
+    // after it so the frame can start on a cache-line boundary.
     ColIter iter;
+    IntColReader& reader;
     const NumericPredicateQuery& query;
     bool allMatch;
     bool multi;
-    bool valueRange;  // every document has one value, and one range takes it
+    DenseTest denseTest;
+    bool candidateMasks;
     int32_t docid = -1;
+    int32_t intervalWordStart = -1;
+    uint64_t intervalWord;
 
     LUXIR_INLINE void observe(int32_t doc) {
 #ifndef NDEBUG
@@ -322,17 +479,36 @@ public:
       return docid != PostingsReader::END && rankMatches(docid, iter.rank());
     }
 
-    // Bit i: whether values[i] is in the query's range, for the n <= 64 of them.
-    LUXIR_INLINE uint64_t rangeMask(const int64_t* values, int32_t n) const {
-      const uint64_t lo = (uint64_t)query.envelope.lo, width = query.envelopeWidth;
-      uint64_t bits = 0;
-      if (n == 64) [[likely]] {
-        for (int32_t i = 0; i < 64; i++) bits |= (uint64_t)((uint64_t)values[i] - lo <= width) << i;
-        return bits;
+    uint64_t intervalBitsAt(IntColReader::BulkValues& values, int32_t start) {
+      assert((start & 63) == 0 && start < iter.rankEnd());
+      if (start != intervalWordStart) {
+        auto decoded = values.valuesFrom(start);
+        uint32_t n = (uint32_t)std::min<size_t>(64, decoded.size());
+        intervalWord = intervalMask(decoded.data(), n, query.setIntervals);
+        intervalWordStart = start;
       }
-#pragma GCC novector
-      for (int32_t i = 0; i < n; i++) bits |= (uint64_t)((uint64_t)values[i] - lo <= width) << i;
-      return bits;
+      return intervalWord;
+    }
+
+    // An advance followed by a window fill can consume the same word. Cache
+    // its mask so repeated advances through a dense result compare it once.
+    LUXIR_NOINLINE int32_t scanIntervals(int32_t doc, int32_t end) requires(kBulk) {
+#ifndef NDEBUG
+      int32_t start = doc;
+#endif
+      while (doc < end) {
+        int32_t base = doc & ~63;
+        uint64_t bits = intervalBitsAt(iter.values(), base) >> (doc - base);
+        int32_t n = std::min(end - doc, 64 - (doc - base));
+        int32_t at = (int32_t)std::countr_zero(bits);
+        doc += std::min(at, n);
+        if (at < n) break;
+      }
+#ifndef NDEBUG
+      for (int32_t at = start; at < doc; at++) observe(at);
+      if (doc < end) observe(doc);
+#endif
+      return doc;
     }
 
     // The first document of [doc, end) with a value in the range, or end. Loads
@@ -372,6 +548,75 @@ public:
       return scanValues(doc, end);
     }
 
+    LUXIR_INLINE int32_t scanDense(int32_t doc, int32_t end) requires(kBulk) {
+      return denseTest == DenseTest::RANGE ? scanRange(doc, end) : scanIntervals(doc, end);
+    }
+
+    LUXIR_NOINLINE void fillIntervals(std::span<uint64_t> words, int32_t min, int32_t end) requires(kBulk) {
+      for (int32_t doc = docid; doc < end;) {
+        int32_t base = doc & ~63;
+        int32_t index = doc - min;
+        int32_t bit = index & 63;
+        int32_t n = std::min({end - doc, 64 - (doc - base), 64 - bit});
+        uint64_t bits = intervalBitsAt(iter.values(), base) >> (doc - base);
+        words[(size_t)(index >> 6)] |= (bits & (~0ULL >> (64 - n))) << bit;
+#ifndef NDEBUG
+        for (int32_t i = 0; i < n; i++) observe(doc + i);
+#endif
+        doc += n;
+      }
+    }
+
+    void intersectDenseIntervals(
+        std::span<uint64_t> words, int32_t start, IntColReader::BulkValues& values) {
+      int32_t end = iter.rankEnd();
+      int32_t last = -1;
+      int64_t wordStart = start;
+      for (uint64_t& word : words) {
+        uint64_t candidates = word;
+        if (candidates != 0) {
+          int32_t min = (int32_t)wordStart;
+          last = min + (63 - (int32_t)std::countl_zero(candidates));
+          if (last >= end) candidates &= min < end ? ~0ULL >> (64 - (end - min)) : 0;
+          uint64_t matched = 0;
+          if (std::popcount(candidates) >= DENSE_CANDIDATE_BITS) {
+            int32_t base = min & ~63;
+            int32_t shift = min - base;
+            matched = intervalBitsAt(values, base) >> shift;
+            if (shift != 0 && (candidates >> (64 - shift)) != 0) {
+              matched |= intervalBitsAt(values, base + 64) << (64 - shift);
+            }
+            matched &= candidates;
+#ifndef NDEBUG
+            for (; candidates != 0; candidates &= candidates - 1) {
+              observe(min + (int32_t)std::countr_zero(candidates));
+            }
+#endif
+          } else {
+            for (; candidates != 0; candidates &= candidates - 1) {
+              int32_t bit = (int32_t)std::countr_zero(candidates);
+              observe(min + bit);
+              matched |= (uint64_t)query.matchesSet(iter.values().valueAt(min + bit)) << bit;
+            }
+          }
+          word = matched;
+        }
+        wordStart += 64;
+      }
+      if (last >= 0) docid = iter.advance(last);
+    }
+
+    LUXIR_NOINLINE void intersectIntervalCandidates(std::span<uint64_t> words, int32_t min) {
+      if constexpr (kBulk) {
+        intersectDenseIntervals(words, min, iter.values());
+      } else {
+        // Only this set path needs the extra frame buffer. A lightly occupied
+        // word still reads its candidates through the sparse iterator.
+        IntColReader::BulkValues values(reader);
+        intersectDenseIntervals(words, min, values);
+      }
+    }
+
     // Calls scan(test) with this column's per-document test. Scans step with
     // iter.nextWhere, which keeps the cursor in registers, and store docid
     // once per call; a single-valued predicate gets its own small loop so the
@@ -392,7 +637,7 @@ public:
     // test compiles.
     template <typename Scan>
     LUXIR_INLINE int32_t withOwnTest(Scan&& scan) {
-      if (!allMatch && !query.isExactSet()) {
+      if (!allMatch && !query.hasMultipleIntervals()) {
         if (multi) {
           return scan([this](int32_t doc, int32_t rank) LUXIR_INLINE {
             observe(doc);
@@ -411,7 +656,7 @@ public:
       if (!multi && !allMatch) {
         return scan([this](int32_t doc, int32_t rank) LUXIR_INLINE {
           observe(doc);
-          return query.matchesExact(iter.values().valueAt(rank));
+          return query.matchesSet(iter.values().valueAt(rank));
         });
       }
       return scan([this](int32_t doc, int32_t rank) { return rankMatches(doc, rank); });
@@ -419,11 +664,14 @@ public:
 
   public:
     PredicateScorer(IntColReader& reader, const NumericPredicateQuery& query,
-                bool allMatch,
-                float constantScore)
-      : Query::ConstantScorer(constantScore), reader(reader), iter(reader),
+                bool allMatch, float constantScore, const Query::Demand& demand)
+      : Query::ConstantScorer(constantScore), iter(reader), reader(reader),
         query(query), allMatch(allMatch), multi(reader.multiValued()),
-        valueRange(kBulk && !allMatch && !multi && iter.allRows() && query.exactValues.empty()) {}
+        denseTest(!allMatch && !multi && iter.allRows() && query.usesRangeMasks()
+            ? query.hasMultipleIntervals() ? DenseTest::INTERVALS : DenseTest::RANGE
+            : DenseTest::NONE),
+        candidateMasks(denseTest == DenseTest::INTERVALS
+            && denseCandidateWords(demand, candidateWordCount(demand, iter.rankEnd()))) {}
 
     [[gnu::cold]] void reset() override {
       iter.reset();
@@ -450,9 +698,9 @@ public:
     }
 
     int32_t next() override {
-      if constexpr (kBulk) if (valueRange) {
+      if constexpr (kBulk) if (denseTest != DenseTest::NONE) {
         if (docid == PostingsReader::END) return docid;
-        return docid = iter.advance(scanRange(docid + 1, iter.rankEnd()));
+        return docid = iter.advance(scanDense(docid + 1, iter.rankEnd()));
       }
       docid = withTest([this](auto test) { return iter.nextWhere(test); });
       return docid;
@@ -461,8 +709,8 @@ public:
       assert(docid < target);
       docid = iter.advance(target);
       if (docid == PostingsReader::END) return docid;
-      if constexpr (kBulk) if (valueRange) {
-        return docid = iter.advance(scanRange(docid, iter.rankEnd()));
+      if constexpr (kBulk) if (denseTest != DenseTest::NONE) {
+        return docid = iter.advance(scanDense(docid, iter.rankEnd()));
       }
       docid = withTest([this](auto test) {
         return test(docid, iter.rank()) ? docid : iter.nextWhere(test);
@@ -481,8 +729,8 @@ public:
       if (min >= max) return max;
       if (docid < min) docid = iter.advance(min);
       if (docid >= max) return docid;
-      if constexpr (kBulk) if (valueRange) {
-        return docid = iter.advance(scanRange(docid, std::min(max, iter.rankEnd())));
+      if constexpr (kBulk) if (denseTest != DenseTest::NONE) {
+        return docid = iter.advance(scanDense(docid, std::min(max, iter.rankEnd())));
       }
       docid = withTest([this, max](auto test) {
         if (test(docid, iter.rank())) return docid;
@@ -494,6 +742,10 @@ public:
     }
 
     void intersectCandidateBits(std::span<uint64_t> words, int32_t min) override {
+      if (candidateMasks && docid <= min) {
+        intersectIntervalCandidates(words, min);
+        return;
+      }
       // Keep each value loop's registers independent of the filter dispatch.
       // A word's matches gather in a register and are stored once: clearing
       // a bit per miss made every value test's outcome a branch, which a
@@ -547,16 +799,21 @@ public:
       if (min >= max) return;
       if (docid < min) docid = iter.advance(min);
       if (docid >= max) return;
-      if constexpr (kBulk) if (valueRange) {
+      if constexpr (kBulk) if (denseTest != DenseTest::NONE) {
         const int32_t end = std::min(max, iter.rankEnd());
-        for (int32_t doc = docid, n; doc < end; doc += n) {
-          auto values = iter.values().valuesFrom(doc);
-          int32_t index = doc - min, bit = index & 63;
-          n = (int32_t)std::min<int64_t>((int64_t)values.size(), std::min(end - doc, 64 - bit));
-          words[(size_t)(index >> 6)] |= rangeMask(values.data(), n) << bit;
+        if (denseTest == DenseTest::INTERVALS) {
+          fillIntervals(words, min, end);
+        } else {
+          for (int32_t doc = docid, n; doc < end; doc += n) {
+            auto values = iter.values().valuesFrom(doc);
+            int32_t index = doc - min, bit = index & 63;
+            n = (int32_t)std::min<int64_t>((int64_t)values.size(), std::min(end - doc, 64 - bit));
+            words[(size_t)(index >> 6)] |= rangeMask(values.data(), (uint32_t)n,
+                (uint64_t)query.envelope.lo, query.envelopeWidth) << bit;
 #ifndef NDEBUG
-          for (int32_t i = 0; i < n; i++) observe(doc + i);
+            for (int32_t i = 0; i < n; i++) observe(doc + i);
 #endif
+          }
         }
         docid = iter.advance(max);
         return;
@@ -907,10 +1164,16 @@ public:
   BlockPlan classifyBlock(const IntColReader& reader, int64_t blockNum) const {
     BlockPlan plan;
     NumBlockZone zone = reader.blockZone(blockNum);
-    if (!intersects(zone.min, zone.max)) {
-      return plan;
+    Interval range = envelope;
+    std::span<const Interval> active;
+    if (hasMultipleIntervals()) {
+      auto here = sliceIntervals(setIntervals, zone.min, zone.max);
+      if (here.empty()) return plan;
+      range = {here.front().lo, here.back().hi};
+      if (here.size() > 1) active = here;
     }
-    if (covers(zone.min, zone.max)) {
+    if (zone.max < range.lo || range.hi < zone.min) return plan;
+    if (range.lo <= zone.min && zone.max <= range.hi && active.empty()) {
       plan.relation = BlockRelation::INSIDE;
       return plan;
     }
@@ -920,10 +1183,10 @@ public:
     plan.checkEnd = (uint16_t)count;
     // A single-valued column's one-bit block is filled whole, so its leaves
     // are not worth settling.
-    if (!isExactSet() && !reader.multiValued()) {
+    if (active.empty() && !reader.multiValued()) {
       const NumBlockInfo& info = reader.blockInfo(blockNum);
       if (info.residualComparable() && info.bits() == 1) {
-        auto bounds = NumColumnFormat::residualBounds(info, envelope.lo, envelope.hi);
+        auto bounds = NumColumnFormat::residualBounds(info, range.lo, range.hi);
         if (bounds.lower > bounds.upper) return BlockPlan();
         plan.leafCrossing = (uint8_t)((1u << ((count + BlockPlan::LEAF_SIZE - 1)
                                               / BlockPlan::LEAF_SIZE)) - 1);
@@ -939,8 +1202,14 @@ public:
       const auto& leafMeta = reader.leafMeta();
       for (uint32_t leaf = 0; leaf < leaves; leaf++) {
         NumBlockZone leafZone = leafMeta.leafZone(firstLeaf + leaf);
-        if (!intersects(leafZone.min, leafZone.max)) continue;
-        if (covers(leafZone.min, leafZone.max)) {
+        if (leafZone.max < range.lo || range.hi < leafZone.min) continue;
+        Interval leafRange = range;
+        if (!active.empty()) {
+          size_t first = firstInterval(active, leafZone.min);
+          if (first == active.size() || active[first].lo > leafZone.max) continue;
+          leafRange = active[first];
+        }
+        if (leafRange.lo <= leafZone.min && leafZone.max <= leafRange.hi) {
           plan.leafInside |= (uint8_t)(1u << leaf);
         } else {
           plan.leafCrossing |= (uint8_t)(1u << leaf);
@@ -966,11 +1235,11 @@ public:
         } else {
           plan.runs = true;
         }
-      } else if (auto bounds = reader.rankBounds(blockNum, envelope.lo, envelope.hi)) {
+      } else if (auto bounds = reader.rankBounds(blockNum, range.lo, range.hi)) {
         plan.checkBegin = (uint16_t)bounds->checkBegin;
         plan.checkEnd = (uint16_t)bounds->checkEnd;
-        // An exact set's envelope proves exclusion, not inclusion.
-        if (!isExactSet()) {
+        // Only one interval can establish an inside rank run.
+        if (active.empty()) {
           plan.insideBegin = (uint16_t)bounds->insideBegin;
           plan.insideEnd = (uint16_t)bounds->insideEnd;
         }
@@ -995,18 +1264,18 @@ public:
       return inside;
     }
 
-    if (!anyCrossing || isExactSet()) return plan;
+    if (!anyCrossing || !active.empty()) return plan;
     // Every slotComparable kind decodes nondecreasingly in its slot, so the
     // range maps to one slot interval. It says nothing about a patched kind's
     // exceptions, so those blocks are left to CrossingValues.
     const NumBlockInfo& info = reader.blockInfo(blockNum);
     NumColumnFormat::ResidualBounds bounds;
     if (info.residualComparable()) {
-      bounds = NumColumnFormat::residualBounds(info, envelope.lo, envelope.hi);
+      bounds = NumColumnFormat::residualBounds(info, range.lo, range.hi);
       plan.oneBit = info.bits() == 1;
     } else if (info.kind() != NumBlockKind::FOR && info.slotComparable()
                && info.exceptions() == 0) [[unlikely]] {
-      bounds = codecSlotBounds(reader, blockNum);
+      bounds = codecSlotBounds(reader, blockNum, range);
     } else {
       return plan;
     }
@@ -1023,9 +1292,9 @@ public:
 
   // The slot interval of the range in a DICT, ALP or patched block,
   // exceptions aside, which searches the block's payload.
-  LUXIR_NOINLINE NumColumnFormat::ResidualBounds codecSlotBounds(
-      const IntColReader& reader, int64_t blockNum) const {
-    return *reader.slotBounds(blockNum, envelope.lo, envelope.hi);
+  static LUXIR_NOINLINE NumColumnFormat::ResidualBounds codecSlotBounds(
+      const IntColReader& reader, int64_t blockNum, Interval range) {
+    return *reader.slotBounds(blockNum, range.lo, range.hi);
   }
 
   // f(rank, bits, n) for the 64-value groups of ranks [rank, end) of one
@@ -1079,7 +1348,12 @@ public:
     static constexpr uint32_t FRAME = NumColumnFormat::BULK_SIZE;
     static_assert(FRAME % 64 == 0);
 
+    // Keep metadata and the slot ranges behind the aligned decode destinations
+    // so changing the state does not shift a frame across cache lines.
+    alignas(64) uint32_t residuals[FRAME];
+    alignas(64) int64_t raw[FRAME];
     IntColReader& reader;
+    MemPool& pool;
     int64_t residualStart = -1;
     int64_t rawStart = -1;
     int64_t bitsStart = -1;
@@ -1088,18 +1362,25 @@ public:
     uint32_t bitsCount = 0;
     // Bit i: whether the value at bitsStart + i matches.
     uint64_t frameBits[FRAME / 64];
-    uint32_t residuals[FRAME];
-    int64_t raw[FRAME];
-    // How block `current` decides: a frame of its slots at a time (`framed`),
-    // or by its decoded values. After the buffers, which these would put
-    // across vector boundaries.
+    // How block `current` decides: by its slots or its decoded values.
     int64_t current = -1;
     bool framed = false;
-    bool slotsMatch = false;  // else only exceptions can
-    uint32_t slotLower = 0;
-    uint32_t slotWidth = 0;
+    bool singleInterval;
+    bool intervalMasks;
+    std::span<const Interval> blockIntervals;
+    uint64_t blockLower;
+    uint64_t blockWidth;
+    size_t slotRangeCount;
+    bool useSlotSet;
+    bool slotsMatch;
+    static constexpr uint32_t SLOT_SET_BITS = 8;
+    struct SlotRange {
+      uint32_t lower;
+      uint32_t width;
+    };
     // Bit s: whether slot s decodes to a member of a set.
-    uint64_t slotSet[(1 << 8) / 64];
+    uint64_t slotSet[(1 << SLOT_SET_BITS) / 64];
+    std::span<SlotRange> slotRanges;
 
     // Once per frame, out of line: the group loops carry no codec dispatch.
     LUXIR_NOINLINE void decodeResiduals(int64_t rank) {
@@ -1133,50 +1414,90 @@ public:
       return bits;
     }
 
-    // Finds how a block of a single-valued column decides: with exceptions, by
-    // the slots the range matches; under a set, where slots have few bits, by
-    // testing every value one can stand for.
-    void enterBlock(int64_t block, const NumericPredicateQuery& query) {
-      assert(!reader.multiValued());
+    // The block's relevant intervals determine which slots can match.
+    LUXIR_NOINLINE void enterBlock(int64_t block, const NumericPredicateQuery& query) {
       current = block;
       const NumBlockInfo& info = reader.blockInfo(block);
-      framed = info.slotComparable() && (!query.isExactSet() || info.bits() <= SLOT_SET_BITS);
+      auto active = query.intervals();
+      if (query.hasMultipleIntervals()) {
+        auto zone = reader.blockZone(block);
+        active = sliceIntervals(active, zone.min, zone.max);
+      }
+      assert(!active.empty());
+      blockIntervals = active;
+      singleInterval = active.size() == 1;
+      intervalMasks = query.usesRangeMasks(active.size());
+      blockLower = (uint64_t)active.front().lo;
+      blockWidth = (uint64_t)active.back().hi - blockLower;
+      useSlotSet = !singleInterval && info.bits() <= SLOT_SET_BITS;
+      bool mapped = intervalMasks && (info.kind() == NumBlockKind::FOR || active.size() <= CODEC_SLOT_INTERVALS);
+      framed = info.slotComparable() && (useSlotSet || mapped);
       if (!framed) return;
-      if (query.isExactSet()) {
-        std::ranges::fill(slotSet, 0);
+      if (useSlotSet) {
+        for (size_t i = 0; i < std::size(slotSet); i++) slotSet[i] = 0;
         reader.valueColumn().forEachSlotValue(block, [&](uint32_t slot, int64_t value) {
-          slotSet[slot / 64] |= (uint64_t)query.matchesExact(value) << (slot % 64);
+          slotSet[slot / 64] |= (uint64_t)matchesBlockSet(value, query) << (slot % 64);
         });
         slotsMatch = std::ranges::any_of(slotSet, [](uint64_t bits) { return bits != 0; });
         return;
       }
-      auto bounds = query.codecSlotBounds(reader, block);
-      slotsMatch = bounds.lower <= bounds.upper;
-      slotLower = bounds.lower;
-      slotWidth = bounds.upper - bounds.lower;
+      if (slotRanges.size() < active.size()) {
+        size_t capacity = std::min(query.intervals().size(), std::bit_ceil(active.size()));
+        slotRanges = pool.make_span<SlotRange>(capacity);
+      }
+      slotRangeCount = 0;
+      for (auto range : active) {
+        auto bounds = codecSlotBounds(reader, block, range);
+        if (bounds.lower <= bounds.upper) {
+          slotRanges[slotRangeCount++] = {bounds.lower, bounds.upper - bounds.lower};
+        }
+      }
+      slotsMatch = slotRangeCount != 0;
+    }
+
+    LUXIR_INLINE bool inBlockRange(int64_t value) const {
+      return (uint64_t)value - blockLower <= blockWidth;
+    }
+
+    LUXIR_NOINLINE bool matchesBlockSet(int64_t value, const NumericPredicateQuery& query) const {
+      if (!query.memberBits.empty()) return query.matchesSet(value);
+      return inBlockRange(value) && matchesIntervals(blockIntervals, value);
     }
 
     // Tests the slots of rank's frame, then replaces the bits of its exceptions,
     // whose slots read 0, with what their values say.
-    void decideFrame(int64_t rank, const NumericPredicateQuery& query) {
+    LUXIR_NOINLINE void decideFrame(int64_t rank, const NumericPredicateQuery& query) {
       bitsStart = rank / FRAME * FRAME;
       bitsCount = (uint32_t)std::min<int64_t>(FRAME, reader.numValues() - bitsStart);
       if (!slotsMatch) {
         std::ranges::fill(frameBits, 0);
       } else {
         // Zeros past the column's end, whose bits no request reads.
-        uint32_t slots[FRAME];
+        alignas(64) uint32_t slots[FRAME];
         if (bitsCount < FRAME) std::ranges::fill(slots, 0);
         reader.decodeResidualSubBlock(rank, slots, bitsCount);
-        for (uint32_t w = 0; w < FRAME / 64; w++) {
-          frameBits[w] = query.isExactSet() ? slotSetMask64(slots + w * 64, slotSet)
-              : residualMask64(slots + w * 64, slotLower, slotWidth);
+        if (useSlotSet) {
+          for (uint32_t w = 0; w < FRAME / 64; w++) {
+            frameBits[w] = slotSetMask64(slots + w * 64, slotSet);
+          }
+        } else {
+          auto first = slotRanges[0];
+          for (uint32_t w = 0; w < FRAME / 64; w++) {
+            frameBits[w] = residualMask64(slots + w * 64, first.lower, first.width);
+          }
+          for (size_t i = 1; i < slotRangeCount; i++) {
+            auto range = slotRanges[i];
+            for (uint32_t w = 0; w < FRAME / 64; w++) {
+              frameBits[w] |= residualMask64(slots + w * 64, range.lower, range.width);
+            }
+          }
         }
       }
       reader.forEachException(bitsStart, bitsCount, [&](int64_t at, int64_t value) {
         uint32_t i = (uint32_t)(at - bitsStart);
         uint64_t& word = frameBits[i / 64];
-        word = (word & ~(1ULL << (i % 64))) | (uint64_t)query.matchesValue(value) << (i % 64);
+        bool match = singleInterval ? inBlockRange(value) : matchesBlockSet(value, query);
+        word = (word & ~(1ULL << (i % 64))) | (uint64_t)match << (i % 64);
       });
     }
 
@@ -1185,6 +1506,20 @@ public:
       assert(rank + n <= bitsStart + (int64_t)bitsCount);
       uint32_t i = (uint32_t)(rank - bitsStart);
       return frameBits[i / 64] >> (i % 64) & (~0ULL >> (64 - n));
+    }
+
+    // Bit i: whether values[i] is in one of the block's several intervals.
+    LUXIR_NOINLINE uint64_t setMask(const int64_t* values, uint32_t n, const NumericPredicateQuery& query) const {
+      if (intervalMasks && n == 64) return intervalMask(values, n, blockIntervals);
+      uint64_t bits = 0;
+      if (!query.memberBits.empty()) {
+#pragma GCC novector
+        for (uint32_t i = 0; i < n; i++) bits |= (uint64_t)query.matchesSet(values[i]) << i;
+      } else {
+#pragma GCC novector
+        for (uint32_t i = 0; i < n; i++) bits |= (uint64_t)matchesBlockSet(values[i], query) << i;
+      }
+      return bits;
     }
 
     // mask() where the slots do not decide alone, past a decided frame.
@@ -1197,15 +1532,8 @@ public:
       }
       const int64_t* values = rawAt(rank);
       assert(rank + n <= rawStart + (int64_t)rawCount);
-      uint64_t bits = 0;
-      if (query.isExactSet()) {
-#pragma GCC novector
-        for (uint32_t i = 0; i < n; i++) bits |= (uint64_t)query.matchesExact(values[i]) << i;
-      } else {
-#pragma GCC novector
-        for (uint32_t i = 0; i < n; i++) bits |= (uint64_t)query.inEnvelope(values[i]) << i;
-      }
-      return bits;
+      if (singleInterval) return rangeMask(values, n, blockLower, blockWidth);
+      return setMask(values, n, query);
     }
 
     // Whether test takes any of n values, stopping at the first group of 4 that
@@ -1224,11 +1552,31 @@ public:
       }
     }
 
-    // any() for decoded values under a set, whose calls stay out of its loop.
-    static LUXIR_NOINLINE bool anyMember(const int64_t* values, int64_t n,
-                                         const NumericPredicateQuery& query) {
-      for (int64_t i = 0; i < n; i++) {
-        if (query.matchesExact(values[i])) return true;
+    LUXIR_NOINLINE bool anySet(int64_t rank, int64_t end, const NumericPredicateQuery& query) {
+      int64_t block = rank / IntColReader::BLOCK_SIZE;
+      if (block != current) enterBlock(block, query);
+      if (framed) {
+        while (rank < end) {
+          if ((uint64_t)(rank - bitsStart) >= bitsCount) decideFrame(rank, query);
+          uint32_t n = groupChunk(rank, end);
+          if (bitsAt(rank, n)) return true;
+          rank += n;
+        }
+        return false;
+      }
+      while (rank < end) {
+        const int64_t* values = rawAt(rank);
+        int64_t frameEnd = std::min<int64_t>(end, rawStart + (int64_t)rawCount);
+        if (singleInterval) {
+          if (anyOfFew(values, frameEnd - rank, [this](int64_t value) LUXIR_INLINE {
+                return inBlockRange(value);
+              })) return true;
+        } else {
+          for (; rank < frameEnd; rank++, values++) {
+            if (matchesBlockSet(*values, query)) return true;
+          }
+        }
+        rank = frameEnd;
       }
       return false;
     }
@@ -1316,9 +1664,7 @@ public:
     }
 
   public:
-    static constexpr uint32_t SLOT_SET_BITS = 8;
-
-    explicit CrossingValues(IntColReader& reader) : reader(reader) {}
+    CrossingValues(IntColReader& reader, MemPool& pool) : reader(reader), pool(pool) {}
 
     // The length of the chunk at rank: to end, but within rank's 64-value
     // group.
@@ -1330,9 +1676,8 @@ public:
     // 1 <= n <= 64 values of one CROSSES run in one 64-value group. A whole
     // group compares its 64 lanes at once; a shorter chunk compares only its
     // own values, so no lane the decoder did not write is read. Short chunks
-    // occur only at run and window edges and raw values take matchesValue one
-    // at a time, so both loops stay scalar: vectorized, they outweighed the
-    // 64-lane kernel in the fill loops' code.
+    // occur only at run and window edges. Keep their comparisons scalar so
+    // they do not outweigh the 64-lane kernel in the fill loops' code.
     LUXIR_INLINE uint64_t mask(int64_t rank, uint32_t n, const BlockPlan& plan,
                                const NumericPredicateQuery& query) {
       assert(n >= 1 && (uint32_t)(rank & 63) + n <= 64);
@@ -1358,7 +1703,7 @@ public:
     }
 
     // Whether any value at ranks [rank, end) of one CROSSES run matches, for
-    // multivalued columns, which decode blocks with exceptions. Scalar like
+    // multivalued columns. The range path is scalar like
     // mask()'s short chunks: documents hold few values, and vectorized, the
     // scans' peeling and cleanup doubled the multivalued fills.
     bool any(int64_t rank, int64_t end, const BlockPlan& plan,
@@ -1375,12 +1720,12 @@ public:
           });
         } else {
           if (plan.runs) [[unlikely]] return anyRun(rank, end, query);
+          if (query.hasMultipleIntervals()) return anySet(rank, end, query);
           const int64_t* values = rawAt(rank);
           frameEnd = std::min<int64_t>(end, rawStart + (int64_t)rawCount);
-          found = query.isExactSet() ? anyMember(values, frameEnd - rank, query)
-              : anyOfFew(values, frameEnd - rank, [&](int64_t value) LUXIR_INLINE {
-                  return query.inEnvelope(value);
-                });
+          found = anyOfFew(values, frameEnd - rank, [&](int64_t value) LUXIR_INLINE {
+            return query.inEnvelope(value);
+          });
         }
         if (frameEnd == end) return found;
         if (found) return true;
@@ -1766,7 +2111,7 @@ public:
                   const NumericPredicateQuery& query,
                   int32_t maxDoc, float constantScore, bool eager)
       : Query::ConstantScorer(constantScore), reader(reader), blockPlans(blockPlans),
-          crossing(reader),
+          crossing(reader, pool),
           iterBits(pool.make_arr<uint64_t>(ITER_WINDOW_WORDS), ITER_WINDOW_WORDS),
           query(query), maxDoc(maxDoc), initialMaxDoc(maxDoc), eager(eager) {
       if (const auto* bits = reader.docsReader().bitset()) {
@@ -1869,7 +2214,7 @@ public:
   using PointsArrayBulkScorer = PointsMaterialize::PointsArrayBulkScorer;
   using PointsBitBulkScorer = PointsMaterialize::PointsBitBulkScorer;
   class Weight final : public Query::Weight {
-    NumericPredicateQuery& query;
+    const NumericPredicateQuery& original;
     IndexReader::FieldSegments segInfos;
     float constantScore;
     // Cached images only: the view and the segments its suppliers may build on.
@@ -1943,12 +2288,26 @@ public:
               - (uint64_t)leaves.leafZone(leaves.leafByMinAscending(0)).min == 1;
     }
 
+    static bool scansWithMasks(const IntColReader& reader, const NumericPredicateQuery& query) {
+      return !reader.multiValued() && reader.docsReader().allRows() && query.usesRangeMasks();
+    }
+
+    static double extraMaskWork(const NumericPredicateQuery& query, double words) {
+      return query.hasMultipleIntervals()
+          ? MASK_INTERVAL_WORD_INSTRUCTIONS * (double)(query.setIntervals.size() - 1) * words : 0;
+    }
+
+    static double scanMaskPoints(const IntColReader& reader, const NumericPredicateQuery& query) {
+      if (!query.hasMultipleIntervals() || !scansWithMasks(reader, query)) return 0;
+      return extraMaskWork(query, (double)reader.numValues() / 64) / POINT_INSTRUCTIONS;
+    }
+
     // `indexed`: an index that beats a flag column's fills can produce the
     // range, so the column competes at the price of testing its values.
-    ColumnCosts priceColumn(
-        const IntColReader& reader, NumColumnFormat::LeafMeta::RangeSummary summary,
-        bool indexed) const {
-      bool flags = !indexed && !query.isExactSet() && flagColumn(reader);
+    static ColumnCosts priceColumn(
+        const IntColReader& reader, const NumericPredicateQuery& query,
+        NumColumnFormat::LeafMeta::RangeSummary summary, bool indexed) {
+      bool flags = !indexed && !query.hasMultipleIntervals() && flagColumn(reader);
       int64_t prunable = summary.outside + summary.insideLower;
       int64_t denominator = ZONE_MAP_MIN_PRUNABLE_FRACTION_DENOMINATOR;
       bool single = !reader.multiValued();
@@ -2014,9 +2373,9 @@ public:
       NumericIndexPrice::PostingsWork work;
     };
 
-    std::optional<PostingMatches> resolvePostings(
+    static std::optional<PostingMatches> resolvePostings(
         MemPool& pool, IndexReader::Segment& segment, const DecodedFieldRecord& info,
-        double budget) {
+        const NumericPredicateQuery& query, double budget) {
       boost::container::small_vector<TermsEnum::PostingsState, 8> states;
       NumericIndexPrice::PostingsWork work;
       {
@@ -2060,10 +2419,25 @@ public:
       return info && info->numberColumn() ? info : nullptr;
     }
 
+    const NumericPredicateQuery* segmentQuery(MemPool& pool, const field_parts::ScalarBounds& bounds) const {
+      if (original.getHi() < original.getLo()) return nullptr;
+      if (!original.hasMultipleIntervals()) {
+        return original.intersects(bounds.min, bounds.max) ? &original : nullptr;
+      }
+      auto active = sliceIntervals(original.setIntervals, bounds.min, bounds.max);
+      if (active.empty()) return nullptr;
+      if (active.size() == original.setIntervals.size()) return &original;
+      // This predicate belongs to the supplier. The weight still owns query
+      // identity and the filter key used by its callers.
+      auto* resolved = pool.make<NumericPredicateQuery>(original.field, active, &pool);
+      resolved->forcedArm = original.forcedArm;
+      return resolved;
+    }
+
   public:
     Weight(Context& context, NumericPredicateQuery& query, int32_t flags,
            float constantScore)
-        : Query::Weight(context, query, flags), query(query),
+        : Query::Weight(context, query, flags), original(query),
           constantScore(constantScore) {
       traits |= IS_CONSTANT_SCORING;
       segInfos = context.topReader.field(query.getField());
@@ -2073,7 +2447,7 @@ public:
       }
     }
 
-    RangeParts rangeParts(const DecodedFieldRecord& info) const { return query.rangeParts(info); }
+    RangeParts rangeParts(const DecodedFieldRecord& info) const { return original.rangeParts(info); }
 
     // The parts of rangeParts, which a supplier for this segment pins whole.
     void addSupplierParts(SharedPartRound& round, IndexReader::Segment& segment,
@@ -2131,8 +2505,8 @@ public:
     // supplier decodes the crossing leaves, at supplier level while they are
     // few. Other counts walk the column only at execution.
     CountShortcut countShortcutImpl(IndexReader::Segment& segment, DocSet* domain) override {
-      if (query.forcedArm) return countBound(segment, domain, segment.maxDoc());
-      if (query.getHi() < query.getLo()) return {0, CountHow::METADATA};
+      if (original.forcedArm) return countBound(segment, domain, segment.maxDoc());
+      if (original.getHi() < original.getLo()) return {0, CountHow::METADATA};
       const auto* info = segmentInfo(segment);
       if (!info) return {0, CountHow::METADATA};
       if (info->numValues == 0) return {0, CountHow::METADATA};
@@ -2141,10 +2515,11 @@ public:
         assert(false && "numeric column has no bounds");
         return {countBound(segment, domain, info->docsWithField).maxMatches, CountHow::ITERATE};
       }
-      if (!query.intersects(bounds->min, bounds->max)) {
+      auto active = original.intervalsIn(bounds->min, bounds->max);
+      if (active.empty()) {
         return {0, CountHow::METADATA};
       }
-      CountHow how = query.covers(bounds->min, bounds->max)
+      CountHow how = active.front().lo <= bounds->min && bounds->max <= active.front().hi
           ? CountHow::METADATA
           : (info->points() || (info->flags & FieldType::INDEX_DOCS)) && !info->endValueRanks()
               ? CountHow::SUPPLIER : CountHow::ITERATE;
@@ -2153,9 +2528,7 @@ public:
         // Single-valued, so a value is a document. The leaf zones are in the
         // column index; the value blocks are read only if the count resolves.
         IntColReader::Index index(segment.postingsReader(), *info);
-        auto summary = index.leafMeta().summarizeRange(query.getLo(), query.getHi());
-        // An exact set's envelope proves rejection, never inclusion in gaps.
-        if (query.isExactSet()) summary.insideLower = 0;
+        auto summary = summarize(index.leafMeta(), active);
         docs = info->numValues - summary.outside;
         int64_t crossing = docs - summary.insideLower;
         how = crossing == 0 ? CountHow::METADATA
@@ -2172,6 +2545,7 @@ public:
       using Materialized = PointsMaterialize::Materialized;
 
       NumericPredicateQuery::Weight& weight;
+      const NumericPredicateQuery& query;
       MemPool& planPool;
       IndexReader::Segment& segment;
       IntColReader& reader;
@@ -2191,12 +2565,8 @@ public:
         // Points already supply exact cost/nonemptiness. Scalar COUNT needs
         // neither a column summary nor executing block plans.
         if (!columnCosts) {
-          auto summary = reader.leafMeta().summarizeRange(
-              weight.query.getLo(), weight.query.getHi());
-          if (weight.query.isExactSet() && !allMatch) {
-            summary.insideLower = summary.insideUpper = 0;
-          }
-          columnCosts = weight.priceColumn(reader, summary, indexBeatsFill());
+          auto summary = summarize(reader.leafMeta(), query.intervals());
+          columnCosts = priceColumn(reader, query, summary, indexBeatsFill());
         }
         return *columnCosts;
       }
@@ -2208,7 +2578,7 @@ public:
 
       ScorerArm forcedScorerArm() const {
         // Complement shares the points plan; useComplement selects its build.
-        auto arm = *weight.query.forcedArm;
+        auto arm = *query.forcedArm;
         return arm == ScorerArm::COMPLEMENT ? ScorerArm::POINTS : arm;
       }
 
@@ -2330,7 +2700,7 @@ public:
       // it passes.
       Production cheapestProducer(Reach reach, int64_t producerSpan,
                                   double budget = std::numeric_limits<double>::infinity()) const {
-        if (weight.query.forcedArm) return {forcedScorerArm(), 0};
+        if (query.forcedArm) return {forcedScorerArm(), 0};
         const auto& costs = column();
         Production best{ScorerArm::SPARSE_VERIFY, budget};
         if (costs.useZones) {
@@ -2342,7 +2712,7 @@ public:
         } else if (!points) {
           // Preserve scan as the fallback when points and prunable zones
           // are unavailable, including the postings-only case.
-          double price = SCAN_POINTS * reach.scan * (double)reader.numValues();
+          double price = reach.scan * (SCAN_POINTS * (double)reader.numValues() + scanMaskPoints(reader, query));
           if (price < best.points) best = {ScorerArm::SCAN, price};
         }
         auto indexed = indexedProducer(best.points);
@@ -2355,7 +2725,7 @@ public:
         const auto& sketch = reader.leafMeta().valueSketch();
         if (points == nullptr && !sketch.empty()) {
           matches = 0;
-          for (auto range : weight.query.intervals()) {
+          for (auto range : query.intervals()) {
             double end = range.hi == INT64_MAX ? (double)reader.numValues()
                 : sketch.countBelow(range.hi + 1);
             matches += end - sketch.countBelow(range.lo);
@@ -2498,10 +2868,10 @@ public:
       }
 
       BulkScorer* zoneBulkScorer(MemPool& pool, bool eager) {
-        assert(column().useZones || weight.query.forcedArm == ScorerArm::ZONE_MAP);
+        assert(column().useZones || query.forcedArm == ScorerArm::ZONE_MAP);
         skipCount(SkipStats::numericPredicateZoneArms);
         auto* scorer = pool.make<ZoneMapScorer>(
-            pool, reader, blockPlans, weight.query,
+            pool, reader, blockPlans, query,
             segment.maxDoc(), weight.constantScore, eager);
         return pool.make<WindowFillBulkScorer>(
             pool, scorer, segment.maxDoc(), weight.constantScore);
@@ -2515,8 +2885,8 @@ public:
       // gcc-release on 2026-07-10 on a hybrid-core laptop per the tuning
       // caveat.
       bool useComplement(uint64_t exactCount) const {
-        if (weight.query.forcedArm) {
-          return *weight.query.forcedArm == ScorerArm::COMPLEMENT;
+        if (query.forcedArm) {
+          return *query.forcedArm == ScorerArm::COMPLEMENT;
         }
         return points != nullptr && !reader.multiValued()
             && exactCount > (uint64_t)reader.docsWithField() * 3 / 4;
@@ -2549,7 +2919,7 @@ public:
       // emissions at every consumption site.
       Selection selectScorer(const Query::PlanContext& context) const {
         using Consumption = Query::MembershipConsumption;
-        if (weight.query.forcedArm) {
+        if (query.forcedArm) {
           auto consumption = context.membershipConsumption;
           if (consumption == Consumption::EITHER) {
             consumption = forcedScorerArm() == ScorerArm::SPARSE_VERIFY
@@ -2623,14 +2993,14 @@ public:
       }
 
       Query::Scorer* buildScorer(
-          MemPool& targetPool, ScorerArm arm, bool complement, int64_t expectedSpan) {
+          MemPool& targetPool, ScorerArm arm, bool complement, const Query::PlanContext& context) {
         switch (arm) {
           case ScorerArm::SPARSE_VERIFY:
             skipCount(SkipStats::numericPredicateSparseVerifyArms);
             return targetPool.make<
                 PredicateScorer<IntColReader::SparseIterator>>(
-                    reader, weight.query,
-                    allMatch, weight.constantScore);
+                    reader, query,
+                    allMatch, weight.constantScore, context.demand);
           case ScorerArm::POSTINGS:
             skipCount(SkipStats::numericPredicatePostingsArms);
             return postingsScorer(targetPool);
@@ -2647,13 +3017,13 @@ public:
           case ScorerArm::ZONE_MAP:
             skipCount(SkipStats::numericPredicateZoneArms);
             return targetPool.make<ZoneMapScorer>(
-                targetPool, reader, blockPlans, weight.query,
-                segment.maxDoc(), weight.constantScore, expectedSpan >= segment.maxDoc());
+                targetPool, reader, blockPlans, query,
+                segment.maxDoc(), weight.constantScore, context.expectedSpan >= segment.maxDoc());
           case ScorerArm::SCAN:
             skipCount(SkipStats::numericPredicateScanArms);
             return targetPool.make<PredicateScorer<IntColReader::Iterator>>(
-                reader, weight.query, allMatch,
-                weight.constantScore);
+                reader, query, allMatch,
+                weight.constantScore, context.demand);
         }
         std::unreachable();
       }
@@ -2667,7 +3037,7 @@ public:
         Query::Scorer* buildScorer(MemPool& targetPool) override {
           // A lead's demand describes candidate economics, not a stopping
           // consumer. Only explicit exposure justifies incremental setup.
-          return supplier.buildScorer(targetPool, arm, complement, context().expectedSpan);
+          return supplier.buildScorer(targetPool, arm, complement, context());
         }
 
       public:
@@ -2682,7 +3052,7 @@ public:
               && context().demand.span >= supplier.segment.maxDoc()
               && context().demand.candidates >= supplier.reader.numLeafZones();
           return targetPool.make<ColumnProof>(
-              targetPool, supplier.reader, supplier.weight.query,
+              targetPool, supplier.reader, supplier.query,
               supplier.blockPlans, fullIndex);
         }
 
@@ -2722,7 +3092,7 @@ public:
           return (int64_t)pointValueCount;
         }
         auto plans = blockPlans.all();
-        CrossingValues crossing(reader);
+        CrossingValues crossing(reader, planPool);
         if (!reader.multiValued()) {
           int64_t count = 0;
           for (int64_t blockNum = 0;
@@ -2731,7 +3101,7 @@ public:
             int64_t start =
                 blockNum * (int64_t)IntColReader::BLOCK_SIZE;
             if (plan.wholesale()) {
-              count += weight.query.countWholesale(
+              count += query.countWholesale(
                   reader, plan, start, start + reader.valuesInBlock(blockNum));
               continue;
             }
@@ -2745,7 +3115,7 @@ public:
                     for (int64_t rank = start + begin; rank < start + end;) {
                       uint32_t n = CrossingValues::groupChunk(rank, start + end);
                       count += std::popcount(
-                          crossing.mask(rank, n, plan, weight.query));
+                          crossing.mask(rank, n, plan, query));
                       rank += n;
                     }
                   }
@@ -2758,13 +3128,13 @@ public:
         for (int32_t docRank = 0;
              docRank < reader.docsWithField(); docRank++) {
           auto [start, end] = reader.getStartEndValueRank(docRank);
-          count += anyValueMatches(plans, crossing, weight.query, start, end);
+          count += anyValueMatches(plans, crossing, query, start, end);
         }
         return count;
       }
 
     public:
-      Supplier(NumericPredicateQuery::Weight& weight, MemPool& planPool,
+      Supplier(NumericPredicateQuery::Weight& weight, const NumericPredicateQuery& query, MemPool& planPool,
                IndexReader::Segment& segment, IntColReader& reader,
                std::optional<NumColumnFormat::LeafMeta::RangeSummary> summary,
                int64_t estimatedCost, Query::MatchState matchState,
@@ -2772,11 +3142,11 @@ public:
                std::span<const PointsReader::OrdinalRange> pointRanges,
                uint64_t pointValueCount,
                std::optional<PostingMatches> postings)
-          : weight(weight), planPool(planPool), segment(segment), reader(reader),
-            points(points), postings(postings), blockPlans(planPool, reader, weight.query),
+          : weight(weight), query(query), planPool(planPool), segment(segment), reader(reader),
+            points(points), postings(postings), blockPlans(planPool, reader, query),
             pointRanges(pointRanges), pointValueCount(pointValueCount),
             estimatedCost(estimatedCost), matchState(matchState), allMatch(allMatch) {
-        if (summary) columnCosts = weight.priceColumn(reader, *summary, indexBeatsFill());
+        if (summary) columnCosts = priceColumn(reader, query, *summary, indexBeatsFill());
         if (points) {
           bool complement = useComplement(pointValueCount);
           uint64_t emitted = complement ? points->pointCount() - pointValueCount : pointValueCount;
@@ -2792,8 +3162,7 @@ public:
       // Whether a sparse verifier's check is the calibrated one: a single
       // value against one interval.
       bool pricedCheck() const {
-        return !reader.multiValued() && !weight.query.isExactSet()
-            && weight.query.intervals().size() == 1;
+        return !reader.multiValued() && !query.hasMultipleIntervals();
       }
 
       MembershipWork membershipWork(int32_t maxDoc) override {
@@ -2819,9 +3188,8 @@ public:
         using Consumption = Query::MembershipConsumption;
         if (!isMembershipWindowUse(context.demand.horizon)
             || context.numericPredicateDisableShapesForTests
-            || points != nullptr || postings || reader.multiValued()
-            || !reader.docsReader().allRows() || reader.docsWithField() != segment.maxDoc()
-            || weight.query.isExactSet() || weight.query.intervals().size() != 1
+            || points != nullptr || postings || !scansWithMasks(reader, query)
+            || reader.docsWithField() != segment.maxDoc()
             || reader.leafMeta().valueSketch().empty()) return std::nullopt;
         const auto& costs = column();
         int32_t possibleDocs = costs.possibleDocs;
@@ -2829,18 +3197,21 @@ public:
         if (context.membershipConsumption == Consumption::WINDOWS) {
           if (costs.useZones || selectScorer(context).arm != ScorerArm::SCAN) return std::nullopt;
           double matches = std::clamp(estimatedMatches(), (double)insideDocs, (double)possibleDocs);
-          return MembershipQuote{matches, 24.0 * reader.numValues() + 9.0 * matches};
+          double maskWork = extraMaskWork(query, (double)reader.numValues() / 64);
+          return MembershipQuote{matches, 24.0 * reader.numValues() + maskWork + 9.0 * matches};
         }
         if (context.membershipConsumption != Consumption::CANDIDATES) return std::nullopt;
         double candidates = (double)std::clamp<int64_t>(context.demand.candidates, 0, possibleDocs);
         if (candidates == 0) return MembershipQuote{0, 0};
         double matches = std::clamp(estimatedMatches(), (double)insideDocs, (double)possibleDocs);
-        double words = std::ceil((double)std::clamp<int64_t>(context.demand.span, 0, segment.maxDoc()) / 64);
-        // Measured branchless single-value kernels. Bound occupied words by
-        // the candidate count rather than assuming uniformly spaced probes.
+        double words = candidateWordCount(context.demand, segment.maxDoc());
+        // Bound occupied words without assuming uniformly spaced probes.
+        // Each word that compares a decoded frame has at least this many candidates.
         double occupied = std::min(candidates, words);
+        double masked = !allMatch && denseCandidateWords(context.demand, words)
+            ? std::min(occupied, candidates / DENSE_CANDIDATE_BITS) : 0;
         return MembershipQuote{candidates * matches / possibleDocs,
-            56.0 * candidates + 8.0 * (words - occupied) + 21.0 * occupied};
+            56.0 * candidates + 8.0 * (words - occupied) + 21.0 * occupied + extraMaskWork(query, masked)};
       }
 
       Query::ScorerShape describeScorer(
@@ -2897,17 +3268,17 @@ public:
       bool scansInBulk(BulkUse use, const BulkScorerContext& bulkContext) const {
         int64_t maxDoc = segment.maxDoc();
         return use == BulkUse::COUNT_WINDOWS
-            && !reader.multiValued() && reader.docsReader().allRows() && !weight.query.isExactSet()
+            && scansWithMasks(reader, query)
             && std::min(bulkContext.expectedConsumption.span, bulkContext.prefixSpan) >= maxDoc
-            && (weight.query.forcedArm
+            && (query.forcedArm
                 || PointsMaterialize::verifyPrice((double)std::min(bulkContext.siblingCost, maxDoc), {})
-                    > SCAN_FILL_POINTS * (double)reader.numValues());
+                    > SCAN_FILL_POINTS * (double)reader.numValues() + scanMaskPoints(reader, query));
       }
 
       BulkPlan planBulk(
           BulkUse use, const BulkScorerContext& bulkContext) override {
         if (bulkContext.requireConstantCount) {
-          if (weight.query.forcedArm) return {};
+          if (query.forcedArm) return {};
           auto shortcut = weight.countShortcut(segment, nullptr);
           if (shortcut.how == CountHow::METADATA) {
             return {BulkAnswer::YES, BulkAnswer::NO, BulkAnswer::NO,
@@ -2973,7 +3344,8 @@ public:
         }
         if (state.arm == BulkState::Arm::SCAN) {
           return targetPool.make<WindowFillBulkScorer>(targetPool,
-              buildScorer(targetPool, ScorerArm::SCAN, false, segment.maxDoc()),
+              buildScorer(targetPool, ScorerArm::SCAN, false,
+                  makePlanContext(Query::Demand::fromLeadCost(segment.maxDoc(), state.use))),
               segment.maxDoc(), weight.constantScore);
         }
         if (state.arm == BulkState::Arm::POSTINGS) {
@@ -2995,8 +3367,8 @@ public:
 
     };
 
-    std::optional<NumColumnFormat::LeafMeta::RangeSummary> validateForcedArm(
-        const DecodedFieldRecord* info, IntColReader* reader, const field_parts::ScalarBounds* bounds) const {
+    static std::optional<NumColumnFormat::LeafMeta::RangeSummary> validateForcedArm(
+        const DecodedFieldRecord* info, IntColReader* reader, const NumericPredicateQuery& query) {
       bool available = info && reader;
       std::optional<NumColumnFormat::LeafMeta::RangeSummary> summary;
       if (available) {
@@ -3011,12 +3383,10 @@ public:
             available = (info->flags & FieldType::INDEX_DOCS) != 0;
             break;
           case ScorerArm::ZONE_MAP:
-            summary = reader->leafMeta().summarizeRange(query.getLo(), query.getHi());
-            if (query.isExactSet() && bounds && !query.covers(bounds->min, bounds->max)) {
-              summary->insideLower = summary->insideUpper = 0;
-            }
+            if (query.getHi() < query.getLo()) break;
+            summary = summarize(reader->leafMeta(), query.intervals());
             available = summary->outside != 0 || summary->insideLower != 0
-                || (!query.isExactSet() && flagColumn(*reader));
+                || (!query.hasMultipleIntervals() && flagColumn(*reader));
             break;
           case ScorerArm::SPARSE_VERIFY:
           case ScorerArm::SCAN:
@@ -3034,7 +3404,7 @@ public:
         Query::SupplierExecutionMode executionMode) override {
       unused(executionMode);
       const auto* segInfo = segmentInfo(segment);
-      if (!query.forcedArm) {
+      if (!original.forcedArm) {
         // A covered segment matches its documents with a value, so it reads
         // only them; a missed one reads nothing.
         auto parts = segInfo ? rangeParts(*segInfo) : RangeParts::NONE;
@@ -3050,15 +3420,16 @@ public:
     // A supplier over the column, whatever the range's relation to its bounds.
     Supplier* columnSupplier(MemPool& targetPool, IndexReader::Segment& segment,
                              const DecodedFieldRecord* segInfo) {
-      auto* reader = segInfo ? targetPool.make<IntColReader>(segment.postingsReader(), *segInfo)
-          : nullptr;
       const auto* bounds = segInfo ? segInfo->scalarBounds() : nullptr;
-      auto summary = query.forcedArm ? validateForcedArm(segInfo, reader, bounds)
+      const auto* resolved = bounds ? segmentQuery(targetPool, *bounds) : nullptr;
+      if (!resolved && !original.forcedArm) return nullptr;
+      auto* reader = segInfo ? targetPool.make<IntColReader>(segment.postingsReader(), *segInfo) : nullptr;
+      auto summary = original.forcedArm ? validateForcedArm(segInfo, reader, resolved ? *resolved : original)
           : std::optional<NumColumnFormat::LeafMeta::RangeSummary>{};
-      if (query.getHi() < query.getLo() || !bounds) return nullptr;
+      if (!resolved) return nullptr;
+      const auto& query = *resolved;
       int64_t colMin = bounds->min;
       int64_t colMax = bounds->max;
-      if (colMax < query.getLo() || query.getHi() < colMin) return nullptr;
 
       bool allMatch = query.covers(colMin, colMax);
       int64_t cost = 0;
@@ -3068,29 +3439,24 @@ public:
       Query::MatchState matchState = Query::MatchState::UNKNOWN;
       std::optional<PostingMatches> postings;
       if (segInfo->terms() && (!allMatch || query.forcedArm == ScorerArm::POSTINGS)) {
-        if (!summary) {
-          summary = reader->leafMeta().summarizeRange(query.getLo(), query.getHi());
-          if (query.isExactSet() && !allMatch) {
-            summary->insideLower = summary->insideUpper = 0;
-          }
-        }
-        double budget = SCAN_POINTS * (double)reader->numValues();
+        if (!summary) summary = summarize(reader->leafMeta(), query.intervals());
+        double budget = SCAN_POINTS * (double)reader->numValues() + scanMaskPoints(*reader, query);
         // Not at the fill's price: a flag's postings are kept for their exact
         // count and yield even where the fill is the cheaper producer.
-        auto costs = priceColumn(*reader, *summary, true);
+        auto costs = priceColumn(*reader, query, *summary, true);
         if (costs.useZones) budget = std::min(budget, zonePrice(*reader, costs));
         if (query.forcedArm == ScorerArm::POSTINGS) budget = std::numeric_limits<double>::infinity();
         int64_t termsLower = 0;
         if (!reader->multiValued()) {
           termsLower = NumericIndexPrice::postingsTermLowerBound(
               summary->insideLower, segInfo->indexedTotals().sumDocFreq, segInfo->indexedTotals().numTerms);
-          if (!query.isExactSet()) {
+          if (!query.hasMultipleIntervals()) {
             termsLower = std::max(termsLower, NumericIndexPrice::postingsDomainLowerBound(
                 segInfo->indexedTotals().numTerms, colMin, colMax, query.getLo(), query.getHi()));
           }
         }
         if (NumericIndexPrice::TERM_POINTS * (double)termsLower <= budget) {
-          postings = resolvePostings(targetPool, segment, *segInfo, budget);
+          postings = resolvePostings(targetPool, segment, *segInfo, query, budget);
         }
       }
       if (postings) {
@@ -3116,17 +3482,12 @@ public:
         matchState = pointValueCount == 0
             ? Query::MatchState::EMPTY : Query::MatchState::NONEMPTY;
       } else {
-        if (!summary) summary = reader->leafMeta().summarizeRange(query.getLo(), query.getHi());
-        // An exact set's envelope proves rejection, never inclusion in gaps.
-        if (query.isExactSet() && !allMatch) {
-          summary->insideLower = summary->insideUpper = 0;
-        }
+        if (!summary) summary = summarize(reader->leafMeta(), query.intervals());
         int64_t possible = reader->numValues() - summary->outside;
-        int64_t estimate = query.isExactSet() ? possible
-            : summary->insideLower + (possible - summary->insideLower + 1) / 2;
+        int64_t estimate = summary->insideLower + (possible - summary->insideLower + 1) / 2;
         // The leaves of a flag column say little about its yield, and half
         // is far off for a rare flag. The sketch counts its two values.
-        if (possible != 0 && !query.isExactSet() && flagColumn(*reader)) {
+        if (possible != 0 && !query.hasMultipleIntervals() && flagColumn(*reader)) {
           const auto& sketch = reader->leafMeta().valueSketch();
           if (!sketch.empty()) {
             double below = sketch.countBelow(colMax);
@@ -3140,7 +3501,7 @@ public:
             : summary->insideLower > 0 ? Query::MatchState::NONEMPTY
                                      : Query::MatchState::UNKNOWN;
       }
-      return targetPool.make<Supplier>(*this, targetPool, segment, *reader,
+      return targetPool.make<Supplier>(*this, query, targetPool, segment, *reader,
                                        summary, cost, matchState,
                                        allMatch, points, pointRanges,
                                        pointValueCount, postings);
@@ -3175,17 +3536,12 @@ public:
                                                 IndexReader::Segment& segment) {
       const auto* segInfo = segmentInfo(segment);
       const auto* bounds = segInfo ? segInfo->scalarBounds() : nullptr;
-      if (!bounds) return nullptr;
+      const auto* query = bounds ? segmentQuery(targetPool, *bounds) : nullptr;
+      if (!query) return nullptr;
       auto* reader = targetPool.make<IntColReader>(segment.postingsReader(), *segInfo);
-      int64_t colMin = bounds->min;
-      int64_t colMax = bounds->max;
-      if (query.getHi() < query.getLo() || colMax < query.getLo()
-          || query.getHi() < colMin) {
-        return nullptr;
-      }
-      bool allMatch = query.covers(colMin, colMax);
+      bool allMatch = query->covers(bounds->min, bounds->max);
       return targetPool.make<PredicateScorer<IntColReader::Iterator>>(
-          *reader, query, allMatch, constantScore);
+          *reader, *query, allMatch, constantScore, Query::Demand::fromLeadCost(segment.maxDoc()));
     }
 
     Query::Scorer* createZoneMapScorerForTests(MemPool& targetPool,
@@ -3193,15 +3549,12 @@ public:
                                                bool eager = true) {
       const auto* segInfo = segmentInfo(segment);
       const auto* bounds = segInfo ? segInfo->scalarBounds() : nullptr;
-      if (!bounds) return nullptr;
+      const auto* query = bounds ? segmentQuery(targetPool, *bounds) : nullptr;
+      if (!query) return nullptr;
       auto* reader = targetPool.make<IntColReader>(segment.postingsReader(), *segInfo);
-      if (query.getHi() < query.getLo() || bounds->max < query.getLo()
-          || query.getHi() < bounds->min) {
-        return nullptr;
-      }
-      auto* plans = targetPool.make<BlockPlans>(targetPool, *reader, query);
+      auto* plans = targetPool.make<BlockPlans>(targetPool, *reader, *query);
       return targetPool.make<ZoneMapScorer>(
-          targetPool, *reader, *plans, query,
+          targetPool, *reader, *plans, *query,
           segment.maxDoc(), constantScore, eager);
     }
 

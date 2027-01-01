@@ -10,7 +10,7 @@
 #include "luxir/reader/FieldMetadataMemory.h"
 #include "luxir/reader/FrequentTerms.h"
 #include "luxir/index/IndexSortEligibility.h"
-#include "luxir/schema/ValueEndsName.h"
+#include "luxir/schema/GeneratedFieldName.h"
 #include "luxir/reader/Postings.h"
 #include "luxir/reader/OwnershipMapper.h"
 #include "luxir/reader/ReaderErrors.h"
@@ -555,7 +555,11 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
         for (const auto& overlay : segment.overlays) files.overlays.push_back(fromWire(overlay.files));
       }
       for (const auto& aux : indexInfo.aux_indexes) core->auxFiles.push_back(fromWire(aux.files));
-      if (previous && previous->segmentFiles == core->segmentFiles && previous->auxFiles == core->auxFiles) {
+      // A source reader that failed is not shared, even over unchanged files.
+      if (previous && previous->segmentFiles == core->segmentFiles && previous->auxFiles == core->auxFiles
+          && std::ranges::all_of(previous->bundles, [](const auto& bundle) {
+               return !bundle.source || bundle.source->healthy();
+             })) {
         return {previousReader->snapshot->core, std::move(schema), indexInfo.commit_time, indexGen};
       }
       commitTimeUs = indexInfo.commit_time;
@@ -999,9 +1003,7 @@ IndexReader::FieldSegments IndexReader::projectValueEnds(std::string_view name, 
     auto cached = valueEndsCoverage.projections.find(name);
     if (cached != valueEndsCoverage.projections.end()) return {cached->second.get(), space->segs.data()};
   }
-  std::string physical(name.substr(0, name.rfind("__")));
-  if (type.sourceLabel != "self") physical.append("__").append(type.sourceLabel);
-  auto source = requireValueEnds(physical);
+  auto source = requireValueEnds(generatedFieldParent(name));
   if (!source.exists()) return {};
 
   auto result = std::make_unique<EndProjection>(name, source.size(), type.flags_);
@@ -1030,11 +1032,9 @@ IndexReader::FieldSegments IndexReader::projectValueEnds(std::string_view name, 
 }
 
 IndexReader::FieldLookup IndexReader::lookupField(std::string_view name) const {
-  if (snapshot->schema && name.find("__endpos") != std::string_view::npos) {
+  if (snapshot->schema && isGeneratedField(name)) {
     auto* type = snapshot->schema->getFieldTypePtr(name);
     if (auto* ends = dynamic_cast<const ValueEndsFieldType*>(type)) return {projectValueEnds(name, *ends)};
-    auto label = name.substr(name.rfind("__") + 2);
-    if (!type && (label == "endpos" || label.starts_with("endpos_"))) return {};
   }
   auto result = physicalField(name);
   if (!result.exists()) return {};
@@ -1468,6 +1468,9 @@ const IndexReader::FieldTotals& IndexReader::FieldSegments::totals() const {
       fresh->segFlags |= header.segFlags;
       fresh->normFreeText |= header.type == FieldType::TEXT
           && (header.flags & FieldType::INDEX_DOCS) && !header.parts.has(FieldPart::NORMS);
+      if (!fresh->commonGrams && header.type == FieldType::TEXT && FieldType::hasPositions(header.flags)) {
+        fresh->commonGrams = segments[i].postingsReader().findOrdinal(commonGramName(name())) >= 0;
+      }
     }
     if (entry->totals.compare_exchange_strong(totals, fresh.get(),
                                                std::memory_order_release,
@@ -1493,6 +1496,10 @@ uint8_t IndexReader::FieldSegments::segFlags() const {
 
 bool IndexReader::FieldSegments::hasNormFreeText() const {
   return entry && totals().normFreeText;
+}
+
+bool IndexReader::FieldSegments::hasCommonGrams() const {
+  return entry && totals().commonGrams;
 }
 
 void IndexReader::SpaceState::buildFieldNameLists() {
@@ -1582,15 +1589,14 @@ std::span<const IndexReader::RetrievableField> IndexReader::retrievableFields() 
   callOnce(retrievableOnce, [this] {
     std::vector<RetrievableField> fields;
     for (const auto& source : projectableFields()) {
-      auto split = source.name.rfind("__");
+      auto split = labelSplit(source.name);
       bool derived = split != std::string_view::npos;
       auto root = derived ? source.name.substr(0, split) : source.name;
       if (root.empty() || root[0] == '_') continue;
       auto* type = snapshot->schema->getFieldTypePtr(source.name);
-      if (!type || dynamic_cast<ValueEndsFieldType*>(type)) continue;
-      // A plugin type's output is listed only when public and retrievable.
-      if (derived && type->isPluginOutput()
-          && (type->hiddenOutput() || (type->flags_ & FieldType::NOT_RETRIEVABLE))) {
+      if (!type) continue;
+      // A generated field or plugin output is listed only when public and retrievable.
+      if (derived && (type->hiddenOutput() || (type->flags_ & FieldType::NOT_RETRIEVABLE))) {
         continue;
       }
       // Variants have no stored copy; only a primary's own source admits a root.

@@ -34,13 +34,9 @@ void TextFieldType::signatureProps(SignatureProps& out) const {
   }
   out["offsets"] = offsets ? "true" : "false";
   if (endpos) out["endpos"] = "true";
+  if (commonGrams) out["common_grams"] = std::to_string(commonGrams);
   out["stored_phrases"] = storedPhrases ? "true" : "false";
   out["analyzer"] = analyzer_->canonical;
-}
-
-void ValueEndsFieldType::signatureProps(SignatureProps& out) const {
-  IntFieldType::signatureProps(out);
-  out["value_ends_source"] = "\"" + sourceLabel + "\"";
 }
 
 void StrFieldType::signatureProps(SignatureProps& out) const {
@@ -103,7 +99,8 @@ uint32_t FieldType::capabilities() const {
     case Storage::TEXT:
       return MATCH | ANY_OF | PREFIX | PATTERN | FUZZY | FREE_TEXT | RANGE | FIELD_FACET;
     case Storage::INT64:
-      return MATCH | ANY_OF | RANGE | SORT | FIELD_FACET | RANGE_FACET | COLLAPSE | VALUE_EXPR;
+      return MATCH | ANY_OF | RANGE | SORT | FIELD_FACET | RANGE_FACET | COLLAPSE | VALUE_EXPR
+          | (type_ == INT || type_ == FLOAT || type_ == DOUBLE || type_ == DECIMAL ? PREFIX : 0u);
     default: return 0;
   }
 }

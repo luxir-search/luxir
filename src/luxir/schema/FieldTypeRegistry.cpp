@@ -42,7 +42,10 @@ void checkDeclaration(std::string_view name, const PluginFieldType& type) {
   };
   for (size_t i = 0; i < type.outputs.size(); i++) {
     const auto& output = type.outputs[i];
-    if (!Schema::validVariantLabel(output.label)) fail("invalid output label '" + output.label + "'");
+    if (!Schema::validDeclaredVariantLabel(output.label)) {
+      fail("invalid output label '" + output.label + "'" +
+          (output.label.ends_with('_') ? ". Trailing underscores are reserved for generated fields" : ""));
+    }
     for (size_t j = 0; j < i; j++) {
       if (type.outputs[j].label == output.label) fail("output '" + output.label + "' is declared twice");
     }

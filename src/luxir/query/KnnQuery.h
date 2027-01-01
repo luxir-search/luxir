@@ -1750,12 +1750,15 @@ public:
           foldDomainAt(i);
       ivfEligibleVectors = 0;
       for (size_t i = 0; i < numSegs; i++) if (activeIvf[i]) ivfEligibleVectors += activeEligibleVectors(i);
-      double selectivity = ivfLiveTotal > 0 ? (double)ivfEligibleVectors / ivfLiveTotal : 1;
       liveNTotal = 0;
       for (const auto& input : planSegments) liveNTotal += input.liveVectors;
+      // Over every segment, so completing a slot exactly later leaves it as is.
+      int64_t eligibleTotal = 0;
+      for (size_t i = 0; i < numSegs; i++) eligibleTotal += activeEligibleVectors(i);
       auto executionEffort = planRequest;
       executionEffort.referenceBreadth = defaultIvfNList(liveNTotal);
-      double initialFraction = KnnPlanner::initialScanFraction(executionEffort, selectivity);
+      double initialFraction = KnnPlanner::initialScanFraction(executionEffort,
+          KnnPlanner::selectivity(eligibleTotal, liveNTotal));
       const double initialNprobe = initialFraction * executionEffort.referenceBreadth;
       for (size_t i = 0; i < numSegs; i++) {
         if (activeIvf[i] && !planSegments[i].unfiltered
@@ -1914,8 +1917,7 @@ public:
             boundedLiveVectors += planSegments[i].liveVectors; boundedEligibleDocs += input.selectedUnits();
           }
         }
-        initialFraction = ivfLiveTotal ? KnnPlanner::initialScanFraction(executionEffort,
-            (double)ivfEligibleVectors / ivfLiveTotal) : 0;
+        if (ivfLiveTotal == 0) initialFraction = 0;
         targetExamined = initialFraction * ivfEligibleVectors;
         coveredFraction = baseEngine->coveredFraction();
         refreshTargets();

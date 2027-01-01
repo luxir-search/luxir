@@ -571,14 +571,22 @@ to `64KiB`). Smaller chunks waste less on scattered point reads, such as vector
 rescoring, and take more requests to the backend and more bookkeeping for the
 same bytes.
 
-`--store.option cache.merge-gap-bytes=1MiB` makes one read stretch across a
-gap of chunks nobody asked for to reach the next missing run, whatever it
-amplifies, within the largest read (4 MiB, or the source's smaller preferred
-size). The default `0` uses the gap the source
-declares: zero for the built-in sources, so their reads merge only within 1.25
-times the bytes asked. Over a remote backend, such as S3, set it to roughly the
-per-request latency times the throughput, trading bytes for requests.
-At most `1GiB`.
+These options shape how the cache reads its sources:
+
+- `cache.max-read-bytes` (default `4MiB`, at most `1GiB`): the largest single
+  source read, merged runs included. A source's own preference can lower it
+  (S3 prefers 1 MiB).
+- `cache.merge-amplification` (default `1.25`, 1 to 64): how far one read may
+  stretch across chunks nobody asked for, as bytes read over bytes asked.
+- `cache.merge-gap-bytes` (default `0`, at most `1GiB`): a gap of chunks nobody
+  asked for that one read always stretches across to reach the next missing
+  run, whatever it amplifies, within the largest read. `0` uses the gap the
+  source declares: zero for the built-in sources. Over a remote backend, such
+  as S3, set it to roughly the per-request latency times the throughput,
+  trading bytes for requests.
+- `cache.io-threads` (default `4`, 1 to 1024): threads of the `fs` and
+  `shared_fs` backends' pread pool, which is also how many reads each cached
+  file keeps in flight. Other backends ignore it.
 
 `--store.option cache.request-pin-bytes=256MiB` optionally caps each request's
 union of retained physical chunks, including readable slack. The default is
@@ -1590,7 +1598,11 @@ it, its total `bytes`, and the bytes of each structure:
 Header counts come with it: `docs` with a value, column `values`, `terms`,
 `postings` (sum of doc freqs), and `positions` (sum of term freqs). They are
 summed per segment and include deleted docs, so `terms` is not a distinct
-count. The index's `unattributed_bytes` holds what no field owns: file
+count. The generated field for common word pairs, such as `title__cgram_`,
+has its own entry. `common_gram_pairs` and `common_gram_words` sum stored pairs
+and covered words per segment. `common_gram_segments` counts segments with
+at least one stored pair. The parent field owns the shared presence bytes.
+The index's `unattributed_bytes` holds what no field owns: file
 headers, the segment catalog, version runs, ownership columns, and padding. With
 no deletes or overlays, field `bytes` plus `unattributed_bytes` equals the sum
 of the segments' `bytes`.
@@ -1650,6 +1662,7 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_index_update_wait_seconds` | Update messages waiting in a collection's writer, from submission to the start of processing: the writer's serial admission plus waiting for an indexing worker. Commit requests and internal commits are messages too. |
 | `luxir_ingest_documents_total`, `luxir_ingest_delete_ids_total` | Documents accepted into indexing or rejected/rolled back, and accepted delete IDs. Acceptance does not mean durability; commits can still fail. Deletes count submitted IDs, not matched documents. |
 | `luxir_ingest_document_errors_total` | Documents rejected with an error of their own, by `kind`: `invalid_request` is bad input, `internal` an engine fault on that document. Documents rolled back with a failed batch have no error of their own. |
+| `luxir_common_grams_omitted_total` | Segment fields whose common word pairs were omitted during flush or merge, by `reason` (`indexing_ram`, `cache_pins`, `representation_limit`, `allocation_failure`, `scratch_space`). The node's JSON `service.common_grams_omitted` reports the same counts. |
 | `luxir_stream_pauses_total` | Response backpressure events by transport. |
 | `luxir_update_admission_in_flight`, `luxir_update_admission_in_flight_bytes`, `luxir_update_admission_max_in_flight`, `luxir_update_admission_max_bytes` | Updates admitted node-wide and not yet complete, their raw request bytes, and the two limits (`0` is unlimited). See [Update admission](#update-admission). |
 | `luxir_update_admission_rejected_total`, `luxir_update_admission_paused_total` | Unary gRPC and buffered HTTP updates refused by update admission, and times an update stream (gRPC `UpdateStream`, NDJSON) stopped reading for want of room. |
@@ -2366,6 +2379,9 @@ Search has its own limits:
   `instant_query` search a shorter prefix as a word, and the request does not fail. The other three also
   hold for what a user types, and fail the request: a typed prefix such as `r*`
   can exceed any of them, and a fuzzy word such as `roc~` the one on examined terms.
+  A `typed_facet` does not use up the list's allowance. It has the same limits again, counted from zero once
+  for its query and once for its values. A beginning that they refuse, for the menu or for its list, closes the
+  menu. Another filter in its domain that exceeds them fails the request.
 - `multi_match` field lists containing patterns may resolve to at most `64`
   distinct physical targets after resolving search bindings and deduplicating,
   including explicit fields. See [Multi-match](query-reference.md#field-patterns).

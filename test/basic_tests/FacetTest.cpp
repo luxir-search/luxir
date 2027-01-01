@@ -3,6 +3,8 @@
 
 #include <set>
 #include <gtest/gtest.h>
+#include <chrono>
+#include <latch>
 #include <mutex>
 #include <thread>
 #include <array>
@@ -16,6 +18,7 @@
 #include <random>
 #include <variant>
 #include <unordered_map>
+#include <tbb/global_control.h>
 #include <tbb/task_group.h>
 #include <boost/unordered/unordered_flat_map.hpp>
 #include "test/SchemaBuilder.h"
@@ -36,6 +39,7 @@
 #include "luxir/server/JsonRequest.h"
 #include "luxir/server/JsonResponse.h"
 #include "luxir/util/NumericUtils.h"
+#include "luxir/util/Signal.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -2520,6 +2524,164 @@ TEST_F(FacetTest, fusedColumnMetricsMatchBucketDomains) {
   EXPECT_EQ(fused, run({true, 6, 0, false}, true, FacetSubOpInlineMode::SORT_KEY_ONLY, false));
 }
 
+// An int facet with few values far apart, most documents under one of them,
+// folds the metrics of the returned buckets in one pass, by bucket or, when
+// they hold the whole domain, by value. Batches mostly of one value, of
+// long runs and of interleaved values must all answer what the bucket-domain
+// and per-document routes answer.
+TEST_F(FacetTest, fewSpreadIntValuesFuseColumnMetrics) {
+  CollectionHelper helper;
+  constexpr std::array<int64_t, 6> VALUES{200, 304, 404, 500, -7, 90000};
+  for (int32_t seg = 0; seg < 4; seg++) {
+    std::vector<Doc> docs;
+    // Not a multiple of a batch or a frame.
+    for (int32_t i = 0; i < 2900 + seg; i++) {
+      int32_t n = seg * 3000 + i;
+      size_t value = seg == 0 ? (n % 8 == 3 ? (size_t)(n / 8 % 6) : 0)  // Mostly one.
+          : seg == 1 ? (size_t)(i / 500 % 6)                            // Long runs.
+          : seg == 2 ? (size_t)(n * 7 % 6)                              // Interleaved.
+                     : (n % 5 == 1 ? (size_t)(n / 5 % 6) : 2);          // Mostly another.
+      Doc doc = flatdoc("id", std::to_string(n), "code_i", VALUES[value],
+                        "near_i", (int64_t)value * 61 + 200, "flag_s", n % 3 == 0 ? "n" : "y",
+                        "size_i", (int64_t)(n * 31 % 1000 - 300) * 1000000000000LL);
+      if (n % 11 != 0) doc.push_back(NameVal{"some_i", (int64_t)(n % 97)});
+      if (seg != 3 || n % 19 != 0) doc.push_back(NameVal{"gap_i", VALUES[value] * 1000003});
+      doc.push_back(NameVal{"price_d", (double)(n % 50)});
+      docs.push_back(std::move(doc));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+
+  auto run = [&](std::string_view field, bool filtered, int64_t limit, bool parallel,
+                 FacetSubOpInlineMode mode, bool perDoc, size_t* keyedBatches = nullptr) {
+    SearchOverridesGuard guard(forcedFacetSubOpInline, disableKeyedInlineBatchesForTests,
+                               inlineFacetEntryStatsForTests);
+    forcedFacetSubOpInline = mode;
+    disableKeyedInlineBatchesForTests = perDoc;
+    InlineFacetEntryStats stats;
+    inlineFacetEntryStatsForTests = &stats;
+    auto req = localReq(helper.getSearchEngine());
+    req->collection("main");
+    auto& top = req->topDocs("q").limit(0);
+    if (filtered) top.matchQuery("flag_s", "y");
+    else top.allQuery();
+    auto& facet = top.facet("f", field).limit(limit);
+    std::get<api::FieldFacet>(facet.rawOp().kind).missing = true;
+    facet.avg("avg_size", "size_i").sum("sum_size", "size_i")
+        .min("min_size", "size_i").max("max_size", "size_i")
+        .avg("avg_some", "some_i").sum("sum_some", "some_i").avg("avg_price", "price_d");
+    req->execute(parallel);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    std::vector<std::byte> encoded;
+    EXPECT_TRUE(api::encode(topFacetResult(*req, "q", "f"), encoded));
+    if (keyedBatches != nullptr) *keyedBatches = stats.keyedBatches.load();
+    return encoded;
+  };
+
+  auto check = [&] {
+    for (std::string_view field : {"code_i", "near_i", "gap_i"}) {
+      for (bool filtered : {false, true}) {
+        for (int64_t limit : {1, 3, 20}) {
+          for (bool parallel : {false, true}) {
+            SCOPED_TRACE(std::format("field={} filtered={} limit={} parallel={}", field, filtered, limit, parallel));
+            size_t batches = 0;
+            auto fused = run(field, filtered, limit, parallel, FacetSubOpInlineMode::AUTO, false, &batches);
+            EXPECT_GT(batches, 0u);
+            EXPECT_EQ(fused, run(field, filtered, limit, parallel, FacetSubOpInlineMode::ALL, false));
+            EXPECT_EQ(fused, run(field, filtered, limit, parallel, FacetSubOpInlineMode::ALL, true));
+            EXPECT_EQ(fused, run(field, filtered, limit, parallel, FacetSubOpInlineMode::SORT_KEY_ONLY, false));
+          }
+        }
+      }
+    }
+  };
+  check();
+  std::vector<std::string> deleted;
+  for (int32_t n = 0; n < 6000; n += 17) deleted.push_back(std::to_string(n));
+  ASSERT_TRUE(helper.deleteByIds(deleted, UpdateMessage::COMMIT).success);
+  check();
+}
+
+// One table per segment that would not fit the request's memory leaves the
+// metrics to the bucket domains, with the same answer.
+TEST_F(FacetTest, foldedColumnMetricsRespectRequestMemory) {
+  CollectionHelper helper;
+  for (int32_t seg = 0; seg < 4; seg++) {
+    std::vector<Doc> docs;
+    for (int32_t i = 0; i < 600; i++) docs.push_back(flatdoc("code_i", (int64_t)(i % 40) * 1000003, "size_i", (int64_t)i));
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  SearchOverridesGuard guard(forcedRequestMemoryMaxBytes, inlineFacetEntryStatsForTests);
+  std::vector<std::byte> want;
+  bool folded = false, fellBack = false;
+  for (size_t limit = 1 << 22; limit >= 256; limit /= 2) {
+    SCOPED_TRACE(limit);
+    forcedRequestMemoryMaxBytes = limit;
+    InlineFacetEntryStats stats;
+    inlineFacetEntryStatsForTests = &stats;
+    auto req = localReq(helper.getSearchEngine());
+    req->collection("main").topDocs("q").allQuery().limit(0).facet("f", "code_i").limit(30)
+        .sum("total", "size_i").avg("mean", "size_i");
+    req->execute(false);
+    if (!req->ok()) {
+      EXPECT_NE(std::string::npos, req->errorMsg().find("request memory breaker")) << req->errorMsg();
+      continue;
+    }
+    std::vector<std::byte> encoded;
+    EXPECT_TRUE(api::encode(topFacetResult(*req, "q", "f"), encoded));
+    if (want.empty()) want = encoded;
+    EXPECT_EQ(want, encoded);
+    (stats.keyedBatches.load() != 0 ? folded : fellBack) = true;
+  }
+  EXPECT_TRUE(folded);
+  EXPECT_TRUE(fellBack);
+}
+
+// Another operation that fails cancels the segments not folded yet: the facet
+// has no result to give, and the request answers with the failure.
+TEST_F(FacetTest, canceledFoldOfColumnMetricsEndsWithTheFailure) {
+  CollectionHelper helper;
+  for (int32_t seg = 0; seg < 4; seg++) {
+    std::vector<Doc> docs;
+    for (int32_t i = 0; i < 100; i++) docs.push_back(flatdoc("code_i", (int64_t)(i % 5) * 1000003, "size_i", (int64_t)i));
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  auto req = localReq(helper.getSearchEngine());
+  req->collection("main");
+  for (const char* name : {"a", "b"}) req->facet(name, "code_i").sum("total", "size_i");
+  // The caller waits in one facet while the only worker counts and folds the other.
+  oneapi::tbb::global_control width(oneapi::tbb::global_control::max_allowed_parallelism, 2);
+  auto caller = std::this_thread::get_id();
+  std::latch folding{1};
+  std::atomic<int> segments{0};
+  std::atomic<bool> canceled{false};
+  Signal::listen("searchRootChildStart", [&](void*, void*, void*) -> void* {
+    if (std::this_thread::get_id() != caller) return nullptr;
+    // Made ahead: taking its stack trace is slow.
+    RequestError error("sibling failure", "invalid_request");
+    folding.wait();
+    throw error;
+  });
+  Signal::listen("facetFoldSegment", [&](void*, void*, void*) -> void* {
+    if (segments.fetch_add(1) == 0) {
+      folding.count_down();
+      auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while (!canceled && std::chrono::steady_clock::now() < until) {
+        canceled = oneapi::tbb::is_current_task_group_canceling();
+        std::this_thread::yield();
+      }
+    }
+    return nullptr;
+  });
+  helper.getSearchEngine().dispatch(*req.get(), -1, SearchEngine::Receiver::MAY_EXECUTE);
+  Signal::unlisten("facetFoldSegment");
+  Signal::unlisten("searchRootChildStart");
+  EXPECT_TRUE(canceled);
+  EXPECT_FALSE(req->ok());
+  EXPECT_EQ("sibling failure", req->errorMsg());
+  EXPECT_LT(segments.load(), 4);
+}
+
 // Finite full-bucket coverage is only a candidate for AUTO: a 10K matching
 // domain leaves the extra metrics on the feed, while the 48K threshold promotes
 // them. Forced modes remain authoritative on both sides of the crossover.
@@ -3479,8 +3641,8 @@ TEST_F(FacetTest, nestedNumericFacetBindingsRespectResidentBudget) {
       .facet("inner", "n_i").limit(2).sum("total", "score_i");
   req->execute(false);
   ASSERT_OK(req);
-  // Two outer blocks, plus each inner facet's block for its sum binding.
-  EXPECT_EQ(4u, blocks);
+  // Two outer blocks. Each inner facet folds its sum itself, with no block.
+  EXPECT_EQ(2u, blocks);
   auto children = metricValues(rootFacetResult(*req, "outer"), "inner");
   ASSERT_EQ(2u, children.size());
   for (size_t i = 0; i < children.size(); i++) {

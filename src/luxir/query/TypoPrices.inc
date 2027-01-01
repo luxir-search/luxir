@@ -727,12 +727,17 @@ private:
     template<class Offer>
     [[gnu::noinline]] int32_t pricePhrase(const Prices& prices, const Wanted& wanted, const Offer& offer) {
       auto* docs = alternative->docs(prices.segment.ord);
-      if (docs == nullptr) return lookUp(openPairs(prices.pool, prices.weight, prices.segment), wanted, offer);
+      if (docs == nullptr) {
+        auto* scorer = openPairs(prices.pool, prices.weight, prices.segment);
+        return scorer ? lookUp(*scorer, wanted, offer) : END;
+      }
       Wanted known;
       DocSetProbe(docs).intersect(std::span(wanted.docs).first((size_t)wanted.count), [&](int32_t doc, int32_t i) LUXIR_INLINE {
         known.add(doc, wanted.at[(size_t)i]);
       });
-      if (known.count > 0) lookUp(openPairs(prices.pool, prices.weight, prices.segment), known, offer);
+      if (known.count > 0) {
+        if (auto* scorer = openPairs(prices.pool, prices.weight, prices.segment)) lookUp(*scorer, known, offer);
+      }
       return wanted.docs[(size_t)wanted.count - 1];
     }
 
@@ -752,14 +757,15 @@ private:
       return *(scorer = pool.make<TermQuery::Scorer>(*docs, norms, bm25, a.weight));
     }
 
-    PairScorer& openPairs(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment) {
-      if (pairs != nullptr) return *pairs;
+    PairScorer* openPairs(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment) {
+      if (pairs != nullptr) return pairs;
       const auto& a = *alternative;
+      auto* phrase = a.phrase->createWordScorer(pool, segment);
+      if (!phrase) return nullptr;
       auto [norms, bm25] = a.bm25.at(pool, segment, weight.getField(a.field));
-      auto& phrase = *(PhraseQuery::AnyScorer*)a.phrase->createScorer(pool, segment);
-      pairs = pool.make<PairScorer>(phrase, *bm25, a.weight);
+      pairs = pool.make<PairScorer>(*phrase, *bm25, a.weight);
       if (norms != nullptr) pairs->norms.emplace(*norms);
-      return *pairs;
+      return pairs;
     }
   };
 

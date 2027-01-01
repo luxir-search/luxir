@@ -78,7 +78,7 @@ public:
   // A term, phrase or completion of one field that stands for an edge.
   struct Alternative {
     CachedTermInfo* info;   // also the whole term of a completion
-    Query::Weight* phrase;  // of a split, or of the neighbors of a missing word
+    PhraseQuery::Weight* phrase;  // of a split, or of the neighbors of a missing word
     int32_t field;
     Reading from;
     uint8_t typos;    // letters that differ, and spaces and marks (see MatchCounts)
@@ -243,7 +243,7 @@ public:
           if (term && !info && !completes) continue;
           Alternative& a = alternatives.emplace_back(Alternative{
               .info = info,
-              .phrase = split ? &s.phrase(context, typedFields[f].name) : nullptr,
+              .phrase = split ? s.query(context, typedFields[f].name).createPositionalWeight(context, 0) : nullptr,
               .field = (int32_t)f, .from = s.from, .typos = (uint8_t)s.edits,
               .spacing = (uint8_t)(s.spacing + (dividesPoint && !synonym)),
               .weight = free ? 0.0f : typedFields[f].weight * s.discount,
@@ -1671,6 +1671,7 @@ FilterKeyScope TypoQuery::appendFilterKey(FilterKeyBuilder& out, const FilterKey
   out.appendInt64(typed.rules.splitShare);
   out.appendInt64(typed.rules.commonSplitShare);
   out.appendInt64(typed.rules.commonSplitRatio);
+  out.appendInt64(typed.rules.commonSplitLetters);
   out.appendInt64(typed.rules.begunSplitCount);
   out.appendInt64(typed.rules.begunSplitShare);
   out.appendInt64(typed.rules.splitSample);

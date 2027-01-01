@@ -20,40 +20,46 @@ void add(int64_t& total, int64_t value) {
   }
 }
 
-bool isExpansionLimit(const ResourceExhaustedError& error) {
-  return error.code == "too_many_terms_examined" || error.code == "too_many_expansions"
-      || error.code == "too_many_expansion_postings";
-}
+enum class Scan { FREQUENCY, ALL, FIRST };
 
 TermFreqStats scan(IndexReader::Segment& segment, const DecodedFieldRecord& field,
-                  MultiTermQuery& query, MultiTermBudget& budget,
-                  std::vector<PrefixUseStats::HeavyTerm>* heavy) {
+                   MultiTermQuery& query, MultiTermBudget& budget, Scan purpose,
+                   std::vector<PrefixUseStats::HeavyTerm>* heavy = nullptr,
+                   std::optional<std::function_ref<void(std::string_view)>> visit = {}) {
   MemPool pool;
-  TermsEnum terms(pool, segment.postingsReader(), field);
-  auto& prefix = *query.createFilteredEnum(pool, terms);
-  prefix.setAllowance(budget.scanAllowance());
+  TermsEnum dictionary(pool, segment.postingsReader(), field);
+  auto& terms = *query.createFilteredEnum(pool, dictionary);
+  const auto& limits = budget.getLimits();
+  terms.setAllowance(budget.scanAllowance());
+  bool frequency = purpose == Scan::FREQUENCY;
+  bool limitPostings = limits.maxPostings > 0;
   TermFreqStats total;
   int64_t pending = 0;
   auto charge = [&] {
     if (!budget.chargePostings(std::exchange(pending, 0))) budget.throwPostings(query.describe());
   };
-  skipCount(SkipStats::multitermExpansions);
+  if (frequency) skipCount(SkipStats::multitermExpansions);
   int32_t cutoff = field.docsWithField / 50;
-  while (prefix.next()) {
-    auto run = terms.readDocFreqs(prefix.acceptedRun());
+  ReadRequestPoll poll;
+  while (terms.next()) {
+    if (purpose == Scan::FIRST) return {.terms = 1};
+    if (!frequency) poll();
+    auto run = frequency ? dictionary.readDocFreqs(terms.acceptedRun()) : TermFreqStats{.terms = 1};
     if (run.terms > budget.maxExpansions() - total.terms) budget.throwTooManyExpansions(query.describe());
+    if (limitPostings && !frequency) run.sum = dictionary.docFreq();
     total.terms += run.terms;
-    total.sum += run.sum; // Both the number of lists and each df fit in int32.
+    total.sum += run.sum;  // Both the number of lists and each df fit in int32.
     total.largest = std::max(total.largest, run.largest);
     if (heavy && run.largest > cutoff) {
-      terms.forEachHeavyInRun(run.terms, cutoff, [&](int64_t ordinal, int32_t df) { heavy->push_back({ordinal, df}); });
+      dictionary.forEachHeavyInRun(run.terms, cutoff, [&](int64_t ordinal, int32_t df) { heavy->push_back({ordinal, df}); });
     }
     pending += run.sum;
-    if (budget.getLimits().maxPostings > 0 && pending >= MultiTermBudget::POSTINGS_SLICE) charge();
-    if ((total.terms & 1023) < run.terms) pollReadRequest();
+    if (limitPostings && pending >= MultiTermBudget::POSTINGS_SLICE) charge();
+    if (visit) (*visit)(terms.termView());
+    if (frequency && (total.terms & 1023) < run.terms) pollReadRequest();
   }
-  if (prefix.stoppedAtVisitLimit()) budget.throwTermsExamined(query.describe());
-  charge();
+  if (terms.stoppedAtVisitLimit()) budget.throwTermsExamined(query.describe());
+  if (frequency || (purpose == Scan::ALL && limitPostings)) charge();
   return total;
 }
 
@@ -89,7 +95,7 @@ int64_t largestPrefixTerm(Query::Context& context, MultiTermQuery& query, Cached
     if (leaf.heavy.empty()) {
       // The segment aggregate survived from another reader generation or request.
       MultiTermBudget replay;
-      scan(segments[ord], *field.segInfos.at((int32_t)ord), query, replay, &leaf.heavy);
+      scan(segments[ord], *field.segInfos.at((int32_t)ord), query, replay, Scan::FREQUENCY, &leaf.heavy);
     }
     auto& dictionary = cursor(ord);
     for (const auto& term : leaf.heavy) {
@@ -141,6 +147,38 @@ int64_t PrefixFieldStats::estimate() const {
   return (int64_t)rounded;
 }
 
+static bool findTerm(MultiTermQuery& query, Query::Context& context, Scan purpose,
+                     std::optional<std::function_ref<void(std::string_view)>> visit = {}) {
+  assert(!context.hasCatalogRestriction());
+  auto* field = context.getCachedFieldInfo(query.getField());
+  if (!field) return false;
+  context.bindDictionaries(*field);
+  auto& budget = context.multiTermBudget();
+  bool found = false;
+  for (auto& segment : context.topReader.segments()) {
+    pollReadRequest();
+    const auto* record = field->segInfos.at(segment);
+    if (!record || !record->terms()) continue;
+    found |= scan(segment, *record, query, budget, purpose, nullptr, visit).terms != 0;
+    if (found && purpose == Scan::FIRST) break;
+  }
+  return found;
+}
+
+bool MultiTermQuery::findsAnyTerm(Context& context, std::optional<std::function_ref<void(std::string_view)>> visit) {
+  auto purpose = !visit && !context.multiTermBudget().getLimits().limited() ? Scan::FIRST : Scan::ALL;
+  return findTerm(*this, context, purpose, visit);
+}
+
+std::optional<bool> MultiTermQuery::termWitness(Context& context) {
+  try {
+    return findTerm(*this, context, Scan::FIRST);
+  } catch (const ResourceExhaustedError& error) {
+    if (!MultiTermBudget::isLimit(error)) throw;
+    return std::nullopt;
+  }
+}
+
 PrefixFrequency MultiTermQuery::declareFrequency(Context& context) {
   if (getMaxExpansions() != 0) throw std::logic_error("frequency requires an uncapped prefix");
   auto& planning = context.planningContext();
@@ -161,8 +199,7 @@ bool PrefixFrequency::collect(std::span<const PrefixFrequency> fields, FanoutSco
   if (fields.empty()) return true;
   auto& context = fields.front().context;
   auto& budget = context.multiTermBudget();
-  const auto& limits = budget.getLimits();
-  bool limited = limits.maxExpansions > 0 || limits.maxTermsExamined > 0 || limits.maxPostings > 0;
+  bool limited = budget.getLimits().limited();
   auto segments = context.topReader.segments();
 
   struct Pending {
@@ -216,9 +253,9 @@ bool PrefixFrequency::collect(std::span<const PrefixFrequency> fields, FanoutSco
     try {
       auto* heavy = job.query.getKind() == QueryKind::PREFIX && segments.size() > 1 && !job.out.disjoint
           ? &job.out.heavy : nullptr;
-      job.out.terms = scan(segments[job.ord], job.info, job.query, budget, heavy);
+      job.out.terms = scan(segments[job.ord], job.info, job.query, budget, Scan::FREQUENCY, heavy);
     } catch (const ResourceExhaustedError& error) {
-      if (!isExpansionLimit(error)) throw;
+      if (!MultiTermBudget::isLimit(error)) throw;
       job.rejected = true;
     }
     job.done = true;

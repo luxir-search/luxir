@@ -8,11 +8,13 @@
 #include <algorithm>
 #include <atomic>
 #include <functional>
+#include <map>
 #include <memory>
 #include <memory_resource>
 #include <mutex>
 
 #include <boost/container/small_vector.hpp>
+#include <boost/unordered/unordered_flat_map.hpp>
 
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/api/build.h"
@@ -27,6 +29,7 @@
 #include "luxir/store/RequestControl.h"
 #include "luxir/query/ListStep.h"
 #include "luxir/query/Query.h"
+#include "luxir/query/SimpleQueryInput.h"
 #include "luxir/query/MultiTermBudget.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/util/Clock.h"
@@ -123,6 +126,7 @@ class SearchRequest {
   void runMaterializationSteps(bool cachedBase);
   void materializeCached();
   void resolveRemainingTermReads(const TermReadBatch::Demand& initiating);
+  void resolveDeclaredTermReads(const ReadDeclarer&, const TermReadBatch::Demand* initiating = nullptr);
 
 public:
   RequestControl control;  // Outlives the read scope and all request tasks.
@@ -218,6 +222,14 @@ public:
   // The one that whatever is parsed now belongs to: outside parse(), which alone
   // changes this, that of the request.
   OpRecord* record = &ownRecord;
+  // Root operations whose child result belongs under a visible list, by their
+  // own names. The final response takes the results over.
+  struct PlacedResult {
+    std::string_view list;
+    std::string_view name;
+    api::Val result;
+  };
+  boost::unordered_flat_map<std::string_view, PlacedResult> placed;
   // Starts the record of an operation at the root, in place of the one from an
   // earlier round.
   OpRecord& openRecord(std::string_view name);
@@ -231,6 +243,23 @@ public:
   // Optional sink for explain; filled by actual parse/lowering, never execution.
   std::vector<std::string>* resolvedFields = nullptr;
   TopDocsPinPlans* pinPlans = nullptr;
+
+  // An expression can splice a copy of the box into the request. Its input
+  // views and read settings survive the copy.
+  struct GreedyInputKey {
+    std::string_view text;
+    const void* qualifiers;
+    const void* fields;
+    const IndexReader* view;
+    std::optional<size_t> caret;
+    std::optional<size_t> valuePosition;
+    int32_t minPrefix;
+    bool instant;
+
+    auto operator<=>(const GreedyInputKey&) const = default;
+  };
+  std::map<GreedyInputKey, SimpleQueryInput> greedyInputs;
+  void lexicalReads(std::function_ref<void(ReadDeclarer&)> declare, std::function_ref<void()> resolve);
 
   // Record the latched cause once on the final response. A paused emitter may
   // be assembling that response, so both entry points take mutex.

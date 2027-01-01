@@ -93,6 +93,7 @@ enum class QueryKind : uint8_t {
   TO_PARENT,
   PHRASE_PREFIX,
   TYPO,
+  FIRST_FOUND,
   TEST,
 };
 
@@ -495,7 +496,7 @@ public:
       CHILD, FORWARD, EQUIVALENT, MANDATORY, RAW_MANDATORY, OPTIONAL, PROHIBITED, FILTER,
       MAIN, ROUTED_MEMBERSHIP, EXHAUSTIVE, COMPOSED_COUNT, COMPOSED_RANKING,
       EXACT_DOMAIN, DOMAIN_FILTER, WHOLE_MEMBERSHIP, WHOLE_RANKING, BOUNDED_COUNT, WORDS,
-      MATCH_COUNTS, QUOTE_COUNT
+      MATCH_COUNTS, QUOTE_COUNT, QUOTE_LEAD
     };
     Role role;
     size_t slot;
@@ -519,6 +520,8 @@ public:
   /// expensive exact-fill scorers expose the window contract only to
   /// exclusion consumers, without changing positive-side execution.
   static constexpr int32_t EXCLUSION_WINDOW_FILL = 1 << 2;
+  // An optional open-quote lead can use the term facts the request already has.
+  static constexpr int32_t TERM_STATS_ONLY = 1 << 3;
 
   static int32_t membershipWeightFlags(int32_t flags) {
     return flags & ~(NEED_SCORES | ALLOW_PRUNING);
@@ -1475,7 +1478,7 @@ public:
     }
 
   public:
-    enum class Stage : uint8_t { INACTIVE, LOGICAL, MATERIALIZING, MATERIALIZED };
+    enum class Stage : uint8_t { INACTIVE, LOGICAL, LEXICAL_READS, MATERIALIZING, MATERIALIZED };
 
     struct Limits {
       // Request-wide multi-term work allowance, shared by every planning
@@ -1500,6 +1503,7 @@ public:
     FilterKeyContext filterKeyContext;
     Limits limits;
     std::vector<api::Warning>* warnings = nullptr;
+    bool commonGrams = true;
     bool quiet = false;  // see QuietScope
     std::shared_ptr<QueryPruning> pruning;
     std::shared_ptr<TermHeadsSearch> ownTermHeads;  // for planning without a request
@@ -1535,6 +1539,7 @@ public:
 
     bool inTermPlanningPhase() const noexcept {
       return requestStage == nullptr || *requestStage == Stage::MATERIALIZING
+          || *requestStage == Stage::LEXICAL_READS
           || *requestStage == Stage::INACTIVE;
     }
 #endif
@@ -1652,11 +1657,10 @@ public:
           ? filterUses->get(*identity.key, identity.scope, lane) : nullptr;
     }
 
-    // For facts about one version of the reader that belong to no query. The key begins with a
-    // tag of its own.
-    FilterCache::Use* getFactUse(FilterKeyBuilder key, FilterCache::AdmissionLane lane) {
+    // Facts that belong to no query have a tag of their own.
+    FilterCache::Use* getFactUse(FilterKeyBuilder key, FilterCache::AdmissionLane lane,
+                                 FilterKeyScope scope = FilterKeyScope::READER_STABLE) {
       if (filterUses == nullptr) return nullptr;
-      constexpr auto scope = FilterKeyScope::READER_STABLE;
       return filterUses->get(std::move(key).finishStructural(scope, filterKeyContext), scope, lane);
     }
 
@@ -2021,6 +2025,45 @@ public:
                                          );
     }
 
+    CachedFieldInfo* commonGramFacts(const CachedFieldInfo& parent, bool residentOnly = false) {
+      assertTermPlanning();
+      return termFacts.commonGramFacts(parent, residentOnly);
+    }
+
+    SegmentSet commonGramSegments(const CachedFieldInfo& field, std::span<const int32_t> upper = {}) {
+      return SegmentSet::select(retainedReadMemory(), numSegments(), [&](size_t i) {
+        if (!(i % 256)) planning.termReadCheckpoint();
+        if (!consumerSegments.test(i) || (!upper.empty() && upper[i] == 0)) return false;
+        const auto* record = field.segInfos.at(i);
+        return record && record->commonGrams();
+      });
+    }
+
+    TermFactsCache::RetainedWords retainedReadMemory() { return {termFacts}; }
+    bool hasTermStats(std::string_view field, std::string_view term) const {
+      auto* facts = termFacts.findTerm(field, term);
+      return facts && !facts->unresolved;
+    }
+
+    CommonGramLookup prepareCommonGram(CachedFieldInfo& field,
+        std::string_view first, const CachedTermInfo& firstFacts,
+        std::string_view second, const CachedTermInfo& secondFacts, SegmentSet segments, bool residentOnly = false) {
+      assertTermPlanning();
+      auto pair = termFacts.lookupCommonGramPair(field, first, firstFacts, second, secondFacts, segments, residentOnly);
+#ifndef NDEBUG
+      if (verifyReadDeclarationsForTests && pair.field && pair.field->staged())
+        checkRead(field.segInfos.name(), pair.key, TERM_STATS);
+#endif
+      return pair;
+    }
+
+    void readCommonGramStats(std::span<const StreamUse> products) {
+      assertTermPlanning();
+      termFacts.bindReadBatch(products);
+    }
+
+    void bindSelectedStreams(const Query& owner, std::span<StreamUse> products);
+
     bool lookupTermStats(CachedFieldInfo& field, std::string_view term, Similarity::TermStats& result) {
       assertTermPlanning();
 #ifndef NDEBUG
@@ -2252,6 +2295,12 @@ public:
     /// running them in one segment pass. Composites forward to the weights
     /// they release.
     virtual bool hasReleasableSegmentState() const noexcept { return false; }
+
+    /// True when further suppliers for a segment cost about a term lookup: no
+    /// dictionary expansion, set materialization or filter cache traffic is
+    /// repeated. Several threads may then each score a part of the segment
+    /// with a supplier of their own.
+    virtual bool reopensCheaply() const noexcept { return false; }
 
     /// True when the request permits scorer-level competitive pruning.
     bool allowsPruning() const noexcept { return (inputFlags & ALLOW_PRUNING) != 0; }

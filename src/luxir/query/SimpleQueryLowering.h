@@ -4,9 +4,12 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory_resource>
 #include <span>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/query/FieldResolver.h"
@@ -17,6 +20,8 @@
 #include "luxir/schema/ValCoerce.h"
 
 namespace luxir {
+
+struct NearestTerms;
 
 struct MultiTermLimits;
 struct TypedLayout;
@@ -30,6 +35,9 @@ struct SimpleQueryOptions {
   std::span<const api::SimpleField> fields;
   std::span<const api::InstantField> instantFields;
   std::optional<size_t> caret;  // byte offset, for a search box with completion on
+  std::optional<size_t> valuePosition;  // the box's caret even with completion off
+  std::optional<size_t> facetCaret;  // replace the named value here with truth
+  bool caretAsBeginning = false;  // give a plain filter value at the caret its beginning reading
   // Arm selection by FieldType.  The schema snapshot is immutable for the
   // request lifetime.
   Schema* schema = nullptr;
@@ -62,19 +70,19 @@ struct SimpleQueryOptions {
   // How plain words are looked up together (see TypedText).  Unset = each on its
   // own, as it is typed.
   std::optional<TypedWords::Rules> words;
-  std::span<const std::string_view> noEditWords;
+  std::string factorOrderError;  // for a name with both letter corrections and spacing
   bool noEditAtCaret = false;  // the letters of the word at the caret stay, in every field
-  std::span<const std::string_view> optionalBetween;  // see TypedWords::Place::between
+  std::optional<std::span<const std::string_view>> optionalBetween;  // see TypedWords::Place::between
   std::optional<FieldTypoOptions> fieldTypos;
   const Synonyms* synonyms = nullptr;
   // A clause scores best + tie * (sum - best) over its fields.
   float tie = 1.0f;
   // See SimpleQuerySyntax.
   bool searchBox = false;
+  bool excluded = false;  // the box as a whole is used as an exclusion
   bool hasPopularity = false;
   std::optional<TypedProximity> proximity;
   IndexReader* reader = nullptr;
-  bool literalOnly = false;    // the words have to be as they are typed, or missing between their neighbors
   bool captureLayout = false;  // internal scoring geometry, also available in resolved explain
   const MultiTermLimits* multiTermLimits = nullptr;
 
@@ -85,6 +93,7 @@ struct SimpleQueryOptions {
 struct SimpleQueryClauses;
 struct SimpleQueryWords;
 struct SimpleQueryQuote;
+struct SimpleQueryReadings;
 
 // A query of the input: what one unit searches for, over all of its fields,
 // words that are looked up together, or a list of clauses.  Empty, it says
@@ -94,11 +103,76 @@ struct SimpleQueryNode {
   const SimpleQueryClauses* clauses = nullptr;
   const SimpleQueryWords* words = nullptr;
   const SimpleQueryQuote* quote = nullptr;
+  const SimpleQueryReadings* readings = nullptr;
   // The nested path where one row has to match a unit or words in all their
   // fields together.  Names in the unit are relative to it.
   std::optional<std::string_view> path = {};
 
-  explicit operator bool() const { return unit != nullptr || clauses != nullptr || words != nullptr || quote != nullptr; }
+  explicit operator bool() const { return unit || clauses || words || quote || readings; }
+};
+
+struct SimpleQueryReadings {
+  const api::Query* exact;
+  const api::Query* otherCase;
+  const api::Query* beginning;
+  std::span<const SimpleQueryNearestField> nearest;
+  size_t value;  // in the typed values of this box
+  bool limitedBeginning;
+  bool beginningFirst;
+  const FirstFoundReading* nearestReading = nullptr;
+};
+
+struct GreedyQualifierField {
+  const ResolvedFieldHandle* target;
+  std::string_view term;
+  bool caseless;
+  bool prefix;
+};
+
+struct GreedyQualifierCut {
+  std::span<const GreedyQualifierField> fields;
+  std::string_view text;
+  size_t after;
+  size_t end;
+  bool whole;
+  bool caretBeginning;
+  bool caretWord;  // This whole cut ends at the word that carries the caret.
+};
+
+struct GreedyQualifierRun {
+  std::string_view name;
+  std::string_view head;
+  size_t first;
+  std::vector<GreedyQualifierCut> cuts;
+  std::optional<size_t> chosen;
+  bool beginning = false;
+  bool correctable = false;
+  std::span<const SimpleQueryNearestField> nearest{};
+  const FirstFoundReading* reading = nullptr;
+};
+
+struct GreedyNearestEnd {
+  SimpleQueryNearestField pattern;
+  size_t cut;
+  bool eligible;
+  const NearestTerms* hit = nullptr;
+};
+
+struct GreedyNearestField {
+  const ResolvedFieldHandle* target;
+  std::string_view first;
+  std::pair<int, int> lengths;
+  std::vector<GreedyNearestEnd> ends;
+};
+
+struct GreedyNearestFields {
+  std::function_ref<std::vector<GreedyNearestField>(const GreedyQualifierRun&, std::optional<size_t>)> get;
+};
+
+struct GreedyQualifierReads {
+  const SimpleQueryInput* prepared;
+  std::function_ref<void(std::span<GreedyQualifierRun>, GreedyNearestFields)> resolve;
+  std::function_ref<void(SimpleQueryInput&&)> save;
 };
 
 // A quoted leaf whose text ends at the caret. Its fields retain the choice
@@ -144,6 +218,15 @@ struct SimpleQueryResult {
   SimpleQueryNode root;  // empty = no effective clauses (empty/all-operator input)
   bool silent = false;   // nothing in it says what to search for: "&" in a text field
   std::span<const api::Warning> warnings;  // arena-backed
+  std::span<const api::TypedValue> values;
+  std::optional<size_t> caretValue = {};  // a plain value with a beginning available
+  std::span<const size_t> joinedValues = {};  // reports that also keep AS_TYPED
+  struct FacetSlot {
+    std::string_view field;
+    std::string_view prefix;
+    api::TypedFacetSpan typed;
+  };
+  std::optional<FacetSlot> facet;
 };
 
 // Turns search box input into a query tree in `arena`.
@@ -165,6 +248,7 @@ struct SimpleQueryResult {
 // The tree refers to q and to the names in the options, which must outlive it.
 // ProtobufQueryParser builds its units like any other query of a request.
 SimpleQueryResult parseSimpleQuery(std::string_view q, const SimpleQueryOptions& options,
-                                   std::pmr::memory_resource& arena, std::optional<size_t> caret = {});
+                                   std::pmr::memory_resource& arena, std::optional<size_t> caret = {},
+                                   const GreedyQualifierReads* greedy = nullptr);
 
 } // namespace luxir

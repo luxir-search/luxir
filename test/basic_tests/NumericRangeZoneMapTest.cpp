@@ -843,7 +843,8 @@ TEST_F(NumericRangeZoneMapTest, linearFitBlocksResolveRankRuns) {
                 oracle(field.values, bound, MAX));
     }
 
-    // Exact sets bound their envelope, never claim inside runs.
+    // Only the selected values match, even when a block's rank bounds span
+    // several of them.
     std::array<int64_t, 3> members = {
         field.values[100][0], field.values[N / 2][0], field.values[N - 1][0]};
     std::sort(members.begin(), members.end());
@@ -851,9 +852,7 @@ TEST_F(NumericRangeZoneMapTest, linearFitBlocksResolveRankRuns) {
     for (size_t i = 0; i < members.size(); i++) {
       intervals[i] = {members[i], members[i]};
     }
-    NumericPredicateQuery exact(field.name, std::span<const int64_t>(members),
-                                std::span<const PointsReader::ValueRange>(
-                                    intervals));
+    NumericPredicateQuery exact(field.name, intervals);
     std::vector<int32_t> expected;
     for (int32_t doc = 0; doc < N; doc++) {
       if (std::ranges::binary_search(members, field.values[(size_t)doc][0])) {
@@ -1057,7 +1056,7 @@ namespace {
 class CrossingMaskTest : public LuxirTest,
                          public ::testing::WithParamInterface<int32_t> {
 protected:
-  static constexpr std::array<std::string_view, 27> FIELDS = {
+  static constexpr std::array<std::string_view, 30> FIELDS = {
       "res_i", "raw_i", "ramp_i", "sparse_i", "multi_is", "rawmulti_is",
       // Two values each: random bits, bits over a gcd, over negative and
       // extreme bases, rare ones (runs), one leading one (a sloped block of
@@ -1070,7 +1069,8 @@ protected:
       // At most 8 bits a slot: codes of scattered values, 8 bits over a gcd
       // from a negative base, the same with missing values and several per
       // document, 5 bits with exceptions, and one-decimal values.
-      "code_i", "step_i", "sparsestep_i", "step_is", "outlier_i", "tenth_d"};
+      "code_i", "step_i", "sparsestep_i", "step_is", "outlier_i", "tenth_d",
+      "cents_exact_d", "runs_i", "cents_f"};
   static constexpr size_t FIRST_BIT = 6, PATCHED = 16, NARROW = 21;
   const int32_t N = GetParam();
   // Ranks 63, 64 and 127 alone; n = 63, 64 and 63 + 1; unaligned mins and
@@ -1161,12 +1161,16 @@ protected:
       for (int32_t i = 0; i < doc % 4; i++) values[24][(size_t)doc].push_back(step());
       values[25][(size_t)doc] = {patched(exception, rng.rint(32), 1LL << 40)};
       values[26][(size_t)doc] = {doubleToSortableInt64(exception ? std::sqrt(7.0) : (double)rng.rint(200) / 10)};
+      values[27][(size_t)doc] = {doubleToSortableInt64(cents)};
+      values[28][(size_t)doc] = {(doc / 100 % 7) * 100};
+      values[29][(size_t)doc] = {floatToSortableInt32(exception ? -0.0f : (float)cents)};
 
       docs.push_back(flatdoc("id", std::to_string(doc)));
       for (size_t f = 0; f < FIELDS.size(); f++) {
         const auto& v = values[f][(size_t)doc];
         if (FIELDS[f].ends_with("_is")) docs.back().push_back({std::string(FIELDS[f]), v});
         else if (FIELDS[f].ends_with("_d")) docs.back().push_back({std::string(FIELDS[f]), sortableInt64ToDouble(v[0])});
+        else if (FIELDS[f].ends_with("_f")) docs.back().push_back({std::string(FIELDS[f]), (double)sortableInt32ToFloat((int32_t)v[0])});
         else if (!v.empty()) docs.back().push_back({std::string(FIELDS[f]), v[0]});
       }
     }
@@ -1189,10 +1193,16 @@ protected:
     auto* weight = static_cast<NumericPredicateQuery::Weight*>(
         query.createWeight(context, 0));
     EXPECT_EQ((int64_t)expected.size(), countForTests(weight, segment));
+    if (query.hasMultipleIntervals()) {
+      EXPECT_EQ(expected, collect(weight->createFullScanScorerForTests(pool, segment)));
+    }
     for (bool eager : {true, false}) {
       EXPECT_EQ(expected, collect(weight->createZoneMapScorerForTests(pool, segment, eager)));
       auto* scorer = weight->createZoneMapScorerForTests(pool, segment, eager);
-      ASSERT_NE(nullptr, scorer);
+      if (scorer == nullptr) {
+        ASSERT_TRUE(expected.empty());
+        continue;
+      }
       for (auto [min, max] : windows) {
         // Into cleared words, then into words with prior bits to keep.
         for (uint64_t prior : {0ULL, 0x9249249249249249ULL}) {
@@ -1220,14 +1230,52 @@ protected:
     std::ranges::sort(members);
     members.erase(std::unique(members.begin(), members.end()), members.end());
     std::vector<PointsReader::ValueRange> intervals;
-    for (int64_t m : members) intervals.push_back({m, m});
+    for (int64_t member : members) {
+      if (!intervals.empty() && (uint64_t)member - (uint64_t)intervals.back().hi == 1) {
+        intervals.back().hi = member;
+      } else {
+        intervals.push_back({member, member});
+      }
+    }
+    checkIntervals(f, intervals);
+  }
+
+  void checkIntervals(size_t f, std::span<const PointsReader::ValueRange> intervals) {
     MemPool pool;
-    auto bits = NumericPredicateQuery::makeMemberBits(pool, members);
-    for (auto memberBits : {std::span<const uint64_t>(), bits}) {
-      NumericPredicateQuery query(FIELDS[f], std::span<const int64_t>(members),
-                                  std::span<const PointsReader::ValueRange>(intervals), memberBits);
-      check(f, query, [&](int64_t v) { return std::ranges::binary_search(members, v); });
-      if (bits.empty()) break;
+    NumericPredicateQuery query(FIELDS[f], intervals, &pool);
+    auto accepts = [&](int64_t v) {
+      return std::ranges::any_of(intervals, [&](auto i) { return i.lo <= v && v <= i.hi; });
+    };
+    check(f, query, accepts);
+
+    Query::Context context(pool, *reader);
+    auto* weight = static_cast<NumericPredicateQuery::Weight*>(query.createWeight(context, 0));
+    auto* scorer = weight->createFullScanScorerForTests(pool, reader->segments()[0]);
+    std::vector<uint64_t> candidates((size_t)(N + 63) / 64), expected(candidates.size());
+    for (int32_t doc = 1; doc < N; doc += 3) {
+      uint64_t bit = 1ULL << (doc % 64);
+      candidates[(size_t)doc / 64] |= bit;
+      if (std::ranges::any_of(values[f][(size_t)doc], accepts)) expected[(size_t)doc / 64] |= bit;
+    }
+    if (scorer) {
+      scorer->intersectCandidateBits(candidates, 0);
+      EXPECT_EQ(expected, candidates);
+    } else {
+      EXPECT_TRUE(std::ranges::all_of(expected, [](uint64_t word) { return word == 0; }));
+    }
+  }
+
+  void checkMaskSwitch(size_t f, std::span<const PointsReader::ValueRange> intervals) {
+    size_t n = 2;
+    for (; n <= intervals.size(); n++) {
+      MemPool pool;
+      NumericPredicateQuery probe(FIELDS[f], intervals.first(n), &pool);
+      if (!probe.usesRangeMasks()) break;
+    }
+    ASSERT_GT(n, 2u);
+    ASSERT_LE(n, intervals.size());
+    for (size_t count : {n - 1, n, (size_t)100, intervals.size()}) {
+      checkIntervals(f, intervals.first(count));
     }
   }
 };
@@ -1277,6 +1325,20 @@ TEST_P(CrossingMaskTest, masksMatchScalarOracle) {
   }
   checkRange(1, -(1LL << 62), 1LL << 62);
   checkRange(1, 0, std::numeric_limits<int64_t>::max());
+  everyBlock(FIELDS[1], [](const auto& info) { return !info.slotComparable() && info.bits() == 64; });
+  std::array<PointsReader::ValueRange, 1000> rawIntervals, slotIntervals, tableIntervals;
+  for (size_t i = 0; i < rawIntervals.size(); i++) {
+    int64_t rawLo = (int64_t)((uint64_t)INT64_MIN + i * (1ULL << 54));
+    rawIntervals[i] = {rawLo, rawLo + (1LL << 53)};
+    int64_t slotLo = (int64_t)i * 4000000;
+    slotIntervals[i] = {slotLo, slotLo + 1000000};
+    int64_t tableLo = (int64_t)i * 61;
+    tableIntervals[i] = {tableLo, tableLo + 9};
+  }
+  rawIntervals.back().hi = INT64_MAX;
+  checkMaskSwitch(1, rawIntervals);
+  checkMaskSwitch(0, slotIntervals);
+  checkMaskSwitch(0, tableIntervals);
   // Linear-fit rank bounds end runs mid-word, around blocks too.
   const auto& ramp = values[2];
   checkRange(2, ramp[1000][0], ramp[3000][0]);
@@ -1329,7 +1391,7 @@ TEST_P(CrossingMaskTest, masksMatchScalarOracle) {
 
   // Sets over few slot values: members the slots hold, members between and
   // beyond them, exceptions, one slot value alone and none.
-  for (size_t f = NARROW; f < FIELDS.size(); f++) {
+  for (size_t f = NARROW; f <= 26; f++) {
     fullBlock(FIELDS[f], [](const auto& info) { return info.slotComparable() && info.bits() <= 8; });
   }
   checkSet(21, {-5, 404});
@@ -1348,6 +1410,33 @@ TEST_P(CrossingMaskTest, masksMatchScalarOracle) {
   checkSet(25, {values[25][0][0], values[25][128][0]});
   checkSet(26, {encoded(0.0), encoded(1.1), encoded(19.9)});
   checkSet(26, {encoded(-0.0), encoded(std::sqrt(7.0)), encoded(3.05)});
+
+  fullBlock(FIELDS[27], [](const auto& info) {
+    return info.slotComparable() && info.exceptions() == 0 && info.kind() == NumBlockKind::ALP_DOUBLE;
+  });
+  fullBlock(FIELDS[28], [](const auto& info) { return info.kind() == NumBlockKind::RUNS; });
+  fullBlock(FIELDS[29], [](const auto& info) {
+    return info.slotComparable() && info.exceptions() != 0 && info.kind() == NumBlockKind::ALP_FLOAT;
+  });
+  const std::array<PointsReader::ValueRange, 5> integerIntervals = {{
+      {INT64_MIN, -(1LL << 40)}, {0, 64}, {127, 255}, {392, 512}, {700, INT64_MAX}}};
+  for (size_t f : {0, 4, 5, 16, 18, 19, 21, 28}) {
+    for (size_t count : {2, 4, 5}) checkIntervals(f, std::span(integerIntervals).subspan(0, count));
+  }
+  const std::array<PointsReader::ValueRange, 5> residualIntervals = {{
+      {0, 9}, {31, 64}, {HIGH - 16, HIGH + 15}, {TOP - 31, TOP - 20}, {TOP - 7, TOP}}};
+  for (size_t count : {2, 4, 5}) checkIntervals(0, std::span(residualIntervals).first(count));
+  const std::array<std::pair<double, double>, 5> decimalRanges = {{
+      {-1000, -300}, {-10, -1}, {-0.0, 0.0}, {1, 50}, {990, 1000}}};
+  for (size_t f : {20, 26, 27, 29}) {
+    std::array<PointsReader::ValueRange, decimalRanges.size()> decimalIntervals;
+    std::ranges::transform(decimalRanges, decimalIntervals.begin(), [=](auto bounds) {
+      auto [lo, hi] = bounds;
+      return f == 29 ? PointsReader::ValueRange{floatToSortableInt32((float)lo), floatToSortableInt32((float)hi)}
+                     : PointsReader::ValueRange{encoded(lo), encoded(hi)};
+    });
+    for (size_t count : {2, 4, 5}) checkIntervals(f, std::span(decimalIntervals).subspan(0, count));
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(Tails, CrossingMaskTest,

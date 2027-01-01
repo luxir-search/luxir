@@ -932,11 +932,11 @@ default) and the buckets hold enough documents to pay for it, metrics run
 concurrently across segments and ranges of buckets, and leaf sub-facets run
 concurrently across segments. Results match a serial run exactly: a metric whose
 result depends on the order of its segments, such as a floating-point sum, is
-computed per segment and merged in segment order. `max_parallel: 1` runs them
-serially, and so does a request near its memory limit. A sub-op with sub-ops of
-its own, one that needs every segment at once (such as `top_docs`), or a metric
-with its own `domain` keeps its level serial, while their own children may still
-run in parallel.
+computed per segment, or per fixed range of documents in a large segment, and
+merged in document order. `max_parallel: 1` runs them serially, and so does a
+request near its memory limit. A sub-op with sub-ops of its own, one that needs
+every segment at once (such as `top_docs`), or a metric with its own `domain`
+keeps its level serial, while their own children may still run in parallel.
 
 ## Top documents per bucket
 
