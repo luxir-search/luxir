@@ -1394,3 +1394,33 @@ TEST_F(GrpcIndexTest, createSchemaAndSearchReturnExactTokens) {
   EXPECT_EQ(publication.token(), result.msg.commit);
   EXPECT_TRUE(stream.Finish().ok());
 }
+
+TEST_F(GrpcIndexTest, namedSearchSettingsThroughSchemaAndSearch) {
+  CollectionHelper helper;
+  ASSERT_TRUE(helper.index(flatdoc("id", "a"), UpdateMessage::COMMIT).success);
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaRequest schema;
+  schema.collection = "main";
+  ASSERT_TRUE(api::read_json(schema.schema.emplace(),
+      R"({"search_settings":{"shop":{"query":"id:a","fields":["id"],"get_scores":true}}})", arena));
+  Reply<api::SchemaResponse> changed;
+  grpc::ClientContext update;
+  auto status = hppUnaryCall(channel.get(), rpc::SetSchema, &update, schema, &changed);
+  ASSERT_TRUE(status.ok()) << status.error_message();
+
+  api::SearchRequest search;
+  ASSERT_TRUE(api::read_json(search, R"({"collection":"main","settings":"shop","get_scores":false})", arena));
+  grpc::ClientContext context;
+  HppClientReaderWriter<api::SearchRequest, api::SearchResponse> stream(channel.get(), rpc::Search, &context);
+  ASSERT_TRUE(stream.Write(search));
+  stream.WritesDone();
+  Reply<api::SearchResponse> result;
+  ASSERT_TRUE(stream.Read(&result));
+  ASSERT_FALSE(result.msg.error);
+  const auto& list = *result.msg.ops.at("q")->docList();
+  auto ids = std::get<api::ColStr>(list.columns.at("id").kind).v;
+  ASSERT_EQ(1u, ids.size());
+  EXPECT_EQ("a", ids.front());
+  EXPECT_FALSE(list.columns.contains("_score_"));
+  EXPECT_TRUE(stream.Finish().ok());
+}

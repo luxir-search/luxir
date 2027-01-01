@@ -28,6 +28,7 @@ namespace luxir {
 
 namespace api { struct SchemaDef; }
 class ControlExecutor;
+class SearchEngine;
 class TermHeadsCache;
 class WordRowsCache;
 class ColumnCodesCache;
@@ -185,12 +186,13 @@ private:
   struct InitialSchema {
     const api::SchemaDef* def = nullptr;
     api::SchemaRequest_::Mode mode = api::SchemaRequest_::Mode::SET;
+    SearchEngine* engine = nullptr;
   };
   struct WriterInitialization {
     std::shared_ptr<Collection> collection;
     std::shared_ptr<const CommitSnapshot> initialSnapshot; // set only by the creator
   };
-  std::shared_ptr<Schema> newCollectionSchema(InitialSchema requested) const;
+  std::shared_ptr<Schema> newCollectionSchema(InitialSchema requested, std::string_view tenant) const;
   std::shared_ptr<Collection> inCreationSlot(const CollectionId& id,
       const std::function<std::shared_ptr<Collection>()>& build);
   WriterInitialization getOrCreateWriter(const CollectionId& id, bool autoCreate, InitialSchema requested);
@@ -267,7 +269,7 @@ public:
 
   // Writers. getOrCreate() creates only when `autoCreate`.
   std::shared_ptr<Collection> getOrCreate(const CollectionId& id, bool autoCreate);
-  std::shared_ptr<Collection> create(const CollectionId& id, const api::SchemaDef* schema = nullptr);
+  std::shared_ptr<Collection> create(const CollectionId& id, const api::SchemaDef* schema = nullptr, SearchEngine* engine = nullptr);
 
   // Removes the entry and all storage. Without `mustExist`, an absent entry
   // still removes leftover storage. Refused while a candidate is staged.

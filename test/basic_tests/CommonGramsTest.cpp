@@ -229,7 +229,7 @@ void comparePhraseResults(CollectionHelper& helper, LocalReq& pairs, LocalReq& w
     }
   }
   auto& engine = helper.getSearchEngine();
-  EXPECT_EQ(engine.explain(pairs.rawRequest(), {}), engine.explain(words.rawRequest(), {}));
+  EXPECT_EQ(engine.explain(pairs.rawRequest(), {}).notes, engine.explain(words.rawRequest(), {}).notes);
 }
 
 void comparePhrase(CollectionHelper& helper, std::string_view query, int limit) {

@@ -74,18 +74,20 @@ std::string ReaderManager::resolvedSchema() {
   auto fields = schema->signatures();
   Json result;
   result["generation"] = schema->gen_;
-  if (!schema->synonymSets.empty()) {
+  if (!schema->synonymSets.empty() || !schema->searchSettings.empty()) {
     std::pmr::monotonic_buffer_resource arena;
     api::SchemaDef authored;
     schema->toProto(&authored, arena);
     api::SchemaDef view;
     view.synonyms = authored.synonyms;
+    view.search_settings = authored.search_settings;
     std::string json;
     Json sets;
     if (!api::write_json(view, json) || glz::read_json(sets, json)) {
-      throw std::runtime_error("Cannot render synonym sets");
+      throw std::runtime_error("Cannot render synonym sets and search settings");
     }
-    result["synonyms"] = std::move(sets["synonyms"]);
+    if (!view.synonyms.empty()) result["synonyms"] = std::move(sets["synonyms"]);
+    if (!view.search_settings.empty()) result["search_settings"] = std::move(sets["search_settings"]);
   }
   result["fields"] = Json::object_t{};
   for (const auto& [name, signature] : fields) {

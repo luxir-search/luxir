@@ -243,7 +243,7 @@ protected:
     std::string json = std::format(R"({{"collection":"list_step","ops":{{{}}}}})", ops);
     EXPECT_TRUE(api::read_json(req->rawRequest(), build::arenaStr(req->mr, json), req->mr)) << json;
     std::vector<std::string> out;
-    for (auto& note : helper.getSearchEngine().explain(req->rawRequest(), {})) {
+    for (auto& note : helper.getSearchEngine().explain(req->rawRequest(), {}).notes) {
       if (note.contains(": step ") || note.contains("steps_query")) out.push_back(std::move(note));
     }
     return out;
@@ -737,7 +737,7 @@ TEST_F(ListStepTest, resolvedPinExplainDoesNotDispatchRanking) {
     auto req = localReq(helper.getSearchEngine());
     EXPECT_TRUE(api::read_json(req->rawRequest(), build::arenaStr(req->mr, body), req->mr));
     req->rawRequest().collection = "list_step";
-    return helper.getSearchEngine().explain(req->rawRequest(), {});
+    return helper.getSearchEngine().explain(req->rawRequest(), {}).notes;
   };
   auto missing = explain(R"({"pins":["missing"],"explain_pins":true,"limit":-1,"sort":"n_i asc"})");
   EXPECT_FALSE(std::ranges::any_of(missing, [](const auto& note) { return note.contains("pin 'missing'"); }));

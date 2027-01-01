@@ -1367,44 +1367,9 @@ struct SynonymEntry {
 struct Synonyms {
   std::span<const SynonymEntry> entries;
 };
-struct SchemaDef {                                                // needs StoredResourceDef, MergePolicyDef, SegmentOverlayDef
-  using IdMode = luxir::api::SchemaDef_::IdMode;
-  using IndexSort = luxir::api::SchemaDef_::IndexSort;
-  using AppendOnly = luxir::api::SchemaDef_::AppendOnly;
-  map_view<std::string_view, ::hpp_proto::indirect_view<FieldDef>> fields;
-  map_view<std::string_view, ::hpp_proto::indirect_view<FieldDef>> templates;
-  std::optional<IndexSort> index_sort;
-  map_view<std::string_view, StoredResourceDef> stored_resources;
-  std::optional<IdMode> id_mode;                                // align 4 (enum)
-  std::optional<MergePolicyDef> merge_policy;
-  std::optional<AppendOnly> append_only;
-  std::span<const SegmentOverlayDef> segment_overlays;
-  map_view<std::string_view, Synonyms> synonyms = {};
-};
 struct ColVal { std::span<const Val> v; };                        // span<incomplete Val> OK
 struct ColVector { std::span<const Vector> v; };
 struct ArrVector { std::span<const Vector> v; };
-struct SchemaResponse {
-  std::string_view commit; std::optional<SchemaDef> schema; std::optional<ReplicaResult> replicas;
-  std::span<const Warning> warnings;
-  std::optional<BucketResult> bucket = {};
-  std::optional<uint64_t> generation = {}; };  // needs SchemaDef
-struct SchemaRequest {                                           // needs SchemaDef
-  using Mode = luxir::api::SchemaRequest_::Mode;
-  std::string_view collection;
-  std::string_view tenant;
-  std::optional<SchemaDef> schema;
-  std::optional<ReplicaRequirement> wait_for_replicas;
-  std::optional<uint64_t> wait_for_replicas_timeout_ms;
-  bool wait_for_bucket = false;
-  std::optional<uint64_t> wait_for_bucket_timeout_ms = {};
-  Mode mode = Mode::SET;                                      // align 4 (enum)
-  std::optional<uint64_t> expected_generation = {};
-};
-struct CreateCollectionRequest {
-  std::string_view name; std::optional<SchemaDef> schema; std::string_view tenant;
-  std::optional<ReplicaRequirement> wait_for_replicas; std::optional<uint64_t> wait_for_replicas_timeout_ms;
-  bool wait_for_bucket = false; std::optional<uint64_t> wait_for_bucket_timeout_ms = {}; };
 struct CreateCollectionResponse {
   std::string_view commit; std::string_view name; std::optional<ReplicaResult> replicas; std::optional<BucketResult> bucket = {}; };
 struct RenameCollectionRequest { std::string_view from; std::string_view to; std::string_view tenant; };
@@ -1504,6 +1469,8 @@ struct TopDocs {                                                 // all indirect
   ::hpp_proto::optional_indirect_view<Highlight> highlight;
   std::span<const Pin> pins;
   std::optional<bool> explain_pins;
+  std::string_view settings = {};
+  std::span<const std::string_view> unset = {};
 };
 struct Fusion {                                                  // needs TopDocs, RrfFusion, LinearFusion
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> row_ops;
@@ -1721,6 +1688,42 @@ struct PluginOp {
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> params;
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> ops;
 };
+struct SchemaDef {                                                // needs StoredResourceDef, MergePolicyDef, SegmentOverlayDef, TopDocs
+  using IdMode = luxir::api::SchemaDef_::IdMode;
+  using IndexSort = luxir::api::SchemaDef_::IndexSort;
+  using AppendOnly = luxir::api::SchemaDef_::AppendOnly;
+  map_view<std::string_view, ::hpp_proto::indirect_view<FieldDef>> fields;
+  map_view<std::string_view, ::hpp_proto::indirect_view<FieldDef>> templates;
+  std::optional<IndexSort> index_sort;
+  map_view<std::string_view, StoredResourceDef> stored_resources;
+  std::optional<IdMode> id_mode;                                // align 4 (enum)
+  std::optional<MergePolicyDef> merge_policy;
+  std::optional<AppendOnly> append_only;
+  std::span<const SegmentOverlayDef> segment_overlays;
+  map_view<std::string_view, Synonyms> synonyms = {};
+  map_view<std::string_view, TopDocs> search_settings = {};
+};
+struct SchemaResponse {
+  std::string_view commit; std::optional<SchemaDef> schema; std::optional<ReplicaResult> replicas;
+  std::span<const Warning> warnings;
+  std::optional<BucketResult> bucket = {};
+  std::optional<uint64_t> generation = {}; };  // needs SchemaDef
+struct SchemaRequest {                                           // needs SchemaDef
+  using Mode = luxir::api::SchemaRequest_::Mode;
+  std::string_view collection;
+  std::string_view tenant;
+  std::optional<SchemaDef> schema;
+  std::optional<ReplicaRequirement> wait_for_replicas;
+  std::optional<uint64_t> wait_for_replicas_timeout_ms;
+  bool wait_for_bucket = false;
+  std::optional<uint64_t> wait_for_bucket_timeout_ms = {};
+  Mode mode = Mode::SET;                                      // align 4 (enum)
+  std::optional<uint64_t> expected_generation = {};
+};
+struct CreateCollectionRequest {
+  std::string_view name; std::optional<SchemaDef> schema; std::string_view tenant;
+  std::optional<ReplicaRequirement> wait_for_replicas; std::optional<uint64_t> wait_for_replicas_timeout_ms;
+  bool wait_for_bucket = false; std::optional<uint64_t> wait_for_bucket_timeout_ms = {}; };
 struct TypedFacet {
   std::optional<int64_t> limit;
 };
@@ -2131,7 +2134,7 @@ LUXIR_ENTRY(ColVal) LUXIR_ENTRY(ColVector) LUXIR_ENTRY(MultiVector) LUXIR_ENTRY(
 LUXIR_ENTRY(ColDouble) LUXIR_ENTRY(AnalyzerComponent) LUXIR_ENTRY(AnalyzerDef) LUXIR_ENTRY(FieldDef)
 LUXIR_ENTRY(FieldVariants) LUXIR_ENTRY(FieldDefaults) LUXIR_ENTRY(NormalizerDef) LUXIR_ENTRY(StoredResourceDef)
 LUXIR_ENTRY(VectorAnnDef)
-LUXIR_ENTRY(MergePolicyDef) LUXIR_ENTRY(SegmentOverlayDef) LUXIR_ENTRY(SchemaDef) LUXIR_ENTRY(SchemaRequest) LUXIR_ENTRY(SchemaResponse)
+LUXIR_ENTRY(MergePolicyDef) LUXIR_ENTRY(SegmentOverlayDef) LUXIR_ENTRY(Synonyms) LUXIR_ENTRY(SchemaDef) LUXIR_ENTRY(SchemaRequest) LUXIR_ENTRY(SchemaResponse)
 LUXIR_ENTRY(CreateCollectionRequest) LUXIR_ENTRY(CreateCollectionResponse)
 LUXIR_ENTRY(RenameCollectionRequest) LUXIR_ENTRY(RenameCollectionResponse) LUXIR_ENTRY(SwapCollectionsRequest) LUXIR_ENTRY(SwapCollectionsResponse)
 LUXIR_ENTRY(SplitCollectionRequest) LUXIR_ENTRY(SplitCollectionPart) LUXIR_ENTRY(SplitCollectionResponse)

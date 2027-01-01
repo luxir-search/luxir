@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/search/ProtobufSearchParser.h"
+#include "luxir/api/settings_merge.h"
 #include "luxir/search/MatchKeys.h"
 #include "luxir/search/NamedQueries.h"
 #include "luxir/search/Highlighter.h"
@@ -508,7 +509,7 @@ public:
     rootOp.parent = nullptr;
     rootOp.flags = options.flags;
 
-    OpsMap ops = req.proto.ops;
+    OpsMap ops = req.ops();
     if (!repeats.empty()) {
       auto again = req.requestPool.make_span<OpsMap::value_type>(repeats.size());
       size_t n = 0;
@@ -545,15 +546,7 @@ public:
   // Op names appear in path-based addressing and URL overlays, so they are
   // restricted to path-safe characters.
   static void validateName(std::string_view name, const char* kind) {
-    bool ok = !name.empty();
-    for (char c : name) {
-      if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-            c == '_' || c == '-')) {
-        ok = false;
-        break;
-      }
-    }
-    if (!ok) {
+    if (!api::validSearchName(name)) {
       throw std::runtime_error(std::string(kind) + " name '" + std::string(name) +
                                "' is invalid: names are restricted to [A-Za-z0-9_-]+");
     }
@@ -2621,8 +2614,12 @@ public:
   // own filters.
   void parseRowOps(SearchOp& owner, const decltype(api::TopDocs::row_ops)& rowOps,
                    std::span<const std::string_view> fields,
-                   const NamedClauses& scope, int depth) {
+                   const NamedClauses& scope, int depth, std::span<const ExtraColumn> extras = {}) {
     if (rowOps.empty()) {
+      if (req.checkingSettings) {
+        resolveReturnFields(req, *view(), fields, extras, false, owner.decorators);
+        return;
+      }
       // Only ends need coverage validated even when there will be no hits.
       for (auto field : fields) {
         if (!field.contains("__")) continue;
@@ -2646,7 +2643,7 @@ public:
     if (depth >= maxOpDepth) throw RequestError("row_ops exceeds the operation nesting limit");
     // Explicit names can be validated now. The emitter checks discovered fields
     // against the row operation's extra column when there are rows to return.
-    auto returned = resolveReturnFields(req, *view(), fields, {}, false, owner.decorators);
+    auto returned = resolveReturnFields(req, *view(), fields, extras, false, owner.decorators);
     for (auto& [name, wire] : lastWins(rowOps)) {
       validateName(name, "row operation");
       if (name.starts_with('_')) throw RequestError("reserved row operation name '" + std::string(name) + "'");
@@ -2841,6 +2838,9 @@ public:
                            const luxir::api::TopDocs& topDocsReq,
                            TopDocsPlacement placement, Query* selectedRows = nullptr,
                            ListStep* list = nullptr, const ListChildren* children = nullptr) {
+    if (!topDocsReq.settings.empty() || !topDocsReq.unset.empty()) {
+      throw ApiError(ErrorKind::INTERNAL, "internal", std::format("top_docs '{}': settings were not resolved", name));
+    }
     OpsMap ops = children ? children->visible : topDocsReq.ops;
     TopDocsPins* pins = nullptr;
     if (!topDocsReq.pins.empty()) {
@@ -3310,6 +3310,9 @@ public:
     } else if (!topDocsReq.decorate.empty()) {
       throw RequestError("fusion sources cannot decorate; put decorate on fusion");
     }
+    if (req.checkingSettings && placement == TopDocsPlacement::FUSION_SOURCE) {
+      resolveReturnFields(req, *view(), topDocsReq.fields, {}, false);
+    }
     if (firstQuery == nullptr) {
       firstQuery = qr;
     }
@@ -3623,7 +3626,12 @@ public:
       src->parent = fusion;
     }
 
-    parseRowOps(*fusion, fusionProto.row_ops, fusionProto.fields, fusionNames, depth);
+    ExtraColumn sourcesColumn{.name = FusionOp::SOURCES_COLUMN, .value = {}};
+    std::span<const ExtraColumn> extras;
+    if (req.checkingSettings && fusionProto.explain_sources.value_or(false)) {
+      extras = std::span(&sourcesColumn, 1);
+    }
+    parseRowOps(*fusion, fusionProto.row_ops, fusionProto.fields, fusionNames, depth, extras);
     addSubs(*fusion, fusionProto.ops, depth, OpsPlacement::FUSION);
     if (collapse) {
       inheritedFacetMeasure = nullptr;

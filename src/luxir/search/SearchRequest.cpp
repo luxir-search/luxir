@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/api/settings_merge.h"
 #include "SearchRequest.h"
 #include "luxir/query/QueryPruning.h"
 #include "luxir/query/ReadDeclarer.h"
@@ -444,7 +445,7 @@ void SearchRequest::beginRound() {
   // and its streams were through with the response before streamEnded(). Each
   // took the mutex in partEnded() then, and the last to do so starts this round.
   for (const auto* list : round.lists) {
-    *build::opsSlot(lastResponse->proto.ops, proto.ops.size(), list->name, lastResponse->mr) = {};
+    *build::opsSlot(lastResponse->proto.ops, ops().size(), list->name, lastResponse->mr) = {};
   }
 }
 
@@ -564,11 +565,27 @@ static ErrorInfo failureInfo(const RequestControl& control, ErrorKind fallback,
   return {ErrorKind::UNAVAILABLE, "request_cancelled", "request cancelled"};
 }
 
+bool SearchRequest::addSettingsContext(ErrorInfo& error) const {
+  if (error.kind != ErrorKind::INVALID_REQUEST || !resolvedOps) return false;
+  auto names = api::namedSettings(proto.ops);
+  if (names.front().empty()) return false;
+  error.message += " (with settings ";
+  for (size_t i = 0; i < names.size() && !names[i].empty(); ++i) {
+    if (i) error.message += ", ";
+    error.message += "'";
+    error.message += names[i];
+    error.message += "'";
+  }
+  error.message += ")";
+  return true;
+}
+
 std::optional<ErrorInfo> SearchRequest::setFailure(ErrorKind fallback, const std::exception_ptr& escape,
                                                   const std::exception* caught) {
   std::lock_guard lock(mutex);
   if (lastResponse && lastResponse->proto.error) return std::nullopt;
   auto info = failureInfo(control, fallback, escape, caught);
+  if (fallback == ErrorKind::INVALID_REQUEST) addSettingsContext(info);
   setErrorLocked(info);
   return info;
 }

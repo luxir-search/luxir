@@ -50,7 +50,13 @@ public:
 
   // Prepare through the ordinary parser/planner, without running calculators.
   // As a search in `tenant` would resolve it.
-  std::vector<std::string> explain(const ReqProto& proto, std::string tenant);
+  struct Explanation {
+    std::string request;
+    std::vector<std::string> notes;
+  };
+  Explanation explain(const ReqProto& proto, std::string tenant);
+  void checkSettings(const std::shared_ptr<Schema>& candidate, const Schema* current,
+                     std::string_view tenant);
 
   // Whether dispatch() may execute the query on the calling thread.  An
   // in-process caller relies on it (MAY_EXECUTE): dispatch() returns with the

@@ -17,6 +17,7 @@ namespace luxir {
 
 class Collection;
 class Collections;
+class SearchEngine;
 
 // Resolving a request's collection target failed.  The concrete subclasses fix
 // the classification; the base is thrown directly only for internal invariants
@@ -160,9 +161,11 @@ public:
 
   // The schema mutation transaction: applies `def` to the current schema
   // (SET) or replaces it (REPLACE_ALL), persists, swaps, and returns the
-  // published snapshot. Concurrent calls serialize per collection.
+  // published snapshot. Concurrent calls serialize per collection. The engine
+  // checks the stored search settings; LuxirNode::updateSchema passes it.
   std::shared_ptr<const CommitSnapshot> updateSchema(const api::SchemaDef& def, api::SchemaRequest_::Mode mode,
-                                                     std::optional<uint64_t> expectedGeneration = {});
+                                                     std::optional<uint64_t> expectedGeneration = {},
+                                                     SearchEngine* engine = nullptr);
 
   // Publishes a copy of this schema over the last committed physical snapshot.
   void setSchema(std::shared_ptr<Schema> newSchema);

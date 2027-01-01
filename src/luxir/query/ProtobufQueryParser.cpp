@@ -660,6 +660,10 @@ SimpleQueryOptions ProtobufQueryParser::typedOptions(const Request& request, std
   options.reader = context.view.get();
   if (auto* req = context.view.owner()) {
     options.multiTermLimits = &req->multiTermBudget.getLimits();
+    if (req->checkingSettings && request.q.value_or(std::string_view{}).empty()) {
+      throw RequestError(std::format("This {} needs its own q. Only a box that is the whole query of a list takes "
+                                     "its text from the request.", query));
+    }
   }
   options.qualifiers = request.qualifiers;
   options.operator_ = request.operator_;

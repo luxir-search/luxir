@@ -644,6 +644,83 @@ Collapsed child lists also work [inside facet buckets](faceting.md#top-documents
 and [in Fusion's operations](vector-search.md#hybrid-search). Each
 child uses its own key and sort over the documents its parent supplies.
 
+## Named settings
+
+After storing [search settings](schema.md#search-settings) called `shop`, send
+their name with the visitor's text and choices. A list inside a named list can
+name settings too. Luxir resolves the inner list first, then uses its result
+when merging the outer list. A fusion source can also name settings.
+
+```http
+POST /collections/products/_search
+
+{
+  "settings": "shop",
+  "query": {"instant_query": {"q": "red cou"}},
+  "filter": [{"query": "price_f:<1000", "selection": true}]
+}
+```
+
+The price is the visitor's choice, so it is marked as a
+[selection](query-reference.md#selections).
+
+Values you send override stored values. Objects merge member by member, and
+maps merge by key. New keys follow the stored keys in request order. A nonempty
+array replaces the stored array. `flags` is the one list whose individual
+settings merge. The filters of a list or fusion add up, with the stored filters
+first. Explicit `false`, zero, and `document_format: "default"` override stored
+values. An empty box `q` clears its text, an empty `analyzer` uses the
+field's analyzer, and an empty `pre_tag` or `post_tag` of a highlight removes
+that tag. Other empty strings leave stored values in place.
+
+A `qualifiers` array is shorthand for a map whose entries have no settings of
+their own. The array adds names and keeps the settings of any names already
+there. Plugin parameter maps merge by key. Each supplied parameter
+replaces the entire value of that key.
+
+| Stored | Sent | Result |
+|---|---|---|
+| `"filter": ["in_stock_b:true"]` | `"filter": ["price_f:<1000"]` | Both filters, in that order. This also applies to fusion filters. |
+| An `instant_query` with fields | An `instant_query` with text | One box with the stored fields and the new text. Two `simple_query` boxes merge the same way. |
+| A box | A different query kind, or a box with a sibling `boost` | The sent query replaces the whole stored query. A sibling `boost` wraps the box in a boost query. Queries outside a list's own `query` also replace the stored value whole. |
+| `"typos": [3, 6]` | `"typos": false` | Typos are off. An on setting sent over off starts with fresh tuning. This also applies to `relax`, `prefix`, and `proximity`. |
+| `"synonyms": ["products"]` | `"synonyms": []` | No synonyms. |
+| Query facet buckets `sale`, `new` | Buckets `sale`, `used` | `sale` takes the sent query, `new` keeps its query, and `used` comes last. |
+| An operation with date and count flags | The same kind of operation with a date flag | The date flag changes and the count flag carries over. A different operation kind or plugin name replaces the operation. |
+
+Of two members that exclude each other, the one you send takes the place of
+the stored one: `collapse` and `diversify`, the highlight format `parts` and
+the tags, `count_unit` and `count_distinct`, and `replay` and the other members
+of a domain. If the merged list is invalid for any other reason, the search
+returns the usual error, and the message names the settings. For example,
+`pins` cannot be used with a stored `diversify`, so send
+`"unset": ["/diversify"]` with them.
+
+`unset` removes stored members before the merge:
+
+| Path | Removes |
+|---|---|
+| `/filter` | A member of the list. `/query` removes any query. |
+| `/query/instant_query/relax` | A member of the search box. |
+| `/ops/related` | One operation. In a box, `/query/instant_query/qualifiers/brand` removes one qualifier. |
+
+**To replace something instead of merging it, remove it and send it:**
+
+```json
+{
+  "settings": "shop",
+  "unset": ["/ops/related"],
+  "ops": {"related": {"top_docs": {"query": "brand_s:acme", "limit": 3}}}
+}
+```
+
+Paths go no deeper than that, and they refer to the entry that `settings` names
+on the same list. In a key, write `~1` for a slash and `~0` for a tilde.
+
+The search runs as if you had sent the merged request. Use
+[`?explain=resolved`](http-api.md#explain-modes) to see that request. Use
+`?explain=request` to see the request with its settings name and unset paths.
+
 ## One request, several results
 
 Add `ops` beside the query when the response should include analytics as well
@@ -1428,7 +1505,8 @@ The recognized top-document parameters are:
 
 | Parameter | Value |
 |---|---|
-| `query` | Expression query string, exactly like a JSON string in the body `query` position. |
+| `settings` | Name of a stored list for `ops.q`. |
+| `query` | Expression query string, exactly like a JSON string in the body `query` position. With `settings`, it replaces the stored query, also a search box. |
 | `collapse` | One key field, replacing the body collapse specification. |
 | `limit`, `offset` | Signed 64-bit decimal integer. |
 | `fields` | Comma-separated field names. An empty value clears the body list. |
@@ -1455,7 +1533,7 @@ parameters uses the shorthand response shape.
 
 `explain=request` returns the effective request, overlay included, as a body
 that can be posted back for identical results; `explain=resolved` also shows
-field bindings. See [HTTP explain modes](http-api.md#explain-modes).
+field bindings and the merged request. See [HTTP explain modes](http-api.md#explain-modes).
 
 ## Request-level controls
 

@@ -146,7 +146,7 @@ protected:
     auto req = localReq(helper->getSearchEngine());
     parseQueryRequest(json, req->rawRequest(), req->mr);
     req->collection("prune");
-    return helper->getSearchEngine().explain(req->rawRequest(), "");
+    return helper->getSearchEngine().explain(req->rawRequest(), "").notes;
   }
 
   void expectSameWithAndWithoutPruning(std::string_view json, std::string_view expectedError = {}) {
@@ -679,7 +679,7 @@ TEST_F(SegmentPruningTest, cacheHitWithoutAWeightReportsNoProof) {
   }
   EXPECT_EQ(0, prunedSegments.load());
   for (const auto& op : req->responses.back()->proto.profile->ops) EXPECT_NE("pruning", op.name);
-  EXPECT_TRUE(helper->getSearchEngine().explain(req->rawRequest(), "").empty());
+  EXPECT_TRUE(helper->getSearchEngine().explain(req->rawRequest(), "").notes.empty());
   expectSameWithAndWithoutPruning(json);
 }
 
@@ -718,7 +718,7 @@ TEST_F(SegmentPruningTest, reportsPruningInProfileAndExplain) {
     EXPECT_EQ("op q: numeric bounds disjoint", piece.details[0]);
   }
   EXPECT_EQ(2u, prunedPieces);
-  auto notes = helper->getSearchEngine().explain(req->rawRequest(), "");
+  auto notes = helper->getSearchEngine().explain(req->rawRequest(), "").notes;
   size_t prunedNotes = 0;
   for (const auto& note : notes) prunedNotes += note.starts_with("op q: pruned segment");
   EXPECT_EQ(2u, prunedNotes);
@@ -730,7 +730,7 @@ TEST_F(SegmentPruningTest, reportsPruningInProfileAndExplain) {
   all->execute();
   ASSERT_TRUE(all->ok()) << all->errorMsg();
   for (const auto& op : all->responses.back()->proto.profile->ops) EXPECT_NE("pruning", op.name);
-  for (const auto& note : helper->getSearchEngine().explain(all->rawRequest(), "")) {
+  for (const auto& note : helper->getSearchEngine().explain(all->rawRequest(), "").notes) {
     EXPECT_FALSE(note.contains("pruned segment")) << note;
   }
 }

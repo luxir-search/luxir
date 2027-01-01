@@ -47,7 +47,7 @@ public:
         return &found->second.result;
       }
       // Top-level ops map: one Val per op of the request, whatever this round runs.
-      return build::opsSlot(resp->proto.ops, op.req.proto.ops.size(), sub.name, resp->mr);
+      return build::opsSlot(resp->proto.ops, op.req.ops().size(), sub.name, resp->mr);
     }
 
     // The list runs again in the next round, without what it holds from this one.
