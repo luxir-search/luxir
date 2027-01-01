@@ -181,6 +181,10 @@ inline bool disableKeyedInlineBatchesForTests = false;
 inline bool disableOrdinalAggregateBatchesForTests = false;
 // A/B toggle: ordinal batches go straight to HLL instead of exact ordinal storage.
 inline bool disableCardinalityOrdSetsForTests = false;
+// Documents per part of a segment that several threads may take. Over 8M
+// documents, 64K to 256K were about equally fast; smaller parts cost cheap
+// counts more in bookkeeping, and larger ones balance worse.
+inline int32_t segmentPartDocs = 1 << 17;
 // Force forEachIntColBatch to gather its batches with the doc walk.
 inline bool disableColumnBatchWalkForTests = false;
 

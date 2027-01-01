@@ -37,12 +37,40 @@ inline std::optional<int64_t> supplierCount(Query::ScorerSupplier* supplier) {
   return plan.hasConstantCount() ? std::optional<int64_t>(plan.constantCount) : std::nullopt;
 }
 
+// Lets countSegment split a count as countMatches does.
+struct CountSplit {
+  FanoutScope* tg;
+  Query::Weight& weight;  // the supplier's source
+  IndexReader::Segment& segment;
+};
 // Count one unscored segment under its effective domain without retaining matches.
 int64_t countSegment(MemPool& pool, Query::ScorerSupplier* supplier,
-                     DocSet* domain, int32_t maxDoc);
+                     DocSet* domain, int32_t maxDoc, const CountSplit* split = nullptr);
 // The same with the supplier's plan for COUNT_WINDOWS already made.
 int64_t countSegment(MemPool& pool, Query::ScorerSupplier& supplier, const Query::ScorerSupplier::BulkPlan& plan,
-                     DocSet* domain, int32_t maxDoc, DocSetBuilder* builder = nullptr);
+                     DocSet* domain, int32_t maxDoc, DocSetBuilder* builder = nullptr,
+                     const CountSplit* split = nullptr);
+
+// Counts a segment's matches with a fresh COUNT_WINDOWS bulk scorer or a fresh
+// unscored pull scorer (exactly one is set).
+struct MatchCounter {
+  BulkScorer* bulk = nullptr;
+  Query::Scorer* scorer = nullptr;
+};
+
+// The document ranges countMatches splits a count into: 1, or at least 3.
+// `pull` counts with a pull scorer.
+int32_t countParts(FanoutScope* tg, Query::Weight* weight, IndexReader::Segment& segment, int64_t cost,
+                   bool pull, DocSet* filter);
+
+// Count a segment's matches that filter accepts, adding them to builder unless
+// it is null. A large count is split into document ranges that tg's threads may
+// take, if `weight`, the source of `own`, reopens cheaply. A null weight keeps
+// one pass. `cost` is its supplier's cost(). The count and the set do not
+// depend on the split.
+int64_t countMatches(FanoutScope* tg, Query::Weight* weight, IndexReader::Segment& segment, int64_t cost,
+                     MatchCounter own, DocSet* filter, DocSetBuilder* builder = nullptr,
+                     const Query::ScorerSupplier::BulkScorerContext& context = {});
 
 // A probe stops before a crossing-leaf walk. Execution may resolve that level
 // too, using the resolver's supplier rather than constructing a composite.
@@ -1124,7 +1152,7 @@ public:
       IndexReader& reader, IndexReader::Segment& segment,
       DocSet* incomingDomain, Query::Weight::PreparedWeight* prepared,
       SupplierFor&& supplierFor, int32_t localDensityInverse = 0,
-      int32_t localMaxCandidatesPerMatch = 0) const {
+      int32_t localMaxCandidatesPerMatch = 0, FanoutScope* tg = nullptr) const {
     if (source == Source::EMPTY) return {};
     if (source == Source::ACCEPTED_EXISTING) {
       if (auto count = cacheUse->acceptedCardinality((size_t)segment.ord)) {
@@ -1232,7 +1260,8 @@ public:
       auto guard = MemPool::threadLocalPoolGuard();
       auto* supplier = supplierFor(*weight);
       DocSet* domain = incomingDomain ? incomingDomain : segment.liveDocSet();
-      int64_t count = countSegment(guard.pool(), supplier, domain, segment.maxDoc());
+      CountSplit split{tg, *weight, segment};
+      int64_t count = countSegment(guard.pool(), supplier, domain, segment.maxDoc(), &split);
       skipCount(SkipStats::wholeTopKCountLocalCounts);
       if (learn) recordCount(segment, count);
       return {true, {}, count};

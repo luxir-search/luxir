@@ -21,6 +21,7 @@
 #include <thread>
 #include <tuple>
 #include <vector>
+#include <oneapi/tbb/global_control.h>
 #include "test/LuxirTest.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
@@ -8829,4 +8830,142 @@ TEST_F(SearchEngineTest, maxParallelNeverChangesResults) {
     EXPECT_GT(every.spawns, 0);
     EXPECT_EQ(serial.rendered, every.rendered);
   }
+}
+
+// A large segment's counts, domains and metrics are taken in document ranges.
+// No mode may change a result, and counts must equal the unsplit ones.
+TEST_F(SearchEngineTest, segmentRangesNeverChangeResults) {
+  SearchOverridesGuard guard(segmentPartDocs);
+  CollectionHelper helper("segment_ranges");
+  // Remembered counts and sets would answer the repeated requests.
+  helper.getIndexWriter()->snapshots.readers.filterCache = std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0});
+  std::mt19937 rng(7);
+  std::vector<Doc> docs;
+  for (int i = 0; i < 30001; i++) {
+    std::string body = "all";
+    if (rng() % 2) body += " aa";
+    if (rng() % 3 == 0) body += " bb";
+    if (rng() % 3 == 0) body += " aa bb";
+    if (i > 29500) body += " tail";
+    if (i % 41 == 0) body += " few";  // so few that their set is an array
+    double price = std::exp((double)(rng() % 1000) / 90.0);
+    if (rng() % 5 == 0) {  // no values
+      docs.push_back(flatdoc("id", std::to_string(i), "body_t", body, "n_i", (int64_t)(rng() % 100000)));
+    } else {
+      docs.push_back(flatdoc("id", std::to_string(i), "body_t", body, "n_i", (int64_t)(rng() % 100000),
+          "price_d", price, "m_is", std::vector<int64_t>{(int64_t)(rng() % 50), (int64_t)(rng() % 9000)}));
+    }
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  ASSERT_EQ(1u, helper.getIndexWriter()->snapshots.readers.getReader()->segments().size());
+
+  struct Run { std::string rendered; int64_t spawns; };
+  auto run = [&](std::string_view body, int32_t maxParallel) {
+    TaskSpawnCounter spawns;
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(body, req->rawRequest(), req->mr);
+    req->collection("segment_ranges").execute(maxParallel);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    if (!req->ok() || req->responses.size() != 1) return Run{"", spawns.count()};
+    glz::generic_sorted_u64 json;
+    EXPECT_FALSE(glz::read_json(json, renderSearchResponseBody(req->responses[0]->proto)));
+    return Run{glz::write_json(json).value(), spawns.count()};
+  };
+  FanoutLoadGuard load;
+  FanoutGrainGuard grain(1);
+  // Whether a request is split (-1 publishes ranges of the only segment), and
+  // whether its result may round differently from an unsplit fold.
+  struct Case { std::string_view body; bool split; bool rounds; int32_t partDocs = 4096; };
+  auto check = [&] {
+    for (const Case& c : std::initializer_list<Case>{
+        {R"j({"query":"body_t:aa body_t:bb","limit":0,"count_limit":-1})j", true, false},
+        {R"j({"query":"body_t:aa AND body_t:bb","limit":0,"count_limit":-1})j", true, false},
+        {R"j({"query":"body_t:\"aa bb\"","limit":0,"count_limit":-1})j", true, false},
+        {R"j({"query":"body_t:\"bb aa\"","limit":5,"count_limit":-1,"get_scores":true,"fields":["id"]})j", true, false},
+        {R"j({"query":"body_t:aa body_t:bb","limit":5,"count_limit":-1,"get_scores":true,"fields":["id"]})j", true, false},
+        {R"j({"query":"body_t:tail body_t:zz","limit":0,"count_limit":-1})j", false, false},
+        {R"j({"query":"body_t:aa body_t:bb","limit":0,"count_limit":-1,"ops":{"n":{"expr_op":"sum(n_i)"},
+            "m":{"expr_op":"max(max(m_is))"},"c":{"expr_op":"sum(count(m_is))"},"f":{"field_facet":{"field":"m_is","limit":3}}}})j", true, false},
+        {R"j({"query":"body_t:\"aa bb\"","limit":0,"count_limit":-1,"ops":{"n":{"expr_op":"sum(n_i)"},
+            "lo":{"expr_op":"min(price_d)"}}})j", true, false},
+        {R"j({"query":"body_t:tail","limit":0,"count_limit":-1,"ops":{"n":{"expr_op":"sum(n_i)"}}})j", false, false},
+        {R"j({"query":"*:*","limit":0,"count_limit":-1,"ops":{"n":{"expr_op":"sum(n_i * 2)"},"m":{"expr_op":"sum(max(m_is))"},
+            "u":{"expr_op":"cardinality(n_i)"}}})j", true, false},
+        {R"j({"query":"*:*","limit":0,"count_limit":-1,"ops":{"s":{"expr_op":"sum(price_d)"},"a":{"expr_op":"avg(price_d * n_i)"},
+            "n":{"expr_op":"sum(n_i)"}}})j", true, true},
+        {R"j({"query":"*:*","limit":0,"count_limit":-1,"ops":{"bad":{"expr_op":"sum(exp(price_d))"},"n":{"expr_op":"sum(n_i)"}}})j", true, false},
+        {R"j({"query":"body_t:aa","limit":0,"count_limit":-1,"ops":{"s":{"expr_op":"sum(price_d)"},"a":{"expr_op":"avg(price_d * n_i)"}}})j",
+            true, true},
+        {R"j({"query":"body_t:few","limit":0,"count_limit":-1,"ops":{"n":{"expr_op":"sum(n_i)"},"lo":{"expr_op":"min(price_d)"},
+            "m":{"expr_op":"sum(max(m_is))"}}})j", true, false, 64}}) {
+      SCOPED_TRACE(c.body);
+      segmentPartDocs = 1 << 17;
+      auto whole = run(c.body, -1);
+      segmentPartDocs = c.partDocs;
+      auto serial = run(c.body, -2);
+      auto every = run(c.body, -1);
+      EXPECT_EQ(0, serial.spawns);
+      EXPECT_EQ(c.split, every.spawns > whole.spawns) << every.spawns << " after " << whole.spawns;
+      EXPECT_NE("", serial.rendered);
+      EXPECT_EQ(serial.rendered, every.rendered);
+      EXPECT_EQ(serial.rendered, run(c.body, 0).rendered);
+      EXPECT_EQ(serial.rendered, run(c.body, 1).rendered);
+      if (!c.rounds) { EXPECT_EQ(whole.rendered, serial.rendered); }
+    }
+  };
+  check();
+  std::vector<std::string> gone;
+  for (int i = 0; i < 30001; i += 7) gone.push_back(std::to_string(i));
+  ASSERT_TRUE(helper.deleteByIds(gone, UpdateMessage::COMMIT).success);
+  check();
+}
+
+// A failure elsewhere in the request drops the unstarted ranges of a split
+// count. What was counted by then must not be remembered for the query.
+TEST_F(SearchEngineTest, cancelledSplitCountIsNotRemembered) {
+  SearchOverridesGuard guard(segmentPartDocs);
+  segmentPartDocs = 4096;
+  FanoutLoadGuard load;
+  FanoutGrainGuard grain(1);
+  oneapi::tbb::global_control width(oneapi::tbb::global_control::max_allowed_parallelism, 8);
+  CollectionHelper helper("cancelled_count");
+  auto& readers = helper.getIndexWriter()->snapshots.readers;
+  readers.filterCache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0});
+  int n = 0;
+  for (int size : {30001, 50, 50}) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < size; i++, n++) {
+      docs.push_back(flatdoc("id", std::to_string(n), "body_t", std::string(i % 2 ? "aa" : "bb") + (i % 3 ? " cc" : " dd")));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+
+  SkipStatsGuard stats;  // emits topDocsCollector
+  auto count = [&](int32_t maxParallel) -> int64_t {
+    auto req = localReq(helper.getSearchEngine());
+    req->collection("cancelled_count").topDocs("q").exprQuery("body_t:(aa cc)").countLimit().limit(0);
+    req->execute(maxParallel);
+    return req->ok() ? req->getMatchCount("q") : -1;
+  };
+  int64_t expected = count(1);  // The query is now known to the cache.
+  ASSERT_GT(expected, 0);
+
+  // The large segment starts its count only once another segment has failed.
+  std::atomic<bool> entered = false, cancelled = false;
+  Signal::listen("topDocsCollector", [&](void* payload, void*, void*) -> void* {
+    bool large = static_cast<SkipStats::CollectorSelection*>(payload)->maxDoc > 50;
+    if (large) entered = true;
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    auto ready = [&] { return large ? oneapi::tbb::is_current_task_group_canceling() : entered.load(); };
+    while (!ready() && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+    if (!large) throw RequestError("another segment failed");
+    cancelled = ready();
+    return nullptr;
+  });
+  int64_t failed = count(-1);
+  Signal::unlisten("topDocsCollector");
+  EXPECT_EQ(-1, failed);
+  EXPECT_TRUE(cancelled);
+  EXPECT_EQ(expected, count(1));
+  EXPECT_EQ(expected, count(0));
 }

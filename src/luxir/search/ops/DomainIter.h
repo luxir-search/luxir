@@ -86,18 +86,19 @@ struct DomainView {
 // bitset arm mirrors the established column-domain loop: never ask
 // nextSetBit() to start at maxDoc when the last document is set.
 template <class F>
-void forEachDomainDoc(DocSet* domain, int32_t maxDoc, F&& callback) {
+void forEachDomainDoc(DocSet* domain, int32_t segmentMaxDoc, F&& callback, DomainPart part = {}) {
+  auto [minDoc, maxDoc] = part.docs(segmentMaxDoc);
   if (domain == nullptr) {
-    for (int32_t doc = 0; doc < maxDoc; doc++) callback(doc);
+    for (int32_t doc = minDoc; doc < maxDoc; doc++) callback(doc);
     return;
   }
   if (domain->type == DocSet::Type::ARRAY) {
-    for (int32_t doc : ((ArrDocSet*)domain)->docs()) callback(doc);
+    for (int32_t doc : part.docs(*(ArrDocSet*)domain, segmentMaxDoc)) callback(doc);
     return;
   }
 
   const FixedBitSet& bits = ((BitDocSet*)domain)->bits();
-  int32_t doc = -1;
+  int32_t doc = minDoc - 1;
   while (doc + 1 < maxDoc) {
     doc = bits.nextSetBit(doc + 1);
     if (doc >= maxDoc) break;
@@ -252,14 +253,15 @@ void withIntColIteratorType(const DocSet* domain, Visit&& visit) {
 // leaving it to the inliner's heuristics through this template layer.
 template <class F>
 void forEachIntColValue(DocSet* domain, IntColReader& intColReader,
-                        int32_t maxDoc, int64_t& missing_num, F&& callback) {
+                        int32_t segmentMaxDoc, int64_t& missing_num, F&& callback,
+                        DomainPart part = {}) {
   if (sparseIntColWalk(domain)) {
     // Sparse domain: iterate the (sorted) doc list and big-skip the column with
     // the value-decoding SparseIterator.
-    ArrDocSet* arrDocs = (ArrDocSet*) domain;
+    auto docs = part.docs(*(ArrDocSet*) domain, segmentMaxDoc);
     IntColReader::SparseIterator iter(intColReader);
     if (!intColReader.multiValued()) {
-      for (auto docid : arrDocs->docs()) {
+      for (auto docid : docs) {
         if (iter.docId() < docid) {
           iter.advance(docid);
         }
@@ -270,7 +272,7 @@ void forEachIntColValue(DocSet* domain, IntColReader& intColReader,
         }
       }
     } else {
-      for (auto docid : arrDocs->docs()) {
+      for (auto docid : docs) {
         if (iter.docId() < docid) {
           iter.advance(docid);
         }
@@ -295,6 +297,9 @@ void forEachIntColValue(DocSet* domain, IntColReader& intColReader,
   if (domain) {
     bits = &((BitDocSet*) domain)->bits();
   }
+  const auto range = part.docs(segmentMaxDoc);
+  const int32_t minDoc = range.first;
+  const int32_t maxDoc = range.second;
   auto scan = [&]<bool Bits, bool Multi>() LUXIR_INLINE {
     IntColReader::Iterator intColIter(intColReader);
     auto visit = [&](int32_t docid) LUXIR_INLINE {
@@ -314,7 +319,7 @@ void forEachIntColValue(DocSet* domain, IntColReader& intColReader,
       }
     };
     if constexpr (Bits) {
-      int32_t docid = bits->nextSetBit(0, maxDoc);
+      int32_t docid = minDoc < maxDoc ? bits->nextSetBit(minDoc, maxDoc) : maxDoc;
       while (docid < maxDoc) {
         int32_t base = docid & ~63;
         uint64_t word = bits->words[(uint32_t) docid >> 6] & (~0ULL << (docid & 63));
@@ -328,7 +333,7 @@ void forEachIntColValue(DocSet* domain, IntColReader& intColReader,
         docid = bits->nextSetBit(base + 64, maxDoc);
       }
     } else {
-      for (int32_t docid = 0; docid < maxDoc; docid++) {
+      for (int32_t docid = minDoc; docid < maxDoc; docid++) {
         visit(docid);
       }
     }
@@ -597,9 +602,12 @@ LUXIR_NOINLINE void walkIntColStructure(const NumColumn& values, int64_t begin, 
 // its docs are skipped without a zone() call, and the docs of a DICT or
 // RUNS block too sparse for its runs point-read through a reader opened
 // once per block (NumBlockPointReader).
+//
+// `part` limits the walk to its share of the ranks. With a domain ranks are
+// docs, so that is also its share of the docs.
 template <class Open, class V>
 void walkIntColZones(DocSet* domain, const NumColumnFormat::LeafMeta& leaves,
-                     Open&& openValues, V& visitor) {
+                     Open&& openValues, V& visitor, DomainPart part = {}) {
   constexpr int64_t BLOCK = NumColumnFormat::BLOCK_SIZE;
   constexpr int64_t LEAF = NumColumnFormat::LEAF_ZONE_SIZE;
   constexpr int64_t FRAME = NumColumnFormat::BULK_SIZE;
@@ -612,7 +620,7 @@ void walkIntColZones(DocSet* domain, const NumColumnFormat::LeafMeta& leaves,
   const int32_t* arrNext = nullptr;
   const int32_t* arrEnd = nullptr;
   if (kind == Kind::ARRAY) {
-    std::span<int32_t> docs = ((ArrDocSet*)domain)->docs();
+    std::span<int32_t> docs = part.docs(*(ArrDocSet*)domain, (int32_t)leaves.numValues());
     arrNext = docs.data();
     arrEnd = arrNext + docs.size();
   }
@@ -762,8 +770,10 @@ void walkIntColZones(DocSet* domain, const NumColumnFormat::LeafMeta& leaves,
     }
   };
 
-  int64_t numValues = leaves.numValues();
-  for (int64_t block = 0; block < NumColumnFormat::blockCount(numValues); block++) {
+  static_assert(DomainPart::ALIGN % NumColumnFormat::BLOCK_SIZE == 0);
+  auto [firstValue, numValues] = part.of(leaves.numValues());
+  if (firstValue == numValues) return;
+  for (int64_t block = firstValue / BLOCK; block < NumColumnFormat::blockCount(numValues); block++) {
     int64_t begin = block * BLOCK;
     int64_t end = std::min(begin + BLOCK, numValues);
     // An array domain with no doc in the block skips it unread.
@@ -807,13 +817,14 @@ void walkIntColZones(DocSet* domain, const NumColumnFormat::LeafMeta& leaves,
 // frame has domain docs, array domains decode by point.
 template <class V>
 bool forEachIntColZone(DocSet* domain, const IntColReader& col, int32_t maxDoc,
-                       int64_t& missing_num, V& visitor) {
+                       int64_t& missing_num, V& visitor, DomainPart part = {}) {
   if ((domain != nullptr || V::needsDocs()) && !col.leafBounded()) return false;
   // A dense column has a value for every doc, so only a null domain (any
   // shape) can see docs without one.
-  if (domain == nullptr) missing_num += maxDoc - col.docsWithField();
+  // The parts of a null domain are parts of the ranks: the first counts them.
+  if (domain == nullptr && part.index == 0) missing_num += maxDoc - col.docsWithField();
 
-  walkIntColZones(domain, col.leafMeta(), [&]() -> const NumColumn& { return col.valueColumn(); }, visitor);
+  walkIntColZones(domain, col.leafMeta(), [&]() -> const NumColumn& { return col.valueColumn(); }, visitor, part);
   return true;
 }
 
@@ -863,12 +874,12 @@ struct IntColBatchVisitor {
 // define coveredLeaf (walkIntColZones) for the zone walks.
 template <class Visitor>
 void forEachIntColBatches(DocSet* domain, IntColReader& col, int32_t maxDoc,
-                          int64_t& missing_num, Visitor& visitor) {
+                          int64_t& missing_num, Visitor& visitor, DomainPart part = {}) {
   if (disableColumnBatchWalkForTests || sparseIntColWalk(domain) ||
-      !forEachIntColZone(domain, col, maxDoc, missing_num, visitor)) {
+      !forEachIntColZone(domain, col, maxDoc, missing_num, visitor, part)) {
     forEachIntColValue(domain, col, maxDoc, missing_num, [&](int32_t doc, int64_t value) LUXIR_INLINE {
       visitor.value(doc, value);
-    });
+    }, part);
   }
   if (visitor.count != 0) visitor.flush();
 }
@@ -879,10 +890,10 @@ void forEachIntColBatches(DocSet* domain, IntColReader& col, int32_t maxDoc,
 // Other filtered domains walk docs. Both walks count docs without a value.
 template <class Consume>
 void forEachIntColBatch(DocSet* domain, IntColReader& col, int32_t maxDoc,
-                        int64_t& missing_num, Consume&& consume) {
+                        int64_t& missing_num, Consume&& consume, DomainPart part = {}) {
   int64_t buffer[IntColBatchVisitor<Consume>::BATCH];
   IntColBatchVisitor<Consume> visitor{buffer, consume};
-  forEachIntColBatches(domain, col, maxDoc, missing_num, visitor);
+  forEachIntColBatches(domain, col, maxDoc, missing_num, visitor, part);
 }
 
 // A domain's walk over an ord column, decoded BATCH_SIZE values at a time.

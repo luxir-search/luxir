@@ -2296,6 +2296,12 @@ public:
     /// they release.
     virtual bool hasReleasableSegmentState() const noexcept { return false; }
 
+    /// True when further suppliers for a segment cost about a term lookup: no
+    /// dictionary expansion, set materialization or filter cache traffic is
+    /// repeated. Several threads may then each score a part of the segment
+    /// with a supplier of their own.
+    virtual bool reopensCheaply() const noexcept { return false; }
+
     /// True when the request permits scorer-level competitive pruning.
     bool allowsPruning() const noexcept { return (inputFlags & ALLOW_PRUNING) != 0; }
     bool needsScores() const noexcept { return (inputFlags & NEED_SCORES) != 0; }

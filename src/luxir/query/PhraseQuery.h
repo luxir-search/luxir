@@ -1252,6 +1252,11 @@ public:
       return targetPool.make<Supplier>(*this, segment, slots);
     }
 
+    // Slots with several terms sum their postings states per supplier.
+    bool reopensCheaply() const noexcept override {
+      return slotTermInfos.empty() && !storedWeight && !query.anchors.any();
+    }
+
     Query::Scorer* createScorerImpl(
         MemPool& targetPool, IndexReader::Segment& segment) override {
       auto* supplier = scorerSupplier(targetPool, segment);
