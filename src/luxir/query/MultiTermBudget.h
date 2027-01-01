@@ -110,6 +110,12 @@ public:
     return limits.maxPostings <= 0 || total <= limits.maxPostings;
   }
 
+  // A refused speculative scan leaves the allowance available to the original reading.
+  void refundExamined(int64_t count) noexcept {
+    examined.fetch_sub(count, std::memory_order_relaxed);
+    if (whole) whole->refundExamined(count);
+  }
+
   // Start the next use at zero and give any shared charges back.
   void refund() noexcept {
     int64_t terms = examined.exchange(0, std::memory_order_relaxed);

@@ -23,7 +23,9 @@
 #include "luxir/query/FirstFoundQuery.h"
 #include "luxir/query/FuzzyQuery.h"
 #include "luxir/query/SimilarTerms.h"
+#include "luxir/reader/LimitedFuzzySeekEnum.h"
 #include "luxir/reader/SimilarRanges.h"
+#include "luxir/util/Signal.h"
 #include "luxir/query/GeoBoxQuery.h"
 #include "luxir/query/GeoDistanceQuery.h"
 #include "luxir/query/GeoPolygonQuery.h"
@@ -298,9 +300,10 @@ std::vector<FuzzyQuery::ExpansionCandidate> FuzzyQuery::collectCandidates(Contex
 }
 
 void FirstFoundQuery::NearestField::visit(Query::Context& context, std::function_ref<void(const Match&)> visit) const {
-  auto* fieldInfo = context.getCachedFieldInfo(field);
+  auto* fieldInfo = context.getCachedFieldInfo(name);
   if (!fieldInfo) return;
   context.bindDictionaries(*fieldInfo);
+  Signal::emit("nearestValueDictionaryScan");
 
   // With a protected first letter, seek each equivalent literal lead and
   // allow edits in its caseless tail. The dictionary ranges are disjoint.
@@ -319,18 +322,58 @@ void FirstFoundQuery::NearestField::visit(Query::Context& context, std::function
   for (const auto& spelling : spellings) patterns.emplace_back(spelling, edits, false, true, 1, true);
   if (patterns.empty()) patterns.emplace_back(term, edits, false, true, protectFirst ? 1 : 0, true);
 
-  auto& budget = context.multiTermBudget();
-  bool limitPostings = budget.getLimits().maxPostings > 0;
   MemPool scratch;
   ReadRequestPoll poll;
-  scanMatches(context, scratch, *fieldInfo, patterns, field, term,
+  scanMatches(context, scratch, *fieldInfo, patterns, name, term,
               [&](TermsEnum& te, const SimilarPattern& pattern, const SimilarRange& range, size_t segment, int64_t&) {
     assert(range.hi == range.lo + 1);
     poll();
     auto found = (std::string_view)te.term();
     auto distance = protectDigits ? digitPreservingEdits(pattern, found) : std::optional(range.edits);
-    if (distance) visit({found, segment, *distance, limitPostings ? te.docFreq() : 0});
+    if (distance) visit({found, segment, *distance, te.docFreq()});
   });
+}
+
+std::string_view SimpleQueryNearestField::fixedLead() const {
+  if (!lead.empty()) return lead;
+  return protectFirst ? term.substr(0, fuzzy_units::prefixBytes(term, 1)) : std::string_view{};
+}
+
+void FirstFoundQuery::NearestField::visit(Query::Context& context, std::span<const uint32_t> units,
+                                          LevenshteinLimits limits,
+                                          std::function_ref<void(int, const Match&)> visit) const {
+  auto lead = fixedLead();
+  int leadUnits = fuzzy_units::count(lead);
+  assert(lead.size() + tail().size() <= PackedTerm::MAX_LEN);
+  MemPool scratch;
+  LimitedFuzzyAutomaton automaton(lead, scratch, units, limits.positions.back(), limits);
+  automaton.start();
+  auto* fieldInfo = context.getCachedFieldInfo(name);
+  if (!fieldInfo) return;
+  context.bindDictionaries(*fieldInfo);
+  Signal::emit("nearestValueDictionaryScan");
+  auto& budget = context.multiTermBudget();
+  for (size_t segment = 0; segment < context.numSegments(); ++segment) {
+    pollReadRequest();
+    auto* info = fieldInfo->segInfos.at(segment);
+    if (!info || !info->terms()) continue;
+    auto guard = scratch.rewindScopeGuard();
+    TermsEnum dictionary(guard.pool(), context.topReader.segments()[segment].postingsReader(), *info);
+    LimitedFuzzySeekEnum walk(guard.pool(), dictionary, automaton);
+    walk.setAllowance(budget.scanAllowance());
+    ReadRequestPoll poll;
+    while (walk.next()) {
+      poll();
+      auto found = walk.termView();
+      walk.visitMatches([&](int end, int edits) {
+        auto distance = protectDigits ? digitPreservingEdits(units.first((size_t)end),
+            found.substr(fuzzy_units::prefixBytes(found, leadUnits)), limits.ends[(size_t)end], limits.positions)
+            : std::optional(edits);
+        if (distance) visit(end, {found, segment, *distance, dictionary.docFreq()});
+      });
+    }
+    if (walk.stoppedAtVisitLimit()) budget.throwTermsExamined(std::format("nearest values on field '{}'", name));
+  }
 }
 
 Query* FuzzyQuery::rewriteToDisjunction(Context& context) const {

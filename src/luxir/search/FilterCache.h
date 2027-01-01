@@ -558,6 +558,7 @@ public:
     const Fact* loadFact();
     // Whether a fact can be kept without making a cache entry for it.
     bool takesFact() const { return entry != nullptr; }
+    // Replacing a fact invalidates pointers borrowed from this Use.
     void storeFact(std::shared_ptr<const Fact> fact);
     void pinFact(std::shared_ptr<const Fact> fact);  // for this request only
 

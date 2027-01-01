@@ -1657,11 +1657,10 @@ public:
           ? filterUses->get(*identity.key, identity.scope, lane) : nullptr;
     }
 
-    // For facts about one version of the reader that belong to no query. The key begins with a
-    // tag of its own.
-    FilterCache::Use* getFactUse(FilterKeyBuilder key, FilterCache::AdmissionLane lane) {
+    // Facts that belong to no query have a tag of their own.
+    FilterCache::Use* getFactUse(FilterKeyBuilder key, FilterCache::AdmissionLane lane,
+                                 FilterKeyScope scope = FilterKeyScope::READER_STABLE) {
       if (filterUses == nullptr) return nullptr;
-      constexpr auto scope = FilterKeyScope::READER_STABLE;
       return filterUses->get(std::move(key).finishStructural(scope, filterKeyContext), scope, lane);
     }
 

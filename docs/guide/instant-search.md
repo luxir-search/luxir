@@ -189,7 +189,7 @@ type, with the same request:
   filter even if you leave out `"filter": true`. With years from 1982 to 2019,
   `year:19` finds the years in the 1900s. `year:1982` finds that exact year.
   `released:2012-04-1` finds dates from April 10 through 19.
-  A string filter takes the longest complete value it finds. `brand:calvin klein jeans`
+  A greedy string filter takes the longest complete value it finds. `brand:calvin klein jeans`
   searches for Calvin Klein and the word `jeans`. Use quotes to set the boundary
   yourself, as in `brand:"amazon" fire tv`.
 - **What is meant exactly stays exact.** Closed quotes, exclusions and patterns
@@ -198,7 +198,9 @@ type, with the same request:
   in a string filter holds one value. A closed string filter can still match
   in another letter case. A name with `"typos": true` can find the
   closest string values if the typed value, other letter cases and beginnings
-  find nothing.
+  find nothing. A greedy filter corrects values of several words too:
+  `brand:calven klein jeans` can find Calvin Klein and leave `jeans` as a
+  search word.
 - **`+` keeps a word.** A list with few results goes on with films that lack a word.
   `+harison blaed` allows that for `blaed` only.
 - **Nobody has to know any of this.** The signs mean something only where a word begins or
@@ -637,6 +639,9 @@ of its beginning. It does so if the continuation is more common than the
 shorter complete value in the index. A space after `brand:calvin` can keep
 Calvin Klein visible. Set `"greedy": false` on the qualifier to keep each
 unquoted value to one word.
+Joined corrections use whole values. A shorter value that already matches
+can be extended by a correction only if the corrected values start with it
+and occur in more documents.
 If the first reading of a bare number or string gives an empty list, the
 list tries its beginning before relaxing words, even with `"relax": false`.
 For example, `gaming laptop price:19` can find gaming laptops at 190 even

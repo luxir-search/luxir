@@ -439,7 +439,9 @@ public:
 
   /// Returns nullptr if the field is not found in any segment.
   CachedFieldInfo* getCachedFieldInfo(std::string_view field) {
-    auto [iter, inserted] = fieldInfoMap.try_emplace(field, pool, 4);
+    auto iter = fieldInfoMap.find(field);
+    bool inserted = iter == fieldInfoMap.end();
+    if (inserted) iter = fieldInfoMap.try_emplace(ownKey(field), pool, 4).first;
     CachedFieldInfo& result = iter->second;
     if (inserted || result.unresolved()) {
       try {

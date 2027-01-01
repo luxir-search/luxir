@@ -16,6 +16,8 @@
 #include "luxir/index/NormsWriter.h"
 #include "luxir/query/BooleanQuery.h"
 #include "luxir/query/ClosenessSource.h"
+#include "luxir/query/FirstFoundQuery.h"
+#include "luxir/query/SimpleQueryLowering.h"
 #include "luxir/query/KnnQuery.h"
 #include "luxir/query/QueryStats.h"
 #include "luxir/query/RescoreQuery.h"
@@ -3439,10 +3441,17 @@ TEST_F(InstantQueryTest, greedyQualifierDoesNotPruneAcrossANormalizationChange) 
   schema.normalizer(reverse, {"example_reverse"});
   schema.set(helper.collection());
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "brand_s", "Calvin"),
-                               flatdoc("id", "b", "brand_reverse", "Calvin Klein Jeans")},
+                               flatdoc("id", "b", "brand_reverse", "Calvin Klein Jeans", "title_un", "camping"),
+                               flatdoc("id", "c", "brand_reverse", "foo", "title_un", "bar"),
+                               flatdoc("id", "d", "brand_reverse", "bar foo"),
+                               flatdoc("id", "e", "brand_reverse", "bar foo")},
                               UpdateMessage::COMMIT).success);
   EXPECT_EQ("b", ids("brand:Calvin Klein Jeans", R"(,"relax":false,"qualifiers":{
       "brand":{"fields":["brand_s","brand_reverse"],"filter":true}})"));
+  EXPECT_EQ("b", ids("brand:calven klein jeans camping", R"(,"relax":false,"qualifiers":{
+      "brand":{"fields":["brand_s","brand_reverse"],"filter":true,"typos":true}})"));
+  EXPECT_EQ("c", ids("brand:foo bar", R"(,"relax":false,"prefix":false,"qualifiers":{
+      "brand":{"fields":["brand_reverse"],"filter":true,"typos":true}})"));
 }
 
 TEST_F(InstantQueryTest, greedyQualifierBeginningsCompareFoldedDocFreqs) {
@@ -3584,6 +3593,374 @@ TEST_F(InstantQueryTest, greedyQualifierKeepsTheWholeValueOnRefusal) {
   ASSERT_EQ(1u, ranked(*req).size());
   EXPECT_EQ("a", ranked(*req).front().first);
   EXPECT_EQ(1, requestRounds(*req));
+}
+
+TEST_F(InstantQueryTest, greedyTyposChooseFewestEditsThenLongest) {
+  using Reading = api::TypedValue::Reading;
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "brand_s", "Calvin", "title_un", "klein jeans"),
+                               flatdoc("id", "b", "brand_s", "Calvin Klein", "title_un", "jeans 501"),
+                               flatdoc("id", "c", "maker_s", "CALVIN KLEIN", "title_un", "jeans"),
+                               flatdoc("id", "d", "brand_s", "Nike", "title_un", "shoes"),
+                               flatdoc("id", "e", "brand_s", "Star Wars")}, UpdateMessage::COMMIT).success);
+  constexpr std::string_view settings = R"(,"relax":false,"qualifiers":{
+      "brand":{"fields":["brand_s","maker_s"],"filter":true,"typos":true}})";
+  auto req = type("brand:calven klein jeans", settings);
+  ASSERT_OK(req);
+  EXPECT_EQ(2u, ranked(*req).size());
+  auto reports = req->docList()->typed_values;
+  ASSERT_EQ(1u, reports.size());
+  EXPECT_EQ(Reading::NEAREST, reports.front().reading);
+  EXPECT_EQ(6, reports.front().start);
+  EXPECT_EQ(18, reports.front().end);
+  EXPECT_EQ((std::vector<std::string_view>{"CALVIN KLEIN", "Calvin Klein"}),
+            std::vector<std::string_view>(reports.front().values.begin(), reports.front().values.end()));
+  EXPECT_EQ("d", ids("brand:nikee shoes", settings));
+  EXPECT_EQ("e", ids("brand:sta wars", settings));
+  std::string longQuery = "brand:calven klein";
+  for (int i = 0; i < 60; i++) longQuery += " words";
+  auto longBox = type(longQuery, settings);
+  ASSERT_OK(longBox);
+  ASSERT_EQ(1u, longBox->docList()->typed_values.size());
+  EXPECT_EQ(18, longBox->docList()->typed_values.front().end);
+}
+
+TEST_F(InstantQueryTest, greedyTyposLockTheWholeValueAndCompareCounts) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "brand_s", "Ozark", "title_un", "trial tent"),
+                               flatdoc("id", "b", "brand_s", "Ozark Trail", "title_un", "tent"),
+                               flatdoc("id", "d", "brand_s", "Nike", "title_un", "shoes"),
+                               flatdoc("id", "e", "brand_s", "Purple", "title_un", "seat"),
+                               flatdoc("id", "f", "brand_s", "Purple Leaf"),
+                               flatdoc("id", "g", "brand_s", "Purple Leaf"),
+                               flatdoc("id", "h", "brand_s", "Foo"),
+                               flatdoc("id", "i", "brand_s", "Foo Bar"),
+                               flatdoc("id", "j", "brand_s", "Foo Bar")}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "c", "brand_s", "OZARK TRAIL", "title_un", "tent"),
+                              flatdoc("id", "other", "brand_s", "Other")}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.deleteById("c", UpdateMessage::COMMIT).success);
+  constexpr std::string_view settings = R"(,"relax":false,"qualifiers":{
+      "brand":{"fields":["brand_s"],"filter":true,"typos":true}})";
+  EXPECT_EQ("b", ids("brand:ozark trial tent", settings));
+  EXPECT_EQ("d", ids("brand:nike shoes", settings));
+  EXPECT_EQ("e", ids("brand:purple seat", settings));
+  EXPECT_EQ("ij", ids("brand:foo ar", settings));
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "k", "brand_s", "OZARK", "title_un", "trial tent")}, UpdateMessage::COMMIT).success);
+  EXPECT_EQ("ak", ids("brand:ozark trial tent", settings));
+}
+
+TEST_F(InstantQueryTest, greedyTyposAtTheCaretUseWholeValues) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "b", "brand_s", "Calvin Klein", "title_un", "jeans"),
+                               flatdoc("id", "c", "brand_s", "Ozark", "title_un", "trail"),
+                               flatdoc("id", "d", "brand_s", "Ozark"), flatdoc("id", "e", "brand_s", "Ozark"),
+                               flatdoc("id", "f", "brand_s", "Ozark Trail"), flatdoc("id", "g", "brand_s", "Ozark Trail"),
+                               flatdoc("id", "h", "brand_s", "Ozark Tray"), flatdoc("id", "i", "brand_s", "Ozark Tray")},
+                              UpdateMessage::COMMIT).success);
+  constexpr std::string_view settings = R"(,"relax":false,"qualifiers":{
+      "brand":{"fields":["brand_s"],"filter":true,"typos":true}})";
+  for (auto [query, end] : {std::pair("brand:calven kl", 12), {"brand:calven klei", 17},
+                           {"brand:calven klein ", 18}, {"brand:calven klein j", 18}, {"brand:ozark trai", 11}}) {
+    SCOPED_TRACE(query);
+    auto req = type(query, settings, true);
+    ASSERT_OK(req);
+    auto reports = req->docList()->typed_values;
+    ASSERT_EQ(1u, reports.size());
+    EXPECT_EQ(end, reports.front().end);
+  }
+  auto menu = runSelectionList(helper, R"({"query":{"instant_query":{"q":"brand:calven klei",
+      "caret":17,"fields":["title_un"],"relax":false,
+      "qualifiers":{"brand":{"fields":["brand_s"],"filter":true,"typos":true}}}},
+      "count_limit":-1,"ops":{"values":{"typed_facet":{}}}})");
+  ASSERT_OK(menu);
+  auto* facet = typedMenu(*menu);
+  ASSERT_TRUE(facet && facet->typed);
+  EXPECT_EQ(6, facet->typed->start);
+  EXPECT_EQ(17, facet->typed->end);
+  EXPECT_EQ(1, menu->getMatchCount());
+}
+
+TEST_F(InstantQueryTest, greedyTyposRespectTheMinimumPrefixLength) {
+  LuxirConfig config;
+  config.search.multiterm_min_prefix_length = 5;
+  LuxirNode node(config);
+  CollectionHelper limited(node);
+  searched = &limited;
+  ASSERT_TRUE(limited.indexAll({flatdoc("id", "a", "brand_s", "Nike", "title_un", "shoes")}, UpdateMessage::COMMIT).success);
+  for (auto greedy : {"false", "true"}) {
+    SCOPED_TRACE(greedy);
+    auto req = type("brand:nkie shoes", std::format(R"(,"caret":10,"relax":false,"qualifiers":{{
+        "brand":{{"fields":["brand_s"],"filter":true,"typos":true,"greedy":{}}}}})", greedy), true);
+    ASSERT_OK(req);
+    EXPECT_EQ(0, req->docList()->row_count);
+    auto values = req->docList()->typed_values;
+    ASSERT_EQ(1u, values.size());
+    EXPECT_EQ(api::TypedValue::Reading::LIMITED, values.front().reading);
+  }
+}
+
+TEST_F(InstantQueryTest, greedyTyposKeepTheExactHashedValue) {
+  helper.clear();
+  SchemaBuilder schema;
+  auto& raw = schema.field("brand_raw");
+  raw.type = api::FieldDef::FieldClass::STRING;
+  raw.long_terms = api::FieldDef::LongTerms::HASH128;
+  auto& folded = schema.field("brand_folded");
+  folded.type = api::FieldDef::FieldClass::STRING;
+  schema.normalizer(folded, {"nfkc_cf"});
+  schema.set(helper.collection());
+  std::string brand;
+  for (int i = 0; i < 90; ++i) brand += "\xef\xbc\xa1";
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "brand_raw", brand, "title_un", "shoes"),
+                               flatdoc("id", "b", "brand_folded", std::string(89, 'a') + 'b', "title_un", "shoes")},
+                              UpdateMessage::COMMIT).success);
+  EXPECT_EQ("a", ids("brand:" + brand + " shoes", R"(,"relax":false,"qualifiers":{
+      "brand":{"fields":["brand_raw","brand_folded"],"filter":true,"typos":true}})"));
+}
+
+TEST_F(InstantQueryTest, greedyTyposKeepOneScopedScanThroughAnEmptyListRetry) {
+  helper.clear();
+  SchemaBuilder schema;
+  schema.field("items").type = api::FieldDef::FieldClass::NESTED;
+  schema.field("items.brand").type = api::FieldDef::FieldClass::STRING;
+  schema.set(helper.collection());
+  CollectionHelper::UpdateBuilder input;
+  for (auto json : {R"({"id":"a","size_i":190,"items":[{"brand":"Calvin Klein"}]})",
+                    R"({"id":"b","size_i":19,"items":[{"brand":"Calvin"}]})"}) {
+    input.addRaw([&](auto& doc, auto& arena) { ASSERT_TRUE(api::read_json(doc, json, arena)); });
+  }
+  input.commit();
+  ASSERT_TRUE(helper.submit(input).success);
+  int scans = 0;
+  Signal::listen("nearestValueDictionaryScan", [&](void*, void*, void*) -> void* { ++scans; return nullptr; });
+  auto restore = scope_guard([] { Signal::unlisten("nearestValueDictionaryScan"); });
+  auto req = type("brand:calven klein size:19", R"(,"relax":false,"qualifiers":{
+      "brand":{"fields":["items.brand"],"filter":true,"typos":true},"size":{"fields":["size_i"]}})", true);
+  ASSERT_OK(req);
+  EXPECT_EQ(2, requestRounds(*req));
+  ASSERT_EQ(1u, ranked(*req).size());
+  EXPECT_EQ("a", ranked(*req).front().first);
+  EXPECT_EQ(1, scans);
+  ASSERT_EQ(2u, req->docList()->typed_values.size());
+  EXPECT_EQ(api::TypedValue::Reading::NEAREST, req->docList()->typed_values.front().reading);
+  EXPECT_EQ(18, req->docList()->typed_values.front().end);
+}
+
+TEST_F(InstantQueryTest, greedyTyposRespectProtectionsAndOptions) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "brand_s", "Calvin", "title_un", "klein"),
+                               flatdoc("id", "b", "brand_s", "Calvin Klein", "title_un", "501"),
+                               flatdoc("id", "c", "brand_s", "1abc de")}, UpdateMessage::COMMIT).success);
+  auto settings = [](std::string_view typos) {
+    return std::format(R"(,"relax":false,"qualifiers":{{"brand":{{"fields":["brand_s"],"filter":true,"typos":{}}}}})", typos);
+  };
+  EXPECT_EQ("b", ids("brand:calven klein 501", settings(R"({"no_edits":["digits"]})")));
+  EXPECT_EQ("a", ids("brand:calven klein", settings(R"({"no_edit_words":["KLEIN"]})")));
+  EXPECT_EQ("c", ids("brand:a1bc de", settings("true")));
+  EXPECT_EQ("", ids("brand:a1bc de", settings(R"({"no_edits":["digits"]})")));
+  EXPECT_EQ("", ids("brand:dalvin klein", settings(R"({"no_edits":["first_letter"]})")));
+  EXPECT_EQ("", ids("brand:calven klein", settings("false")));
+  EXPECT_EQ("", ids("brand:\"calven klein\"", settings("true")));
+  for (auto [greedy, expected] : {std::pair("false", "a"), {"true", "b"}}) {
+    auto req = run(std::format(R"({{"simple_query":{{"q":"brand:calven klein","fields":["title_un"],
+        "qualifiers":{{"brand":{{"fields":["brand_s"],"filter":true,"greedy":{},"typos":true}}}}}}}})", greedy));
+    ASSERT_OK(req);
+    ASSERT_EQ(1u, ranked(*req).size());
+    EXPECT_EQ(expected, ranked(*req).front().first);
+  }
+}
+
+TEST_F(InstantQueryTest, greedyTyposCacheLosingCutsBeforeAdmission) {
+  LuxirConfig config;
+  config.search.multiterm_max_expansions = 1;
+  LuxirNode node(config);
+  CollectionHelper limited(node);
+  ASSERT_TRUE(limited.indexAll({flatdoc("id", "a", "brand_s", "Calvin Klein"),
+                                flatdoc("id", "b", "brand_s", "Calvin Kleon"),
+                                flatdoc("id", "c", "brand_s", "Calvin Klean Jeans"),
+                                flatdoc("id", "d", "brand_s", "Nike", "title_un", "shoes")}, UpdateMessage::COMMIT).success);
+  searched = &limited;
+  constexpr std::string_view settings = R"(,"relax":false,"qualifiers":{
+      "brand":{"fields":["brand_s"],"filter":true,"typos":true}})";
+  int scans = 0;
+  Signal::listen("nearestValueDictionaryScan", [&](void*, void*, void*) -> void* { ++scans; return nullptr; });
+  auto restore = scope_guard([] { Signal::unlisten("nearestValueDictionaryScan"); });
+  EXPECT_EQ("c", ids("brand:calven klean jeans", settings));
+  EXPECT_EQ(1, scans);
+  scans = 0;
+  EXPECT_EQ("c", ids("brand:calven klean jeans", settings));
+  EXPECT_EQ("", ids("brand:calven klean", settings));
+  EXPECT_EQ(0, scans);
+  EXPECT_EQ("d", ids("brand:nikee shoes", settings));
+  EXPECT_EQ(1, scans);
+}
+
+TEST_F(InstantQueryTest, greedyTyposReuseReachAcrossKeystrokesAndDeletes) {
+  helper.clear();
+  auto writer = helper.getIndexWriter();
+  writer->setAutomaticMerges(false);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "brand_s", "Calvin Klein", "title_un", "jeans"),
+                               flatdoc("id", "b", "brand_s", "Nike", "title_un", "shoes")}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "drop", "brand_s", "Other"), flatdoc("id", "stay")}, UpdateMessage::COMMIT).success);
+  constexpr std::string_view settings = R"(,"relax":false,"qualifiers":{
+      "brand":{"fields":["brand_s"],"filter":true,"typos":true}})";
+  int scans = 0;
+  Signal::listen("nearestValueDictionaryScan", [&](void*, void*, void*) -> void* { ++scans; return nullptr; });
+  auto restore = scope_guard([] { Signal::unlisten("nearestValueDictionaryScan"); });
+  constexpr std::string_view text = "brand:calven klein jeans";
+  int atReach = 0;
+  for (size_t i = 7; i <= text.size(); ++i) {
+    auto req = type(text.substr(0, i), settings, true);
+    ASSERT_OK(req);
+    if (i == std::string_view("brand:calven klein j").size()) atReach = scans;
+    if (atReach) {
+      EXPECT_EQ(atReach, scans) << text.substr(0, i);
+    }
+  }
+  EXPECT_GT(atReach, 0);
+  EXPECT_EQ("a", ids(text, settings));
+  EXPECT_EQ(atReach, scans);
+  auto before = writer->snapshots.readers.getReader()->coreGen();
+  ASSERT_TRUE(helper.deleteById("drop", UpdateMessage::COMMIT).success);
+  EXPECT_EQ(before, writer->snapshots.readers.getReader()->coreGen());
+  EXPECT_EQ("a", ids(text, settings));
+  EXPECT_EQ(atReach, scans);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "c", "brand_s", "CALVIN KLEIN", "title_un", "jeans")}, UpdateMessage::COMMIT).success);
+  EXPECT_EQ("ac", ids(text, settings));
+  EXPECT_EQ(atReach + 1, scans);
+
+  scans = 0;
+  for (auto q : {"brand:nike sh", "brand:nike shoes", "brand:nike shoes"}) ids(q, settings);
+  EXPECT_EQ(1, scans);
+  scans = 0;
+  EXPECT_EQ("", ids("brand:nothing close", settings));
+  EXPECT_EQ(1, scans);
+  EXPECT_EQ("", ids("brand:nothing closer", settings));
+  EXPECT_EQ(1, scans);
+}
+
+TEST_F(InstantQueryTest, greedyTyposReuseRequiresLimitsAndMarkedEnds) {
+  helper.clear();
+  auto cache = std::make_shared<FilterCache>(FilterCacheConfig{});
+  helper.getIndexWriter()->snapshots.readers.filterCache = cache;
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "brand_s", "Foo", "title_un", "abc"),
+                               flatdoc("id", "b", "brand_s", "Foo Xycdefg"),
+                               flatdoc("id", "c", "brand_s", "Foo Xycdefg"),
+                               flatdoc("id", "d", "brand_s", "Calvin Klein", "title_un", "jeans socks")},
+                              UpdateMessage::COMMIT).success);
+  constexpr std::string_view settings = R"(,"relax":false,"qualifiers":{
+      "brand":{"fields":["brand_s"],"filter":true,"typos":true}})";
+  int scans = 0;
+  Signal::listen("nearestValueDictionaryScan", [&](void*, void*, void*) -> void* { ++scans; return nullptr; });
+  auto restore = scope_guard([] { Signal::unlisten("nearestValueDictionaryScan"); });
+  for (bool reversed : {false, true}) {
+    cache->clear();
+    scans = 0;
+    auto check = [&](bool longTail) {
+      EXPECT_EQ(longTail ? "bc" : "a", ids(longTail ? "brand:foo abcdefg" : "brand:foo abc", settings));
+    };
+    check(reversed);
+    check(!reversed);
+    EXPECT_EQ(2, scans);
+
+    scans = 0;
+    auto ends = [&](bool escaped) {
+      EXPECT_EQ(escaped ? "" : "d", ids(escaped ? "brand:calven klein\\ jeans socks"
+                                                 : "brand:calven klein jeans socks", settings));
+    };
+    ends(reversed);
+    ends(!reversed);
+    EXPECT_EQ(reversed ? 2 : 1, scans);
+  }
+}
+
+TEST_F(InstantQueryTest, greedyTyposCachedAndFreshAgreeAtEveryEnd) {
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "brand_s", "Calvin Klein"),
+                               flatdoc("id", "b", "brand_s", "Calvin")}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "c", "brand_s", "Calvin Cline"),
+                               flatdoc("id", "d", "brand_s", "Calvin Kline Jeans")}, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto schema = helper.collection().getSchema();
+  FieldResolver resolver(*schema);
+  const auto& target = resolver.resolveLocal("brand_s", OpClass::SEARCH);
+  auto read = [&](std::string_view text, bool fresh, bool protectFirst = false) {
+    MultiTermBudget budget(MultiTermLimits{.maxPostings = fresh ? INT64_MAX : 0});
+    MemPool pool;
+    Query::Context context(pool, *reader, {&budget});
+    GreedyNearestField field{&target, "calven", {4, 7}, {}};
+    for (size_t end = 6; end <= text.size(); ++end) {
+      if (end < text.size() && text[end] != ' ') continue;
+      int edits = end >= 7 ? 2 : 1;
+      SimpleQueryNearestField pattern{"brand_s", text.substr(0, end), edits, false, protectFirst, {}, edits == 2 ? 7 : 0};
+      field.ends.push_back({pattern, field.ends.size(), true});
+    }
+    FirstFoundQuery::scanNearest(field, context.planningContext(), context.arena());
+    using Result = std::tuple<int, int64_t, int64_t, std::vector<std::string>>;
+    std::vector<std::optional<Result>> result(field.ends.size());
+    for (const auto& end : field.ends) if (auto* hit = end.hit) {
+      result[end.cut].emplace(hit->edits, hit->docFreq, hit->expansions, hit->terms);
+    }
+    return result;
+  };
+  std::mt19937 random(0x1e6dd);
+  for (int iteration = 0; iteration < 48; ++iteration) {
+    std::string text = "calven klein jeans socks";
+    if (iteration % 2) text[7 + random() % (text.size() - 7)] = (char)('a' + random() % 26);
+    text.resize(7 + random() % (text.size() - 6));
+    SCOPED_TRACE(text);
+    EXPECT_EQ(read(text, true), read(text, false));
+  }
+  ASSERT_TRUE(read("calven klein", false, true).back());
+  EXPECT_EQ(read("malven klein", true, true), read("malven klein", false, true));
+}
+
+TEST_F(InstantQueryTest, greedyTyposCountTheWholeValueAgainstThePostingsLimit) {
+  LuxirConfig config;
+  config.search.multiterm_max_postings = 2;
+  LuxirNode node(config);
+  CollectionHelper limited(node);
+  ASSERT_TRUE(limited.indexAll({flatdoc("id", "a", "brand_s", "ozark", "title_un", "trial tent"),
+                                flatdoc("id", "b", "brand_s", "ozark trail", "title_un", "tent"),
+                                flatdoc("id", "c", "brand_s", "Ozark Trail", "title_un", "tent")}, UpdateMessage::COMMIT).success);
+  searched = &limited;
+  EXPECT_EQ("a", ids("brand:ozark trial tent", R"(,"relax":false,"qualifiers":{
+      "brand":{"fields":["brand_s"],"filter":true,"typos":true}})"));
+}
+
+TEST_F(InstantQueryTest, greedyQualifierChargesTheWholeValueAtTheCaretOnce) {
+  LuxirConfig config;
+  config.search.multiterm_max_postings = 1;
+  LuxirNode node(config);
+  CollectionHelper limited(node);
+  searched = &limited;
+  ASSERT_TRUE(limited.indexAll({flatdoc("id", "a", "brand_s", "Calvin Klein")}, UpdateMessage::COMMIT).success);
+  auto req = type("brand:calvin klein", R"(,"relax":false,"qualifiers":{
+      "brand":{"fields":["brand_s"],"filter":true,"typos":true}})", true);
+  ASSERT_OK(req);
+  EXPECT_EQ(1, req->docList()->row_count);
+  auto values = req->docList()->typed_values;
+  ASSERT_EQ(1u, values.size());
+  EXPECT_EQ(api::TypedValue::Reading::OTHER_CASE, values.front().reading);
+}
+
+TEST_F(InstantQueryTest, greedyTyposKeepTheOriginalReadingWhenTheWalkIsRefused) {
+  LuxirConfig config;
+  config.search.multiterm_max_terms_examined = 5;
+  LuxirNode node(config);
+  CollectionHelper limited(node);
+  std::vector<Doc> docs{flatdoc("id", "a", "brand_s", "Ozark", "title_un", "trial")};
+  for (char last = 'a'; last < 'l'; ++last) {
+    docs.push_back(flatdoc("id", std::string("b") + last, "brand_s", std::string("Ozark Tria") + last));
+  }
+  ASSERT_TRUE(limited.indexAll(docs, UpdateMessage::COMMIT).success);
+  searched = &limited;
+  int scans = 0;
+  Signal::listen("nearestValueDictionaryScan", [&](void*, void*, void*) -> void* { ++scans; return nullptr; });
+  auto restore = scope_guard([] { Signal::unlisten("nearestValueDictionaryScan"); });
+  EXPECT_EQ("a", ids("brand:Ozark trial", R"(,"relax":false,"qualifiers":{
+      "brand":{"fields":["brand_s"],"filter":true,"typos":true}})"));
+  EXPECT_EQ(1, scans);
 }
 
 TEST_F(InstantQueryTest, greedyQualifierMatchesQuotedScores) {

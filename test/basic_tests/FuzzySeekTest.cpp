@@ -14,6 +14,7 @@
 #include "luxir/reader/FuzzySeekEnum.h"
 #include "luxir/reader/FuzzyTermsEnum.h"
 #include "luxir/reader/LevenshteinAutomaton.h"
+#include "luxir/reader/LimitedFuzzySeekEnum.h"
 #include "test/LuxirTest.h"
 #include "test/TestIndex.h"
 
@@ -478,4 +479,44 @@ TEST_F(FuzzySeekTest, MultiByteEditsAndSwapsCostOne) {
   ASSERT_EQ(scored.size(), 2u);
   EXPECT_EQ(scored[0].term, "cafe");
   EXPECT_FLOAT_EQ(scored[0].score, 1.0f - 1.0f / 4.0f);
+}
+
+TEST_F(FuzzySeekTest, MarkedEndsSeekWithinTheFoldedLead) {
+  TestIndex ti;
+  TestField field(ti, "brand_s");
+  std::mt19937 rng(0x3fbfd91);
+  std::string kelvin = bytes({0xe2, 0x84, 0xaa});
+  std::vector<std::string> terms = {"k Bar", "K BAR JAR", kelvin + " bar jars", "k ar", "k ar jar"};
+  while (terms.size() < 512) addUnique(terms, randomTerm(rng, 10));
+  for (auto lead : {std::string("k "), std::string("K "), kelvin + " "}) {
+    for (int i = 0; i < 24; i++) addUnique(terms, lead + randomTerm(rng, 8));
+  }
+  indexTerms(ti, field, terms);
+  auto guard = ti.pool.rewindScopeGuard();
+  TermsEnum dictionary(guard.pool(), field.currentSegment()->postingsReader(), field.fieldInfo());
+  const std::vector<uint32_t> pattern = {'a', 'r', ' ', 'j', 'a', 'r'};
+  const std::vector<uint8_t> positions(pattern.size() + 1, 2);
+  const std::vector<uint8_t> ends = {0, 0, 1, 0, 0, 0, 2};
+  LimitedFuzzyAutomaton automaton("k ", guard.pool(), pattern, 2, {positions, ends});
+  LimitedFuzzySeekEnum seeking(guard.pool(), dictionary, automaton);
+  using Hit = std::tuple<std::string, int, int>;
+  std::vector<Hit> actual, expected;
+  while (seeking.next()) seeking.visitMatches([&](int end, int edits) {
+    actual.emplace_back(seeking.termView(), end, edits);
+  });
+  SimilarPattern shortRun("ar", 1, false, true, 0, true);
+  SimilarPattern longRun("ar jar", 2, false, true, 0, true);
+  size_t inRange = 0;
+  std::ranges::sort(terms);
+  for (const auto& term : terms) {
+    auto tail = std::string_view(term);
+    if (!(tail.starts_with("k ") || tail.starts_with("K ") || tail.starts_with(kelvin + " "))) continue;
+    ++inRange;
+    tail.remove_prefix(fuzzy_units::prefixBytes(tail, 2));
+    if (auto edits = shortRun.edits(tail)) expected.emplace_back(term, 2, *edits);
+    if (auto edits = longRun.edits(tail)) expected.emplace_back(term, 6, *edits);
+  }
+  EXPECT_EQ(expected, actual);
+  EXPECT_LE(seeking.termsExamined(), (int64_t)inRange + 8);
+  EXPECT_LT(seeking.termsExamined(), (int64_t)terms.size() / 4);
 }

@@ -586,7 +586,7 @@ void FilterCache::Use::pinFact(std::shared_ptr<const Fact> fact) {
 }
 
 void FilterCache::Use::storeFact(std::shared_ptr<const Fact> fact) {
-  pinFact(fact);
+  factPin = fact;
   if (!cache || !cache->enabled() || key.bytes().size() > cache->maxEntryBytes()
       || fact->ramBytesUsed() > cache->maxEntryBytes()
       || readerVersion < cache->publishedReaderVersion.load(std::memory_order_acquire)) return;

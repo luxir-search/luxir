@@ -1175,6 +1175,8 @@ gives the qualifier `name`, the `reading`
 in Unicode code points of the original `q`. The span includes escapes and quotes.
 An open end marks just the upper end. A missing value has an empty span.
 For `other_case`, `values` lists the indexed spellings that the query searches.
+For `nearest`, `values` lists the closest indexed values. A correction that
+joins words reports the span of all the joined words.
 For `not_found`, no reading found a value in the index. A value read `as_typed`
 appears here when a greedy qualifier joined its words.
 An `instant_query` infers a beginning only while the caret is in or directly

@@ -7,11 +7,14 @@
 #include <cstdint>
 #include <memory_resource>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace luxir {
+
+struct FirstFoundReading;
 
 // Forgiving end-user query syntax: Lucene SimpleQueryParser's operators plus
 // Gmail-style fielded terms (field:value, field:"a phrase", field:(a group)).
@@ -30,6 +33,20 @@ namespace luxir {
 struct SourceSpan {  // byte offsets into the input
   size_t start = 0;
   size_t end = 0;
+};
+
+struct SimpleQueryNearestField {
+  std::string_view name;
+  std::string_view term;  // The normalized pattern, including any lead.
+  int edits;
+  bool protectDigits;
+  bool protectFirst;
+  std::string_view lead{};  // The part that must match in letter case only.
+  int twoFrom = 0;  // The first editable position where two edits may have been spent.
+
+  std::string_view fixedLead() const;
+  std::string_view tail() const { return term.substr(fixedLead().size()); }
+  bool operator==(const SimpleQueryNearestField&) const = default;
 };
 
 struct SimpleQueryUnit {
@@ -76,6 +93,8 @@ struct SimpleQueryUnit {
   // A qualifier that claimed whitespace. The menu uses the joined bytes up to the caret.
   std::optional<std::string_view> joinedPrefix{};
   bool joinedBeginning = false;
+  std::span<const SimpleQueryNearestField> joinedNearest{};
+  const FirstFoundReading* nearestReading = nullptr;
 
   std::string_view name() const { return head.substr(0, head.size() - !head.empty()); }
 };

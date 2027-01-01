@@ -10,11 +10,13 @@
 #include <format>
 #include <limits>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <variant>
 
 #include "luxir/analysis/AnalysisRegistry.h"
 #include "luxir/query/ReadDeclarer.h"
+#include "luxir/query/PrefixFrequency.h"
 #include "luxir/util/Signal.h"
 
 // Reached through the `luxir/...` path (not dir-relative quotes) so they resolve via the
@@ -912,43 +914,102 @@ SimpleQueryResult ProtobufQueryParser::lowerTyped(std::string_view q, const Simp
   auto key = SearchRequest::GreedyInputKey{q, options.qualifiers.data(), fields, view, options.caret,
                                           options.valuePosition, options.min_prefix_length, options.searchBox};
   auto kept = req->greedyInputs.find(key);
-  auto resolve = [&](std::span<GreedyQualifierRun> runs, GreedyQualifierArms arms) { resolveGreedy(runs, arms); };
+  auto resolve = [&](std::span<GreedyQualifierRun> runs, GreedyNearestFields nearestFields) { resolveGreedy(runs, nearestFields); };
   auto save = [&](SimpleQueryInput&& input) { req->greedyInputs.emplace(key, std::move(input)); };
   GreedyQualifierReads greedy{kept == req->greedyInputs.end() ? nullptr : &kept->second, resolve, save};
   return luxir::parseSimpleQuery(q, options, pool, options.caret, &greedy);
 }
 
-void ProtobufQueryParser::resolveGreedy(std::span<GreedyQualifierRun> runs, GreedyQualifierArms arms) {
+void ProtobufQueryParser::resolveGreedy(std::span<GreedyQualifierRun> runs, GreedyNearestFields nearestFields) {
   using Reading = api::TypedValue::Reading;
-  // Dictionary probes use the same typed-input allowance as the retained clauses.
-  int left = std::exchange(context.nestingBudget, SIMPLE_QUERY_UNIT_NESTING);
-  auto restore = scope_guard([&]() noexcept { context.nestingBudget = left; });
   auto& req = *context.view.owner();
   auto& planning = *req.createPlanningContext(*context.view.get());
-  std::map<std::string_view, Query::PlanningContext*> sources{{planning.topReader.path(), &planning}};
+  struct Source {
+    Query::PlanningContext* planning;
+    Query::Context* context = nullptr;
+  };
+  std::map<std::string_view, Source> sources{{planning.topReader.path(), {&planning}}};
   for (const auto& run : runs) for (const auto& cut : run.cuts) for (const auto& f : cut.fields) {
     // The candidate's row joins must be registered while the request is being built.
-    if (!sources.contains(f.target->path)) {
-      sources.emplace(f.target->path, joinSource(*req.pinView(f.target->path), planning.topReader).planning);
+    if (auto [entry, fresh] = sources.try_emplace(f.target->path); fresh) {
+      entry->second.planning = joinSource(*req.pinView(f.target->path), planning.topReader).planning;
     }
   }
-  auto probe = [&](const GreedyQualifierRun& run, const GreedyQualifierCut& cut, bool beginning,
-                   const api::Query** folded = nullptr) -> const FirstFoundQuery* {
-    auto readings = arms.build(run, cut, folded);
-    if (beginning && !readings.beginning) return nullptr;
-    readings.beginningFirst = beginning;
-    auto build = [&](const JoinSource* join = nullptr) { return parseReadings(readings, join, true); };
-    auto* query = run.path ? static_cast<ToParentQuery*>(inPath(*run.path, {RowReduction::MAXIMUM}, build))->getChild() : build();
-    return static_cast<const FirstFoundQuery*>(query);
+  auto scoped = [&](const ResolvedFieldHandle& field) -> Query::Context& {
+    auto& source = sources.at(field.path);
+    if (!source.context) source.context = Query::Context::create(&req.arena, *source.planning);
+    return *source.context;
   };
   QueryBuilder builder(pool, schema, context.coerceContext, context.opName, nullptr, &context.fields);
+  auto termInfo = [&](const GreedyQualifierField& f) {
+    auto& read = scoped(*f.target);
+    auto* info = read.getCachedFieldInfo(f.target->physicalName);
+    return info ? read.getCachedTerminfo(*info, f.term, TERM_STATS) : nullptr;
+  };
+  auto caseQuery = [&](const GreedyQualifierField& f, std::string_view text) {
+    return builder.createMatchQuery(*f.target, text, QueryBuilder::Operator::AND, 0, 1.0f, true);
+  };
+  auto frequency = [&](const GreedyQualifierCut& cut, bool beginning) -> std::optional<int64_t> {
+    int64_t total = 0;
+    for (const auto& f : cut.fields) {
+      if (beginning && !f.prefix) continue;
+      auto* query = beginning ? builder.createPrefixQuery(*f.target, cut.text, 0, f.caseless)
+          : f.caseless ? caseQuery(f, cut.text) : nullptr;
+      int64_t freq = 0;
+      if (auto* expansion = dynamic_cast<MultiTermQuery*>(query)) {
+        auto handle = expansion->declareFrequency(scoped(*f.target));
+        if (!PrefixFrequency::collect(std::span(&handle, 1))) return std::nullopt;
+        freq = handle.statistics().sum;
+      } else if (!query || query->getKind() == QueryKind::TERM) {
+        if (auto* info = termInfo(f)) freq = info->termStats.docFreq;
+      }
+      if (__builtin_add_overflow(total, freq, &total)) throw std::overflow_error("value docFreq exceeds int64");
+    }
+    return total;
+  };
+  auto wholeReading = [&](const GreedyQualifierCut& cut) -> FirstFoundReading {
+    Signal::emit("firstFoundDictionaryLookup");
+    for (const auto& f : cut.fields) if (termInfo(f)) return {Reading::AS_TYPED};
+    RequestMemResource memory(planning.memoryTracker, {}, "typed case variants");
+    std::pmr::set<std::pmr::string, std::less<>> names(&memory);
+    try {
+      for (const auto& f : cut.fields) if (f.caseless) {
+        auto* query = caseQuery(f, cut.text);
+        if (FirstFoundQuery::hasAlternateCase(*query)) {
+          auto& expansion = static_cast<MultiTermQuery&>(*query);
+          expansion.findsAnyTerm(scoped(*f.target), [&](std::string_view term) { names.emplace(term); });
+        }
+      }
+    } catch (const ResourceExhaustedError& error) {
+      if (!MultiTermBudget::isLimit(error)) throw;
+      return {Reading::LIMITED};
+    }
+    if (names.empty()) return {Reading::NOT_FOUND};
+    return {Reading::OTHER_CASE, {std::vector<std::string>(names.begin(), names.end())}};
+  };
+  auto prefixWitness = [&](const GreedyQualifierCut& cut, const GreedyQualifierField& field) -> std::optional<bool> {
+    if (!field.caseless || !field.target->fieldType->supports(FieldType::PREFIX)) return std::nullopt;
+    Query* prefix = nullptr;
+    try {
+      prefix = builder.createPrefixQuery(*field.target, cut.text, 0, true);
+    } catch (const ResourceExhaustedError&) {
+      throw;
+    } catch (const std::runtime_error&) {
+      return std::nullopt;
+    }
+    auto* expansion = dynamic_cast<MultiTermQuery*>(prefix);
+    if (!expansion) return std::nullopt;
+    Signal::emit("greedyQualifierPrefixLookup");
+    return expansion->termWitness(scoped(*field.target));
+  };
   req.lexicalReads([&](ReadDeclarer& reads) {
     for (const auto& run : runs) for (const auto& cut : run.cuts) if (cut.whole) {
-      for (const auto& f : cut.fields) reads.term(*sources.at(f.target->path), f.target->physicalName, f.term, TERM_STATS);
+      for (const auto& f : cut.fields) reads.term(*sources.at(f.target->path).planning, f.target->physicalName, f.term, TERM_STATS);
     }
   }, [&] {
     for (auto& run : runs) {
       std::vector<bool> possible(run.cuts.size(), true);
+      bool caretHasPrefix = false;
       // With a scan limit even an unsuccessful case lookup can spend part of
       // the allowance. Keep those lookups in their original order.
       if (req.multiTermBudget.getLimits().maxTermsExamined == 0) {
@@ -963,50 +1024,110 @@ void ProtobufQueryParser::resolveGreedy(std::span<GreedyQualifierRun> runs, Gree
                 })) return false;
             if (f.target->fieldType->longTerms == TermPolicy::HASH128
                 && f.term.size() > PackedTerm::HASH128_PREFIX_LEN - 3) return true;
-            Query* prefix = nullptr;
-            try {
-              prefix = builder.createPrefixQuery(*f.target, cut.text, 0, true);
-            } catch (const ResourceExhaustedError&) {
-              throw;
-            } catch (const std::runtime_error&) {
-              // A pattern refused at construction establishes no bound.
-              return true;
-            }
-            auto* expansion = dynamic_cast<MultiTermQuery*>(prefix);
-            if (!expansion) return true;
-            Signal::emit("greedyQualifierPrefixLookup");
-            auto& scoped = *Query::Context::create(&req.arena, *sources.at(f.target->path));
-            if (expansion->termWitness(scoped).value_or(true)) return true;
+            auto witness = prefixWitness(cut, f);
+            if (witness.value_or(false) && cut.caretWord) caretHasPrefix = true;
+            if (witness.value_or(true)) return true;
             absent.push_back(f);
             return false;
           });
         }
       }
       std::optional<size_t> whole;
-      const api::Query* folded = nullptr;
+      bool wholeRefused = false;
+      FirstFoundReading wholeValue(Reading::NOT_FOUND);
       for (size_t j = run.cuts.size(); j-- > 0;) {
         if (!possible[j] || !run.cuts[j].whole) continue;
-        auto reading = probe(run, run.cuts[j], false, &folded)->wholeReading(planning, req.arena);
-        if (reading == Reading::AS_TYPED || reading == Reading::OTHER_CASE) {
+        auto reading = wholeReading(run.cuts[j]);
+        wholeRefused |= reading.kind == Reading::LIMITED;
+        if (reading.kind == Reading::AS_TYPED || reading.kind == Reading::OTHER_CASE) {
           whole = j;
+          wholeValue = std::move(reading);
           break;
         }
       }
-      size_t firstLonger = whole ? *whole + 1 : 0;
-      Query* foldedWhole = nullptr;
-      for (size_t j = run.cuts.size(); j > firstLonger;) {
-        --j;
-        if (!possible[j] || !run.cuts[j].caretBeginning) continue;
-        auto* beginning = probe(run, run.cuts[j], true);
-        if (!beginning) continue;
-        if (whole && !foldedWhole) foldedWhole = parse(SimpleQueryNode{.unit = folded, .path = run.path});
-        if (beginning->admitMoreFrequentBeginning(foldedWhole, planning, req.arena)) {
+      std::optional<int64_t> minimum = whole ? std::nullopt : std::optional<int64_t>(0);
+      auto beatsWhole = [&](int64_t docFreq) {
+        if (!minimum) minimum = frequency(run.cuts[*whole], false);
+        return minimum && docFreq > *minimum;
+      };
+      for (size_t j = run.cuts.size(); j > (whole ? *whole + 1 : 0);) {
+        const auto& cut = run.cuts[--j];
+        if (!possible[j] || !cut.caretBeginning) continue;
+        auto count = frequency(cut, true);
+        if (count && *count > 0 && beatsWhole(*count)) {
           run.chosen = j;
           run.beginning = true;
+          run.reading = arenaCreate<FirstFoundReading>(req.arena, Reading::BEGINNING);
           break;
         }
       }
-      if (!run.chosen && whole && run.cuts[*whole].after > run.first + 1) run.chosen = whole;
+      if (!run.chosen && run.correctable && !wholeRefused) {
+        auto fields = nearestFields.get(run, whole);
+        auto& budget = *planning.limits.multiTermBudget;
+        auto head = [&](size_t j) { return run.cuts[j].after == run.first + 1; };
+        auto competes = [&](size_t j) {
+          const auto& cut = run.cuts[j];
+          if (!cut.caretWord || !possible[j]) return true;
+          if (caretHasPrefix) return false;
+          for (const auto& field : cut.fields) {
+            auto hasPrefix = prefixWitness(cut, field);
+            if (!hasPrefix && budget.remainingTerms() == 0) budget.throwTermsExamined("typed qualifier beginning");
+            if (hasPrefix.value_or(true)) return false;
+          }
+          return true;
+        };
+        int64_t before = budget.termsExamined();
+        try {
+          bool longer = std::ranges::any_of(fields, [&](const auto& field) {
+            return std::ranges::any_of(field.ends, [&](const auto& end) { return end.eligible && !head(end.cut); });
+          });
+          if (longer) {
+            std::vector<NearestScore> scores(run.cuts.size());
+            std::optional<size_t> first;
+            for (auto& field : fields) {
+              FirstFoundQuery::scanNearest(field, *sources.at(field.target->path).planning, req.arena);
+              for (const auto& end : field.ends) if (end.eligible) {
+                if (head(end.cut)) first = end.cut;
+                if (end.hit) scores[end.cut].add(*end.hit);
+              }
+            }
+            std::optional<size_t> best;
+            for (size_t j = 0; j < scores.size(); ++j) {
+              const auto& score = scores[j];
+              if (score.edits > 2 || (best && score.edits > scores[*best].edits)) continue;
+              if (!competes(j)) continue;
+              if (beatsWhole(score.docFreq)) best = j;
+              if (!minimum) break;
+            }
+            if (best && FirstFoundQuery::admitNearest(scores[*best], budget)) {
+              FirstFoundReading reading(Reading::NEAREST);
+              static_cast<NearestScore&>(reading) = scores[*best];
+              boost::container::small_vector<SimpleQueryNearestField, 8> nearest;
+              for (const auto& field : fields) for (const auto& end : field.ends) {
+                if (end.cut != *best || !end.eligible) continue;
+                nearest.push_back(end.pattern);
+                auto& terms = reading.matches.emplace_back();
+                if (end.hit && end.hit->edits == reading.edits) terms = end.hit->terms;
+              }
+              run.reading = arenaCreate<FirstFoundReading>(req.arena, std::move(reading));
+              if (!head(*best)) {
+                run.chosen = best;
+                std::ranges::copy(nearest, api::build::allocArray(run.nearest, nearest.size(), pool));
+              }
+            } else if (first && scores[*first].edits > 2) {
+              run.reading = arenaCreate<FirstFoundReading>(req.arena, Reading::NOT_FOUND);
+            }
+          }
+        } catch (const ResourceExhaustedError& error) {
+          if (!MultiTermBudget::isLimit(error)) throw;
+          budget.refundExamined(budget.termsExamined() - before);
+        }
+      }
+      if (!run.chosen && whole) {
+        const auto& cut = run.cuts[*whole];
+        if (cut.after > run.first + 1) run.chosen = whole;
+        run.reading = arenaCreate<FirstFoundReading>(req.arena, std::move(wholeValue));
+      }
       if (context.fields.explains()) {
         std::string note = std::format("op {}: qualifier runs", context.opName);
         for (const auto& cut : run.cuts) std::format_to(std::back_inserter(note), " '{}'", cut.text);
@@ -1051,7 +1172,7 @@ ProtobufQueryParser::JoinSource ProtobufQueryParser::joinSource(IndexReader& sou
   return {req.createPlanningContext(source), &relation};
 }
 
-Query* ProtobufQueryParser::parseReadings(const SimpleQueryReadings& readings, const JoinSource* rowSource, bool forProbe) {
+Query* ProtobufQueryParser::parseReadings(const SimpleQueryReadings& readings, const JoinSource* rowSource) {
   using Kind = FirstFoundQuery::Kind;
   auto* exact = parse(*readings.exact);
   auto* req = context.view.owner();
@@ -1065,13 +1186,13 @@ Query* ProtobufQueryParser::parseReadings(const SimpleQueryReadings& readings, c
   if (readings.beginning) arms.push_back({parse(*readings.beginning), Kind::BEGINNING});
   if (readings.limitedBeginning) arms.push_back({nullptr, Kind::LIMITED});
   if (readings.beginningFirst) std::rotate(arms.begin(), arms.end() - 1, arms.end());
-  if (!forProbe && arms.size() == 1 && readings.nearest.empty()) return exact;
+  if (arms.size() == 1 && readings.nearest.empty()) return exact;
 
   auto nearest = pool.make_span<FirstFoundQuery::NearestField>(readings.nearest.size());
   std::ranges::transform(readings.nearest, nearest.begin(), [&](const auto& f) {
     const auto& target = context.fields.resolve(f.name, OpClass::SEARCH, context.opName);
-    FirstFoundQuery::NearestField field{api::build::arenaStr(pool, target.physicalName), f.term, f.edits,
-                                       f.protectDigits, f.protectFirst};
+    FirstFoundQuery::NearestField field{f};
+    field.name = api::build::arenaStr(pool, target.physicalName);
     if (target.path != context.fields.path()) {
       auto join = joinSource(*req->pinView(target.path), *context.view.get());
       field.source = join.planning;
@@ -1080,8 +1201,8 @@ Query* ProtobufQueryParser::parseReadings(const SimpleQueryReadings& readings, c
     return field;
   });
   auto* choice = pool.make<FirstFoundQuery>(pool.copy_span(std::span(arms.data(), arms.size())), nearest,
-      req->multiTermBudget.getLimits(), rowSource ? rowSource->planning : nullptr);
-  if (!forProbe && !typedChoices.empty()) typedChoices[readings.value] = choice;
+      req->multiTermBudget.getLimits(), rowSource ? rowSource->planning : nullptr, readings.nearestReading);
+  if (!typedChoices.empty()) typedChoices[readings.value] = choice;
   return choice;
 }
 

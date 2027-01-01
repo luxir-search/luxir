@@ -21,6 +21,8 @@
 
 namespace luxir {
 
+struct NearestTerms;
+
 struct MultiTermLimits;
 struct TypedLayout;
 
@@ -110,27 +112,21 @@ struct SimpleQueryNode {
 };
 
 struct SimpleQueryReadings {
-  struct NearestField {
-    std::string_view name;
-    std::string_view term;  // normalized, as for the exact arm
-    int edits;
-    bool protectDigits;
-    bool protectFirst;
-  };
-
   const api::Query* exact;
   const api::Query* otherCase;
   const api::Query* beginning;
-  std::span<const NearestField> nearest;
+  std::span<const SimpleQueryNearestField> nearest;
   size_t value;  // in the typed values of this box
   bool limitedBeginning;
   bool beginningFirst;
+  const FirstFoundReading* nearestReading = nullptr;
 };
 
 struct GreedyQualifierField {
   const ResolvedFieldHandle* target;
   std::string_view term;
   bool caseless;
+  bool prefix;
 };
 
 struct GreedyQualifierCut {
@@ -139,27 +135,43 @@ struct GreedyQualifierCut {
   size_t after;
   size_t end;
   bool whole;
-  bool active;
   bool caretBeginning;
+  bool caretWord;  // This whole cut ends at the word that carries the caret.
 };
 
 struct GreedyQualifierRun {
   std::string_view name;
-  std::optional<std::string_view> path;
+  std::string_view head;
   size_t first;
   std::vector<GreedyQualifierCut> cuts;
   std::optional<size_t> chosen;
   bool beginning = false;
+  bool correctable = false;
+  std::span<const SimpleQueryNearestField> nearest{};
+  const FirstFoundReading* reading = nullptr;
 };
 
-struct GreedyQualifierArms {
-  std::function_ref<SimpleQueryReadings(const GreedyQualifierRun&, const GreedyQualifierCut&,
-                                        const api::Query** folded)> build;
+struct GreedyNearestEnd {
+  SimpleQueryNearestField pattern;
+  size_t cut;
+  bool eligible;
+  const NearestTerms* hit = nullptr;
+};
+
+struct GreedyNearestField {
+  const ResolvedFieldHandle* target;
+  std::string_view first;
+  std::pair<int, int> lengths;
+  std::vector<GreedyNearestEnd> ends;
+};
+
+struct GreedyNearestFields {
+  std::function_ref<std::vector<GreedyNearestField>(const GreedyQualifierRun&, std::optional<size_t>)> get;
 };
 
 struct GreedyQualifierReads {
   const SimpleQueryInput* prepared;
-  std::function_ref<void(std::span<GreedyQualifierRun>, GreedyQualifierArms)> resolve;
+  std::function_ref<void(std::span<GreedyQualifierRun>, GreedyNearestFields)> resolve;
   std::function_ref<void(SimpleQueryInput&&)> save;
 };
 

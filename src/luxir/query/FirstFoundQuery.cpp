@@ -3,13 +3,15 @@
 
 #include "FirstFoundQuery.h"
 
+#include <climits>
+#include <ranges>
 #include <set>
 
 #include "AutomatonQuery.h"
 #include "BooleanQuery.h"
 #include "BoostQuery.h"
-#include "PrefixFrequency.h"
 #include "ReadDeclarer.h"
+#include "SimpleQueryLowering.h"
 #include "TermInSetQuery.h"
 #include "TermQuery.h"
 #include "ToParentQuery.h"
@@ -58,22 +60,43 @@ bool findsValue(Query& leaf, Query::Context& context, std::optional<TermVisitor>
 
 } // namespace
 
-struct FirstFoundQuery::Reading final : FilterCache::Fact {
-  Kind kind;
-  // Case variants use one list. Nearest keeps the terms for each field.
-  TermLists matches;
-  bool searched;  // The nearest values were looked for, which a later request should not have to do again.
+void NearestScore::add(const NearestScore& rhs) {
+  if (rhs.edits < edits) *this = rhs;
+  else if (rhs.edits == edits) {
+    expansions = std::max(expansions, rhs.expansions);
+    if (__builtin_add_overflow(docFreq, rhs.docFreq, &docFreq)) throw std::overflow_error("value docFreq exceeds int64");
+  }
+}
 
-  Reading(Kind kind, TermLists matches = {}, bool searched = false)
-      : kind(kind), matches(std::move(matches)), searched(searched) {}
+size_t FirstFoundReading::ramBytesUsed() const {
+  size_t bytes = sizeof(*this) + matches.capacity() * sizeof(matches.front());
+  for (const auto& terms : matches) {
+    bytes += terms.capacity() * sizeof(std::string);
+    for (const auto& term : terms) bytes += term.capacity() + 1;
+  }
+  return bytes;
+}
 
-  size_t ramBytesUsed() const override {
-    size_t bytes = sizeof(*this) + matches.capacity() * sizeof(TermLists::value_type);
-    for (const auto& terms : matches) {
-      bytes += terms.capacity() * sizeof(std::string);
-      for (const auto& term : terms) bytes += term.capacity() + 1;
+struct FirstFoundQuery::NearestValues : NearestScore {
+  std::pmr::set<std::pmr::string, std::less<>> names;
+  size_t segment = 0;
+  int64_t count = 0;  // The number of closest terms in the current segment.
+
+  explicit NearestValues(std::pmr::memory_resource& memory) : names(&memory) {}
+
+  void add(const NearestField::Match& match) {
+    if (match.edits > edits) return;
+    if (match.edits < edits) {
+      names.clear();
+      count = 0;
+      static_cast<NearestScore&>(*this) = NearestScore{.edits = match.edits};
     }
-    return bytes;
+    if (!names.contains(match.term)) names.emplace(match.term);
+    if (segment != match.segment) {
+      segment = match.segment;
+      count = 0;
+    }
+    NearestScore::add({match.edits, ++count, match.docFreq});
   }
 };
 
@@ -96,9 +119,10 @@ uint64_t FirstFoundQuery::hashImpl() const {
     if (a.query) hash = mixHash(hash, a.query->hash());
   }
   for (const auto& f : nearest) {
-    hash = mixHash(mixHash(hash, f.field), f.term);
+    hash = mixHash(mixHash(hash, f.name), f.term);
     hash = mixHash(hash, f.edits);
     hash = mixHash(mixHash(hash, f.protectDigits), f.protectFirst);
+    hash = mixHash(mixHash(hash, f.lead), f.twoFrom);
     if (auto path = f.sourcePath()) hash = mixHash(hash, *path);
   }
   return hash;
@@ -115,11 +139,13 @@ FilterKeyScope FirstFoundQuery::appendFilterKey(FilterKeyBuilder& out, const Fil
   }
   out.appendSize(nearest.size());
   for (const auto& f : nearest) {
-    out.appendString(f.field);
+    out.appendString(f.name);
     out.appendTerm(f.term);
     out.appendInt32(f.edits);
     out.appendBool(f.protectDigits);
     out.appendBool(f.protectFirst);
+    out.appendTerm(f.lead);
+    out.appendInt32(f.twoFrom);
     auto path = f.sourcePath();
     out.appendBool(path.has_value());
     if (path) out.appendString(*path);
@@ -161,14 +187,14 @@ bool FirstFoundQuery::hasAlternateCase(const Query& query) {
   }
 }
 
-FirstFoundQuery::Reading FirstFoundQuery::choose(Context& context, bool wholeOnly) const {
+FirstFoundQuery::Reading FirstFoundQuery::choose(Context& context) const {
   Signal::emit("firstFoundDictionaryLookup");
   auto lookup = [&](PlanningContext& source) -> Context& {
     return &source == &context.planningContext() ? context : *Context::create(&context.arena(), source);
   };
   try {
     for (const auto& a : arms) {
-      if (wholeOnly && a.reading != Kind::AS_TYPED && a.reading != Kind::OTHER_CASE) continue;
+      if (prepared && prepared->kind == a.reading) return *prepared;
       if (!a.query) return {a.reading};
       if (a.reading == Kind::OTHER_CASE) {
         RequestMemResource memory(context.planningContext().memoryTracker, {}, "typed case variants");
@@ -196,135 +222,201 @@ FirstFoundQuery::Reading FirstFoundQuery::choose(Context& context, bool wholeOnl
         if (found) return {a.reading};
       }
     }
-    if (!wholeOnly && !nearest.empty()) {
+    if (prepared && (prepared->kind == Kind::NEAREST || prepared->kind == Kind::NOT_FOUND)) return *prepared;
+    if (!nearest.empty()) {
       RequestMemResource memory(context.planningContext().memoryTracker, {}, "typed nearest values");
-      using FieldTerms = std::pmr::set<std::pmr::string, std::less<>>;
-      std::vector<FieldTerms> closest;
-      struct Expansion {
-        const NearestField* field;
-        size_t segment;
-        MultiTermBudget* budget;
-        int64_t terms = 0;
-        int64_t postings = 0;
-      };
-      std::pmr::vector<Expansion> expansions(&memory);
-      int distance = SimilarPattern::MAX_EDITS + 1;
-      for (const auto& field : nearest) {
-        auto& names = closest.emplace_back(&memory);
+      Reading reading(Kind::NOT_FOUND);
+      for (size_t i = 0; i < nearest.size(); ++i) {
+        const auto& field = nearest[i];
         auto& scoped = field.source ? lookup(*field.source) : context;
-        auto& budget = scoped.multiTermBudget();
-        const auto& limits = budget.getLimits();
-        bool limited = limits.maxExpansions > 0 || limits.maxPostings > 0;
-        field.visit(scoped, [&](const NearestField::Match& match) {
-          if (match.edits < distance) {
-            for (auto& field : closest) field.clear();
-            expansions.clear();
-            distance = match.edits;
-          }
-          if (match.edits != distance) return;
-          if (!names.contains(match.term)) names.emplace(match.term);
-          if (limited) {
-            if (expansions.empty() || expansions.back().field != &field || expansions.back().segment != match.segment) {
-              expansions.emplace_back(&field, match.segment, &budget);
-            }
-            auto& expansion = expansions.back();
-            expansion.terms++;
-            expansion.postings += match.docFreq;
-          }
-        });
-      }
-      // Scan limits apply during the walk. Only the closest terms expand to postings.
-      for (const auto& expansion : expansions) {
-        auto& budget = *expansion.budget;
-        if (expansion.terms > budget.maxExpansions()) {
-          budget.throwTooManyExpansions(std::format("nearest values on field '{}'", expansion.field->field));
+        NearestValues closest(memory);
+        field.visit(scoped, [&](const auto& match) { closest.add(match); });
+        if (closest.names.empty() || closest.edits > reading.edits) continue;
+        if (closest.edits < reading.edits) {
+          reading.matches.clear();
+          reading.matches.resize(nearest.size());
         }
-        if (expansion.postings > 0 && !budget.chargePostings(expansion.postings)) {
-          budget.throwPostings(std::format("nearest values on field '{}'", expansion.field->field));
-        }
+        reading.kind = Kind::NEAREST;
+        reading.add(closest);
+        reading.matches[i].assign(closest.names.begin(), closest.names.end());
       }
-      if (distance <= SimilarPattern::MAX_EDITS) {
-        TermLists matches;
-        matches.reserve(closest.size());
-        for (const auto& field : closest) {
-          auto& values = matches.emplace_back();
-          values.reserve(field.size());
-          for (const auto& name : field) values.emplace_back(name);
-        }
-        return {Kind::NEAREST, std::move(matches), true};
-      }
+      return reading;
     }
   } catch (const ResourceExhaustedError& error) {
     if (!MultiTermBudget::isLimit(error)) throw;
     return {Kind::LIMITED};
   }
-  return {Kind::NOT_FOUND, {}, !nearest.empty()};
+  return {Kind::NOT_FOUND};
 }
 
-const FirstFoundQuery::Reading& FirstFoundQuery::resolve(PlanningContext& view, google::protobuf::Arena& arena,
-                                                         bool wholeOnly) const {
+bool FirstFoundQuery::admitNearest(const NearestScore& reading, MultiTermBudget& budget) {
+  if (reading.expansions > budget.maxExpansions() || reading.docFreq > budget.remainingPostings()) return false;
+  return budget.getLimits().maxPostings == 0 || budget.chargePostings(reading.docFreq);
+}
+
+const FirstFoundQuery::Reading& FirstFoundQuery::resolve(PlanningContext& view, google::protobuf::Arena& arena) const {
   auto* use = view.getFilterUse(*this);
   if (auto* known = use ? use->loadFact() : nullptr) return static_cast<const Reading&>(*known);
-  auto reading = choose(*Context::create(&arena, view), wholeOnly);
-  // A menu has an allowance of its own, not a share of the request's. What that
-  // refuses says nothing about the list.
-  bool ownRefusal = reading.kind == Kind::LIMITED && !view.limits.multiTermBudget->isShare();
-  if (!use || ownRefusal || (wholeOnly && reading.kind != Kind::AS_TYPED && reading.kind != Kind::OTHER_CASE)) {
+  bool ready = prepared && (prepared->kind == arms.front().reading || prepared->kind == Kind::BEGINNING);
+  auto reading = ready ? *prepared : choose(*Context::create(&arena, view));
+  auto& budget = *view.limits.multiTermBudget;
+  if (reading.kind == Kind::NEAREST && (!prepared || prepared->kind != Kind::NEAREST) && !admitNearest(reading, budget)) {
+    reading = Reading(Kind::LIMITED);
+  }
+  // What a menu's allowance refuses says nothing about the list.
+  if (!use || (reading.kind == Kind::LIMITED && !budget.isShare())) {
     return *arenaCreate<Reading>(arena, std::move(reading));
   }
   auto kept = std::make_shared<Reading>(std::move(reading));
-  // The other readings take a lookup or two, less than an entry is worth.
-  if (kept->searched) use->storeFact(kept);
+  if (!prepared && !nearest.empty() && (kept->kind == Kind::NEAREST || kept->kind == Kind::NOT_FOUND)) use->storeFact(kept);
   else use->pinFact(kept);
   return *kept;
 }
 
-FirstFoundQuery::Kind FirstFoundQuery::wholeReading(PlanningContext& view, google::protobuf::Arena& arena) const {
-  return resolve(rows ? *rows : view, arena, true).kind;
-}
+namespace {
 
-bool FirstFoundQuery::admitMoreFrequentBeginning(Query* foldedWhole, PlanningContext& view,
-                                                 google::protobuf::Arena& arena) const {
-  assert(arms.front().reading == Kind::BEGINNING);
-  auto sum = [&](Query* query, PlanningContext& start) -> std::optional<int64_t> {
-    if (!query) return 0;
-    std::set<std::pair<IndexReader*, std::string_view>> fields;
-    int64_t total = 0;
-    bool refused = terms(*query, start, [&](Query& leaf, PlanningContext& planning) {
-      auto& context = *Context::create(&arena, planning);
-      int64_t freq = 0;
-      if (auto* expansion = dynamic_cast<MultiTermQuery*>(&leaf)) {
-        if (!fields.emplace(&planning.topReader, expansion->getField()).second) return false;
-        auto handle = expansion->declareFrequency(context);
-        if (!PrefixFrequency::collect(std::span(&handle, 1))) return true;
-        freq = handle.statistics().sum;
-      } else {
-        const auto& term = static_cast<const TermQuery&>(leaf);
-        if (!fields.emplace(&planning.topReader, term.getField()).second) return false;
-        if (auto* field = context.getCachedFieldInfo(term.getField())) {
-          if (auto* info = context.getCachedTerminfo(*field, term.getTerm(), TERM_STATS)) freq = info->termStats.docFreq;
-        }
-      }
-      if (__builtin_add_overflow(total, freq, &total)) throw std::overflow_error("value docFreq exceeds int64");
-      return false;
-    });
-    return refused ? std::nullopt : std::optional(total);
+struct NearestScan {
+  struct End {
+    int position;
+    int limit;
+    NearestTerms nearest;
   };
-  auto& source = rows ? *rows : view;
-  auto* use = source.getFilterUse(*this);
-  const auto* known = use ? static_cast<const Reading*>(use->loadFact()) : nullptr;
-  if (known && known->kind != Kind::BEGINNING) return false;
-  auto beginning = sum(arm(Kind::BEGINNING), source);
-  if (!beginning || *beginning == 0) return false;
-  auto whole = sum(foldedWhole, view);
-  if (!whole || *beginning <= *whole) return false;
-  if (use && !known) use->pinFact(std::make_shared<Reading>(Kind::BEGINNING));
-  return true;
+  std::string lead;  // The literal range can vary under first-letter protection.
+  std::vector<uint32_t> prefix;
+  std::vector<End> ends;
+  int reach = 0;
+  int twoFrom;  // INT_MAX if two edits were never allowed.
+
+  bool covers(std::span<const uint32_t> units, std::span<const uint8_t> marks, int two) const {
+    if (reach == (int)prefix.size() && units.size() > prefix.size()) return false;
+    size_t shared = std::min(units.size(), prefix.size());
+    if (!std::ranges::equal(units.first(shared), std::span(prefix).first(shared))) return false;
+    int past = (int)shared + 1;
+    if (std::min(twoFrom, past) != std::min(two, past)) return false;
+    auto found = ends.begin();
+    for (size_t i = 0; i < marks.size() && (int)i <= reach; ++i) if (marks[i]) {
+      while (found != ends.end() && found->position < (int)i) ++found;
+      if (found == ends.end() || found->position != (int)i || found->limit < marks[i]) return false;
+    }
+    return true;
+  }
+};
+
+struct NearestScans final : FilterCache::Fact {
+  std::vector<std::shared_ptr<const NearestScan>> scans;
+
+  size_t ramBytesUsed() const override {
+    size_t bytes = sizeof(*this) + scans.capacity() * sizeof(scans.front());
+    for (const auto& scan : scans) {
+      bytes += sizeof(*scan) + scan->lead.capacity() + 1 + scan->prefix.capacity() * sizeof(uint32_t)
+          + scan->ends.capacity() * sizeof(NearestScan::End);
+      for (const auto& end : scan->ends) {
+        bytes += end.nearest.terms.capacity() * sizeof(std::string);
+        for (const auto& term : end.nearest.terms) bytes += term.capacity() + 1;
+      }
+    }
+    return bytes;
+  }
+};
+
+} // namespace
+
+void FirstFoundQuery::scanNearest(GreedyNearestField& field, PlanningContext& view, google::protobuf::Arena& arena) {
+  const auto& budget = view.limits.multiTermBudget->getLimits();
+  bool cache = budget.maxTermsExamined == 0 && budget.maxPostings == 0;
+  FilterCache::Use* use = nullptr;
+  if (cache) {
+    const auto& first = field.ends.front().pattern;
+    FilterKeyBuilder key;
+    key.appendTag(FilterKeyTag::NEAREST_SCANS);
+    key.appendString(field.target->physicalName);
+    key.appendBool(!first.lead.empty());
+    key.appendString(field.first);
+    key.appendInt32(field.lengths.first);
+    key.appendInt32(field.lengths.second);
+    key.appendBool(first.protectDigits);
+    key.appendBool(first.protectFirst);
+    use = view.getFactUse(std::move(key), FilterCache::AdmissionLane::EXPANSION, FilterKeyScope::CORE_STABLE);
+  }
+  const auto* history = use ? static_cast<const NearestScans*>(use->loadFact()) : nullptr;
+  RequestMemResource memory(view.memoryTracker, {}, "typed nearest values");
+  auto remaining = std::span(field.ends);
+  while (!remaining.empty()) {
+    auto last = std::ranges::max_element(remaining, {}, [&](const auto& end) {
+      return std::pair(end.pattern.tail().size(), end.pattern.edits);
+    });
+    NearestField pattern{last->pattern};
+    pattern.name = field.target->physicalName;
+    auto tail = pattern.tail();
+    auto rest = std::ranges::partition(remaining, [&](const GreedyNearestEnd& end) {
+      const auto& shorter = end.pattern;
+      return shorter.fixedLead() == pattern.fixedLead() && tail.starts_with(shorter.tail())
+          && (shorter.edits == 1 || (shorter.edits == pattern.edits && shorter.twoFrom == pattern.twoFrom));
+    });
+    auto group = remaining.first((size_t)(rest.begin() - remaining.begin()));
+    remaining = rest;
+    std::vector<uint32_t> units(tail.size());
+    units.resize((size_t)fuzzy_units::decode(tail, units.data()));
+    for (auto& unit : units) unit = automaton::simpleCaseFold(unit);
+    std::vector<uint8_t> marks(units.size() + 1);
+    for (const auto& end : group) {
+      auto& limit = marks[(size_t)fuzzy_units::count(end.pattern.tail())];
+      limit = std::max(limit, (uint8_t)end.pattern.edits);
+    }
+    int offset = pattern.lead.empty() && pattern.protectFirst;
+    int twoFrom = pattern.edits == 1 ? INT_MAX : std::max(0, pattern.twoFrom - offset);
+    auto lead = pattern.fixedLead();
+    std::shared_ptr<const NearestScan> scan;
+    if (history) {
+      for (const auto& old : history->scans | std::views::reverse) {
+        if (old->lead == lead && old->covers(units, marks, twoFrom)) { scan = old; break; }
+      }
+    }
+    if (!scan) {
+      auto fresh = std::make_shared<NearestScan>();
+      fresh->lead = lead;
+      fresh->twoFrom = twoFrom;
+      std::vector<uint8_t> positions(marks.size(), 2);
+      std::fill_n(positions.begin(), std::min(positions.size(), (size_t)twoFrom), 1);
+      std::pmr::vector<NearestValues> values(&memory);
+      values.reserve(marks.size());
+      for (size_t i = 0; i < marks.size(); ++i) values.emplace_back(memory);
+      auto& context = *Context::create(&arena, view);
+      if (!cache && group.size() == 1 && pattern.lead.empty() && pattern.twoFrom == 0) {
+        fresh->reach = (int)units.size();
+        pattern.visit(context, [&](const auto& match) { values.back().add(match); });
+      } else {
+        pattern.visit(context, units, {positions, marks, &fresh->reach}, [&](int end, const auto& match) {
+          values[(size_t)end].add(match);
+        });
+      }
+      fresh->prefix.assign(units.begin(), units.begin() + std::min(units.size(), (size_t)fresh->reach + 1));
+      for (int i = 0; i <= fresh->reach; ++i) if (marks[(size_t)i]) {
+        auto& closest = values[(size_t)i];
+        fresh->ends.push_back({i, marks[(size_t)i], {closest, {closest.names.begin(), closest.names.end()}}});
+      }
+      scan = std::move(fresh);
+      if (use) {
+        auto updated = history ? std::make_shared<NearestScans>(*history) : std::make_shared<NearestScans>();
+        if (updated->scans.size() == 8) updated->scans.erase(updated->scans.begin());
+        updated->scans.push_back(scan);
+        history = updated.get();
+        use->storeFact(std::move(updated));
+      }
+    }
+    for (auto& end : group) {
+      int position = fuzzy_units::count(end.pattern.tail());
+      auto hit = std::ranges::find(scan->ends, position, &NearestScan::End::position);
+      if (hit != scan->ends.end() && hit->nearest.edits <= end.pattern.edits) end.hit = &hit->nearest;
+    }
+    arenaCreate<std::shared_ptr<const NearestScan>>(arena, std::move(scan));
+  }
 }
 
 std::optional<bool> FirstFoundQuery::prefixAdmission(const MultiTermQuery& prefix, PlanningContext& view) const {
   auto* beginning = arm(Kind::BEGINNING);
   if (!beginning || !beginning->equals(prefix)) return std::nullopt;
+  if (prepared && prepared->kind == Kind::BEGINNING) return true;
   auto* use = (rows ? *rows : view).getFilterUse(*this);
   auto* found = use ? static_cast<const Reading*>(use->loadFact()) : nullptr;
   if (!found) return std::nullopt;
@@ -344,7 +436,7 @@ Query* FirstFoundQuery::selected(const Reading& reading, PlanningContext& view) 
         const auto& field = nearest[i];
         auto values = view.pool.make_span<std::string_view>(terms.size());
         std::ranges::transform(terms, values.begin(), [&](const auto& term) { return api::build::arenaStr(view.pool, term); });
-        Query* leaf = view.pool.make<TermInSetQuery>(field.field, values);
+        Query* leaf = view.pool.make<TermInSetQuery>(field.name, values);
         if (field.source) leaf = view.pool.make<ToParentQuery>(leaf, *field.source, *field.relation,
                                                              RowReduction{RowReduction::MAXIMUM});
         leaves[count++] = leaf;

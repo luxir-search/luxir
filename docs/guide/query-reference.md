@@ -856,7 +856,8 @@ long form says what each name does, and can define names of your own:
 - `"greedy": true` lets a string filter take following plain words as part of
   a value. Every field must be an indexed, unflattened STRING field. This is
   the default for eligible `instant_query` qualifiers. `simple_query` requires
-  explicit opt-in. See [Filter values](#filter-values) for how the run is chosen.
+  explicit opt-in. With `"typos": true`, the filter can also correct joined
+  values. See [Filter values](#filter-values) for how the run is chosen.
 
 Beside any other clause, `|` makes a filter an ordinary alternative that adds no
 score: `dune | year:1965` finds either. `-year:1965` excludes the documents that
@@ -1260,6 +1261,18 @@ whole value only when its summed dictionary document frequency is higher.
 Counts include case variants and retained deleted documents, and sum across
 the qualifier's fields. A tie or a server limit keeps the whole value.
 An empty-list retry keeps the chosen span.
+
+With `"typos": true`, `brand:calven klein jeans` can correct to Calvin Klein
+and leave `jeans` as a search word. The filter prefers fewer edits, then
+more words. An admitted beginning keeps its span. A shorter whole value can
+be extended by a correction only if the closest corrected values start with
+that value and a space and have a higher summed document frequency.
+
+The edit lengths count the entire run, spaces included. Before the second
+length, the editable part can spend at most one edit, unless its first word
+alone meets that length. Digit and first-letter protections still apply, and
+`no_edit_words` can protect any word in the editable part or the whole run.
+Corrections match whole values, including at the caret.
 
 The choice asks the whole index, including terms outside the request's filters.
 ID fields take the typed letters for both the exact and beginning readings.
