@@ -1413,7 +1413,8 @@ static void handleCollectionNames(GenericCallData& call, grpc::ByteBuffer& readB
         Response response;
         if constexpr (Swap) {
           auto running = trackAdmin(call, req.tenant, req.a, "swap_collections");
-          node.swapCollections(LuxirNode::adminTarget(req.tenant, req.a), LuxirNode::adminTarget(req.tenant, req.b));
+          node.swapCollections(LuxirNode::adminTarget(req.tenant, req.a), LuxirNode::adminTarget(req.tenant, req.b),
+                               req.allow_different_settings);
           response = {req.a, req.b};
         } else {
           auto running = trackAdmin(call, req.tenant, req.from, "rename_collection");

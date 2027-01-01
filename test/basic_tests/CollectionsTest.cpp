@@ -351,6 +351,54 @@ TEST_F(CollectionsTest, concurrentCachePolicySettersPreserveLastAssignment) {
   EXPECT_EQ(8192u, installed->getReaderManager().filterCache->configuration().maxBytes);
 }
 
+TEST(CollectionsMappingTest, swapComparesNestedMapsWithoutRegardToNameOrder) {
+  LuxirNode node;
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef a, b;
+  ASSERT_TRUE(api::read_json(a, R"json({"search_settings":{"shop":{"ops":{"price":{"field_facet":{"field":"price_i",
+      "ops":{"one":"max(price_i)","two":"sum(price_i)"}}},
+      "brand":{"field_facet":{"field":"brand_s"}}}},"small":{"limit":2}},
+      "synonyms":{"products":[["couch","sofa"]],"others":[]}})json", arena));
+  ASSERT_TRUE(api::read_json(b, R"json({"search_settings":{"small":{"limit":2},"shop":{"ops":{
+      "brand":{"field_facet":{"field":"brand_s"}},"price":{"field_facet":{"field":"price_i","ops":{
+      "two":"sum(price_i)","one":"max(price_i)"}}}}}},
+      "synonyms":{"others":[],"products":[["couch","sofa"]]}})json", arena));
+  auto first = node.createCollection("a", &a), second = node.createCollection("b", &b);
+  node.swapCollections(CollectionId::of("a"), CollectionId::of("b"));
+  EXPECT_EQ(first, node.getCollection("b"));
+  EXPECT_EQ(second, node.getCollection("a"));
+}
+
+TEST(CollectionsMappingTest, swapFindsDifferencesInsideAnEntry) {
+  LuxirNode node;
+  auto first = node.createCollection("a"), second = node.createCollection("b");
+  auto a = CollectionId::of("a"), b = CollectionId::of("b");
+  auto write = [&](const CollectionId& id, std::string_view json) {
+    std::pmr::monotonic_buffer_resource arena;
+    api::SchemaDef def;
+    ASSERT_TRUE(api::read_json(def, json, arena));
+    node.updateSchema(id, def, api::SchemaRequest_::Mode::SET);
+  };
+  constexpr std::string_view same = R"json({"search_settings":{"shop":{"ops":{"brand":{"field_facet":{"field":"brand_s","limit":3}}}}},
+      "synonyms":{"products":[["couch","sofa"]]}})json";
+  constexpr std::pair<std::string_view, std::string_view> others[] = {
+      {R"json({"search_settings":{"shop":{"ops":{"brand":{"field_facet":{"field":"brand_s","limit":4}}}}}})json", "search settings 'shop'"},
+      {R"json({"synonyms":{"products":[["couch","settee"]]}})json", "synonym set 'products'"}};
+  for (const auto& [other, name] : others) {
+    write(a, same);
+    write(b, same);
+    write(b, other);
+    try {
+      node.swapCollections(a, b);
+      ADD_FAILURE() << "swapped collections with different " << name;
+    } catch (const ApiError& e) {
+      EXPECT_TRUE(std::string_view(e.what()).contains(name)) << e.what();
+    }
+    EXPECT_EQ(first, node.getCollection(a));
+    EXPECT_EQ(second, node.getCollection(b));
+  }
+}
+
 TEST(CollectionsMappingTest, swapsPreserveDataAndPublishOneMapping) {
   LuxirNode node;
   auto& collections = node.collections();

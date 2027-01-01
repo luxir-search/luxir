@@ -3729,6 +3729,7 @@ Chunk settings for one stored-field group (a FieldDef stored\_resource). Every s
 | <a id="field-luxir.swapcollectionsrequest.a"></a>[`a`](#field-luxir.swapcollectionsrequest.a) | 1 | `string` | singular |  |
 | <a id="field-luxir.swapcollectionsrequest.b"></a>[`b`](#field-luxir.swapcollectionsrequest.b) | 2 | `string` | singular |  |
 | <a id="field-luxir.swapcollectionsrequest.tenant"></a>[`tenant`](#field-luxir.swapcollectionsrequest.tenant) | 3 | `string` | singular |  |
+| <a id="field-luxir.swapcollectionsrequest.allow_different_settings"></a>[`allow_different_settings`](#field-luxir.swapcollectionsrequest.allow_different_settings) | 4 | `bool` | singular | Allow differing search settings or synonym sets. |
 
 <a id="message-luxir.swapcollectionsresponse"></a>
 

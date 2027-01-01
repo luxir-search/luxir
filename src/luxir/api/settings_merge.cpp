@@ -445,6 +445,8 @@ void sampleSettingsQueries(TopDocs& stored, bool addRootBox, Resource& mr) {
   if (auto sampled = Lists(sample, &mr).run(stored)) stored = *sampled;
 }
 
+bool sameSettings(const TopDocs& first, const TopDocs& second) { return equalContent(first, second); }
+bool sameSettings(const Synonyms& first, const Synonyms& second) { return equalContent(first, second); }
 
 std::array<std::string_view, 3> namedSettings(SearchOps ops) {
   std::array<std::string_view, 3> names{};

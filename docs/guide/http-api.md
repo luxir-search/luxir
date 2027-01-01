@@ -71,7 +71,9 @@ and in the route's tenant. Requests admitted during a swap may see either bindin
 per name; both names may briefly select the same collection. Missing names return 404, an occupied rename target
 409, an in-progress transition 503, and read-only nodes or followers 403.
 The gRPC equivalents are `luxir.Admin/RenameCollection` and
-`luxir.Admin/SwapCollections`, with an optional `tenant` in each request.
+`luxir.Admin/SwapCollections`, with an optional `tenant` in each request. A swap returns `settings_differ`
+if search settings or synonym sets differ. Align those entries or pass
+`allow_different_settings: true` in the swap request.
 
 ## Build information
 
@@ -297,7 +299,7 @@ when supplied in the body or as a URL parameter.
 | `invalid_request` | 400 (405 for `method_not_allowed`, 408 for `request_timeout`) | The request as written cannot be served. |
 | `not_found` | 404 | The route or the collection does not exist. |
 | `already_exists` | 409 | Creating a collection that already exists. |
-| `failed_precondition` | 403 (409 for `commit_incarnation_mismatch`, `schema_generation_conflict`, and the storage plugin codes `not_writer` and `epoch_stale`) | The node's state forbids the operation, such as `--read-only`. See [Plugins](../dev/plugins.md#the-update-gate) for storage plugin errors. |
+| `failed_precondition` | 403 (409 for `commit_incarnation_mismatch`, `schema_generation_conflict`, `settings_differ`, and the storage plugin codes `not_writer` and `epoch_stale`) | The node's state forbids the operation, such as `--read-only`. See [Plugins](../dev/plugins.md#the-update-gate) for storage plugin errors. |
 | `resource_exhausted` | 429 (413 for `request_too_large`) | A size or memory ceiling was exceeded. `memory_pressure` and `node_request_memory_exceeded` are transient and carry `Retry-After`. |
 | `unavailable` | 503 | The collection exists but cannot serve: it is being deleted or failed to load, or the node is buffering too many request bodies (`buffered_body_limit`, with `Retry-After`). |
 | `internal` | 500 | A server-side failure the request did not cause. |

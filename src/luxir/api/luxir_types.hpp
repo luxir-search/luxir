@@ -1374,7 +1374,12 @@ struct CreateCollectionResponse {
   std::string_view commit; std::string_view name; std::optional<ReplicaResult> replicas; std::optional<BucketResult> bucket = {}; };
 struct RenameCollectionRequest { std::string_view from; std::string_view to; std::string_view tenant; };
 struct RenameCollectionResponse { std::string_view from; std::string_view to; };
-struct SwapCollectionsRequest { std::string_view a; std::string_view b; std::string_view tenant; };
+struct SwapCollectionsRequest {
+  std::string_view a;
+  std::string_view b;
+  std::string_view tenant;
+  bool allow_different_settings = false;
+};
 struct SwapCollectionsResponse { std::string_view a; std::string_view b; };
 struct SplitCollectionRequest {
   std::string_view from; std::span<const std::string_view> to; std::string_view tenant; std::string_view key;

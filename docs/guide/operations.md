@@ -891,6 +891,14 @@ it. The gRPC calls are `RenameCollection` and `SwapCollections`. Rename requires
 a free destination and swap requires two active collections. Read-only nodes
 and followers reject both operations.
 
+Swap checks that the two collections have the same search settings and
+synonym sets. The order of map keys does not affect the comparison.
+If entries differ, the error names them and has code `settings_differ`
+(HTTP 409 or gRPC `FAILED_PRECONDITION`). Write the entries you want to keep
+into both collections, or pass
+`"allow_different_settings":true` in the swap request. A schema write admitted
+during a swap can reach either collection, like any other request.
+
 Each operation changes the catalog once, then changes each name's lookup binding.
 No files move and commit ids remain unchanged. A request keeps the collection
 it resolved at admission. During a swap, each lookup may see the old or new

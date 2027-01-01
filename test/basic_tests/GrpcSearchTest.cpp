@@ -585,6 +585,15 @@ TEST_F(GrpcSearchTest, collectionRenameSwapUnary) {
   EXPECT_EQ("grpc_renamed", renamed.msg.to);
   api::SwapCollectionsRequest swap{"grpc_renamed", "grpc_rename_b", {}};
   Reply<api::SwapCollectionsResponse> swapped;
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef def;
+  ASSERT_TRUE(api::read_json(def, R"({"synonyms":{"products":[["sofa","couch"]]}})", arena));
+  luxirNode->updateSchema(CollectionId::of("grpc_renamed"), def, api::SchemaRequest_::Mode::SET);
+  grpc::ClientContext refused;
+  auto mismatch = hppUnaryCall(channel.get(), rpc::SwapCollections, &refused, swap, &swapped);
+  EXPECT_EQ(grpc::StatusCode::FAILED_PRECONDITION, mismatch.error_code());
+  EXPECT_TRUE(mismatch.error_message().contains("products"));
+  swap.allow_different_settings = true;
   grpc::ClientContext swapContext;
   result = hppUnaryCall(channel.get(), rpc::SwapCollections, &swapContext, swap, &swapped);
   ASSERT_TRUE(result.ok()) << result.error_message();

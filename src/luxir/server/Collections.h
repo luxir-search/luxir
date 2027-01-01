@@ -220,7 +220,7 @@ private:
   uint64_t revision(std::string_view tenant);
   void publishMapping(std::string_view tenant, const Bindings& next,
                       const std::function<uint64_t()>& publish);
-  void changeNames(const CollectionId& from, const CollectionId& to, bool exchange);
+  void changeNames(const CollectionId& from, const CollectionId& to, bool exchange, bool allowDifferentSettings = false);
   bool reclaimStorage();
   void release(const CollectionId& id, const std::string& incarnation) noexcept;
   // Removes incarnation directories that nothing selects, leases or retains.
@@ -343,7 +343,9 @@ public:
   // any part. Creates every part or, on failure, none.
   std::vector<SplitPart> split(const CollectionId& from, std::span<const CollectionId> to, std::string_view key = {});
   void rename(const CollectionId& from, const CollectionId& to) { changeNames(from, to, false); }
-  void swap(const CollectionId& a, const CollectionId& b) { changeNames(a, b, true); }
+  void swap(const CollectionId& a, const CollectionId& b, bool allowDifferentSettings = false) {
+    changeNames(a, b, true, allowDifferentSettings);
+  }
   // Empty incarnation ids leave unavailable names. Running installers retain
   // their directories until they finish, even if the mapping removes them.
   void applyMapping(std::string_view tenant, const std::map<std::string, std::string>& names,

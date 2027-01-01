@@ -2660,6 +2660,7 @@ message SwapCollectionsRequest {
   string a = 1;
   string b = 2;
   string tenant = 3;
+  bool allow_different_settings = 4; // Allow differing search settings or synonym sets.
 }
 message SwapCollectionsResponse { string a = 1; string b = 2; }
 

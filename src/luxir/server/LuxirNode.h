@@ -149,7 +149,7 @@ public:
   }
   void deleteCollection(const CollectionId& id);
   void renameCollection(const CollectionId& from, const CollectionId& to);
-  void swapCollections(const CollectionId& a, const CollectionId& b);
+  void swapCollections(const CollectionId& a, const CollectionId& b, bool allowDifferentSettings = false);
   std::vector<Collections::SplitPart> splitCollection(const CollectionId& from, std::span<const CollectionId> to,
                                                       std::string_view key = {});
   // The SplitCollection request: `to`, or `parts` names <from>_<i>. The
