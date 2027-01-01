@@ -996,6 +996,13 @@ message Filter {
   // applies the filter to all sub-operations. Not supported on Fusion filters
   // or Fusion source filters.
   repeated string except_ops = 2;
+
+  // Marks a choice that a user makes within the results, such as a price range:
+  // it acts like the selected values of a facet. A list decides without its
+  // selections whether it has too few results and relaxes the typed words
+  // (InstantQuery.relax), so a selection only takes results away. If nothing is
+  // left, the words relax all the same. Pins can ignore selections (Pin.ignore).
+  bool selection = 3;
 }
 
 message BooleanQuery {
@@ -1559,8 +1566,9 @@ message Relax {
 
   // Allow a missing word below this count. Unset = 20. Use 0 for never, or
   // "always" in JSON to allow max_missing words at once after the first
-  // step, whatever its count. Both counts are before facet selections and
-  // filters excluded from facet counts. An empty selected list also relaxes.
+  // step, whatever its count. Both counts leave out selections: the
+  // selected values of facets, and filters marked as one (Filter.selection). A
+  // list that its selections leave empty also relaxes.
   // Not used if the first step fills the page of a list by score without a
   // count, facets, facet selections, collapse or diversify: nothing that
   // lacks a word would be on that page. It is used if more than two scores

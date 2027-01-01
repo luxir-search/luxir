@@ -1439,6 +1439,7 @@ struct BooleanQuery {                                            // span<incompl
 struct Filter {
   ::hpp_proto::optional_indirect_view<Query> query;
   std::span<const std::string_view> except_ops;
+  bool selection = false;
 };
 struct Collapse {
   std::span<const std::string_view> field;

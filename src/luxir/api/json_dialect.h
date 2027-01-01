@@ -34,8 +34,8 @@
 //   named like a canonical key needs the canonical form. Writes are always canonical.
 // - Query reads accept a bare STRING anywhere a query object goes: it is sugar for
 //   the expr arm ({"query": "status:active AND year:>=1960"}), which also gives
-//   Filter string sugar. Filter objects without except_ops are structured queries;
-//   routed filters use exactly {query, except_ops}, with a nonempty string array.
+//   Filter string sugar. A filter object is a structured query, or a wrapper: query
+//   with except_ops (a nonempty string array), selection, or both.
 //   ExprQuery itself reads a bare string as its q
 //   ({"expr": "..."} == {"expr": {"q": "..."}}). A Query object takes exactly
 //   ONE arm key (proto3 canonical JSON; a second arm is an error, not last-wins).
@@ -1911,7 +1911,7 @@ void readFilterArray(std::span<const luxir::api::Filter> &value,
   util::match_ending<Opts>(']', ctx, it, end);
 }
 
-// ----- Filter: a bare Query, or a strict routing wrapper -----
+// ----- Filter: a bare Query, or a strict wrapper with options -----
 template <>
 struct from<JSON, luxir::api::Filter> {
   template <auto Opts>
@@ -1934,7 +1934,7 @@ struct from<JSON, luxir::api::Filter> {
       return;
     }
 
-    // A valid wrapper's first key must be query or except_ops. Any other
+    // A valid wrapper's first key is one of its own. Any other
     // object is parsed wholly as a structured Query.
     auto probe = it;
     ++probe;
@@ -1948,7 +1948,7 @@ struct from<JSON, luxir::api::Filter> {
       util::parse_key_and_colon<ws_handled<Opts>()>(
           firstKeyTarget, ctx, probe, end);
       if (bool(ctx.error)) return;
-      wrapper = firstKey == "query" || firstKey == "except_ops";
+      wrapper = firstKey == "query" || firstKey == "except_ops" || firstKey == "selection";
     }
     if (!wrapper) {
       from<JSON, ::hpp_proto::optional_indirect_view<api::Query>>::template op<O>(
@@ -1961,6 +1961,7 @@ struct from<JSON, luxir::api::Filter> {
     decltype(auto) keyTarget = ::hpp_proto::detail::as_modifiable(ctx, key);
     bool sawQuery = false;
     bool sawExceptOps = false;
+    bool sawSelection = false;
     util::scan_object_fields<O, true>(
         ctx, it, end, keyTarget, [](auto &, auto &) {},
         [&](auto &vit, auto &vend) {
@@ -1973,6 +1974,9 @@ struct from<JSON, luxir::api::Filter> {
             decltype(auto) exceptOps =
                 ::hpp_proto::detail::as_modifiable(ctx, value.except_ops);
             glz::util::parse_repeated<V>(false, exceptOps, ctx, vit, vend);
+          } else if (key == "selection" && !sawSelection) {
+            sawSelection = true;
+            from<JSON, bool>::template op<V>(value.selection, ctx, vit, vend);
           } else {
             ctx.error = error_code::unknown_key;
             return true;
@@ -1981,11 +1985,11 @@ struct from<JSON, luxir::api::Filter> {
         },
         [&](auto &after, auto &) {
           if ((char)*after != '}' || bool(ctx.error)) return;
-          if (!sawQuery || !sawExceptOps) {
+          if (!sawQuery || !(sawExceptOps || sawSelection)) {
             ctx.error = error_code::missing_key;
             ctx.custom_error_message =
-                "routing wrapper requires exactly query and except_ops";
-          } else if (value.except_ops.empty()) {
+                "filter wrapper requires query, and except_ops or selection";
+          } else if (sawExceptOps && value.except_ops.empty()) {
             ctx.error = error_code::syntax_error;
             ctx.custom_error_message =
                 "except_ops must be nonempty; use the bare filter form instead";
@@ -1999,7 +2003,7 @@ struct to<JSON, luxir::api::Filter> {
   template <auto Opts, class B>
   static void op(const luxir::api::Filter &value, is_context auto &ctx,
                  B &b, auto &ix) noexcept {
-    if (value.except_ops.empty()) {
+    if (value.except_ops.empty() && !value.selection) {
       if (value.query.has_value()) {
         serialize<JSON>::template op<Opts>(*value.query, ctx, b, ix);
       } else {
@@ -2013,8 +2017,11 @@ struct to<JSON, luxir::api::Filter> {
     } else {
       dump<"null">(b, ix);
     }
-    dump<",\"except_ops\":" >(b, ix);
-    serialize<JSON>::template op<Opts>(value.except_ops, ctx, b, ix);
+    if (!value.except_ops.empty()) {
+      dump<",\"except_ops\":" >(b, ix);
+      serialize<JSON>::template op<Opts>(value.except_ops, ctx, b, ix);
+    }
+    if (value.selection) dump<",\"selection\":true" >(b, ix);
     dump<'}'>(b, ix);
   }
 };

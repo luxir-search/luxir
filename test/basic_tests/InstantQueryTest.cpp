@@ -5309,11 +5309,11 @@ TEST_F(InstantQueryTest, underfilledOpenQuoteHandsConfirmedRowsToRelaxation) {
       flatdoc("id", "separate", "title_un", "anchor blade near runner")},
       UpdateMessage::COMMIT).success);
   SearchOverridesGuard restore(TopDocsReq::disableOpenQuoteTryForTests);
-  auto search = [&](bool walk) {
+  auto search = [&](bool walk, std::string_view filter = "") {
     TopDocsReq::disableOpenQuoteTryForTests = walk;
-    return runSelectionList(helper, R"({"profile":true,"query":{"instant_query":{
-      "q":"anchor \"blade ru","fields":["title_un"],"relax":{"typos_below":0,"missing_below":2,"max_missing":1}}},
-      "count_limit":3,"get_scores":true,"fields":["id"]})");
+    return runSelectionList(helper, std::format(R"({{"profile":true,"query":{{"instant_query":{{
+      "q":"anchor \"blade ru","fields":["title_un"],"relax":{{"typos_below":0,"missing_below":2,"max_missing":1}}}}}},
+      "count_limit":3,"get_scores":true,"fields":["id"]{}}})", filter));
   };
   auto tried = search(false);
   auto walked = search(true);
@@ -5325,6 +5325,11 @@ TEST_F(InstantQueryTest, underfilledOpenQuoteHandsConfirmedRowsToRelaxation) {
   EXPECT_EQ(ranked(*walked), ranked(*tried));
   ASSERT_EQ(2u, ranked(*tried).size());
   EXPECT_EQ("first", ranked(*tried).front().first);
+
+  // Two documents have the words, but one the phrase: too few without the selection.
+  auto selected = search(false, R"(,"filter":[{"query":"-id:separate","selection":true}])");
+  ASSERT_OK(selected);
+  EXPECT_EQ(ranked(*walked), ranked(*selected));
 }
 
 TEST_F(InstantQueryTest, openQuoteAcrossFieldsInASeparateSegment) {
@@ -7144,7 +7149,7 @@ TEST_F(InstantQueryTest, relaxWithSelections) {
           R"(,"diversify":{"field":"group_i","max_per_key":2})"}[rng() % 3];
       auto request = [&](std::string_view query, bool selected, int size, int64_t count) {
         std::string filter = routed && selected
-            ? std::format(R"(,{{"query":"brand_i:{}","except_ops":["brand"]}})", brand) : "";
+            ? std::format(R"(,{{"query":"brand_i:{}","except_ops":["brand"],"selection":true}})", brand) : "";
         std::string brandSelection = !routed && selected ? std::format(R"(,"selected":[{}])", brand) : "";
         std::string colorSelection = selected && trial % 3 ? std::format(R"(,"selected":[{}])", color) : "";
         return runSelectionList(helper, std::format(R"({{"query":{},"filter":["in_i:{}"{}],

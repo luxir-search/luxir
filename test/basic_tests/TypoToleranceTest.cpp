@@ -6389,7 +6389,7 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
         std::string settings;
         settings += std::format(R"("count_limit":{},)", list.countLimit);
         if (sort) settings += std::format(R"("sort":{},)", sort->first);
-        if (facetOfAll) settings += R"("filter":[{"query":"cat_s:y","except_ops":["cats"]}],)";
+        if (facetOfAll) settings += R"("filter":[{"query":"cat_s:y","except_ops":["cats"],"selection":true}],)";
         else if (filtered) settings += R"("filter":["cat_s:y"],)";
         if (minScore) settings += std::format(R"("min_score":{},)", *minScore);
         static constexpr const char* MISSING[] = {"expand", "group", "drop"};
@@ -6944,7 +6944,7 @@ TEST_F(TypoToleranceTest, workAfterTheFirstStep) {
   // counting there.
   for (int countLimit : {0, -1, 211}) {
     for (const char* filter : {"", R"("filter":["cat_s:y"],)",
-                               R"("filter":[{"query":"cat_s:y","except_ops":["cats"]}],"ops":{"cats":{"field_facet":{"field":"cat_s"}}},)"}) {
+                               R"("filter":[{"query":"cat_s:y","except_ops":["cats"],"selection":true}],"ops":{"cats":{"field_facet":{"field":"cat_s"}}},)"}) {
       for (int limit : {10, 100}) {
         auto settings = std::format(R"({}"limit":{},"count_limit":{},)", filter, limit, countLimit);
         SCOPED_TRACE(settings);

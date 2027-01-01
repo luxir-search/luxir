@@ -250,8 +250,9 @@ constraint.
 
 The `filter` list of a `top_docs` operation (and of the request shorthand)
 holds non-scoring queries ANDed with the main query. Each entry is a bare
-expression string, a structured query object, or a routing wrapper that adds
-`except_ops` when sibling operations should not see the filter:
+expression string, a structured query object, or a wrapper. The wrapper adds
+`except_ops` when sibling operations should not see the filter, or
+[`selection`](#selections) for a choice that a user makes within the results:
 
 ```json
 "filter":[
@@ -289,6 +290,40 @@ bucket identity, including group key equality; see
 [bucket domain resets](faceting.md#bucket-domain-resets). Domain overrides
 are not supported directly in `Fusion.ops`. Selection queries in enclosing
 query-facet buckets are re-evaluated in the reset scope, outer to inner.
+
+### Selections
+
+There are two kinds of filter, and both are strict: no document gets past either.
+An ordinary filter says what the list is about, such as one shop, or things in stock. A
+*selection* is a choice that a user makes within the results, such as a brand or a
+price range. They differ when a list has [few results](#few-results) and accepts
+corrections and documents that lack a word:
+
+1. The words match documents.
+2. The ordinary filters apply.
+3. Luxir counts what is left. With too few, the words relax, and it goes back to 1.
+4. The selections apply.
+
+Someone looks for `waterproof hiking boots` in one shop that has three of them. The
+shop is an ordinary filter, so the list goes on with other hiking boots of that shop. Then
+someone with a list of 21 boots moves a slider to 150 and more. That is a selection, so
+9 of the 21 stay. As an ordinary filter it would leave too few, and
+bring in products that were not in the list before.
+
+The values in [`selected`](faceting.md#easy-multi-select-with-selected) of a facet are
+selections. Mark others, such as a slider, a switch or a category tree, with `selection`:
+
+```json
+"filter":[
+  "shop_s:north",
+  {"query":"price_i:[150 TO *]","selection":true},
+  {"query":"brand_s:acme","except_ops":["brands"],"selection":true}
+]
+```
+
+`except_ops` alone does not make a selection. If the selections leave no document at
+all, the words relax all the same, so that the page is not empty.
+[Pins](searching.md#pinned-results) can be told to ignore selections.
 
 ## Phrase
 
@@ -1418,9 +1453,9 @@ were typed. So a filter, or a new document, can move a result with it up or down
 In a long pasted text, likely corrections are looked for from its beginning, until about
 a million documents were read for that. Those of the words behind keep their price.
 
-The thresholds count results before facet selections and any list filters a
-facet excludes from its counts. If those selections and filters leave the list
-empty, it goes on for each threshold that is not 0. Documents that lack a word
+The thresholds count what is left after the filters of the list, but before its
+[selections](#selections). If those leave the list empty, it goes on for each
+threshold that is not 0. Documents that lack a word
 rank by score behind the last of the first results. Their score adds any
 [proximity bonus](#words-close-together) for the words left, discounted by
 the reading that matches them, then applies the missing-word factor to the

@@ -48,6 +48,7 @@ struct ParsedFilter {
   // memberships independently from the cache. Ordinary filters and
   // single-value selections leave this empty and use query directly.
   std::span<Query* const> unionSources{};
+  // A choice of the user: it applies after the decision to relax the words.
   bool selection = false;
 
   size_t sourceCount() const {

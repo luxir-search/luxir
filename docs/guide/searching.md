@@ -92,7 +92,7 @@ one.
 | Field | Meaning |
 |---|---|
 | `query` | One structured query object or an expression string. Omitted: match all. |
-| `filter` | Non-scoring queries ANDed with the main query: expression strings, query objects, or `{"query": ..., "except_ops": [...]}` wrappers that hide a filter from named sub-operations. |
+| `filter` | Non-scoring queries ANDed with the main query: expression strings, query objects, or `{"query": ...}` with `"except_ops": [...]`, which hides a filter from named sub-operations, or `"selection": true`, which marks [a choice within the results](query-reference.md#selections). |
 | `limit` | Maximum documents returned. Default `10`; `0` for count/analytics only; `-1` for all matches. |
 | `offset` | Zero-based rank of the first returned document. Default `0`. |
 | `count_limit` | Match count: unset or `0` omits `found`; `-1` counts exactly; `-2` permits an estimate; positive `N` permits a lower bound at `N`. |
@@ -268,8 +268,8 @@ The same ID or explicit position may appear only once in the request's list of
 pins. Missing, deleted, and ineligible IDs leave their places free.
 
 - By default a pin must pass the list's filters and facet selections.
-- `ignore: "selections"` bypasses facet selections and list filters excluded
-  from any facet by `except_ops`.
+- `ignore: "selections"` bypasses [selections](query-reference.md#selections):
+  the `selected` values of facets, and list filters with `"selection": true`.
 - `ignore: "filters"` bypasses all of the list's filters and selections.
 
 The incoming `domain` and deletion state apply at every level. Put tenant and
@@ -304,7 +304,7 @@ Dropped pins report one of four reasons.
 
 - `unavailable` means the ID is missing, deleted, or outside the incoming domain.
 - `filter` means a list filter excluded the pin.
-- `selection` means a facet selection or a filter with `except_ops` excluded it.
+- `selection` means a selected facet value or a filter with `"selection": true` excluded it.
 - `group` means another pin leads its group or collapse drops its missing key.
 
 ## Diversifying a document list

@@ -550,6 +550,28 @@ TEST(JsonDialect, FilterBareAndRoutedForms) {
   EXPECT_EQ("brands", td.filter[2].except_ops[0]);
 }
 
+TEST(JsonDialect, FilterSelectionReadsAndWrites) {
+  std::pmr::monotonic_buffer_resource mr;
+  for (auto [text, selection, options] : {
+           std::tuple(R"({"filter":[{"query":"price_i:<10","selection":true}]})", true, R"(,"selection":true})"),
+           {R"({"filter":[{"selection":true,"except_ops":["brands"],"query":"price_i:<10"}]})", true, R"(,"except_ops":["brands"],"selection":true})"},
+           {R"({"filter":[{"query":"price_i:<10","selection":false}]})", false, ""}}) {
+    P::TopDocs td;
+    ASSERT_TRUE(P::read_json(td, text, mr)) << text;
+    EXPECT_EQ(selection, td.filter[0].selection);
+    std::string written;
+    ASSERT_TRUE(P::write_json(td, written));
+    EXPECT_TRUE(written.contains(options)) << written;
+    EXPECT_EQ(selection, written.contains("selection")) << written;
+  }
+  for (const char* text : {R"({"filter":[{"query":"a_s:b"}]})", R"({"filter":[{"selection":true}]})",
+                           R"({"filter":[{"query":"a_s:b","selection":1}]})", R"({"filter":[{"query":"a_s:b","selection":null}]})",
+                           R"({"filter":[{"query":"a_s:b","selection":true,"selection":true}]})"}) {
+    P::TopDocs td;
+    EXPECT_FALSE(P::read_json(td, text, mr)) << text;
+  }
+}
+
 TEST(JsonDialect, FilterRoutingWrapperIsStrict) {
   std::pmr::monotonic_buffer_resource mr;
   std::string err;

@@ -2356,6 +2356,7 @@ public:
       auto append = [&](ParsedFilter filter) {
         if (menuFilters) menuFilters->push_back(filter.query);
         if (visible) {
+          filter.selection = true;
           derived.push_back(filter);
           skipCount(SkipStats::selectionLogicalFiltersPlanned);
         }
@@ -2554,17 +2555,6 @@ public:
                                                   phrase.positions.first(finished));
     }
     return leads;
-  }
-
-  void classifySelections(const OpsMap& ops, std::span<ParsedFilter> filters, size_t explicitCount) {
-    for (size_t i = 0; i < filters.size(); ++i) {
-      filters[i].selection = i >= explicitCount || std::ranges::any_of(filters[i].exceptOps, [&](std::string_view key) {
-        const auto& kind = (**ops.find(key)).kind;
-        return std::holds_alternative<api::FieldFacet>(kind) || std::holds_alternative<api::RangeFacet>(kind)
-            || std::holds_alternative<api::QueryFacet>(kind) || std::holds_alternative<api::CompositeFacet>(kind)
-            || std::holds_alternative<api::TypedFacet>(kind);
-      });
-    }
   }
 
   TopDocsReq::StepDomain stepDomain(Query* query, std::span<ParsedFilter> filters,
@@ -3072,12 +3062,13 @@ public:
           domainVariants);
     }
 
+    bool hasSelections = std::ranges::any_of(filters, &ParsedFilter::selection);
     constexpr int64_t quoteDepth = ListStep::OpenQuote::DEPTH;
+    // The try has no count of the phrase without the selections.
     bool tryQuote = !pins && quote && placement == TopDocsPlacement::ROOT_OP && list->step == 0
         && list->quoteDepth > 0 && limit > 0
         && countLimit <= quoteDepth && !collapse && !diversify
-        && !req.resolvedFields && !req.testForcePrepare && !routedFilters
-        && filters.size() == explicitFilters.size()
+        && !req.resolvedFields && !req.testForcePrepare && !routedFilters && !hasSelections
         && !parsedSorts.useFieldSort && rowsToKeep <= quoteDepth && list->enough <= quoteDepth
         && offset <= quoteDepth && offset < maxDoc
         && (specifiedLimit < 0 || specifiedLimit <= quoteDepth - offset)
@@ -3111,10 +3102,7 @@ public:
     bool countClauseDisabled =
         BooleanQuery::disableFilterClauseCountForTests
         && !requirements.needRankedDocs && requirements.needsCount();
-    bool stepSelections = list && list->enough > 0
-        && (routedFilterSyntax || filters.size() != explicitFilters.size());
-    if (pins || stepSelections) classifySelections(ops, filters, explicitFilters.size());
-    bool hasSelections = pins && std::ranges::any_of(filters, &ParsedFilter::selection);
+    bool stepSelections = hasSelections && list && list->enough > 0;
     bool pinBypassesListFilters = pins && !filters.empty()
         && std::ranges::any_of(topDocsReq.pins, [hasSelections](const auto& pin) {
           return pin.ignore == api::Pin::Ignore::FILTERS
@@ -3365,7 +3353,7 @@ public:
                 + std::string(key) + "'");
           }
         }
-        out[i] = {parser.parse(*f.query), f.except_ops};
+        out[i] = {.query = parser.parse(*f.query), .exceptOps = f.except_ops, .selection = f.selection};
       }
     }
     return out;

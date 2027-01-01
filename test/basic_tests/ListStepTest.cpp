@@ -138,8 +138,10 @@ protected:
   static Shape randomShape() {
     auto pick = [](std::initializer_list<const char*> choices) { return choices.begin()[rng.rint(choices.size())]; };
     const char* selected = R"("c":{"field_facet":{"field":"c_s","selected":["c1"]}},"g":{"field_facet":{"field":"g_s","selected":["g1","g2"]}})";
-    const char* routed = R"("filter":[{"query":"n_i:<30","except_ops":["c"]}],)";
-    const char* routedAndOrdinary = R"("filter":["-n_i:3",{"query":"c_s:c0","except_ops":["c"]}],)";
+    const char* routed = R"("filter":[{"query":"n_i:<30","except_ops":["c"],"selection":true}],)";
+    const char* choice = R"("filter":[{"query":"n_i:<30","selection":true}],)";
+    const char* ordinary = R"("filter":[{"query":"n_i:<30","except_ops":["c"]}],)";
+    const char* routedAndOrdinary = R"("filter":["-n_i:3",{"query":"c_s:c0","except_ops":["c"],"selection":true}],)";
     std::string ops = pick({"", "", R"j("c":{"field_facet":{"field":"c_s"}},"sum":"sum(n_i)")j",
         R"("c":{"field_facet":{"field":"c_s","ops":{"g":{"field_facet":{"field":"g_s"}},"in":{"top_docs":{"limit":2,"fields":["id"]}}}}})",
         selected,
@@ -150,11 +152,12 @@ protected:
         pick({"", "", R"("sort":"n_i desc",)", R"("sort":["c_s asc","score desc"],)"}),
         pick({"", "", R"("collapse":"g_s",)", R"("collapse":"h_s",)", R"("diversify":{"field":"c_s","max_per_key":2},)",
               R"j("collapse":{"field":"h_s","sort":["n desc"],"ops":{"n":"max(n_i)"}},)j"}));
-    std::string_view filter = ops.starts_with("\"c\"") ? pick({"", routedAndOrdinary, routed})
-        : pick({"", "", R"("filter":["n_i:<17"],)"});
+    std::string_view filter = ops.starts_with("\"c\"") ? pick({"", routedAndOrdinary, routed, choice, ordinary})
+        : pick({"", "", R"("filter":["n_i:<17"],)", choice});
     auto list = std::format(R"({}{}"ops":{{{}}})", shape, filter, ops);
     if (filter == routedAndOrdinary) return {std::move(list), shape + R"("filter":["-n_i:3"])"};
-    if (filter == routed || ops == selected) return {std::move(list), shape + R"("ops":{})"};
+    if (filter == ordinary && ops == selected) return {std::move(list), shape + R"("filter":["n_i:<30"])"};
+    if (filter == routed || filter == choice || ops == selected) return {std::move(list), shape + R"("ops":{})"};
     return {std::move(list), {}};
   }
 
@@ -324,7 +327,7 @@ TEST_F(ListStepTest, roundsAnswerAsTheStepThatTheCountsSelect) {
 // The unselected domain meets the threshold and the selected list has results.
 TEST_F(ListStepTest, facetsCountWithTheStepOfTheirList) {
   auto query = stepsQuery({"t_w:w21", "t_w:w70"});
-  for (auto [filter, selected] : {std::pair(R"("filter":[{"query":"c_s:c0","except_ops":["c"]}],)", ""),
+  for (auto [filter, selected] : {std::pair(R"("filter":[{"query":"c_s:c0","except_ops":["c"],"selection":true}],)", ""),
                                   std::pair("", R"("selected":["c0"],)")}) {
     for (int limit : {0, 3}) {
       auto ops = topDocs("q", query, std::format(R"("limit":{},"fields":["id"],"count_limit":-1,{}"ops":{{"c":{{"field_facet":{{
@@ -439,7 +442,7 @@ TEST_F(ListStepTest, pinnedPagesAndFacetsMatchAReference) {
     auto page = [&](int limit, int offset, int parallel) {
       return run(topDocs("q", stepsQuery(steps, enough), std::format(R"j(
         "limit":{},"offset":{},"fields":["id"],"count_limit":-1,"sort":{},"pins":[{}],{}
-        "filter":["n_i:<{}",{{"query":"n_i:<{}","except_ops":["g"]}}],
+        "filter":["n_i:<{}",{{"query":"n_i:<{}","except_ops":["g"],"selection":true}}],
         "ops":{{"g":{{"field_facet":{{"field":"g_s","limit":-1,"selected":[{}],"selection_mode":"{}"}}}},
                  "c":{{"domain":{{"filter":["n_i:<90"]}},"field_facet":{{"field":"c_s","limit":-1,"count_unit":"docs"}}}},
                  "reset":{{"domain":{{"query":"n_i:<9"}},"field_facet":{{"field":"c_s","limit":-1}}}}}})j",
@@ -670,7 +673,7 @@ TEST_F(ListStepTest, pinnedOutputAcrossFormats) {
 TEST_F(ListStepTest, explainsPinEligibilityWithoutRowsOrCounts) {
   ASSERT_TRUE(helper.deleteById("4", UpdateMessage::COMMIT).success);
   auto req = run(R"("q":{"domain":{"filter":["n_i:<30"]},"top_docs":{"limit":0,
-      "filter":["n_i:<20",{"query":"n_i:<10","except_ops":["g"]}],
+      "filter":[{"query":"n_i:<20","except_ops":["g"]},{"query":"n_i:<10","selection":true}],
       "ops":{"g":{"field_facet":{"field":"g_s"}}},"explain_pins":true,
       "pins":["missing","4","25","15",{"id":"31","ignore":"filters"},{"id":"7","at":17}]}})");
   ASSERT_OK(req);
@@ -825,6 +828,20 @@ TEST_F(ListStepTest, nineteenDocumentsAreTooFewForTwenty) {
   helper.deleteById("5", UpdateMessage::COMMIT);
   EXPECT_EQ(both, runs(*list("")));
   EXPECT_EQ(first, runs(*run(topDocs("q", stepsQuery({"t_w:w21", "t_w:w70"}), shape))));
+}
+
+// 20 documents are enough. An ordinary filter that leaves 5 of them brings in
+// others; as a selection it only narrows the 20, unless it leaves none.
+TEST_F(ListStepTest, aFilterCountsForTheThresholdUnlessItIsASelection) {
+  auto found = [&](std::string_view filter) {
+    auto shape = std::format(R"j("limit":0,"count_limit":-1,"filter":[{}],"ops":{{"c":{{"field_facet":{{"field":"c_s"}}}},"sum":"sum(n_i)"}})j", filter);
+    return run(topDocs("q", stepsQuery({"t_w:w20", "t_w:w70"}), shape))->getMatchCount("q");
+  };
+  EXPECT_EQ(55, found(R"("n_i:>=15")"));
+  EXPECT_EQ(5, found(R"({"query":"n_i:>=15","selection":true})"));
+  EXPECT_EQ(55, found(R"({"query":"n_i:>=15","except_ops":["c"]})"));
+  EXPECT_EQ(5, found(R"({"query":"n_i:>=15","except_ops":["c","sum"],"selection":true})"));
+  EXPECT_EQ(50, found(R"({"query":"n_i:>=20","selection":true})"));
 }
 
 TEST_F(ListStepTest, onlyTheListsWithTooFewDocumentsRunAgain) {
