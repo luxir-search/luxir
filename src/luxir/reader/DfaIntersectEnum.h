@@ -270,8 +270,13 @@ class DfaIntersectEnum final : public AutomatonSeekCore<automaton::ByteDfaView> 
   }
 
   bool seekStart(SmartScan& s) {
+    if (prefix.size() > PackedTerm::MAX_LEN) return false;
     resetStack(s);
-    return te.seekCeil(prefix);
+    if (automaton.isMatch(initialState)) return te.seekCeil(prefix);
+    int byte = automaton.nextLiveByte(initialState, 0);
+    if (byte == A::DEAD) return false;
+    seekBuffer[s.prefixLen] = (char)(uint8_t)byte;
+    return te.seekCeil(std::string_view(seekBuffer, (size_t)s.prefixLen + 1));
   }
 
   template<bool USE_LINEAR, bool TOTAL_TRANSITION_SCAN = false>

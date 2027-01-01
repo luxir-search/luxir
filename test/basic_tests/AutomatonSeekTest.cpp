@@ -121,6 +121,21 @@ std::string pattern(std::mt19937& rng) {
 
 class AutomatonSeekTest : public LuxirTest {};
 
+TEST_F(AutomatonSeekTest, StartsAtTheFirstLiveExtension) {
+  TestIndex index;
+  TestField field(index, "value_s");
+  addTerms(index, field, {"000", "A!", "A0", "AB", "ab"});
+  Budget budget;
+  auto dfa = compileRegex("[Aa][Bb]", budget);
+  DfaStats before;
+  int64_t examined;
+  auto after = collectSmart(field, dfa, &examined);
+  EXPECT_EQ((std::vector<std::string>{"AB", "ab"}), after);
+  EXPECT_EQ(after, collectLegacy(field, dfa, before));
+  EXPECT_EQ(3, examined);
+  EXPECT_EQ(examined + 1, before.examined);
+}
+
 TEST_F(AutomatonSeekTest, WildcardDifferentialAndLowerBound) {
   std::mt19937 rng(0x4a9c31);
   TestIndex index;
@@ -223,8 +238,8 @@ TEST_F(AutomatonSeekTest, SuffixEmptyPreservesSuccessorOracle) {
   TestField field(index, "value_s");
   addTerms(index, field, corpus(rng));
 
-  for (std::string_view pattern : {"[a-f0-9]{8,}", "(inter|under)[a-z]*",
-                                   "[bcd]o[aeiou]t"}) {
+  for (auto [pattern, skipped] : {std::pair{"[a-f0-9]{8,}", 0},
+          {"(inter|under)[a-z]*", 1}, {"[bcd]o[aeiou]t", 1}}) {
     Budget budget(10000000);
     ByteDfa dfa = compileRegex(pattern, budget);
     ASSERT_TRUE(dfa.commonSuffix().empty()) << pattern;
@@ -233,9 +248,11 @@ TEST_F(AutomatonSeekTest, SuffixEmptyPreservesSuccessorOracle) {
     auto expected = collectLegacy(field, dfa, legacy);
     auto actual = collectSmart(field, dfa, nullptr, nullptr, &current);
     EXPECT_EQ(actual, expected) << pattern;
-    EXPECT_EQ(current.examined, legacy.examined) << pattern;
-    EXPECT_EQ(current.steps, legacy.steps) << pattern;
-    EXPECT_EQ(current.jumps, legacy.jumps) << pattern;
+    // When the first term precedes every live beginning, the initial seek
+    // replaces its rejected visit, failed transition and successor jump.
+    EXPECT_EQ(current.examined, legacy.examined - skipped) << pattern;
+    EXPECT_EQ(current.steps, legacy.steps - skipped) << pattern;
+    EXPECT_EQ(current.jumps, legacy.jumps - skipped) << pattern;
     EXPECT_EQ(current.linearTerms, 0) << pattern;
     EXPECT_EQ(current.suffixRejects, 0) << pattern;
     EXPECT_EQ(current.dfaTerms, current.examined) << pattern;
