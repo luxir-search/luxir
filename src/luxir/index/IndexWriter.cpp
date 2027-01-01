@@ -5276,6 +5276,8 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
         source.seg->merging = true;
         source.seg->mergedLiveGen = (int64_t)source.initial.gen;
         markedSegmentCount++;
+        // Deletes replace liveFile under indexMutex.
+        mergeInputBytes += segmentBytes(*source.seg);
       }
       // Keep the no-work decision locked through the waiter cutoff below.
       if (sources.empty()) tailLock = std::move(lock);
@@ -5290,7 +5292,6 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
       mergeStarted = std::chrono::steady_clock::now();
       for (const auto& source : sources) {
         mergeInputDocs += (uint64_t)source.seg->maxDoc;
-        mergeInputBytes += segmentBytes(*source.seg);
       }
       failure.sourceSegIds.reserve(sources.size());
       for (const auto& source : sources) failure.sourceSegIds.push_back(source.seg->segId);
