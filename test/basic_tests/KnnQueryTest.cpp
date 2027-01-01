@@ -6051,10 +6051,13 @@ TEST_F(KnnQueryTest, rabitqScorerScanMatchesFaissComputer) {
   ForceIvfGuard forceIvf;
   IvfTestGuard ivf(16);
   SearchOverridesGuard saved(KnnQuery::statsForTests, KnnQuery::forceFaissRaBitQ, KnnQuery::tuning.selector);
-  for (auto metric : {api::VectorMetric::L2, api::VectorMetric::IP}) for (int32_t dims : {100, 384}) {
+  // Code bits 2 and 4 take the scorer for the 1-bit gate and FAISS for the
+  // full score of its survivors; 2 is the automatic width below 384 dims.
+  for (auto metric : {api::VectorMetric::L2, api::VectorMetric::IP}) for (int32_t dims : {100, 384})
+      for (int32_t bits : {1, 2, 4}) {
     CollectionHelper h("main");
     h.clear();
-    installVecSchema(h.collection(), metric, rabitqAnn(4), dims);
+    installVecSchema(h.collection(), metric, rabitqAnn(4, bits), dims);
     std::mt19937 rng((uint32_t)dims);
     for (int i = 0; i < 1200; i++)
       h.index(flatdoc("id", std::to_string(i), "keep_s", i % 3 == 0 ? "yes" : "no",
@@ -6065,7 +6068,8 @@ TEST_F(KnnQueryTest, rabitqScorerScanMatchesFaissComputer) {
       if (deletes) h.deleteByIds({"0", "6", "900"}, UpdateMessage::COMMIT);
       // No selector or rank liveness, resolve, folded bitmap; interval and bounded.
       for (int mode : {0, 1, 2}) for (int refine : {0, 40}) {
-        SCOPED_TRACE(::testing::Message() << (int)metric << '/' << dims << '/' << deletes << '/' << mode << '/' << refine);
+        SCOPED_TRACE(::testing::Message() << (int)metric << '/' << dims << '/' << bits << '/' << deletes << '/' << mode
+                                          << '/' << refine);
         KnnQuery::tuning.selector = mode == 2 ? KnnPlanner::Selector::FOLD : KnnPlanner::Selector::RESOLVE;
         std::vector<std::string> ids[2];
         std::vector<uint32_t> scores[2];
@@ -6101,6 +6105,16 @@ TEST_F(KnnQueryTest, rabitqScorerScanMatchesFaissComputer) {
                            &VectorSearchWork::resolveIdentity, &VectorSearchWork::selectorBitmap, &VectorSearchWork::selectorNone,
                            &VectorSearchWork::bitProbes, &VectorSearchWork::listSetups})
           EXPECT_EQ(stats[1].work.*field, stats[0].work.*field);
+        // Each kernel's 1-bit estimates gate the full scores: every scanned
+        // code is rejected or scored in full, and some are rejected. The two
+        // counts differ by the rows whose estimates straddle the gate.
+        for (const auto& stat : stats) {
+          EXPECT_EQ(bits > 1 ? stat.work.oneBitScores : 0, stat.work.gateRejections + stat.work.extraBitScores);
+          EXPECT_EQ(bits > 1, stat.work.extraBitScores > 0);
+          EXPECT_EQ(bits > 1, stat.work.gateRejections > 0);
+        }
+        EXPECT_NEAR((double)stats[1].work.extraBitScores, (double)stats[0].work.extraBitScores,
+                    0.02 * (double)stats[0].work.oneBitScores);
         // Scan/selector work is fixed by coverage; interval seed/remaining
         // reads depend on approximate cuts and may change by a few candidates.
         for (const auto& stat : stats) {

@@ -2619,9 +2619,10 @@ public:
         bool multiBit = rabitq != nullptr && rabitq->rabitq.nb_bits > 1;
         if (rabitq != nullptr) {
           centroid.resize((size_t)ivf.d);
-          // FAISS's distance computer remains for extended codes and for the
-          // unquantized query (query bits 0).
-          if (KnnPlanner::usesScorer((int32_t)rabitq->rabitq.nb_bits, preparedQuery.queryBits, forceFaissRaBitQ)) {
+          // The scorer scores the sign bits of every code width. FAISS's
+          // distance computer remains for the full score of extended codes
+          // and for the unquantized query (query bits 0).
+          if (KnnPlanner::usesScorer(preparedQuery.queryBits, forceFaissRaBitQ)) {
             blocked = blockBytes != 0 && RaBitQScorer::blockKernel(preparedQuery.queryBits);
             oneBitScorer.emplace(ivf.d, preparedQuery.queryBits,
                                  rabitq->rabitq.metric_type == faiss::METRIC_INNER_PRODUCT, preparedQuery.query,
@@ -2690,17 +2691,22 @@ public:
           std::unique_ptr<faiss::FlatCodesDistanceComputer> distanceComputer;
           faiss::RaBitQDistanceComputer* dc = nullptr;
           float gError = 0;
+          auto faissComputer = [&]() {
+            distanceComputer.reset(rabitq->rabitq.get_distance_computer(
+                preparedQuery.queryBits, centroid.data()));
+            distanceComputer->set_query(preparedQuery.query);
+            dc = dynamic_cast<faiss::RaBitQDistanceComputer*>(distanceComputer.get());
+            assert(dc != nullptr);
+          };
           if (rabitq != nullptr) {
             ivf.quantizer->reconstruct(id, centroid.data());
             if (oneBitScorer) {
+              // An extended list builds FAISS's computer at its first gate
+              // survivor; a list whose rows are all rejected never does.
               oneBitScorer->setList(centroid.data(), kernels);
               gError = oneBitScorer->queryToCentroid();
             } else {
-              distanceComputer.reset(rabitq->rabitq.get_distance_computer(
-                  preparedQuery.queryBits, centroid.data()));
-              distanceComputer->set_query(preparedQuery.query);
-              dc = dynamic_cast<faiss::RaBitQDistanceComputer*>(distanceComputer.get());
-              assert(dc != nullptr);
+              faissComputer();
               gError = dc->g_error;
             }
           } else pqScanner->set_list(id, centroidDists[list]);
@@ -2708,6 +2714,25 @@ public:
           const uint8_t* listBlocks = blocked ? listView.blocks : nullptr;
           double gateScale = (double)gError * (RABITQ_GATE_EPSILON / 1.9f);
           selectionScale = (double)gError * RABITQ_SELECTION_EPSILON;
+          // A row's 1-bit estimate, from either kernel. An extended code is
+          // scored in full only if that estimate could still beat the threshold.
+          auto gateAdmit = [&](float distance, size_t row) LUXIR_INLINE {
+            if (multiBit) {
+              const uint8_t* code = codes + row * ivf.code_size;
+              // f_error is beside the sign factors, already touched by the
+              // 1-bit kernel. It includes FAISS's 1.9 and the L2 factor.
+              float fError;
+              std::memcpy(&fError, code + (ivf.d + 7) / 8 + RABITQ_F_ERROR_OFFSET, sizeof(fError));
+              double error = fError * gateScale;
+              double optimistic = keepMax ? (double)distance + error : (double)distance - error;
+              bool reject = keepMax ? optimistic <= handler.threshold : optimistic >= handler.threshold;
+              if (reject) { rejected++; return; }
+              if (dc == nullptr) faissComputer();
+              distance = dc->distance_to_code_full(code);
+              extra++;
+            }
+            admit(distance, row);
+          };
 
           // Keep the PQ kernel, refreshing the shared floor between blocks
           // even when no result reaches the handler. RaBitQ uses the same
@@ -2729,7 +2754,7 @@ public:
                   blockScores += (int64_t)rows;
                 } else oneBitScorer->score(block, ivf.code_size, rows, distances);
                 scanned += (int64_t)rows;
-                for (size_t k = 0; k < rows; k++) admit(distances[k], begin + k);
+                for (size_t k = 0; k < rows; k++) gateAdmit(distances[k], begin + k);
               } else {
                 uint16_t selected[RaBitQScorer::BLOCK_ROWS];
                 size_t rows = 0;
@@ -2767,9 +2792,9 @@ public:
                   oneBitScorer->score(block, ivf.code_size, selected, rows, distances);
                 }
                 scanned += (int64_t)rows;
-                for (size_t k = 0; k < rows; k++) admit(distances[k], begin + selected[k]);
+                for (size_t k = 0; k < rows; k++) gateAdmit(distances[k], begin + selected[k]);
               }
-            } else if (dc == nullptr) {
+            } else if (rabitq == nullptr) {
               if constexpr (!Interval) {
                 // FAISS's PQ scan_codes takes idx_t ids: widen one block.
                 faiss::idx_t wideIds[RaBitQScorer::BLOCK_ROWS];
@@ -2808,22 +2833,8 @@ public:
               if constexpr (!std::is_same_v<Probe, std::nullptr_t>) {
                 if (!probe(ids[i])) continue;
               }
-              const uint8_t* code = codes + i * ivf.code_size;
               scanned++;
-              float distance = dc->distance_to_code_1bit(code);
-              if (multiBit) {
-                // f_error is beside the sign factors, already touched by the
-                // 1-bit kernel. It includes FAISS's 1.9 and the L2 factor.
-                float fError;
-                std::memcpy(&fError, code + (ivf.d + 7) / 8 + RABITQ_F_ERROR_OFFSET, sizeof(fError));
-                double error = fError * gateScale;
-                double optimistic = keepMax ? (double)distance + error : (double)distance - error;
-                bool reject = keepMax ? optimistic <= handler.threshold : optimistic >= handler.threshold;
-                if (reject) { rejected++; continue; }
-                distance = dc->distance_to_code_full(code);
-                extra++;
-              }
-              admit(distance, i);
+              gateAdmit(dc->distance_to_code_1bit(codes + i * ivf.code_size), i);
             }
           }
           handler.flush();

@@ -170,7 +170,14 @@ TEST(KnnPlannerTest, sharedTerminalPoolAndCodecSetup) {
   auto price = KnnPlanner::price(segments[0], req, costs);
   EXPECT_EQ(price.linear[KnnPlanner::SCORER_LIST_DIM], 256 * 128);
   EXPECT_EQ(price.linear[KnnPlanner::RABITQ_LIST_DIM], 0);
+  // Extended codes keep the scorer for the sign bits and add full scores.
   segments[0].rabitqBits = 2;
+  auto extended = KnnPlanner::price(segments[0], req, costs);
+  EXPECT_EQ(extended.linear[KnnPlanner::SCORER_LIST_DIM], 256 * 128);
+  EXPECT_EQ(extended.linear[KnnPlanner::SCORER_DIM], price.linear[KnnPlanner::SCORER_DIM]);
+  EXPECT_GT(extended.linear[KnnPlanner::EXTRA_BIT_CODE], 0);
+  // FAISS's computer prices the sign bits only on the forced fallback.
+  segments[0].forceFaissRaBitQ = true;
   price = KnnPlanner::price(segments[0], req, costs);
   EXPECT_EQ(price.linear[KnnPlanner::RABITQ_LIST_DIM], 256 * 128);
   EXPECT_EQ(price.linear[KnnPlanner::SCORER_LIST_DIM], 0);
@@ -396,7 +403,7 @@ TEST(KnnPlannerTest, rabitqKernelPricing) {
   for (int bits : {1, 2}) for (int qb = 0; qb <= 8; qb++) for (bool force : {false, true}) {
     SCOPED_TRACE(::testing::Message() << bits << '/' << qb << '/' << force);
     s.rabitqBits = bits; s.rabitqQueryBits = qb; s.forceFaissRaBitQ = force;
-    bool scorer = bits == 1 && qb > 0 && !force;
+    bool scorer = qb > 0 && !force;  // The scorer gates extended codes too.
     EXPECT_EQ(scorer, KnnPlanner::usesScorer(s));
     auto price = KnnPlanner::price(s, {}, {});
     auto actual = KnnPlanner::actualWork(s, work);
@@ -407,6 +414,8 @@ TEST(KnnPlannerTest, rabitqKernelPricing) {
       EXPECT_EQ(scorer ? 0 : 384, features[KnnPlanner::RABITQ_LIST_DIM]);
       EXPECT_DOUBLE_EQ(scorer ? 0 : 9, features[KnnPlanner::ENTRY_MISPREDICT]);
     }
+    // Extended codes price their full scores the same under either kernel.
+    EXPECT_EQ(bits > 1, price.linear[KnnPlanner::EXTRA_BIT_CODE] > 0);
   }
 }
 
