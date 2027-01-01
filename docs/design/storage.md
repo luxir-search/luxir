@@ -427,9 +427,10 @@ separately from request heap memory; `cache.request-pin-bytes` is an optional
 request ceiling, unlimited by default. A cache hard cap drops advice, and sends
 required work that finds no room past the cache: into an unlinked scratch file
 under `Directory::privateTemps` (or the system's temporary directory), mapped shared and held by the asking ledger like
-its pins (`OverflowFiles`). Those bytes are reclaimable file pages, outside the cap;
-only bookkeeping may exceed the cap, by `overdraftBytes`. On the RAM
-backend, or without disk space, the admission fails. An opened source keeps its immutable
+its pins, and charged to the pin account (`OverflowFiles`). The overflow reads of a round start together,
+through the file's fetch queue. Those bytes are reclaimable file pages, outside the cap, and
+`OverflowLimits` bounds them; only bookkeeping may exceed the cap, by `overdraftBytes`. On the RAM
+backend, or without scratch space, the ask waits for room as long as waiting can help, and then fails. An opened source keeps its immutable
 identity when a name is replaced. Local descriptors normally survive unlink;
 a proved post-open loss, such as NFS ESTALE, is a `ReadExpiredError`, not an
 ordinary missing-name result. At the API it is `UNAVAILABLE` /

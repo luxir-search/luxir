@@ -1,6 +1,8 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "CacheDirFactory.h"
+#include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <system_error>
 #ifdef __linux__
@@ -20,7 +22,7 @@ bool onMemoryFilesystem(std::filesystem::path path) {
     if (!path.has_relative_path()) return false;
     path = path.parent_path();
   }
-  return info.f_type == TMPFS_MAGIC;
+  return info.f_type == TMPFS_MAGIC || info.f_type == RAMFS_MAGIC;
 #else
   return false;
 #endif
@@ -28,9 +30,10 @@ bool onMemoryFilesystem(std::filesystem::path path) {
 } // namespace
 
 CacheDirFactory::CacheDirFactory(std::unique_ptr<DirectoryFactory> inner, uint64_t bytes, uint64_t requestPinBytes,
-    bool headroom, uint64_t reserve, uint64_t mergeGapBytes, uint64_t chunkBytes)
+    bool headroom, uint64_t reserve, uint64_t mergeGapBytes, uint64_t chunkBytes,
+    std::optional<uint64_t> overflowBytes, uint64_t freeDiskBytes)
     : DelegatingDirFactory(std::move(inner)), pinLimit(requestPinBytes), capacity(bytes), headroom(headroom), reserve(reserve),
-      mergeGap(mergeGapBytes) {
+      mergeGap(mergeGapBytes), overflowBytes(overflowBytes), freeDiskBytes(freeDiskBytes) {
   if (!delegate) throw std::invalid_argument("cache needs a storage backend");
   if (delegate->find<CacheDirFactory>()) throw std::invalid_argument("cache storage layer cannot be repeated");
   if (!bytes || bytes > INT64_MAX) throw std::invalid_argument("store layer 'cache': 'bytes' must be between 1 and INT64_MAX");
@@ -55,7 +58,7 @@ CacheDirFactory::CacheDirFactory(std::unique_ptr<DirectoryFactory> inner, uint64
 // The node's private directory, or the system's temporary one where the backend has none, as a reader of
 // an object store. The RAM backend promises to use no disk.
 void CacheDirFactory::overflowInto(const Directory& dir) {
-  if (!overflowForTests) return;
+  if (!maxOverflowBytes()) return;
   std::filesystem::path path = dir.privateTemps;
   bool fallback = path.empty();
   if (fallback) {
@@ -64,11 +67,21 @@ void CacheDirFactory::overflowInto(const Directory& dir) {
     path = std::filesystem::temp_directory_path(error);
     if (error) return;
   }
-  if (!storage->engine()->setOverflowDirectory(path, fallback)) return;
-  if (onMemoryFilesystem(path)) {
-    LOG_WARN("store layer 'cache': {} is on tmpfs, so what searches read past a full cache takes memory. "
-             "Put {} on a disk", path.string(), fallback ? "TMPDIR" : "the node's private directory");
+  if (!overflowBytes && onMemoryFilesystem(path)) {
+    static std::atomic<bool> warned = false;
+    if (!warned.exchange(true)) {
+      LOG_WARN("store layer 'cache': {} is on tmpfs, where what searches read past a full cache would take memory. "
+               "Such reads wait for room, and can fail. Put {} on a disk, or set cache.overflow-bytes to the memory "
+               "they may take", path.string(), fallback ? "TMPDIR" : "the node's private directory");
+    }
+    return;
   }
+  storage->engine()->setOverflowDirectory(path, fallback, {maxOverflowBytes(), freeDiskBytes});
+}
+
+uint64_t CacheDirFactory::maxOverflowBytes() const {
+  constexpr uint64_t least = 4ULL << 30;
+  return overflowBytes.value_or(std::max(least, 2 * capacity));
 }
 
 std::shared_ptr<Directory> CacheDirFactory::directory(StorageRoot root, std::string_view path, ViewOptions options) {
@@ -83,6 +96,7 @@ std::string CacheDirFactory::describe() const {
   return "cache[bytes=" + std::to_string(capacity) + ",request-pin-bytes=" + std::to_string(pinLimit)
       + ",headroom=" + (headroom ? "true" : "false") + ",headroom-reserve-bytes=" + std::to_string(reserve)
       + ",chunk-bytes=" + std::to_string(chunk)
+      + ",overflow-bytes=" + std::to_string(maxOverflowBytes())
       + ",merge-gap-bytes=" + std::to_string(mergeGap) + "](" + delegate->describe() + ")";
 }
 

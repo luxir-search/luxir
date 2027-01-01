@@ -1,7 +1,9 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <bit>
+#include <optional>
 #include "luxir/store/StorageRegistry.h"
 
 #include <stdexcept>
@@ -150,8 +152,14 @@ void registerBuiltinStorage(StorageRegistry& registry) {
     if (!std::has_single_bit(chunk) || chunk < 4096 || chunk > (64 << 10)) {
       ctx.params.fail("chunk-bytes", "must be a power of two from 4KiB to 64KiB");
     }
+    std::optional<uint64_t> overflow;
+    if (ctx.params.has("overflow-bytes")) overflow = ctx.params.getBytes("overflow-bytes", 0);
+    // Above the floor that refuses documents: a search must not bring the disk down to that.
+    constexpr uint64_t margin = 512ULL << 20;
+    uint64_t freeDisk = ((uint64_t)std::max<int64_t>(0, ctx.config.index.min_free_disk_mb) << 20) + margin;
     return std::make_unique<CacheDirFactory>(std::move(inner), bytes, pins,
-        ctx.params.getBool("headroom", true), ctx.params.getBytes("headroom-reserve-bytes", 0), gap, chunk);
+        ctx.params.getBool("headroom", true), ctx.params.getBytes("headroom-reserve-bytes", 0), gap, chunk,
+        overflow, freeDisk);
   });
   registry.addBackend("ram", [](const StorageContext& ctx) -> std::unique_ptr<DirectoryFactory> {
     if (ctx.config.read_only) {

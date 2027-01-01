@@ -176,8 +176,7 @@ TEST(DirectWriterTest, VersityCacheLimitedMergeWaitsForInputChange) {
     ASSERT_NO_FATAL_FAILURE(buildMergeCorpus(writer, MergeCorpus::SMALL, 32000));
     inputs = inputInventory(writer, bucket.options.bucket, bucket.prefix);
   }
-  CacheDirFactory::overflowForTests = false;  // As with a full disk: the cache's refusal stands.
-  auto restore = scope_guard([] { CacheDirFactory::overflowForTests = true; });
+  bucket.overflow = false;  // The cache's refusal stands.
   ASSERT_GT(inputs.largestRun, kTooSmallCache);
   SignalGate starts("mergeStart"), stageReads("mergeStageCopy");
   {

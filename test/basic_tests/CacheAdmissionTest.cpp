@@ -237,20 +237,25 @@ protected:
   std::shared_ptr<cache::RangeCache> core;
   std::shared_ptr<cache::FileState> file;
 
-  void open(cache::CacheOptions opts, std::shared_ptr<ReadSource> src) {
+  void open(cache::CacheOptions opts, std::shared_ptr<ReadSource> src, cache::OverflowLimits limits = {}) {
     core = std::make_shared<cache::RangeCache>(opts);
     EXPECT_TRUE(core->setOverflowDirectory("/nonexistent/fallback", true));
-    EXPECT_TRUE(core->setOverflowDirectory(directory));
+    EXPECT_TRUE(core->setOverflowDirectory(directory, false, limits));
     file = core->open(src->identity(), src->size(), src, nullptr);
   }
   void TearDown() override {
     file.reset();
     auto stats = core->stats();
     EXPECT_LE(stats.peakChargedBytes, capacity + cache::overdraftBytes(capacity));
-    EXPECT_EQ(0u, stats.overflowLiveBytes);
+    EXPECT_TRUE(spaceReturned());
     core.reset();
-    EXPECT_TRUE(std::filesystem::is_empty(directory)) << "overflow files have no names";
+    EXPECT_TRUE(!std::filesystem::exists(directory) || std::filesystem::is_empty(directory)) << "overflow files have no names";
     std::filesystem::remove_all(directory);
+  }
+  // A thread of the cache unmaps what ended.
+  bool spaceReturned() {
+    for (int i = 0; i < 500 && core->stats().overflowLiveBytes; ++i) std::this_thread::sleep_for(10ms);
+    return core->stats().overflowLiveBytes == 0;
   }
   static void expectBytes(ReadView view, uint64_t offset) {
     for (uint64_t i = 0; i < view.size(); ++i) {
@@ -396,14 +401,161 @@ TEST_F(CacheOverflowReads, TheDeadlineEndsAnOverflowRead) {
   open(options(capacity, 0), source(size, ReadDelay{.latency = 100ms, .concurrency = 1}));
   RequestControl control;
   control.bindCancellation({}, std::chrono::steady_clock::now() + 150ms);
+  std::shared_ptr<Pins> pins;
   {
     Request reads(core, &control);
+    pins = reads.pins;
     auto started = std::chrono::steady_clock::now();
     EXPECT_THROW(reads.read(file, size, 0, size), RequestInterrupted);
     EXPECT_LT(std::chrono::steady_clock::now() - started, 2s);
   }
+  // The account can end with the request, before the op left in flight reports.
+  EXPECT_LT(0u, core->stats().overflowLiveBytes);
+  EXPECT_EQ(0u, pins->bytes());
   // The op left in flight holds its space until it reports.
-  for (int i = 0; i < 200 && core->stats().overflowLiveBytes; ++i) std::this_thread::sleep_for(10ms);
+  EXPECT_TRUE(spaceReturned());
+}
+
+// What nobody waits for any more is not read on.
+TEST_F(CacheOverflowReads, AnInterruptedOverflowReadStops) {
+  auto counted = std::make_shared<CountingReadSource>(source(size));
+  auto opts = options(capacity, 0);
+  opts.maxReadBytes = CHUNK;
+  open(opts, std::make_shared<DelayingReadSource>(counted, ReadDelay{.latency = 10ms, .concurrency = 1}));
+  RequestControl control;
+  control.bindCancellation({}, std::chrono::steady_clock::now() + 50ms);
+  {
+    Request reads(core, &control);
+    EXPECT_THROW(reads.read(file, size, 0, size), RequestInterrupted);
+  }
+  EXPECT_TRUE(spaceReturned());  // So no op is in flight.
+  EXPECT_GT(size / CHUNK / 2, counted->snapshot().ops);
+}
+
+// A full disk does not pass by waiting, for a read the cache can never take.
+TEST_F(CacheOverflowReads, AFullDiskFailsAtOnce) {
+  auto opts = options(capacity, 0);
+  opts.admissionWaitMs = 60'000;
+  open(opts, source(size), {.freeBytes = UINT64_MAX / 2});
+  Request reads(core);
+  auto started = std::chrono::steady_clock::now();
+  auto error = reads.read(file, size, 0, size);
+  ASSERT_TRUE(error);
+  EXPECT_THROW(std::rethrow_exception(error), cache::CacheFullError);
+  EXPECT_LT(std::chrono::steady_clock::now() - started, 10s);
+}
+
+// The reads of a round that overflow go to the source together, within its concurrency, and neighbours
+// as one read.
+TEST_F(CacheOverflowReads, ARoundOverflowsAllItsReadsAtOnce) {
+  class Wide final : public ReadSource {  // Memory takes one op at a time.
+    std::shared_ptr<ReadSource> inner = source(CacheOverflowReads::size);
+  public:
+    uint64_t size() const override { return inner->size(); }
+    const ReadIdentity& identity() const override { return inner->identity(); }
+    Shape shape() const override { return {.preferredBytes = 0, .maxBytes = 0, .concurrency = 8}; }
+    void read(std::span<const ReadOp> ops, ReadDone done) noexcept override { inner->read(ops, std::move(done)); }
+  };
+  auto slow = std::make_shared<DelayingReadSource>(std::make_shared<Wide>(), ReadDelay{.latency = 20ms, .concurrency = 8});
+  open(options(capacity, 0), slow);
+  Request holder(core);
+  ASSERT_FALSE(holder.read(file, size, 0, capacity - 4 * CHUNK));
+  for (uint64_t offset = capacity - 4 * CHUNK; !core->stats().overflowReads; offset += CHUNK) {
+    ASSERT_FALSE(holder.read(file, size, offset, CHUNK));
+  }
+  auto before = core->stats();
+  Request reads(core);
+  cache::Round round(core, reads.ledger, ReadRole::REQUEST, reads.pins);
+  std::vector<uint64_t> offsets;
+  for (uint64_t i = 0; i < 24; ++i) offsets.push_back((40 + 3 * i) * CHUNK);
+  offsets.push_back(41 * CHUNK);  // Next to the first.
+  for (uint64_t offset : offsets) round.require({file, ReadExtent(size, offset, CHUNK - kReadViewSlack), PartKind::DOCS});
+  round.submit();
+  round.wait();
+  EXPECT_LT(4u, slow->peakConcurrency());
+  for (size_t i = 0; i < offsets.size(); ++i) {
+    ASSERT_TRUE(round.ok(i)) << describe(round.error(i));
+    expectBytes(round.view(i), offsets[i]);
+  }
+  EXPECT_GE(24u, core->stats().overflowReads - before.overflowReads);
+  EXPECT_LE(slow->peakConcurrency(), 9u);
+}
+
+// What the request already holds of a range takes no more room.
+TEST_F(CacheOverflowReads, OverlappingReadsThatFitStayInTheCache) {
+  open(options(capacity, 0), source(size));
+  Request reads(core);
+  ASSERT_FALSE(reads.read(file, size, 0, 18 * CHUNK));
+  ASSERT_FALSE(reads.read(file, size, 9 * CHUNK, 17 * CHUNK));
+  EXPECT_EQ(0u, core->stats().overflowReads);
+}
+
+// Without usable scratch space a read waits for room in the cache, as without a directory.
+TEST_F(CacheOverflowReads, WithoutScratchSpaceReadsWaitForRoom) {
+  for (bool broken : {true, false}) {
+    SCOPED_TRACE(broken);
+    file.reset();
+    auto src = source(size);
+    core = std::make_shared<cache::RangeCache>(options(capacity, 0));
+    if (broken) ASSERT_TRUE(core->setOverflowDirectory("/proc/luxir-overflow"));
+    else ASSERT_TRUE(core->setOverflowDirectory(directory, false, {.freeBytes = UINT64_MAX / 2}));
+    file = core->open(src->identity(), src->size(), src, nullptr);
+    auto holder = std::make_unique<Request>(core);
+    uint64_t offset = 0;
+    std::exception_ptr full;
+    while (!(full = holder->read(file, size, offset, CHUNK))) offset += CHUNK;
+    EXPECT_THROW(std::rethrow_exception(full), cache::CacheFullError);
+    EXPECT_NE(std::string::npos, describe(full).find("not read past the cache")) << describe(full);
+    auto waiter = std::async(std::launch::async, [&] {
+      Request reads(core);
+      return reads.read(file, size, size - CHUNK, CHUNK);
+    });
+    EXPECT_EQ(std::future_status::timeout, waiter.wait_for(50ms));
+    holder.reset();
+    auto error = waiter.get();
+    EXPECT_FALSE(error) << describe(error);
+  }
+}
+
+TEST_F(CacheOverflowReads, ScratchSpaceIsBounded) {
+  auto opts = options(capacity, 0);
+  opts.admissionWaitMs = 100;
+  open(opts, source(size), {.maxBytes = 3 * capacity});
+  auto first = std::make_unique<Request>(core);
+  ASSERT_FALSE(first->read(file, size, 0, 2 * capacity));
+  Request second(core);
+  auto error = second.read(file, size, capacity, 2 * capacity);
+  ASSERT_TRUE(error);
+  EXPECT_THROW(std::rethrow_exception(error), cache::CacheFullError);
+  EXPECT_GE(3 * capacity, core->stats().overflowLiveBytes);
+  first.reset();
+  EXPECT_FALSE(second.read(file, size, capacity, 2 * capacity));
+}
+
+// Bytes past the cache are the request's pins too.
+TEST_F(CacheOverflowReads, ThePinCeilingHolds) {
+  class Ceiling final : public PinAccount {
+  public:
+    std::atomic<uint64_t> held = 0;
+    void charge(uint64_t bytes) override {
+      if (held + bytes > capacity / 2) throw std::length_error("pin ceiling");
+      held += bytes;
+    }
+    void release(uint64_t bytes) noexcept override { held -= bytes; }
+  };
+  open(options(capacity, 0), source(size));
+  auto pins = std::make_shared<Ceiling>();
+  auto ledger = core->createLedger(ReadRole::REQUEST, pins);
+  {
+    cache::Round round(core, ledger, ReadRole::REQUEST, pins);
+    size_t slot = round.require({file, ReadExtent(size, 0, 2 * capacity), PartKind::DOCS});
+    round.submit();
+    round.wait();
+    ASSERT_FALSE(round.ok(slot));
+    EXPECT_THROW(std::rethrow_exception(round.error(slot)), std::length_error);
+  }
+  core->release(*ledger);
+  EXPECT_EQ(0u, pins->held);
 }
 
 }  // namespace luxir::test

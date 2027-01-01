@@ -37,7 +37,7 @@ public:
   // Where required reads go that the cache cannot admit (see OverflowFiles). The first directory set
   // stays, except that a fallback gives way to one that is none. Without one, such a read fails with
   // CacheFullError. True when the path is newly in use.
-  bool setOverflowDirectory(const std::filesystem::path& path, bool fallback = false);
+  bool setOverflowDirectory(const std::filesystem::path& path, bool fallback = false, OverflowLimits limits = {});
   uint64_t dataCapacity() const noexcept override;
   uint64_t readThroughBytes(FileState& file) const noexcept override;
 

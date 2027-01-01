@@ -82,10 +82,6 @@ struct LoadSubmission final : CacheSubmission {
   }
 };
 
-namespace {
-
-enum class Failure { TRANSIENT, EXPIRED, OTHER };
-
 Failure classify(const std::exception_ptr& error) noexcept {
   try {
     std::rethrow_exception(error);
@@ -97,6 +93,8 @@ Failure classify(const std::exception_ptr& error) noexcept {
     return Failure::OTHER;
   }
 }
+
+namespace {
 
 // Allowance for the fetch and its active map entry. The outcome allocation is charged separately
 // at its exact size. Include its estimated size when sizing a reclaim pass.
@@ -147,7 +145,7 @@ bool Engine::reclaimDemand(Demand& demand, uint64_t needed, uint64_t target, boo
       own = ownPinnedLocked(demand);
     }
   }
-  demand.admission.pastCache = overflow.enabled();
+  demand.admission.passes = !demand.mustWait && overflow.enabled() ? demand.passes : 0;
   bool again = admit(demand.admission, needed, target, handOff, refusal, own, ownLoading, caller);
   lock.lock();
   return again;
@@ -187,6 +185,23 @@ bool Engine::settle(LedgerImpl& ledger, Demand& demand, CacheResult& result, Req
         // A wait the request's deadline or cancellation ended is an interruption, not a full cache.
         if (caller && caller->observe() != RequestControl::StopReason::NONE) return false;
         if (again) continue;
+        if (!demand.mustWait && demand.admission.passes) {
+          // Its protection stays meanwhile: without scratch space it goes on waiting for room here.
+          lock.unlock();
+          demand.pastCache = true;
+          bool waits = true;
+          try {
+            waits = !startOverflow(ledger, {&demand, 1}, true, caller, context).empty();
+          } catch (...) {
+            demand.error = std::current_exception();
+            waits = false;
+          }
+          lock.lock();
+          if (!waits) break;
+          demand.mustWait = true;
+          demand.admission = {};
+          continue;
+        }
         try {
           throwFull(full.bytes, demand.admission);
         } catch (...) {
@@ -198,7 +213,9 @@ bool Engine::settle(LedgerImpl& ledger, Demand& demand, CacheResult& result, Req
     }
     if (demand.node) dropPending(ledger, demand);
   }
-  if (refusedForRoom(error)) return serveOverflow(ledger, demand, result, caller, context);
+  if (demand.pastCache || (!demand.mustWait && refusedForRoom(error))) {
+    return serveOverflow(ledger, demand, result, caller, context);
+  }
   if (!error && demand.length && ledger.unrecorded &&
       !demand.file->pin.rangeResident(demand.first, demand.last)) {
     error = std::make_exception_ptr(std::logic_error("cache: loaded headroom coverage is not resident"));
@@ -586,7 +603,8 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
       if (needsLoad(i, demand)) {
         demand.handle = required[i].file;
         if (!ledger->unrecorded) demand.group = ledger->pin.group;
-        if (exceedsRoom(demand) || findOverflow(*ledger, *demand.file, demand.first, demand.last)) {
+        demand.exceedsRoom = exceedsRoom(demand);
+        if (demand.exceedsRoom || findOverflow(*ledger, *demand.file, demand.first, demand.last)) {
           demand.pastCache = true;
           ++owner->pending;
           continue;
@@ -612,53 +630,92 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
                        isMetadata(read.kind), read.onePass});
   }
 
-  // By file, then by offset: neighbouring runs of different asks become one op.
-  std::sort(asks.begin(), asks.end(), [](const Ask& a, const Ask& b) {
-    return a.file != b.file ? std::less<FileImpl*>()(a.file, b.file) : a.first < b.first;
-  });
-  for (size_t begin = 0; begin < asks.size();) {
-    size_t end = begin;
-    while (end < asks.size() && asks[end].file == asks[begin].file) ++end;
-    FileImpl& file = *asks[begin].file;
-    {
-      Plan plan;
-      std::unique_lock<std::mutex> lock(file.loadMu);
+  bool crowded = false;  // An ask found no room: the ones after it do not look long.
+  // Plans and issues the asks. False when the request was interrupted.
+  auto plan = [&] {
+    // By file, then by offset: neighbouring runs of different asks become one op.
+    std::sort(asks.begin(), asks.end(), [](const Ask& a, const Ask& b) {
+      return a.file != b.file ? std::less<FileImpl*>()(a.file, b.file) : a.first < b.first;
+    });
+    for (size_t begin = 0; begin < asks.size();) {
+      size_t end = begin;
+      while (end < asks.size() && asks[end].file == asks[begin].file) ++end;
+      FileImpl& file = *asks[begin].file;
+      {
+        Plan plan;
+        std::unique_lock<std::mutex> lock(file.loadMu);
+        for (size_t k = begin; k < end; ++k) {
+          const Ask& ask = asks[k];
+          Demand* demand = ask.advisory ? nullptr : &owner->demandOf(ask.index);
+          if (demand && crowded) demand->passes = 1;
+          const std::shared_ptr<FileState>& handle = ask.advisory ? advisory[ask.index].file : required[ask.index].file;
+          try {
+            planAsk(file, lock, plan, ask.first, ask.last, demand, ask.metadata, ask.onePass, context, handle, caller);
+          } catch (const RequestInterrupted&) {
+            break;
+          } catch (...) {
+            if (demand) demand->error = std::current_exception();
+          }
+          if (demand && refusedForRoom(demand->error)) {
+            demand->error = nullptr;
+            crowded = true;
+            lock.unlock();  // A group's lock is not taken under loadMu.
+            overflowLater(*ledger, *demand);
+            lock.lock();
+          }
+        }
+        for (Fetch* fetch = plan.head; fetch;) {
+          Fetch* next = std::exchange(fetch->planNext, nullptr);
+          file.queue.push(fetch);
+          fetch = next;
+        }
+      }
+      pump(file);
+      if (interrupted()) return false;
       for (size_t k = begin; k < end; ++k) {
         const Ask& ask = asks[k];
-        Demand* demand = ask.advisory ? nullptr : &owner->demandOf(ask.index);
-        const std::shared_ptr<FileState>& handle = ask.advisory ? advisory[ask.index].file : required[ask.index].file;
-        try {
-          planAsk(file, lock, plan, ask.first, ask.last, demand, ask.metadata, ask.onePass, context, handle, caller);
-        } catch (const RequestInterrupted&) {
-          break;
-        } catch (...) {
-          if (demand) demand->error = std::current_exception();
-        }
-        if (demand && refusedForRoom(demand->error)) {
-          lock.unlock();  // A group's lock is not taken under loadMu.
-          overflowLater(*ledger, *demand);
-          lock.lock();
+        if (ask.advisory) continue;
+        Demand& demand = owner->demandOf(ask.index);
+        if (!demand.dependencies().empty() || demand.pastCache) ++owner->pending;
+        else if (!settle(*ledger, demand, results[ask.index], caller, context)) {
+          interrupted();
+          return false;
         }
       }
-      for (Fetch* fetch = plan.head; fetch;) {
-        Fetch* next = std::exchange(fetch->planNext, nullptr);
-        file.queue.push(fetch);
-        fetch = next;
-      }
+      begin = end;
     }
-    pump(file);
-    if (interrupted()) return submitted;
-    for (size_t k = begin; k < end; ++k) {
-      const Ask& ask = asks[k];
-      if (ask.advisory) continue;
-      Demand& demand = owner->demandOf(ask.index);
-      if (!demand.dependencies().empty() || demand.pastCache) ++owner->pending;
-      else if (!settle(*ledger, demand, results[ask.index], caller, context)) {
-        interrupted();
-        return submitted;
+    return true;
+  };
+  if (!plan()) return submitted;
+  if (owner) {
+    try {
+      std::vector<Demand*> waiting = startOverflow(*ledger, owner->demands, true, caller, context);
+      if (!waiting.empty()) {
+        // There is no scratch space for these, so they wait for room as they would without a directory.
+        asks.clear();
+        for (Demand* demand : waiting) {
+          size_t i = base + (size_t)(demand - owner->demands.data());
+          --owner->pending;
+          demand->mustWait = true;
+          demand->admission = {};
+          try {
+            if (!ledger->unrecorded) appendPending(*ledger, *demand);
+            asks.push_back(Ask{demand->file, demand->first, demand->last, (uint32_t)i, false, demand->metadata,
+                               required[i].onePass});
+          } catch (...) {
+            demand->error = std::current_exception();
+            settle(*ledger, *demand, results[i], caller, context);
+          }
+        }
+        if (!plan()) return submitted;
+        // Space may have come back while they waited.
+        startOverflow(*ledger, owner->demands, false, caller, context);
       }
+    } catch (const RequestInterrupted&) {
+      interrupted();
+      return submitted;
+    } catch (...) {  // No memory to group them in: each starts its own when it is served.
     }
-    begin = end;
   }
   if (owner && !owner->pending) submitted.pending.reset();
   return submitted;
@@ -674,8 +731,9 @@ void Engine::pump(FileImpl& file) noexcept {
   pumpingFile = &file;
   {
     std::unique_lock<std::mutex> lock(file.loadMu);
-    while (!file.queue.empty()) {
+    while (!file.queue.empty() || file.overflowHead) {
       if (file.expired) {
+        auto overflowed = expireOverflow(file);
         Fetch* cancelled = nullptr;
         while (auto* queued = static_cast<Fetch*>(file.queue.pop())) {
           queued->planNext = cancelled;
@@ -683,6 +741,7 @@ void Engine::pump(FileImpl& file) noexcept {
         }
         std::exception_ptr error = file.expired;
         lock.unlock();
+        releaseOverflowChain(std::move(overflowed));
         while (cancelled) {
           Fetch* queued = cancelled;
           cancelled = std::exchange(queued->planNext, nullptr);
@@ -704,6 +763,11 @@ void Engine::pump(FileImpl& file) noexcept {
       if (file.hold) break;
       bool full = file.inflight >= file.concurrency;
       if (full && (!file.adviceInflight || file.inflight > file.concurrency)) break;
+      if (file.overflowHead
+          && (file.queue.empty() || std::exchange(file.overflowTurn, !file.overflowTurn))) {
+        if (pumpOverflow(file, lock)) continue;
+        if (file.queue.empty()) break;
+      }
       auto* fetch = static_cast<Fetch*>(file.queue.pop(full));
       if (!fetch) break;  // Full, and only advice is queued.
       ++file.inflight;

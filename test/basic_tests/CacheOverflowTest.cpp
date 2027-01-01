@@ -23,7 +23,8 @@ LuxirConfig cached(const std::filesystem::path& path, std::string_view bytes, bo
   config.store.data_dir = path.string();
   config.node.id = "overflow-test";
   config.store.layers = {"cache"};
-  config.store.options = {{"cache", {{"bytes", std::string(bytes)}, {"headroom", headroom ? "true" : "false"}}}};
+  config.store.options = {{"cache", {{"bytes", std::string(bytes)}, {"headroom", headroom ? "true" : "false"},
+      {"overflow-bytes", "1GiB"}}}};  // Said, so that a temporary directory on tmpfs does too.
   config.server.http.port = 0;
   return config;
 }

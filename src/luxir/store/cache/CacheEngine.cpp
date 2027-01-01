@@ -465,7 +465,8 @@ void Engine::throwFull(uint64_t needed, const Admission& admission) {
       && (headroomCount(0) || headroomCount(1)));
   bool scanned = attempted && !draining;
   if (draining) drainFailures.fetch_add(1, std::memory_order_relaxed);
-  throw CacheFullError(needed, opts.capacityBytes, charged, loadingBytes.load(), observedPinned, scanned, draining);
+  throw CacheFullError(needed, opts.capacityBytes, charged, loadingBytes.load(), observedPinned, scanned, draining,
+                       overflow.brokenReason());
 }
 
 // ---- Engine: budget
@@ -518,26 +519,26 @@ void Engine::reserveMeta(uint64_t bytes) {
   throwFull(bytes, admission);
 }
 
-bool Engine::setOverflowDirectory(const std::filesystem::path& path, bool fallback) {
-  if (!overflow.setDirectory(path, fallback)) return false;
+bool Engine::setOverflowDirectory(const std::filesystem::path& path, bool fallback, OverflowLimits limits) {
+  if (!overflow.setDirectory(path, fallback, limits)) return false;
   budget.allowOverdraft();
   return true;
 }
 
 // Whether the demand's chunks cannot all be pinned at once, however much is evicted: then loading them
-// into the cache would only throw out what others use.
+// into the cache would only throw out what others use. What the request holds of them counts once.
 bool Engine::exceedsRoom(const Demand& demand) const noexcept {
   if (!opts.capacityBytes || !overflow.enabled()) return false;
-  uint64_t own = 0;
-  if (demand.group) {
-    SpinGuard lock(demand.group->mu);
-    own += demand.group->charged;
-  }
   uint64_t limit = (uint64_t)std::max<int64_t>(0, budget.dataLimit() - (int64_t)budget.meta());
-  return own >= limit || demand.file->pin.chargeFor(demand.first, demand.last + 1) > limit - own;
+  uint64_t bytes = demand.file->pin.chargeFor(demand.first, demand.last + 1);
+  if (bytes > limit) return true;
+  if (!demand.group || !demand.group->account) return false;
+  SpinGuard lock(demand.group->mu);
+  uint64_t own = demand.group->charged;
+  if (bytes <= limit - std::min(limit, own)) return false;
+  uint64_t held = (uint64_t)demand.group->cover.held(demand.file->pin.id, demand.first, demand.last) << shift;
+  return own + bytes > limit + std::min(bytes, held);
 }
-
-constexpr uint32_t kPassesBeforeOverflow = 4;  // Of an ask that can be read past the cache.
 
 bool Engine::admit(Admission& admission, uint64_t needed, uint64_t target, bool handOff, Refusal refusal,
                    uint64_t ownPinned, uint64_t ownLoading, RequestControl* caller) noexcept {
@@ -571,10 +572,9 @@ bool Engine::admit(Admission& admission, uint64_t needed, uint64_t target, bool 
     if (caller && caller->observe() != RequestControl::StopReason::NONE) return false;
     // Partial credit goes back first: an asker that sleeps holds nothing another could finish with.
     dropCredit(admission);
-    if (admission.pastCache) {
-      // Waiting would only decide whether what is read is kept, and the next ask would wait again. A pass
-      // sees one batch, which can be all pinned, so a few run before the ask gives up its place.
-      if (admission.attempts >= kPassesBeforeOverflow) return false;
+    if (admission.passes) {
+      // Waiting would only decide whether what is read is kept, and the next ask would wait again.
+      if (admission.attempts >= admission.passes) return false;
     } else {
       // Background passes and fills run meanwhile; the next attempt runs a pass of its own.
       auto pause = std::chrono::microseconds(100 << std::min<uint32_t>(admission.attempts, 8));
@@ -1423,7 +1423,7 @@ std::optional<ReadView> Engine::pinSlow(LedgerImpl& ledger, FileImpl& file, cons
   if (ledger.unrecorded) return tryPinHeadroom(&nodes, file.pin, extent);
   ChunkRange range = chunksOf(file.pin, extent.offset(), extent.protectedLength());  // Not empty: that was answered.
   Admission admission;
-  admission.pastCache = overflow.enabled();
+  admission.passes = overflow.enabled() ? kPassesBeforeOverflow : 0;
   for (;;) {
     hook(HookPoint::PIN_SLOW);
     try {
@@ -1434,7 +1434,7 @@ std::optional<ReadView> Engine::pinSlow(LedgerImpl& ledger, FileImpl& file, cons
     } catch (const MetaFull& full) {
       // The account's cover set could not grow under the lock. Reclaim outside it.
       if (!admit(admission, full.bytes, full.bytes, false, Refusal::UNKNOWN, 0, 0, nullptr)) {
-        if (overflow.enabled()) return std::nullopt;  // A miss: the required read that follows can overflow.
+        if (admission.passes) return std::nullopt;  // A miss: the required read that follows can overflow.
         throwFull(full.bytes, admission);
       }
     }
@@ -1840,8 +1840,8 @@ RangeCache::RangeCache(CacheOptions options, std::shared_ptr<AllocationAccount> 
 
 RangeCache::~RangeCache() { engine->stop(); }
 
-bool RangeCache::setOverflowDirectory(const std::filesystem::path& path, bool fallback) {
-  return engine->setOverflowDirectory(path, fallback);
+bool RangeCache::setOverflowDirectory(const std::filesystem::path& path, bool fallback, OverflowLimits limits) {
+  return engine->setOverflowDirectory(path, fallback, limits);
 }
 
 uint64_t RangeCache::dataCapacity() const noexcept { return engine->dataCapacity(); }

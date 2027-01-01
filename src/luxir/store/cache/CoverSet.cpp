@@ -3,6 +3,7 @@
 #include "CoverSet.h"
 
 #include "CacheBudget.h"
+#include <algorithm>
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
@@ -223,6 +224,24 @@ CoverSet::Delta CoverSet::addOverlapping(FileBounds& entry, uint32_t i, uint32_t
   }
   entry.size = n;
   return delta;
+}
+
+uint32_t CoverSet::held(uint32_t file, uint32_t first, uint32_t last) noexcept {
+  if (waitingSize) flush();
+  FileBounds* entry = find(file);
+  if (!entry) return 0;
+  const Bound* b = entry->data();
+  uint32_t n = entry->size;
+  uint32_t chunks = 0;
+  uint32_t i = lowerBound(b, n, first);
+  // The last bound always ends held space, so a held one has a successor.
+  for (i = i ? i - 1 : 0; i < n && b[i].start <= last; ++i) {
+    if (!b[i].count) continue;
+    uint32_t from = std::max(first, b[i].start);
+    uint32_t end = std::min(last + 1, b[i + 1].start);
+    if (end > from) chunks += end - from;
+  }
+  return chunks;
 }
 
 CoverSet::Delta CoverSet::remove(uint32_t file, uint32_t first, uint32_t last) noexcept {

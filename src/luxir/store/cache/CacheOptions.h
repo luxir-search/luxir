@@ -52,6 +52,14 @@ constexpr uint64_t overdraftBytes(uint64_t capacity) noexcept {
   return std::max<uint64_t>(capacity / 64, 256 * 1024);
 }
 
+// What reads past the cache may take of the disk they go to.
+struct OverflowLimits {
+  // Held at once. Files that ended may take as much again until the disk frees them. Zero: nothing is
+  // read past the cache.
+  uint64_t maxBytes = UINT64_MAX;
+  uint64_t freeBytes = 0;          // Left free on the disk.
+};
+
 struct CacheOptions {
   uint64_t chunkBytes = 64 * 1024;  // Power of two, and a multiple of the page size.
   // Hard cap on everything the core allocates: data, per-file state, and its own bookkeeping
@@ -71,7 +79,7 @@ struct CacheOptions {
   uint64_t reclaimReserveBytes = 64 * 1024 * 1024;
   // How long a required ask that finds the cap reached keeps reclaiming and waiting for fills, pins
   // and other asks to give room back before it fails, unless its request's deadline comes first. A read
-  // that can go past the cache does not wait.
+  // that can go past the cache does not wait, unless there is no scratch space for it.
   uint64_t admissionWaitMs = 2000;
   uint32_t restoredSkips = 8;  // Sweeps of the clock hand that pass over a chunk a scan found pinned.
   uint64_t maxReadBytes = 4 * 1024 * 1024;  // Size cap of one source op, merged runs included.
@@ -93,8 +101,8 @@ inline const char* switchName(HeadroomSwitch reason) noexcept {
 }
 
 // A required ask did not fit: bounded reclaim freed too little, or the headroom drain prevented it.
-// With an overflow directory such an ask is read past the cache, and this is left for a full disk and
-// for bookkeeping past its overdraft.
+// With an overflow directory such an ask is read past the cache, and this is left for scratch space that
+// is used up or does not work, and for bookkeeping past its overdraft.
 class CacheFullError : public std::runtime_error {
   uint64_t neededBytes;
   uint64_t budgetBytes;

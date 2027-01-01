@@ -828,6 +828,7 @@ TEST(KnnScanWindowTest, ivfRescoreRoundsAreBoundedAndFailCleanly) {
   const auto& wide = kRescoreCases.back();
   auto small = rescoreConfig(path, true);
   small.store.options["cache"]["bytes"] = "2MiB";
+  small.store.options["cache"]["overflow-bytes"] = "1GiB";  // Also when the temporary directory is on tmpfs.
   KnnQuery::tuning.listRoundBytes = 2 * KnnQuery::LIST_ROUND_CHUNK;
   {
     KnnQuery::tuning.rescoreRoundBytes = 2 * kChunkBytes;

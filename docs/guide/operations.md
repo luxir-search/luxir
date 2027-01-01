@@ -535,15 +535,23 @@ scratch file in the node's private directory (`node/tmp` under the data director
 local directory; the system's temporary directory, `TMPDIR`, where the backend
 has none, as for a read-only node on an object store), mapped for as long as the request holds it. Its pages are
 ordinary page cache, which the kernel writes back and reclaims, so they are
-outside `cache.bytes` and cost disk space instead of memory. They are not shared
+outside `cache.bytes` and cost disk space instead of memory. They count toward
+`cache.request-pin-bytes`. They are not shared
 between requests or kept for the next one: a search that reads past the cache
 reads the source again every time. Bookkeeping may exceed `cache.bytes` by a
 64th (at least 256 KiB) while that happens; data never does.
 
 Rising `overflow_reads` means the cap is too small for what single requests pin.
-Raise `cache.bytes`, and keep free disk space for `overflow_live_bytes`. Keep
-the scratch directory on a disk: on tmpfs its pages are memory (the node warns). A required read
-still fails with `cache_memory_limit` when the disk has no space for it, when
+Raise `cache.bytes`, and keep free disk space for `overflow_live_bytes`.
+
+`--store.option cache.overflow-bytes=20GiB` limits the disk space those reads
+hold at once, merges included (default: twice `cache.bytes`, at least `4GiB`);
+`0` turns them off. Files that reads are done with are reused or freed within
+seconds; on a busy disk they can take up to as much again. Overflow reads also leave `indexing.min-free-disk-mb` plus 512 MiB
+free on the disk. On tmpfs, where the pages are memory, they are off unless the
+option is set. When the limit, the disk or a directory that cannot be written
+leaves no scratch space, a read waits up to two seconds for room in the cache. A required read
+still fails with `cache_memory_limit` when that did not help either, when
 bookkeeping exceeds its allowance, when an allocation limit of the tenant or the
 node refuses the bookkeeping, or on the `ram` backend, which uses no disk.
 
@@ -643,7 +651,7 @@ Writes, publication, sync and deletion keep the backend's behavior. The core
 read-only and checked wrappers remain outside the configured layers.
 
 - `RESOURCE_EXHAUSTED` / `cache_memory_limit`: required work could not fit after
-  bounded reclaim and could not be read past the cache either: the disk is full,
+  bounded reclaim and could not be read past the cache either: no scratch space,
   bookkeeping used up its allowance, or the backend is `ram`. Diagnostics name
   needed, budget, charged, loading and observed pinned bytes. Advisory work that
   cannot fit is dropped. During the headroom drain the message explicitly says

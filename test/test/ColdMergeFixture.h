@@ -18,9 +18,12 @@ struct ColdMergeBucket {
   std::string endpoint() const { return proxyOrigin() ? proxy.endpoint() : options.endpoint; }
   ~ColdMergeBucket() { clean(origin, prefix); }
 
+  bool overflow = true;  // Whether reads go past a full cache.
+
   LuxirConfig config(const Temp& scratch, uint64_t cacheBytes, uint64_t stageBytes = 0) {
     auto config = directWriterConfig(scratch.path, prefix, endpoint());
     config.store.options["cache"]["bytes"] = std::to_string(cacheBytes);
+    if (!overflow) config.store.options["cache"]["overflow-bytes"] = "0";
     config.store.options["s3"]["merge-stage-bytes"] = std::to_string(stageBytes);
     config.index.merge_factor = 1000; // Suppress automatic merges during ingest and cold open.
     config.index.max_inverter_ram_mb = 256;
