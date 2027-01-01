@@ -12,7 +12,10 @@ bool FacetReq::numericIdentitiesLead(size_t segment, const DecodedFieldRecord& i
   if (!eligibility) return true;
   uint64_t remaining = (uint64_t)eligibility->card();
   if (remaining == 0) return false;
-  PointsReader points(reader.segments()[segment].postingsReader(), info);
+  // Prices from the directory alone.
+  luxir::ColumnRange window;
+  auto& postings = reader.segments()[segment].postingsReader();
+  PointsReader points(postings, info, PointsReader::windowIfCached(postings, info, window));
   for (size_t i = 0; i < count; i++) {
     auto range = bounds(i);
     auto fence = points.fenceRange(range.lo, range.hi);

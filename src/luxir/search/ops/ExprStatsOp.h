@@ -923,6 +923,14 @@ public:
       else driver.contribute(accumulate);
     }
 
+    void addReadAhead(NumericReadAhead& ahead, int32_t segnum, const SegmentInput& input) override {
+      if (!input.range || !takesColumnRange(segnum, *input.range)) return;
+      ahead.pointsBetween((size_t)segnum, *thisOp().rangeExtremesInfo((size_t)segnum, input.range->field),
+          [range = input.range->values](NumericReadAhead::Edge edge) {
+            if (edge(range.lo) && range.hi != std::numeric_limits<int64_t>::max()) edge(range.hi + 1);
+          });
+    }
+
     // min and max of the column a range filters: the range's first and last
     // points in a segment where each document holds one value.
     bool takesColumnRange(int32_t segnum, const ColumnRange& range) override {
@@ -933,7 +941,10 @@ public:
       auto accumulate = [&](AggregateAccumulator& accumulator) {
         auto& segment = thisOp().view->segments()[(size_t)segnum];
         auto pool = MemPool::threadLocalPoolGuard();
-        PointsReader points(segment.postingsReader(), *thisOp().rangeExtremesInfo((size_t)segnum, range.field));
+        const auto& info = *thisOp().rangeExtremesInfo((size_t)segnum, range.field);
+        luxir::ColumnRange window;
+        PointsReader points(segment.postingsReader(), info,
+                            PointsReader::windowIfCached(segment.postingsReader(), info, window));
         auto found = points.extremesIn(range.values, pool.pool().make_span<uint32_t>(points.maxPointsPerLeaf()),
                                        pool.pool().make_span<int64_t>(points.maxPointsPerLeaf()));
         skipCount(SkipStats::rangeExtremePointsArms);

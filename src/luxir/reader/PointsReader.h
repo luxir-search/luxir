@@ -245,7 +245,8 @@ public:
   };
 
   /// With `input`, only the leaves around the last one decoded stay pinned,
-  /// for a merge, which decodes them in order; validate() needs them all.
+  /// for a merge, which decodes them in order, and for a reader that needs few
+  /// of them (windowIfCached); validate() needs them all.
   PointsReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, ColumnRange* input = nullptr)
       : window(input), context(segmentReadContext(reader.core(), fieldInfo, UINT32_MAX)) {
     const auto* part = fieldInfo.points();
@@ -272,6 +273,14 @@ public:
         || directoryBytes > size - leavesOffset - leavesBytes) invalid("points slice is out of bounds");
     auto directoryOffset = leavesOffset + leavesBytes;
     init(input.ptr(leavesOffset), leavesBytes, {input.ptr(directoryOffset), directoryBytes}, directoryOffset);
+  }
+
+  /// `window` where the leaves would have to be read, null where they can be
+  /// addressed whole for nothing: the constructor's `input` for a reader that
+  /// decodes only some leaves, or none.
+  static ColumnRange* windowIfCached(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, ColumnRange& window) {
+    const auto* part = fieldInfo.points();
+    return part && reader.core().isCached(part->leaves()) ? &window : nullptr;
   }
 
   uint64_t pointCount() const { return pointsCount; }
@@ -518,6 +527,35 @@ public:
       found.hi = *(std::upper_bound(rawScratch.begin(), rawScratch.begin() + count, range.hi) - 1);
     }
     return found;
+  }
+
+  // Finds the leaves that ascending edges cut: those with values on both sides
+  // of an edge. An OrdinalCursor over the same edges decodes these and no
+  // others, so a caller can read them together before it counts. The directory
+  // alone answers.
+  class CutLeaves {
+    const PointsReader& points;
+    int64_t leaf = 0;
+    int64_t found = -1;
+
+  public:
+    explicit CutLeaves(const PointsReader& points) : points(points) {}
+    // The leaf the edge cuts, unless an earlier edge cut it too.
+    std::optional<uint32_t> next(int64_t edge) {
+      leaf = screaming::gallopLowerBound(leaf, (int64_t)points.leavesCount, edge,
+          [&](int64_t index) { return points.leafMax((uint32_t)index); });
+      if (leaf == (int64_t)points.leavesCount || leaf == found || edge <= points.leafMin((uint32_t)leaf)) return std::nullopt;
+      found = leaf;
+      return (uint32_t)leaf;
+    }
+  };
+
+  // The bytes a windowed reader pins to decode a leaf, as start and length
+  // within the leaves and their pad.
+  std::pair<uint64_t, uint64_t> windowExtent(uint32_t leafIndex) const {
+    auto start = leafFP(leafIndex), end = leafFP(leafIndex + 1);
+    if (end < start || end > metaOffset) invalid("leaf pointers are out of order");
+    return ColumnRange::extent(start, end - start + LinearPack::TAIL_PAD, metaOffset + LinearPack::TAIL_PAD);
   }
 
   // Ordinals of the points of an inclusive value range (null: every point)
