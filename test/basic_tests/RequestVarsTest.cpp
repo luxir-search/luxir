@@ -83,6 +83,19 @@ TEST_F(RequestVarsTest, valuesAndStructuredTextAreNotReadForNames) {
   EXPECT_EQ(Ids{"a"}, found(R"j({"query": {"match": {"title_w": "$brand"}}, "fields": ["id"], "vars": {"brand": "red"}})j"));
 }
 
+TEST_F(RequestVarsTest, textOfAVariableIsNoScoreExpression) {
+  for (std::string_view query : {"rescore(*:*, $q)", "rescore(*:*, expr=$q)"}) {
+    auto req = run(R"j({"vars": {"q": "$w", "w": 7}, "query": ")j" + std::string(query) + "\"}");
+    ASSERT_FALSE(req->ok()) << query;
+    EXPECT_TRUE(req->errorMsg().contains("variable $q is not a numeric")) << req->errorMsg();
+  }
+}
+
+TEST_F(RequestVarsTest, nullLeavesARangeOpen) {
+  EXPECT_EQ((Ids{"a", "c", "b"}), found(R"j({"query": "price_i:<=$max", "sort": "price_i", "fields": ["id"],
+      "vars": {"max": null}})j"));
+}
+
 TEST_F(RequestVarsTest, aNameWithoutAValueIsAnError) {
   for (std::string_view body : {R"j({"query": "title_w:$q", "vars": {"Q": "secret"}})j",
                                 R"j({"query": {"all": true}, "filter": ["brand_s:$q"], "vars": {"Q": "secret"}})j",

@@ -290,6 +290,13 @@ TEST(PluginQueryTest, identityAndSharedFilterCache) {
   EXPECT_EQ(3u, cache->entryCountForTest());
   EXPECT_GT(cache->counters().hits, 0u);
 
+  auto bound = localReq(helper.getSearchEngine());
+  bound->collection("plugin_identity").var("v", {.kind = std::string_view("x")})
+      .topDocs("q").exprQuery("field_value($v)").countLimit();
+  bound->execute();
+  ASSERT_OK(bound);
+  EXPECT_EQ(1, bound->getMatchCount());
+
   auto req = localReq(helper.getSearchEngine());
   auto& op = req->collection("plugin_identity").topDocs("q").allQuery().countLimit();
   api::Query filter;

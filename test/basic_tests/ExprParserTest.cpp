@@ -541,6 +541,32 @@ TEST_F(ExprParserTest, varErrors) {
   expectContains(parseErr("$x"), "a $variable is a value, not a clause");
   // '$' mid-token is a literal byte
   EXPECT_EQ("costs$5", matchVal(*parse("status:costs$5")));
+  // in a positional slot only a name alone is a variable
+  EXPECT_EQ("$5 mug", valStr(asMatch(*parse("match($5 mug, field=title)")).val));
+  EXPECT_EQ("$5] mug", valStr(asMatch(*parse("match($5] mug, field=title)")).val));
+  expectContains(parseErr("match($5, field=title)"), "undefined variable $5");
+}
+
+TEST_F(ExprParserTest, varArguments) {
+  const int64_t numbers[] = {0, 2};
+  api::Val list, none, weight;
+  list.kind = api::ArrInt{numbers};
+  none.kind = api::ArrVal{};
+  weight.kind = 2.0f;
+  bindVar("list", list);
+  bindVar("none", none);
+  bindVar("weight", weight);
+  const auto& phrase = std::get<api::PhraseQuery>(parse("phrase(field=title, terms=[red, mug], positions=$list)")->kind);
+  EXPECT_TRUE(std::ranges::equal(numbers, phrase.positions));
+  EXPECT_TRUE(std::get<api::PhraseQuery>(parse("phrase(field=title, terms=$none, positions=$none)")->kind).positions.empty());
+  EXPECT_EQ(2.0f, std::get<api::BoostQuery>(parse("boost(title:dune, boost=$weight)")->kind).boost);
+  // the score is an expression in both spellings and keeps its names
+  for (auto text : {"rescore(title:dune, $weight)", "rescore(title:dune, expr=$weight)"}) {
+    EXPECT_EQ("$weight", std::get<api::RescoreQuery>(parse(text)->kind).expr);
+  }
+  for (auto text : {"rescore(title:dune, $nope, 7)", "rescore(title:dune, $nope, expr=7)"}) {
+    expectContains(parseErr(text), "duplicate argument 'expr'");
+  }
 }
 
 // ---------- the function form ----------

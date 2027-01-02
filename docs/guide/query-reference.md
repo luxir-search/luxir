@@ -1350,10 +1350,11 @@ spellings would not help.
 
 ### Suggestions for a filter value
 
-Put `{"typed_facet":{"limit":5}}` in the `ops` of a root `top_docs` whose
-query is a direct `instant_query`. Use one menu per list, without a list
-`domain` or `min_score`. The limit defaults to 5. Use 0 for no buckets or a
-negative limit for all matching values, which can be very many.
+Put `{"typed_facet":{"limit":5}}` in the `ops` of a root `top_docs` whose query
+is a direct `instant_query` in its JSON form, not in an expression. Use one menu
+per list, without a list `domain` or `min_score`. The limit defaults to 5. Use 0
+for no buckets or a negative limit for all matching values, which can be very
+many.
 
 The caret, in code points, must be in or at the end of a value for a name
 that searches one local indexed STRING field with a column. An empty value

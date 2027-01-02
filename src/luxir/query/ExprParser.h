@@ -1076,7 +1076,7 @@ private:
     auto parseValue = [&](const PluginQueryArg& arg, bool positional) -> api::Val* {
       switch (arg.kind) {
         case Kind::STRING:
-          return allocVal(positional ? parseRawText(fn) : parseStringValue(arg.name));
+          return allocVal(positional ? parseMainText(fn, arg.name) : parseStringValue(arg.name));
         case Kind::NUMBER: {
           double d = parseNumberValue<double>(arg.name);
           auto* v = allocVal({});
@@ -1163,6 +1163,10 @@ private:
     bool sawNamed = false;
     int positionalCount = 0;
     std::pmr::vector<std::string_view> seen(&mr);
+    auto see = [&](std::string_view argName, size_t argPos) {
+      if (std::ranges::contains(seen, argName)) fail(argPos, fmt::format("duplicate argument '{}'", argName));
+      seen.push_back(argName);
+    };
     for (;;) {
       cur.skipWs();
       size_t argPos = cur.position();
@@ -1171,10 +1175,7 @@ private:
       std::string_view argName = tryNamedArg();
       if (!argName.empty()) {
         sawNamed = true;
-        for (std::string_view s : seen) {
-          if (s == argName) fail(argPos, fmt::format("duplicate argument '{}'", argName));
-        }
-        seen.push_back(argName);
+        see(argName, argPos);
         bool found = expr::withMember(
             arm, argName, [&](auto& member) { assignArg(fn, argName, argPos, member); });
         if (!found) fail(argPos, fmt::format("unknown argument '{}' for {}()", argName, fn));
@@ -1190,6 +1191,7 @@ private:
           fail(argPos, fmt::format("{}() takes only named arguments (name=value)", fn));
         }
         positionalCount++;
+        see(arg, argPos);
         bool found = expr::withMember(
             arm, arg, [&](auto& member) { assignPositional(fn, arg, argPos, member); });
         if (!found) fail(argPos, fmt::format(
@@ -1378,6 +1380,10 @@ private:
         member.kind = *weight;
         return;
       }
+      if (const auto* weight = std::get_if<float>(&value)) {
+        member.kind = (double)*weight;
+        return;
+      }
       if (const auto* weight = std::get_if<int64_t>(&value)) {
         member.kind = (double)*weight;
         return;
@@ -1427,8 +1433,7 @@ private:
         member = whole != nullptr ? whole : allocVal(parseRawText(fn));
       }
     } else if constexpr (std::is_same_v<T, std::string_view>) {
-      const api::Val* whole = tryWholeVarValue();
-      member = whole != nullptr ? varString(*whole, argName) : parseRawText(fn);
+      member = argName == expr::valueExprArg(fn) ? parseRawText(fn) : parseMainText(fn, argName);
     } else {
       fail(argPos, fmt::format("{}() does not take a positional argument", fn));
     }
@@ -1436,20 +1441,29 @@ private:
 
   // ---- typed argument values ----
 
-  // A $name that IS the whole value (followed by ',' / ')' / ']'), or null
-  // with the cursor restored.  Mid-text '$' stays literal ("costs $5").
+  // A $name that IS the whole positional value (followed by ',' / ')'), or
+  // null with the cursor restored.  Any other '$' stays literal ("$5 mug").
   const api::Val* tryWholeVarValue() {
     cur.skipWs();
     if (cur.peek() != '$') return nullptr;
     size_t save = cur.position();
-    const api::Val* v = parseVarRef();
-    size_t after = cur.position();
+    value::lex::scanVariable(cur);
     cur.skipWs();
     char c = cur.peek();
-    cur.seek(after);
-    if (c == ',' || c == ')' || c == ']' || c == '\0') return v;
     cur.seek(save);
-    return nullptr;
+    return c == ',' || c == ')' || c == '\0' ? parseVarRef() : nullptr;
+  }
+
+  // The positional slot of a text member: a whole $name, or raw text.
+  std::string_view parseMainText(std::string_view fn, std::string_view argName) {
+    const api::Val* whole = tryWholeVarValue();
+    return whole != nullptr ? varString(*whole, argName) : parseRawText(fn);
+  }
+
+  // [] in JSON has no element type.
+  static bool emptyList(const api::Val& v) {
+    const auto* list = std::get_if<api::ArrVal>(&v.kind);
+    return list != nullptr && list->v.empty();
   }
 
   std::string_view varString(const api::Val& v, std::string_view argName) {
@@ -1484,6 +1498,7 @@ private:
       }
       if constexpr (std::is_floating_point_v<T>) {
         if (const auto* d = std::get_if<double>(&v.kind)) return (T)*d;
+        if (const auto* f = std::get_if<float>(&v.kind)) return (T)*f;
       }
       fail(pos, fmt::format("variable for '{}' is not a number", argName));
     }
@@ -1562,6 +1577,7 @@ private:
     if (cur.peek() == '$') {
       const api::Val& v = *parseVarRef();
       if (const auto* arr = std::get_if<api::ArrStr>(&v.kind)) return arr->v;
+      if (emptyList(v)) return {};
       if (allowSingle) return single(varString(v, argName));
       fail(pos, fmt::format("variable for '{}' is not a string array", argName));
     }
@@ -1678,12 +1694,18 @@ private:
   std::span<const int32_t> parseIntList(std::string_view argName) {
     cur.skipWs();
     size_t pos = cur.position();
-    if (!cur.consume('[')) {
-      fail(pos, fmt::format("argument '{}' expects a list of integers", argName));
-    }
     std::pmr::vector<int32_t> vals(&mr);
-    cur.skipWs();
-    if (!cur.consume(']')) {
+    if (cur.peek() == '$') {
+      const api::Val& v = *parseVarRef();
+      if (emptyList(v)) return {};
+      const auto* list = std::get_if<api::ArrInt>(&v.kind);
+      if (list == nullptr || !std::ranges::all_of(list->v, [](int64_t i) { return std::in_range<int32_t>(i); })) {
+        fail(pos, fmt::format("variable for '{}' is not a list of 32-bit integers", argName));
+      }
+      vals.assign(list->v.begin(), list->v.end());
+    } else if (!cur.consume('[')) {
+      fail(pos, fmt::format("argument '{}' expects a list of integers", argName));
+    } else if (cur.skipWs(); !cur.consume(']')) {
       for (;;) {
         vals.push_back(parseNumberValue<int32_t>(argName));
         cur.skipWs();

@@ -1422,7 +1422,7 @@ The recognized request-level parameters are:
 | `profile` | Exactly `true` or `false`. |
 | `max_parallel` | Signed 32-bit decimal integer; supported modes are validated by the search engine. |
 | `vars.NAME` | The value of the [variable](query-language.md#variables) `$NAME`, always a string. It replaces a value of the body, and the last one of a name counts. |
-| `q` | Short for `vars.q`. Something must read `$q`, such as `query=instant_query($q, fields=[title_name])`. |
+| `q` | Short for `vars.q`. It only sets the variable. What reads `$q` does the search, such as `query=instant_query($q, fields=[title_name])`. Without a query the list has all documents. |
 
 The recognized top-document parameters are:
 

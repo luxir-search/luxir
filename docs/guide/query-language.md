@@ -496,13 +496,14 @@ all()
 `any_of(...)` has the same value binding and literal rules as `author_name:=(...)`.
 `expr` is already the surrounding language and is written inline.
 
-Arguments work like Python's: at most one positional argument, then
-`name=value` pairs. The positional slot is the query's main value and takes
-raw text up to the closing `,` or `)`; where the slot is itself a query
-(`boost`, `constant_score`, `rescore`, or lists like `required=[...]`), it
-takes a full expression instead. Values are typed by the argument: numbers,
-`true`/`false`, enum names such as `AND`/`OR` or `combined`/`per_field`,
-`[lists]`, quoted strings; `rescore`'s `expr` takes a value expression.
+Arguments work like Python's: at most one positional argument, then `name=value`
+pairs. Only `rescore` takes a second one, its score expression. The positional
+slot is the query's main value and takes raw text up to the closing `,` or `)`;
+where the slot is itself a query (`boost`, `constant_score`, `rescore`, or lists
+like `required=[...]`), it takes a full expression instead. Values are typed by
+the argument: numbers, `true`/`false`, enum names such as `AND`/`OR` or
+`combined`/`per_field`, `[lists]`, quoted strings; `rescore`'s `expr` takes a
+value expression.
 
 In `multi_match`'s field list, `title_t^2` is a field weight: a BM25F
 frequency/length weight in `combined`, or a score multiplier in `per_field`.
@@ -577,14 +578,17 @@ is in it.
 - Values are strings, numbers, booleans, or lists of them. Over HTTP,
   `vars.NAME=` and `q=` in the [URL](searching.md#url-request-field-overlay) set
   them too, always as strings. A query on a number field reads such a string as a
-  number. Arithmetic in a [value expression](value-expressions.md) doesn't, so its
-  numbers go into the body.
+  number. Arithmetic in a [value expression](value-expressions.md) and arguments
+  such as `boost=$weight` don't, so their numbers go into the body.
+- A name has letters, digits and underscores. Upper and lower case differ.
 - Reading a variable that the request doesn't send is an error. One that no
-  expression reads is ignored.
+  expression reads is ignored. In a range, `null` leaves that side open:
+  `price_i:<=$max` with `"max": null` finds every document with a price.
 - Only expressions read variables. In `{"instant_query": {"q": "$input"}}` and
   the other structured forms, `$input` is text.
-- In an expression, a `$` inside quotes or inside a word is an ordinary
-  character (`status_s:costs$5`).
+- In an expression, a `$` inside quotes, inside a word, or in front of several
+  words of an argument is an ordinary character (`status_s:costs$5`,
+  `match($5 mug, field=title_t)`).
 - Variables are not access control. Whoever can send expressions can read all of
   them.
 
@@ -660,8 +664,9 @@ level; use NOT or parentheses (context: "status_s:live AND <HERE>+tag_s:beta")
 - `geo_box`, `geo_distance`, and `geo_polygon` have no function form; use
   their structured JSON objects. New structured query arms are not
   automatically callable until their expression behavior is declared.
-- `$variables` are values only: they cannot supply a score decoration, a
-  field name, or a fragment of expression syntax.
+- `$variables` are values only: they cannot supply a score decoration, the
+  field before a colon, or a fragment of expression syntax. An argument that
+  takes a field name can read one, as in `match(dune, field=$field)`.
 - Nesting depth is bounded per request, including expressions nested inside
   structured query nodes.
 
