@@ -1099,8 +1099,10 @@ float Query::unscaleScoreFloor(float floor, double multiplier) {
 float RescoreQuery::Scorer::score() {
   if (!cacheValid || cachedDoc != doc) {
     float childScore = needsChildScore ? child->score() : 0.0f;
-    auto result = expression->evalPoint(doc, childScore);
-    cachedOutput = convertResult(result, multiplier, doc);
+    if (!fusedOutput(childScore, cachedOutput)) {
+      auto result = expression->evalPoint(doc, childScore);
+      cachedOutput = convertResult(result, multiplier, doc);
+    }
     cachedDoc = doc;
     cacheValid = true;
   }

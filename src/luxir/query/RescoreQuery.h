@@ -183,6 +183,20 @@ class RescoreQuery final : public Query {
     int32_t columnWindowEnd = -1;
     ColumnWindowBackoff columnBackoff;
 
+    // The fused program's output for the current doc. False leaves the doc to
+    // evalPoint and convertResult, which own every error.
+    bool fusedOutput(float childScore, float& output) {
+      constexpr double MAX_FLOAT = (double)std::numeric_limits<float>::max();
+      double value;
+      if (!expression->fusedReady()
+          || !expression->evalFused(doc, childScore, value)
+          || value < -MAX_FLOAT || value > MAX_FLOAT) {
+        return false;
+      }
+      output = (float)value * multiplier;
+      return std::isfinite(output);
+    }
+
     ScoreBounds composeBounds(int32_t upTo, bool refined) {
       ScoreBounds childBounds = refined
           ? child->refineScoreBounds(upTo) : child->getScoreBounds(upTo);

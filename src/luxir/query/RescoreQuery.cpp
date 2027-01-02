@@ -236,6 +236,12 @@ Query::Scorer* RescoreQuery::Supplier::Plan::buildScorer(MemPool& pool) {
   if (child == nullptr) return nullptr;
   if (expression == nullptr) expression = bindExpression(pool, *program, *segment, fieldInfos);
   float ceiling = factor != UINT32_MAX && childPlan->shape().competitiveFloorPays ? ceilingFor(*child) : -1.0f;
+  // The bulk decoder pays a whole frame per access, so it needs visits to a
+  // good share of the segment: from the child, and from the consumer, which
+  // may offer few candidates (a rare sibling clause). Under pruning the child
+  // may skip most of what it would match, so decode by value there.
+  int64_t visits = std::min(cost(), demand().candidates);
+  expression->prepareFused(pool, !pruning && visits >= (int64_t)segment->maxDoc() / 8);
   return pool.make<Scorer>(child, expression, multiplier, needsChildScore, pruning, documentFloor, ceiling);
 }
 
