@@ -185,6 +185,8 @@ inline bool disableCardinalityOrdSetsForTests = false;
 // documents, 64K to 256K were about equally fast; smaller parts cost cheap
 // counts more in bookkeeping, and larger ones balance worse.
 inline int32_t segmentPartDocs = 1 << 17;
+// Minimum credit to ask and work per share when dividing ranking.
+inline uint64_t rankingMinGrainNs = 150'000;
 // Force forEachIntColBatch to gather its batches with the doc walk.
 inline bool disableColumnBatchWalkForTests = false;
 

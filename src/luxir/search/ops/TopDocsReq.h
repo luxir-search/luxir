@@ -1340,19 +1340,135 @@ public:
       Query::ScorerSupplier* supplier = nullptr;
       BulkScorer* bulk = nullptr;
       BulkScorer* exact = nullptr;
+      uint64_t openNs = 0;  // Time to open them; 0 when the segment is not divided.
     };
 
     RankingRecipe rankingRecipe(Query::SegmentSource& source) {
       return {.windows = {source}, .exact = BulkRecipe{mainScorerSource()}};
     }
 
+    template <typename Open>
+    static auto timeScorerOpen(uint64_t* ns, Open&& open) {
+      if (ns == nullptr) return open();
+      uint64_t start = TaskClock{}();
+      auto* scorer = open();
+      *ns = taskWorkAdd(*ns, TaskClock{}() - start);
+      return scorer;
+    }
+
+    static RankingScorers openRankingSupplier(FanoutScope* tg, MemPool& pool,
+                                               IndexReader::Segment& segment, const RankingRecipe& recipe) {
+      RankingScorers scorers;
+      scorers.supplier = timeScorerOpen(tg && QueryPrep::segmentParts(tg, segment.maxDoc()) > 1 ? &scorers.openNs : nullptr,
+          [&] { return recipe.windows.openSupplier(pool, segment); });
+      return scorers;
+    }
+
+    int32_t rankingPartCount(FanoutScope* tg, IndexReader::Segment& segment,
+                             const RankingRecipe& recipe, const auto& collector,
+                             const MaxScoreAccumulator* accumulator) {
+      if (tg == nullptr) return 1;
+      int32_t parts = QueryPrep::segmentParts(tg, segment.maxDoc());
+      if (parts == 1) return 1;
+      auto cheap = [](const BulkRecipe& bulk) {
+        auto* weight = dynamic_cast<const Query::Weight*>(&bulk.source);
+        return weight != nullptr && weight->reopensCheaply();
+      };
+      auto& op = thisOp();
+      // A count threshold still controls countIncomplete when metadata opens it early.
+      bool reportedHold = accumulator && accumulator->hitThreshold > 0
+          && ((op.reportCount && op.boundedCount) || op.openQuote);
+      if constexpr (std::is_same_v<std::remove_cvref_t<decltype(collector)>, TopDocsCollector>) {
+        if (collector.topCount > 0 && recipe.tally == nullptr && !reportedHold
+            && !segment.segmentCore().hasCachedBaseImages()
+            && cheap(recipe.windows) && (!recipe.exact || cheap(*recipe.exact))) return parts;
+      }
+      fanoutRankingVetoes.fetch_add(1, std::memory_order_relaxed);
+      return 1;
+    }
+
+    // Ranks the parts of one segment. The owner keeps the scorer and the collector it
+    // already has; every other stream opens its own once it has claimed a part.
+    template <typename ExactSource>
+    struct RankingParts {
+      ScoreWalk<TopDocsCollector, ExactSource>& owner;
+      IndexReader::Segment& segment;
+      const RankingRecipe& recipe;
+      DocSet* filter;
+      int64_t depth;
+      int32_t parts;
+      bool allowPruning;
+      MaxScoreAccumulator* accumulator;
+      std::optional<MaxScoreAccumulator> local;
+      std::vector<std::optional<TopDocsCollector>> results;
+
+      RankingParts(ScoreWalk<TopDocsCollector, ExactSource>& owner, IndexReader::Segment& segment,
+                   const RankingRecipe& recipe, DocSet* filter, int64_t depth,
+                   int32_t parts, bool allowPruning, MaxScoreAccumulator* accumulator)
+          : owner(owner), segment(segment), recipe(recipe), filter(filter), depth(depth),
+            parts(parts), allowPruning(allowPruning), accumulator(accumulator) {}
+
+      void run(auto& walk, size_t first, size_t last) const {
+        auto [begin, end] = QueryPrep::segmentPartRange(segment.maxDoc(), parts, first, last);
+        walk.run(begin, end);
+      }
+
+      void range(size_t begin, size_t end) { run(owner, begin, end); }
+
+      BulkScorer* reopenExact(MemPool& pool) const {
+        auto* exact = recipe.exact->openExact(pool, segment);
+        if (exact == nullptr) throw std::logic_error("a ranking query lost its exact scorer when reopened");
+        return exact;
+      }
+
+      auto exactSource(MemPool& pool) const {
+        if constexpr (std::is_same_v<ExactSource, std::nullptr_t>) return nullptr;
+        else if constexpr (std::is_same_v<ExactSource, BulkScorer*>) return reopenExact(pool);
+        else return [this, &pool] { return reopenExact(pool); };
+      }
+
+      auto stream(FanoutClaim claim) {
+        if (claim.index() == 0) {
+          results.resize(claim.streams() - 1);
+          if (accumulator == nullptr) {
+            accumulator = &local.emplace();
+            owner.shareFloor(*accumulator);
+          }
+        }
+        return [this, claim] {
+          if (claim.index() == 0) {
+            Signal::emit("rankingOwnerStart");
+            while (auto child = claim()) run(owner, *child, *child + 1);
+            Signal::emit("rankingOwnerDone");
+            return;
+          }
+          Signal::emit("rankingStreamStart");
+          auto child = claim();
+          if (!child) return;
+          auto guard = MemPool::threadLocalPoolGuard();
+          MemPool& pool = guard.pool();
+          auto* supplier = recipe.windows.openSupplier(pool, segment);
+          auto* bulk = supplier ? recipe.windows.buildWindows(pool, *supplier) : nullptr;
+          if (bulk == nullptr) throw std::logic_error("a ranking query lost its bulk scorer when reopened");
+          fanoutRankingStreamsOpened.fetch_add(1, std::memory_order_relaxed);
+          Signal::emit("rankingStreamOpened");
+          auto& collector = results[claim.index() - 1].emplace(depth);
+          ScoreWalk walk(segment.ord, *bulk, filter, collector, accumulator, allowPruning, exactSource(pool));
+          do {
+            run(walk, *child, *child + 1);
+            child = claim();
+          } while (child);
+        };
+      }
+    };
+
     void collectKnownCountTopK(
-        MemPool& pool, IndexReader::Segment& segment, int64_t count,
+        FanoutScope* tg, MemPool& pool, IndexReader::Segment& segment, int64_t count,
         const RankingRecipe& recipe, RankingScorers scorers, DocSet* collectorFilter,
         auto& collector, bool allowPruning) {
       if (count == 0) return;
       int64_t before = collector.totalHits();
-      rankTopK(pool, segment, recipe, scorers, collectorFilter, collector, allowPruning,
+      rankTopK(tg, pool, segment, recipe, scorers, collectorFilter, collector, allowPruning,
                checkedRankingBound(allowPruning ? &scoreAccumulator : nullptr));
       int64_t ranked = collector.totalHits() - before;
       assert(count >= ranked);
@@ -1361,7 +1477,7 @@ public:
     }
 
     // Ranks and counts in one pass, with a bulk scorer that counts what it passes over.
-    MatchTally collectTallied(MemPool& pool, IndexReader::Segment& segment,
+    MatchTally collectTallied(FanoutScope* tg, MemPool& pool, IndexReader::Segment& segment,
                              Query::ScorerSupplier& supplier, DocSet* filter,
                              DocSetBuilder* domain, TopDocsCollector& collector) {
       auto& op = thisOp();
@@ -1369,7 +1485,7 @@ public:
       if (domain == nullptr) tally.enough = !op.requirements.needsCount() ? -1 : op.boundedCount ? op.requirements.countLimit : tally.enough;
       int64_t before = collector.hitCount;
       RankingRecipe recipe{.windows = {mainScorerSource()}, .tally = &tally};
-      rankTopK(pool, segment, recipe, {.supplier = &supplier}, filter, collector, true,
+      rankTopK(tg, pool, segment, recipe, {.supplier = &supplier}, filter, collector, true,
                checkedRankingBound(&scoreAccumulator));
       // Without a count, those that were collected tell whether there are few.
       if (tally.enough >= 0) collector.hitCount = before + tally.matches;
@@ -1407,8 +1523,8 @@ public:
     // and ranking prunes from its first page. The total is exact unless it
     // passed the limit, which the emission reports as at least the limit.
     bool boundedCountThenCollectTopK(
-        MemPool& pool, IndexReader::Segment& seg,
-        Query::ScorerSupplier* rankingSupplier, DocSet* collectorFilter,
+        FanoutScope* tg, MemPool& pool, IndexReader::Segment& seg,
+        RankingScorers scorers, DocSet* collectorFilter,
         auto& collector) {
       std::optional<int64_t> count;
       if (!boundedTotal.exceeded()) {
@@ -1428,7 +1544,7 @@ public:
       }
       int64_t before = collector.totalHits();
       if (collector.topCount > 0 && (!count || *count > 0)) {
-        rankTopK(pool, seg, rankingRecipe(mainScorerSource()), {.supplier = rankingSupplier},
+        rankTopK(tg, pool, seg, rankingRecipe(mainScorerSource()), scorers,
                  collectorFilter, collector, true, checkedRankingBound(&rankingAccumulator));
       }
       if (!count) {
@@ -1442,11 +1558,13 @@ public:
     }
 
     void rankTopK(
-        MemPool& pool, IndexReader::Segment& segment,
+        FanoutScope* tg, MemPool& pool, IndexReader::Segment& segment,
         const RankingRecipe& recipe, RankingScorers scorers, DocSet* filter,
         auto& collector, bool allowPruning, MaxScoreAccumulator* accumulator) {
+      int32_t parts = rankingPartCount(tg, segment, recipe, collector, accumulator);
       if (scorers.bulk == nullptr && scorers.supplier != nullptr) {
-        scorers.bulk = recipe.windows.buildWindows(pool, *scorers.supplier);
+        scorers.bulk = timeScorerOpen(parts > 1 ? &scorers.openNs : nullptr,
+            [&] { return recipe.windows.buildWindows(pool, *scorers.supplier); });
       }
       if (recipe.tally != nullptr) {
         assert(scorers.bulk != nullptr);
@@ -1461,6 +1579,17 @@ public:
         return;
       }
       auto run = [&](auto exactSource) {
+        if constexpr (std::is_same_v<std::remove_cvref_t<decltype(collector)>, TopDocsCollector>) {
+          if (parts > 1) {
+            ScoreWalk owner(segment.ord, *scorers.bulk, filter, collector, accumulator, allowPruning, exactSource);
+            RankingParts makeTask(owner, segment, recipe, filter, collector.topCount, parts, allowPruning, accumulator);
+            QueryPrep::runSegmentParts(*tg, parts, FanoutKind::PRUNED,
+                                      {.units = (uint64_t)segmentPartDocs, .stealNs = scorers.openNs},
+                                      makeTask, rankingMinGrainNs);
+            for (auto& result : makeTask.results) if (result) collector.merge(*result);
+            return;
+          }
+        }
         collectTopKWindowed(segment.ord, scorers.bulk, filter, collector, accumulator,
                             segment.maxDoc(), allowPruning, exactSource);
       };
@@ -1485,7 +1614,7 @@ public:
       int64_t count = QueryPrep::countMatches(tg, countSource, segment, countCost,
                                             {.bulk = countBulk}, collectorFilter, builder);
       collectKnownCountTopK(
-          pool, segment, count, recipe, scorers, collectorFilter, collector, allowPruning);
+          tg, pool, segment, count, recipe, scorers, collectorFilter, collector, allowPruning);
     }
 
     // A single scorer ranks canonically by itself: count with the unscored
@@ -1504,9 +1633,9 @@ public:
       }();
       auto guard = pool.rewindScopeGuard();
       auto recipe = rankingRecipe(*thisOp().rankingWeight);
-      auto* rankingSupplier = recipe.windows.openSupplier(pool, segment);
+      auto scorers = openRankingSupplier(tg, pool, segment, recipe);
       collectKnownCountTopK(
-          pool, segment, count, recipe, {.supplier = rankingSupplier}, collectorFilter, collector, true);
+          tg, pool, segment, count, recipe, scorers, collectorFilter, collector, true);
     }
 
     void collectWithSeparateMembership(
@@ -1588,13 +1717,14 @@ public:
       }
       auto* countBulk = countSupplier.buildBulk(pool, countPlan);
       if (countBulk == nullptr) return false;
-      auto* rankingSupplier = recipe.windows.openSupplier(pool, segment);
-      auto* exactScorer = scoringSupplier.buildBulk(pool, scoringPlan);
-      if (exactScorer == nullptr) return false;
-      assert(exactScorer->supportsExactCandidateScoring());
+      auto scorers = openRankingSupplier(tg, pool, segment, recipe);
+      scorers.exact = timeScorerOpen(tg && QueryPrep::segmentParts(tg, maxDoc) > 1 ? &scorers.openNs : nullptr,
+          [&] { return scoringSupplier.buildBulk(pool, scoringPlan); });
+      if (scorers.exact == nullptr) return false;
+      assert(scorers.exact->supportsExactCandidateScoring());
       countThenCollectTopK(
           tg, thisOp().countWeight, countSupplier.cost(),
-          pool, segment, countBulk, recipe, {.supplier = rankingSupplier, .exact = exactScorer},
+          pool, segment, countBulk, recipe, scorers,
           collectorFilter, nullptr, collector, true);
       return true;
     }
@@ -2533,6 +2663,7 @@ public:
           // takes the domain answer like the score-ranked case.
           bool rankFromDocOrder = !data->useFieldSort;
           Query::ScorerSupplier* supplier = nullptr;
+          uint64_t supplierOpenNs = 0;
           DocSet* borrowedDomain = nullptr;
           bool exactDomain = false;
           DocSet* exactDomainDocs = nullptr;
@@ -2571,7 +2702,8 @@ public:
               wholeFallbackSupplierPending = false;
             }
             if (supplier == nullptr) {
-              supplier = mainScorerSupplier(poolGuard.pool(), seg);
+              supplier = timeScorerOpen(!Collapsed && tg && QueryPrep::segmentParts(tg, seg.maxDoc()) > 1
+                    ? &supplierOpenNs : nullptr, [&] { return mainScorerSupplier(poolGuard.pool(), seg); });
             }
             return supplier;
           };
@@ -2705,10 +2837,10 @@ public:
                   : static_cast<Query::SegmentSource&>(
                         *op.wholeRankingWeight);
               auto recipe = rankingRecipe(rankingSource);
-              auto* rankingSupplier = recipe.windows.openSupplier(poolGuard.pool(), seg);
+              auto scorers = openRankingSupplier(tg, poolGuard.pool(), seg, recipe);
               collectKnownCountTopK(
-                  poolGuard.pool(), seg, wholeMembershipResult.count, recipe,
-                  {.supplier = rankingSupplier}, domain, *scoreCollector,
+                  tg, poolGuard.pool(), seg, wholeMembershipResult.count, recipe,
+                  scorers, domain, *scoreCollector,
                   op.wholeRankingWeight->allowsPruning());
             }
           } else if (identityResult) {
@@ -2810,14 +2942,15 @@ public:
                   ? seg.maxDoc()
                   : routedProduction->domains[0].get()->card();
               collectKnownCountTopK(
-                  poolGuard.pool(), seg, count, rankingRecipe(mainScorerSource()),
-                  {.supplier = supplier}, collectorFilter, *scoreCollector, op.weight->allowsPruning());
+                  tg, poolGuard.pool(), seg, count, rankingRecipe(mainScorerSource()),
+                  {.supplier = supplier, .openNs = supplierOpenNs}, collectorFilter,
+                  *scoreCollector, op.weight->allowsPruning());
             } else if (!Collapsed && op.splitPositionalRanking && !requiresWholeIndexPrepare) {
               assert(!captureSharedRaw && !data->useFieldSort);
               collectWithSeparateMembership(tg, poolGuard.pool(), seg, collectorFilter, builderPtr, *scoreCollector);
             } else if (op.tallies && !captureSharedRaw) {
               if constexpr (!Collapsed) {
-                auto tally = collectTallied(poolGuard.pool(), seg, *supplier, collectorFilter,
+                auto tally = collectTallied(tg, poolGuard.pool(), seg, *supplier, collectorFilter,
                                             builderPtr, *scoreCollector);
                 complete = tally.complete;
                 completeTallyIncomplete = tally.enough >= 0 && !tally.counts();
@@ -3262,6 +3395,7 @@ public:
               auto recipe = rankingRecipe(mainScorerSource());
               recipe.windows.context.prefixSpan = prefixSpan;
               recipe.windows.context.expectedConsumption.drains = builderPtr != nullptr;
+              uint64_t openNs = supplierOpenNs;
               auto buildDeclaredBulk = [&]() -> BulkScorer* {
                 // Count-only bulk windows omit document identities. Group
                 // totals must visit every key, even at limit zero.
@@ -3271,14 +3405,17 @@ public:
                 bool counts = builderPtr != nullptr
                     || (!Collapsed && constantRoute != ConstantScoreDisposition::LIMIT_ONLY
                         && (scoreCollector->topCount == 0 || op.weight->isConstantScoring()));
-                return recipe.windows.buildWindows(poolGuard.pool(), *supplier,
-                    counts ? BulkUse::COUNT_WINDOWS : BulkUse::SCORED_WINDOWS);
+                return timeScorerOpen(!Collapsed && !counts && tg && QueryPrep::segmentParts(tg, seg.maxDoc()) > 1
+                      ? &openNs : nullptr, [&] {
+                  return recipe.windows.buildWindows(poolGuard.pool(), *supplier,
+                      counts ? BulkUse::COUNT_WINDOWS : BulkUse::SCORED_WINDOWS);
+                });
               };
               bool composedBoundedCountTopK = !Collapsed
                   && op.boundedCountWeight != nullptr && builderPtr == nullptr
                   && !captureSharedRaw && !composedExactCountTopK
                   && boundedCountThenCollectTopK(
-                      poolGuard.pool(), seg, supplier, collectorFilter,
+                      tg, poolGuard.pool(), seg, {.supplier = supplier, .openNs = supplierOpenNs}, collectorFilter,
                       *scoreCollector);
               if (composedExactCountTopK || composedBoundedCountTopK) {
                 // The separate count supplied the hit count and competitively
@@ -3346,13 +3483,13 @@ public:
                   scoreCollector->hitCount += count - captured;
                 } else if (builderPtr != nullptr) {
                   auto ranking = rankingRecipe(recipe.windows.source);
-                  auto* rankingSupplier = ranking.windows.openSupplier(poolGuard.pool(), seg);
+                  auto scorers = openRankingSupplier(tg, poolGuard.pool(), seg, ranking);
                   countThenCollectTopK(
                       tg, preparedWeight ? nullptr : op.weight, supplier->cost(),
-                      poolGuard.pool(), seg, bulk, ranking, {.supplier = rankingSupplier},
+                      poolGuard.pool(), seg, bulk, ranking, scorers,
                       collectorFilter, builderPtr, *scoreCollector, allowPruning);
                 } else {
-                  rankTopK(poolGuard.pool(), seg, recipe, {.bulk = bulk}, collectorFilter,
+                  rankTopK(tg, poolGuard.pool(), seg, recipe, {.bulk = bulk, .openNs = openNs}, collectorFilter,
                            *scoreCollector, allowPruning,
                            checkedRankingBound(allowPruning ? &scoreAccumulator : nullptr));
                 }

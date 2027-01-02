@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -57,6 +58,8 @@ class FanoutScope {
   FanoutPolicy policy;
   bool isolatedContext;
   std::atomic<bool> joined{false};
+  std::atomic<bool> treePublished = false;
+  std::atomic<bool>* publications;
   uint64_t grain;
   // oneTBB's cancellation query is non-const.
   mutable std::optional<oneapi::tbb::task_group_context> context;
@@ -67,8 +70,9 @@ class FanoutScope {
   inline static thread_local oneapi::tbb::task_arena* currentArena = nullptr;
 
   FanoutScope(oneapi::tbb::task_arena* arena, FanoutPolicy policy,
-              bool isolatedContext, uint64_t grain)
+              bool isolatedContext, uint64_t grain, std::atomic<bool>* publications = nullptr)
       : arena(arena), policy(policy), isolatedContext(isolatedContext),
+        publications(publications ? publications : &treePublished),
         grain(grain == 0 && policy == FanoutPolicy::ADAPTIVE ? FANOUT_GRAIN_NEVER : grain) {}
 
   oneapi::tbb::task_group_status drain() {
@@ -87,14 +91,15 @@ public:
   FanoutScope(const FanoutScope&) = delete;
   FanoutScope& operator=(const FanoutScope&) = delete;
 
-  FanoutScope child(bool isolatedContext = false) const {
-    return FanoutScope(arena, policy, isolatedContext, grain);
+  FanoutScope child(bool isolatedContext = false, uint64_t minGrainNs = 0) const {
+    return FanoutScope(arena, policy, isolatedContext, std::max(grain, minGrainNs), publications);
   }
   oneapi::tbb::task_arena* getArena() const { return arena; }
   FanoutPolicy getPolicy() const { return policy; }
   bool publishesEvery() const { return policy == FanoutPolicy::EVERY; }
   uint64_t grainNs() const { return grain; }
   bool published() const { return group.has_value(); }
+  bool treeHasPublished() const { return publications->load(std::memory_order_relaxed); }
   bool canceled() const { return context && context->is_group_execution_cancelled(); }
   void cancel() { if (context) context->cancel_group_execution(); }
 
@@ -122,6 +127,7 @@ public:
         context.emplace(isolatedContext ? oneapi::tbb::task_group_context::isolated
                                         : oneapi::tbb::task_group_context::bound);
         group.emplace(*context);
+        publications->store(true, std::memory_order_relaxed);
       }
       // A scope can be reused after join (the stored-field fallback does so).
       // Shares can also spawn while the owner is joining, hence the atomic.
@@ -156,6 +162,45 @@ public:
     cancel();
     // Not join(): this can unwind an error the request has not recorded yet.
     try { drain(); } catch (...) {}
+  }
+};
+
+// Hands out the children [begin, end) of a fan-out, the last one first, to streams on
+// several threads. Empty once all are taken or the scope is cancelled.
+class FanoutClaim {
+  struct Cursor {
+    FanoutScope& scope;
+    size_t begin;
+    size_t end;
+    size_t streams;
+    std::atomic<size_t> taken = 0;
+
+    Cursor(FanoutScope& scope, size_t begin, size_t end, size_t streams)
+        : scope(scope), begin(begin), end(end), streams(streams) {}
+  };
+
+  std::shared_ptr<Cursor> cursor;
+  size_t streamIndex = 0;
+
+public:
+  FanoutClaim(FanoutScope& scope, size_t begin, size_t end, size_t streams)
+      : cursor(std::make_shared<Cursor>(scope, begin, end, streams)) {}
+
+  FanoutClaim forStream(size_t index) const {
+    auto claim = *this;
+    claim.streamIndex = index;
+    return claim;
+  }
+
+  size_t index() const { return streamIndex; }
+  size_t streams() const { return cursor->streams; }
+
+  std::optional<size_t> operator()() const {
+    if (cursor->scope.canceled()) return std::nullopt;
+    pollReadRequest();
+    size_t taken = cursor->taken.fetch_add(1, std::memory_order_relaxed);
+    if (taken >= cursor->end - cursor->begin) return std::nullopt;
+    return cursor->end - 1 - taken;
   }
 };
 
@@ -197,30 +242,35 @@ void runFanoutTask(ReadFrame frame, MakeTask& makeTask, size_t i) {
   withReadFrame(frame, task);
 }
 
+template <typename Task>
+void publishFanoutTask(FanoutScope* tg, uint64_t estimatedNs, Task task) {
+  tg->spawn([task = std::move(task), publishedNs = TaskClock{}(),
+             publisher = std::this_thread::get_id(), estimatedNs] {
+    FanoutShareTiming timing(publishedNs, publisher, estimatedNs);
+    LoadScope load(LoadKind::SHARE);
+    FanoutCreditScope credit;
+    task();
+  });
+  if (countTaskSpawnsForTests.load(std::memory_order_relaxed)) {
+    taskSpawnsForTests.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
 // Construct owned children on the caller before handing the share to TBB.
 template <typename MakeTask>
 void publishFanoutShare(FanoutScope* tg, size_t begin, size_t end,
                         uint64_t estimatedNs, MakeTask& makeTask) {
   auto frame = currentReadFrame;
   using Task = std::decay_t<std::invoke_result_t<MakeTask&, size_t>>;
-  auto publish = [&](auto task) {
-    tg->spawn([task = std::move(task), publishedNs = TaskClock{}(),
-             publisher = std::this_thread::get_id(), estimatedNs] {
-      FanoutShareTiming timing(publishedNs, publisher, estimatedNs);
-      LoadScope load(LoadKind::SHARE);
-      FanoutCreditScope credit;
-      task();
-    });
-  };
   if constexpr (requires { makeTask.share(begin, end); }) {
-    publish(withReadFrame(frame, [&] { return makeTask.share(begin, end); }));
+    publishFanoutTask(tg, estimatedNs, withReadFrame(frame, [&] { return makeTask.share(begin, end); }));
   } else if (begin + 1 == end) {
-    publish(makeFanoutTask(frame, makeTask, begin));
+    publishFanoutTask(tg, estimatedNs, makeFanoutTask(frame, makeTask, begin));
   } else {
     std::vector<Task> tasks;
     tasks.reserve(end - begin);
     for (size_t i = begin; i < end; i++) tasks.push_back(makeFanoutTask(frame, makeTask, i));
-    publish([tasks = std::move(tasks), tg] {
+    publishFanoutTask(tg, estimatedNs, [tasks = std::move(tasks), tg] {
       auto frame = currentReadFrame;
       for (size_t i = tasks.size(); i-- > 0;) {
         if (tg->canceled()) break;
@@ -228,9 +278,57 @@ void publishFanoutShare(FanoutScope* tg, size_t begin, size_t end,
       }
     });
   }
-  if (countTaskSpawnsForTests.load(std::memory_order_relaxed)) {
-    taskSpawnsForTests.fetch_add(1, std::memory_order_relaxed);
+}
+
+template <typename MakeTask>
+concept MakesFanoutStream = requires(MakeTask& maker, FanoutClaim claim) { maker.stream(claim); };
+
+template <MakesFanoutStream MakeTask>
+void runFanoutRange(ReadFrame frame, MakeTask& maker, size_t begin, size_t end) {
+  withReadFrame(frame, [&] {
+    pollReadRequest();
+    maker.range(begin, end);
+  });
+}
+
+template <typename MakeTask>
+void runFanoutForward(ReadFrame frame, MakeTask& maker, size_t n) {
+  if constexpr (MakesFanoutStream<MakeTask>) {
+    if (n) runFanoutRange(frame, maker, 0, n);
+  } else {
+    for (size_t i = 0; i < n; i++) runFanoutTask(frame, maker, i);
   }
+}
+
+inline size_t childrenForCredit(uint64_t missingNs, uint64_t elapsedNs, size_t children, size_t remaining) {
+  if (elapsedNs == 0) {
+    // The clock gave no rate. Sample a longer range.
+    children = std::min(children, remaining);
+    return children + std::min(children, remaining - children);
+  }
+  uint64_t nsPerChild = std::max<uint64_t>(1, elapsedNs / children);
+  return (size_t)std::min<uint64_t>(remaining, 1 + (missingNs - 1) / nsPerChild);
+}
+
+template <MakesFanoutStream MakeTask>
+auto publishFanoutStreams(FanoutScope* tg, size_t begin, size_t end, MakeTask& makeTask,
+                          const TaskShares& shares = {}, size_t keep = 0) {
+  auto frame = currentReadFrame;
+  size_t streams = shares.empty() ? end - begin : shares.size();
+  FanoutClaim claim(*tg, begin, end, streams);
+  // Build the caller first so shared results can be allocated before publication.
+  auto caller = withReadFrame(frame, [&] { return makeTask.stream(claim); });
+  tg->enter([&] {
+    size_t index = 1;
+    for (size_t s = 0; s < streams; s++) {
+      if (s == keep) continue;
+      uint64_t estimate = shares.empty() ? 0 : shares[s].work;
+      auto task = withReadFrame(frame, [&] { return makeTask.stream(claim.forStream(index++)); });
+      publishFanoutTask(tg, estimate, std::move(task));
+      fanoutPublishedStreams.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+  return caller;
 }
 
 inline void countFanoutOutcome(FanoutOutcome outcome) {
@@ -245,7 +343,7 @@ inline FanoutOutcome loadOutcome(LoadClass cls) {
 
 }
 
-struct FanoutSize { uint64_t units = 0; uint64_t steal = 0; };
+struct FanoutSize { uint64_t units = 0; uint64_t steal = 0; uint64_t stealNs = 0; };
 
 enum class FanoutKind {
   EXHAUSTIVE,  // Order-free; the last child is the cheapest probe.
@@ -271,35 +369,43 @@ inline bool fanoutFindsFreeCore(const FanoutScope* tg) {
 /// state, and returns a callable that owns its captures. A makeTask with
 /// share(begin, end) builds each published share whole instead, so that its
 /// children can share state: the callable runs children end - 1 down to begin
-/// and checks for cancellation between them. Returns shares published.
+/// and checks for cancellation between them. A maker with stream(claim) runs
+/// pending children inline with range(begin, end) between checks. At the first
+/// split, the caller and every published stream take children from one cursor.
+/// Returns shares published.
 template <typename SizeOf, typename MakeTask>
 size_t task_group_fanout(FanoutScope* tg, size_t n, FanoutKind kind,
                          SizeOf&& sizeOf, MakeTask&& makeTask) try {
   auto frame = currentReadFrame;
-  if (!tg) {
-    for (size_t i = 0; i < n; i++) detail::runFanoutTask(frame, makeTask, i);
-    return 0;
-  }
-  if (n < 2) {
-    if (n) detail::runFanoutTask(frame, makeTask, 0);
+  if (!tg || n < 2) {
+    detail::runFanoutForward(frame, makeTask, n);
     return 0;
   }
   if (tg->publishesEvery()) {
-    tg->enter([&] {
-      for (size_t i = 0; i + 1 < n; i++) detail::publishFanoutShare(tg, i, i + 1, 0, makeTask);
-    });
-    detail::runFanoutTask(frame, makeTask, n - 1);
+    if constexpr (detail::MakesFanoutStream<MakeTask>) {
+      auto caller = detail::publishFanoutStreams(tg, 0, n, makeTask);
+      withReadFrame(frame, caller);
+    } else {
+      tg->enter([&] {
+        for (size_t i = 0; i + 1 < n; i++) detail::publishFanoutShare(tg, i, i + 1, 0, makeTask);
+      });
+      detail::runFanoutTask(frame, makeTask, n - 1);
+    }
     return n - 1;
   }
   uint64_t grain = tg->grainNs();
   if (grain == FANOUT_GRAIN_NEVER) {
-    for (size_t i = 0; i < n; i++) detail::runFanoutTask(frame, makeTask, i);
+    detail::runFanoutForward(frame, makeTask, n);
     return 0;
   }
   if (n == 2 || kind == FanoutKind::SERIAL) {
-    for (size_t i = n; i-- > 0;) {
-      if (tg->canceled()) break;
-      detail::runFanoutTask(frame, makeTask, i);
+    if constexpr (detail::MakesFanoutStream<MakeTask>) {
+      if (!tg->canceled()) detail::runFanoutRange(frame, makeTask, 0, n);
+    } else {
+      for (size_t i = n; i-- > 0;) {
+        if (tg->canceled()) break;
+        detail::runFanoutTask(frame, makeTask, i);
+      }
     }
     return 0;
   }
@@ -310,20 +416,32 @@ size_t task_group_fanout(FanoutScope* tg, size_t n, FanoutKind kind,
   uint64_t mark = TaskClock{}();
   size_t markEnd = n;
   size_t ran = 0, nextCheck = 1, published = 0;
+  size_t noSplitDistance = 1;
   bool earnedCredit = false;
   boost::container::small_vector<FanoutSize, 16> sizes;
   boost::container::small_vector<TaskWork, 16> costs;
   while (begin < end) {
     if (tg->canceled()) break;
-    detail::runFanoutTask(frame, makeTask, --end);
-    ++ran;
-    // Two children left is the last point a share can be published, so it is
-    // always checked.
-    if (end - begin < 2 || (ran != nextCheck && end - begin != 2)) continue;
+    if constexpr (detail::MakesFanoutStream<MakeTask>) {
+      size_t remaining = end - begin;
+      size_t batch = nextCheck - ran;
+      // Keep the last chance to earn initial credit. After a refusal,
+      // finish in one range if the next check would come too late.
+      if (remaining <= 2 || (earnedCredit && batch > remaining - 2)) batch = remaining;
+      else batch = std::min(batch, remaining - 2);
+      detail::runFanoutRange(frame, makeTask, end - batch, end);
+      end -= batch;
+      ran += batch;
+      if (end - begin < 2) break;
+    } else {
+      detail::runFanoutTask(frame, makeTask, --end);
+      ++ran;
+      // Two children left is the last point a share can be published.
+      if (end - begin < 2 || (ran != nextCheck && end - begin != 2)) continue;
+    }
     uint64_t now = TaskClock{}();
     uint64_t creditElapsed = now - *fanoutTaskStart;
-    // Before credit, sample after 1, 2, 4, ... children. Once earned, keep
-    // measuring every child, including after a publish or load denial.
+    // Before initial credit, sample after 1, 2, 4, ... children.
     earnedCredit |= creditElapsed >= grain;
     nextCheck = earnedCredit ? ran + 1 : ran * 2;
     uint64_t dt = now - mark;
@@ -331,7 +449,14 @@ size_t task_group_fanout(FanoutScope* tg, size_t n, FanoutKind kind,
     mark = now;
     markEnd = end;
     if (kind == FanoutKind::PRUNED && ran == 1) continue;
-    if (creditElapsed < grain) continue;
+    if (creditElapsed < grain) {
+      if constexpr (detail::MakesFanoutStream<MakeTask>) {
+        if (earnedCredit) {
+          nextCheck = ran + detail::childrenForCredit(grain - creditElapsed, dt, from - end, end - begin);
+        }
+      }
+      continue;
+    }
     if (sizes.empty()) {
       sizes.reserve(n);
       for (size_t i = 0; i < n; i++) sizes.push_back(withReadFrame(frame, [&] { return sizeOf(i); }));
@@ -346,11 +471,15 @@ size_t task_group_fanout(FanoutScope* tg, size_t n, FanoutKind kind,
     costs.clear();
     costs.reserve(end - begin);
     for (size_t i = begin; i < end; i++) {
-      costs.push_back({scale(sizes[i].units), scale(sizes[i].steal)});
+      costs.emplace_back(scale(sizes[i].units), taskWorkAdd(scale(sizes[i].steal), sizes[i].stealNs));
     }
     auto shares = planTaskShares(costs, grain, n);
     if (shares.empty()) {
       detail::countFanoutOutcome(FanoutOutcome::NO_SPLIT);
+      if constexpr (detail::MakesFanoutStream<MakeTask>) {
+        noSplitDistance = std::min(noSplitDistance, SIZE_MAX / 2) * 2;
+        nextCheck = ran + std::min(end - begin, noSplitDistance);
+      }
       continue;
     }
     auto budget = LoadRegistry::fanoutBudget(grain);
@@ -359,6 +488,11 @@ size_t task_group_fanout(FanoutScope* tg, size_t n, FanoutKind kind,
         : planTaskShares(costs, budget.grainNs, (size_t)budget.maxPublished + 1);
     if (shares.empty()) {
       detail::countFanoutOutcome(detail::loadOutcome(budget.cls));
+      if constexpr (detail::MakesFanoutStream<MakeTask>) {
+        // Try again after a grain of new work at the rate just observed.
+        nextCheck = ran + detail::childrenForCredit(grain, dt, from - end, end - begin);
+        noSplitDistance = 1;
+      }
       continue;
     }
     size_t keep = shares.size() - 1;
@@ -369,19 +503,30 @@ size_t task_group_fanout(FanoutScope* tg, size_t n, FanoutKind kind,
     fanoutShareDecisions[std::min(shares.size(), size_t{5}) - 2].fetch_add(1, std::memory_order_relaxed);
     fanoutShareKeptEstimatedNsSum.fetch_add(shares[keep].work, std::memory_order_relaxed);
     uint64_t largestPublished = 0;
-    tg->enter([&] {
+    auto recordPublication = [&] {
+      detail::countFanoutOutcome(FanoutOutcome::PUBLISHED);
+      fanoutPublishedShares.fetch_add(shares.size() - 1, std::memory_order_relaxed);
+      fanoutShareLargestPublishedEstimatedNsSum.fetch_add(largestPublished, std::memory_order_relaxed);
+    };
+    if constexpr (detail::MakesFanoutStream<MakeTask>) {
+      auto caller = detail::publishFanoutStreams(tg, begin, end, makeTask, shares, keep);
       for (size_t s = 0; s < shares.size(); s++) {
-        if (s == keep) continue;
-        largestPublished = std::max(largestPublished, shares[s].work);
-        detail::publishFanoutShare(tg, begin + shares[s].begin, begin + shares[s].end, shares[s].work, makeTask);
-        ++published;
+        if (s != keep) largestPublished = std::max(largestPublished, shares[s].work);
       }
-    });
-    // Counted once every share is submitted: a throwing makeTask or spawn
-    // fails the search, and its evaluation records no outcome.
-    detail::countFanoutOutcome(FanoutOutcome::PUBLISHED);
-    fanoutPublishedShares.fetch_add(shares.size() - 1, std::memory_order_relaxed);
-    fanoutShareLargestPublishedEstimatedNsSum.fetch_add(largestPublished, std::memory_order_relaxed);
+      recordPublication();
+      withReadFrame(frame, caller);
+      return shares.size() - 1;
+    } else {
+      tg->enter([&] {
+        for (size_t s = 0; s < shares.size(); s++) {
+          if (s == keep) continue;
+          largestPublished = std::max(largestPublished, shares[s].work);
+          detail::publishFanoutShare(tg, begin + shares[s].begin, begin + shares[s].end, shares[s].work, makeTask);
+          ++published;
+        }
+      });
+      recordPublication();
+    }
     size_t newBegin = begin + shares[keep].begin;
     end = begin + shares[keep].end;
     begin = newBegin;
@@ -402,13 +547,18 @@ template <typename MakeTask>
 size_t task_group_fanout(FanoutScope* tg, size_t n, MakeTask&& makeTask) try {
   auto frame = currentReadFrame;
   if (!tg || n < 2 || !tg->publishesEvery()) {
-    for (size_t i = 0; i < n; i++) detail::runFanoutTask(frame, makeTask, i);
+    detail::runFanoutForward(frame, makeTask, n);
     return 0;
   }
-  tg->enter([&] {
-    for (size_t i = 0; i + 1 < n; i++) detail::publishFanoutShare(tg, i, i + 1, 0, makeTask);
-  });
-  detail::runFanoutTask(frame, makeTask, n - 1);
+  if constexpr (detail::MakesFanoutStream<MakeTask>) {
+    auto caller = detail::publishFanoutStreams(tg, 0, n, makeTask);
+    withReadFrame(frame, caller);
+  } else {
+    tg->enter([&] {
+      for (size_t i = 0; i + 1 < n; i++) detail::publishFanoutShare(tg, i, i + 1, 0, makeTask);
+    });
+    detail::runFanoutTask(frame, makeTask, n - 1);
+  }
   return n - 1;
 } catch (const RequestInterrupted& stop) {
   if (auto* caller = currentReadFrame.caller) caller->taskFailed(stop);

@@ -14,6 +14,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <set>
@@ -8842,7 +8843,8 @@ TEST_F(SearchEngineTest, maxParallelNeverChangesResults) {
 // A large segment's counts, domains and metrics are taken in document ranges.
 // No mode may change a result, and counts must equal the unsplit ones.
 TEST_F(SearchEngineTest, segmentRangesNeverChangeResults) {
-  SearchOverridesGuard guard(segmentPartDocs);
+  SearchOverridesGuard guard(segmentPartDocs, rankingMinGrainNs);
+  rankingMinGrainNs = 1;
   CollectionHelper helper("segment_ranges");
   // Remembered counts and sets would answer the repeated requests.
   helper.getIndexWriter()->snapshots.readers.filterCache = std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0});
@@ -8925,6 +8927,150 @@ TEST_F(SearchEngineTest, segmentRangesNeverChangeResults) {
   for (int i = 0; i < 30001; i += 7) gone.push_back(std::to_string(i));
   ASSERT_TRUE(helper.deleteByIds(gone, UpdateMessage::COMMIT).success);
   check();
+}
+
+TEST_F(SearchEngineTest, rankingStreamsPreserveScoresAndCounts) {
+  SearchOverridesGuard overrides(segmentPartDocs, rankingMinGrainNs);
+  segmentPartDocs = 4096;
+  rankingMinGrainNs = 1;
+  FanoutLoadGuard load;
+  FanoutGrainGuard grain(1);
+  oneapi::tbb::global_control width(oneapi::tbb::global_control::max_allowed_parallelism, 8);
+  CollectionHelper helper("ranking_streams");
+  auto& readers = helper.getIndexWriter()->snapshots.readers;
+  readers.filterCache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0});
+  constexpr int32_t count = 6 * 4096;
+  std::vector<Doc> docs;
+  docs.reserve(count);
+  for (int32_t i = 0; i < count; i++) {
+    std::string body = i % 3 == 0 ? "alpha alpha beta" : "alpha beta gamma";
+    body += i >= 4091 && i < 4112 ? " ties" : " fill";
+    body += i >= count - 50 ? " tailword" : i % 11 == 0 ? " alphz" : " fill";
+    auto gate = i % 41 == 0 ? "sparse" : i % 2 == 0 ? "dense" : "other";
+    docs.push_back(flatdoc("id", std::to_string(i), "body_t", body, "gate_s", gate));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  ASSERT_EQ(1u, readers.getReader()->segments().size());
+
+  struct Case {
+    std::string_view query;
+    int limit;
+    std::optional<int> countLimit = std::nullopt;
+    std::string_view filter = {};
+  };
+  struct Ranked {
+    std::vector<std::pair<std::string, uint32_t>> hits;
+    std::optional<int64_t> found;
+    bool foundGte;
+    bool foundEstimated;
+    bool operator==(const Ranked&) const = default;
+  };
+  auto run = [&](const Case& c, int parallel, std::stop_token stop = {}) -> std::optional<Ranked> {
+    TopDocsFilterFoldGuard externalFilter(!c.filter.empty());
+    auto req = localReq(helper.getSearchEngine());
+    req->control.setStopToken(stop);
+    req->collection("ranking_streams");
+    auto& top = req->topDocs("q").exprQuery(c.query).limit(c.limit).getScores().fields({"id"});
+    if (c.countLimit) top.countLimit(*c.countLimit);
+    if (!c.filter.empty()) top.matchFilter("gate_s", c.filter);
+    req->execute(parallel);
+    if (!req->ok()) return std::nullopt;
+    const auto* result = req->docList("q");
+    Ranked ranked{{}, result->found, result->found_gte, result->found_estimated};
+    const auto& ids = std::get<api::ColStr>(result->columns.at("id").kind).v;
+    const auto& scores = std::get<api::ColFloat>(result->columns.at("_score_").kind).v;
+    for (size_t i = 0; i < ids.size(); i++) ranked.hits.emplace_back(ids[i], std::bit_cast<uint32_t>(scores[i]));
+    return ranked;
+  };
+  const Case any{"body_t:(alpha beta gamma)", 10};
+  auto compare = [&] {
+    for (const Case& c : {Case{"body_t:alpha", 1}, any,
+                         Case{"body_t:(alpha AND beta)", 1000},
+                         Case{"body_t:ties", 10}, Case{"body_t:tailword", 10},
+                         Case{any.query, 10, -1}, Case{any.query, 10, 50},
+                         Case{any.query, 10, -1, "dense"}, Case{any.query, 10, -1, "sparse"},
+                         Case{"body_t:(alphx~1 beta)", 10}}) {
+      SCOPED_TRACE(::testing::Message() << c.query << " " << c.filter << " " << c.limit);
+      auto expected = run(c, 1);
+      ASSERT_TRUE(expected);
+      ASSERT_FALSE(expected->hits.empty());
+      for (int parallel : {0, -1, -2}) EXPECT_EQ(expected, run(c, parallel)) << parallel;
+    }
+  };
+  compare();
+  auto tied = run(Case{"body_t:ties", 10}, 1);
+  ASSERT_TRUE(tied);
+  ASSERT_EQ(10u, tied->hits.size());
+  EXPECT_EQ("4100", tied->hits.back().first);
+  EXPECT_EQ(tied->hits.front().second, tied->hits.back().second);
+
+  const Case cached{"body_t:(alpha beta) -gate_s:dense", 10};
+  auto cachedWhole = run(cached, 1);
+  ASSERT_TRUE(cachedWhole);
+  uint64_t cachedOpened = fanoutRankingStreamsOpened.load();
+  uint64_t cachedVetoes = fanoutRankingVetoes.load();
+  EXPECT_EQ(cachedWhole, run(cached, -1));
+  EXPECT_EQ(cachedOpened, fanoutRankingStreamsOpened.load());
+  EXPECT_GT(fanoutRankingVetoes.load(), cachedVetoes);
+
+  auto expected = run(any, 1);
+  ASSERT_TRUE(expected);
+  uint64_t opened = fanoutRankingStreamsOpened.load();
+  uint64_t searches = fanoutParallelSearches.load();
+  std::mutex threadsMutex;
+  std::set<std::thread::id> rankingThreads;
+  auto noteThread = [&](void*, void*, void*) -> void* {
+    std::lock_guard lock(threadsMutex);
+    rankingThreads.insert(std::this_thread::get_id());
+    return nullptr;
+  };
+  Signal::listen("rankingStreamOpened", noteThread);
+  Signal::listen("rankingOwnerStart", [&](void*, void*, void*) -> void* {
+    noteThread(nullptr, nullptr, nullptr);
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (fanoutRankingStreamsOpened.load() == opened && std::chrono::steady_clock::now() < until) {
+      std::this_thread::yield();
+    }
+    EXPECT_GT(fanoutRankingStreamsOpened.load(), opened);
+    return nullptr;
+  });
+  EXPECT_EQ(expected, run(any, 0));
+  Signal::unlisten("rankingOwnerStart");
+  Signal::unlisten("rankingStreamOpened");
+  EXPECT_GT(fanoutRankingStreamsOpened.load(), opened);
+  EXPECT_GT(rankingThreads.size(), 1u);
+  EXPECT_EQ(searches + 1, fanoutParallelSearches.load());
+
+  opened = fanoutRankingStreamsOpened.load();
+  uint64_t published = fanoutPublishedStreams.load();
+  std::atomic<bool> done = false;
+  Signal::listen("rankingStreamStart", [&](void*, void*, void*) -> void* {
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!done.load() && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+    EXPECT_TRUE(done.load());
+    return nullptr;
+  });
+  Signal::listen("rankingOwnerDone", [&](void*, void*, void*) -> void* { done = true; return nullptr; });
+  EXPECT_EQ(expected, run(any, -1));
+  Signal::unlisten("rankingStreamStart");
+  Signal::unlisten("rankingOwnerDone");
+  EXPECT_GT(fanoutPublishedStreams.load(), published);
+  EXPECT_EQ(fanoutRankingStreamsOpened.load(), opened);
+
+  Signal::listen("rankingStreamOpened", [](void*, void*, void*) -> void* { throw RequestError("ranking stream failed"); });
+  EXPECT_FALSE(run(any, -1));
+  Signal::unlisten("rankingStreamOpened");
+  EXPECT_EQ(expected, run(any, -1));
+
+  std::stop_source stop;
+  Signal::listen("rankingStreamStart", [&](void*, void*, void*) -> void* { stop.request_stop(); return nullptr; });
+  EXPECT_FALSE(run(any, -1, stop.get_token()));
+  Signal::unlisten("rankingStreamStart");
+  EXPECT_EQ(expected, run(any, -1));
+
+  auto deleted = helper.deleteByIds({"3", "4096", "8191", "16384"}, UpdateMessage::COMMIT);
+  ASSERT_TRUE(deleted.success);
+  compare();
 }
 
 // A failure elsewhere in the request drops the unstarted ranges of a split

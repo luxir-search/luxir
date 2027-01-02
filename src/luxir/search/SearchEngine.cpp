@@ -277,7 +277,7 @@ void SearchEngine::runBody(SearchRequest& req) {
       LOG_TRACE("SearchRequest: waiting for task group to finish for req={}", (void*)&req);
       wait();
       LOG_TRACE("SearchRequest: DONE! will call reply next. req={}", (void*)&req);
-      if (req.tg->getPolicy() == FanoutPolicy::ADAPTIVE && req.tg->published()) {
+      if (req.tg->getPolicy() == FanoutPolicy::ADAPTIVE && req.tg->treeHasPublished()) {
         fanoutParallelSearches.fetch_add(1, std::memory_order_relaxed);
       }
     }

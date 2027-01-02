@@ -2595,6 +2595,13 @@ public:
         exactSource(std::move(exactSource)), rescoring(needsRescoring()),
         trustCanonical(bulk.supportsExactCandidateScoring()), held(startHolding()) {}
 
+  // Between runs: other walks of the same search rank against this floor from here on.
+  void shareFloor(MaxScoreAccumulator& shared) {
+    assert(accumulator == nullptr && !held.holding);
+    accumulator = &shared;
+    shared.accumulate(collector.minCompetitiveVal);
+  }
+
   // END or a resume at or beyond end finishes this range. After a bounded
   // run, the next range may begin at end even if the scorer looked past it.
   LUXIR_INLINE void run(int32_t begin, int32_t end) {

@@ -108,6 +108,10 @@ every core busy even when work is skewed.
   not depend on the schedule, so neither do floating-point results. A count
   splits only if each range can afford a scorer of its own (terms, phrases
   and boolean queries over them, without filter cache entries).
+  Ranking by score takes the same ranges for terms and boolean queries over
+  them: each thread has a scorer and a heap of its own, all skip what cannot
+  reach the best floor that any of them has found, and the heaps are merged at
+  the end. Scores and ties come out as on one thread.
 - **Indexing** is a flow-graph pipeline: document processing, inversion,
   segment flushing, merging, and commit sequencing are independent stages.
   Ingest never waits behind a merge, and a commit does not stop the world.

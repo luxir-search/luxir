@@ -3219,7 +3219,7 @@ Background checksum scrub of published snapshot files. A mismatch also makes its
 
 ### luxir.SearchFanoutStats
 
-What the adaptive segment fan-out (max\_parallel 0) decided, process-wide. An evaluation is a fan-out point that had earned a grain of inline time and priced the children still to run; a search can evaluate several times, and can publish at one evaluation and be refused at a later one. Each evaluation that returns normally records one outcome, so published and the four refusals sum to those evaluations. Load means this process's recent search and indexing work, not host CPU usage. Searches with max\_parallel 1, -1 or -2 are not counted.
+What the adaptive segment fan-out (max\_parallel 0) decided, process-wide. An evaluation is a fan-out point that had earned a grain of inline time and priced the children still to run; a search can evaluate several times, and can publish at one evaluation and be refused at a later one. Each evaluation that returns normally records one outcome, so published and the four refusals sum to those evaluations. Load means this process's recent search and indexing work, not host CPU usage. The decision counters cover adaptive evaluations.
 
 [Source](../../protos/luxir_types.proto)
 
@@ -3232,6 +3232,10 @@ What the adaptive segment fan-out (max\_parallel 0) decided, process-wide. An ev
 | <a id="field-luxir.searchfanoutstats.capped"></a>[`capped`](#field-luxir.searchfanoutstats.capped) | 5 | `uint64` | singular | The planner found a split at the grain and physical cores were idle, but it found none within the number of shares those idle cores allow. |
 | <a id="field-luxir.searchfanoutstats.siblings_only"></a>[`siblings_only`](#field-luxir.searchfanoutstats.siblings_only) | 6 | `uint64` | singular | The planner found a split at the grain, but only SMT siblings were idle: either search.fanout-sibling-grain-us is -1, or it found none under the sibling grain and the number of idle siblings. |
 | <a id="field-luxir.searchfanoutstats.saturated"></a>[`saturated`](#field-luxir.searchfanoutstats.saturated) | 7 | `uint64` | singular | The planner found a split at the grain, but the load signal found no idle logical CPU. |
+| <a id="field-luxir.searchfanoutstats.streams"></a>[`streams`](#field-luxir.searchfanoutstats.streams) | 8 | `uint64` | singular | Published claiming streams, including max\_parallel -1. |
+| <a id="field-luxir.searchfanoutstats.ranking_streams_opened"></a>[`ranking_streams_opened`](#field-luxir.searchfanoutstats.ranking_streams_opened) | 9 | `uint64` | singular |  |
+| <a id="field-luxir.searchfanoutstats.count_streams_opened"></a>[`count_streams_opened`](#field-luxir.searchfanoutstats.count_streams_opened) | 10 | `uint64` | singular |  |
+| <a id="field-luxir.searchfanoutstats.ranking_vetoes"></a>[`ranking_vetoes`](#field-luxir.searchfanoutstats.ranking_vetoes) | 11 | `uint64` | singular | Large score-window walks whose source or collector required one stream. |
 
 <a id="message-luxir.searchop"></a>
 

@@ -113,6 +113,14 @@ void service(Renderer& r, const api::ServiceStats& s) {
                                 {"siblings_only", f.siblings_only}, {"saturated", f.saturated}})
     r.counter("luxir_search_fanout_decisions_total", fanoutDecisions, (double)count, PrometheusText::label("outcome", outcome));
   r.counter("luxir_search_fanout_shares_total", "Fan-out shares submitted by adaptive evaluations.", (double)f.shares);
+  r.counter("luxir_search_fanout_streams_total", "Published claiming streams.", (double)f.streams);
+  constexpr std::string_view opened = "Published streams that opened a scorer, by operation.";
+  r.counter("luxir_search_fanout_streams_opened_total", opened, (double)f.ranking_streams_opened,
+            PrometheusText::label("operation", "ranking"));
+  r.counter("luxir_search_fanout_streams_opened_total", opened, (double)f.count_streams_opened,
+            PrometheusText::label("operation", "count"));
+  r.counter("luxir_search_fanout_ranking_vetoes_total", "Large score-window walks that required one stream.",
+            (double)f.ranking_vetoes);
   const auto& scheduling = s.search_scheduling;
   constexpr std::string_view placed = "Searches over HTTP and gRPC, by where they ran.";
   for (auto [place, count] : {std::pair{"receiver", scheduling.receiver}, {"light", scheduling.light}, {"queue", scheduling.queued}})

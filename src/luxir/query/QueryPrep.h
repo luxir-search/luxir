@@ -17,6 +17,7 @@
 #include "WindowFillBulkScorer.h"
 #include "luxir/search/DocSet.h"
 #include "luxir/store/ReadScopeBinding.h"
+#include "luxir/util/thread.h"
 
 namespace luxir::QueryPrep {
 
@@ -57,6 +58,23 @@ struct MatchCounter {
   BulkScorer* bulk = nullptr;
   Query::Scorer* scorer = nullptr;
 };
+
+int32_t segmentParts(const FanoutScope* tg, int32_t maxDoc);
+
+// Fan-out starts at the last child, so reverse the indices to walk docs forward.
+inline std::pair<int32_t, int32_t> segmentPartRange(int32_t maxDoc, int32_t parts, size_t begin, size_t end) {
+  return {DomainPart{parts - (int32_t)end, parts}.docs(maxDoc).first,
+          DomainPart{parts - (int32_t)begin - 1, parts}.docs(maxDoc).second};
+}
+
+inline void runSegmentParts(FanoutScope& parent, int32_t parts, FanoutKind kind,
+                            FanoutSize size, auto& makeTask, uint64_t minGrainNs = 0) {
+  auto scope = parent.child(false, minGrainNs);
+  task_group_fanout(&scope, (size_t)parts, kind, [size](size_t) { return size; }, makeTask);
+  scope.join();
+  // Cancellation of the enclosing task can drop ranges even when join succeeds.
+  pollReadRequest();
+}
 
 // The document ranges countMatches splits a count into: 1, or at least 3.
 // `pull` counts with a pull scorer.

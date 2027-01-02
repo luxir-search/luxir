@@ -46,14 +46,20 @@ int64_t countSegment(MemPool& pool, Query::ScorerSupplier& supplier, const Query
       : countMatchesInRange(scorer, domain, 0, maxDoc, builder);
 }
 
+int32_t segmentParts(const FanoutScope* tg, int32_t maxDoc) {
+  if (!fanoutCallerStartsAtBack(tg) || maxDoc / 3 < segmentPartDocs) return 1;
+  return maxDoc / segmentPartDocs;
+}
+
 int32_t countParts(FanoutScope* tg, Query::Weight* weight, IndexReader::Segment& segment, int64_t cost,
                    bool pull, DocSet* filter) {
   int32_t maxDoc = segment.maxDoc();
-  if (weight == nullptr || !fanoutCallerStartsAtBack(tg) || maxDoc / 3 < segmentPartDocs
+  int32_t parts = segmentParts(tg, maxDoc);
+  if (parts == 1 || weight == nullptr
       || cost <= DocSetBuilder::arrayLimitFor(maxDoc) || !weight->reopensCheaply()) return 1;
   // A selective filter leads a pull; ranges would verify what it rejects.
   if (pull && filter && filter->card() < maxDoc / 2) return 1;
-  return maxDoc / segmentPartDocs;
+  return parts;
 }
 
 namespace {
@@ -66,13 +72,10 @@ struct CountParts {
   DocSetBuilder* builder;
   const Query::ScorerSupplier::BulkScorerContext& context;
   int32_t parts;
-  FanoutScope& scope;
   std::atomic<int64_t>& total;
 
-  // Parts are listed last first: the caller starts at the last child, and
-  // every thread then reads its scorer forward.
-  void run(MatchCounter& counter, size_t child, DocSetBuilder* out) const {
-    auto [begin, end] = DomainPart{(int32_t)(parts - 1 - child), parts}.docs(segment.maxDoc());
+  void run(MatchCounter& counter, size_t first, size_t last, DocSetBuilder* out) const {
+    auto [begin, end] = segmentPartRange(segment.maxDoc(), parts, first, last);
     int64_t count = counter.bulk ? countMatchesInRange(counter.bulk, filter, begin, end, out)
         : countMatchesInRange(counter.scorer, filter, begin, end, out);
     total.fetch_add(count, std::memory_order_relaxed);
@@ -93,21 +96,32 @@ struct CountParts {
     return {.scorer = scorer};
   }
 
-  auto operator()(size_t child) {
-    return [this, child] {
-      if (!builder) return run(own, child, nullptr);
-      auto out = DocSetBuilder::range(*builder);
-      run(own, child, &out);
-    };
+  void range(size_t begin, size_t end) {
+    if (!builder) return run(own, begin, end, nullptr);
+    auto out = DocSetBuilder::range(*builder);
+    run(own, begin, end, &out);
   }
 
-  auto share(size_t begin, size_t end) {
-    return [*this, begin, end] {
-      auto guard = MemPool::threadLocalPoolGuard();
-      auto counter = reopen(guard.pool());
-      std::optional<DocSetBuilder> out;
-      if (builder) out.emplace(DocSetBuilder::range(*builder));
-      for (size_t child = end; child-- > begin && !scope.canceled();) run(counter, child, out ? &*out : nullptr);
+  auto stream(FanoutClaim claim) {
+    return [this, claim] {
+      auto child = claim();
+      if (!child) return;
+      auto count = [&](MatchCounter& counter) {
+        std::optional<DocSetBuilder> out;
+        if (builder) out.emplace(DocSetBuilder::range(*builder));
+        do {
+          run(counter, *child, *child + 1, out ? &*out : nullptr);
+          child = claim();
+        } while (child);
+      };
+      if (claim.index() == 0) {
+        count(own);
+      } else {
+        auto guard = MemPool::threadLocalPoolGuard();
+        auto counter = reopen(guard.pool());
+        fanoutCountStreamsOpened.fetch_add(1, std::memory_order_relaxed);
+        count(counter);
+      }
     };
   }
 };
@@ -124,16 +138,10 @@ int64_t countMatches(FanoutScope* tg, Query::Weight* weight, IndexReader::Segmen
   }
   if (builder) builder->beginRanges();
   std::atomic<int64_t> total{0};
-  FanoutScope scope = tg->child();
-  CountParts makeTask{*weight, segment, own, filter, builder, context, parts, scope, total};
+  CountParts makeTask{*weight, segment, own, filter, builder, context, parts, total};
   // What a share spends on a scorer of its own, in documents.
   constexpr uint64_t REOPEN_DOCS = 1 << 14;
-  task_group_fanout(&scope, (size_t)parts, FanoutKind::EXHAUSTIVE,
-      [](size_t) { return FanoutSize{(uint64_t)segmentPartDocs, REOPEN_DOCS}; }, makeTask);
-  scope.join();
-  // If the enclosing task was cancelled, ranges were dropped and join() did not
-  // throw. Callers remember the total, so a partial one must not be returned.
-  pollReadRequest();
+  runSegmentParts(*tg, parts, FanoutKind::EXHAUSTIVE, {(uint64_t)segmentPartDocs, REOPEN_DOCS}, makeTask);
   if (builder) builder->finishRanges((int32_t)total.load());
   return total;
 }

@@ -3038,8 +3038,8 @@ message SearchSchedulingStats {
 // can publish at one evaluation and be refused at a later one. Each evaluation
 // that returns normally records one outcome, so published and the four
 // refusals sum to those evaluations. Load means this process's recent search
-// and indexing work, not host CPU usage. Searches with max_parallel 1, -1 or
-// -2 are not counted.
+// and indexing work, not host CPU usage. The decision counters cover adaptive
+// evaluations.
 message SearchFanoutStats {
   // Adaptive searches that published at least one share and completed their
   // body without error. Its rate over the rate of all searches (search ok +
@@ -3064,6 +3064,12 @@ message SearchFanoutStats {
   // The planner found a split at the grain, but the load signal found no idle
   // logical CPU.
   uint64 saturated = 7;
+  // Published claiming streams, including max_parallel -1.
+  uint64 streams = 8;
+  uint64 ranking_streams_opened = 9;
+  uint64 count_streams_opened = 10;
+  // Large score-window walks whose source or collector required one stream.
+  uint64 ranking_vetoes = 11;
 }
 
 // This process, its data filesystem and its cgroup. Collectors that read their

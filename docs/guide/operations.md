@@ -1946,8 +1946,8 @@ option changes `max_parallel: -1`.
 
 `service.search_fanout` in `/_stats` (and the matching Prometheus series)
 reports what the adaptive fan-out (`max_parallel: 0`) decided. Searches with
-`max_parallel` `1`, `-1` or `-2` are not counted. The counters are
-process-wide.
+`max_parallel` `1`, `-1` or `-2` are not counted, except that the counters of
+streams include `-1`. The counters are process-wide.
 
 | Field | Prometheus series | Meaning |
 | --- | --- | --- |
@@ -1958,6 +1958,15 @@ process-wide.
 | `capped` | `luxir_search_fanout_decisions_total{outcome="capped"}` | The planner found a split at the grain and physical cores were idle, but it found none within the number of shares those cores allow. |
 | `siblings_only` | `luxir_search_fanout_decisions_total{outcome="siblings_only"}` | The planner found a split at the grain, but only SMT siblings were idle: the sibling grain is `-1`, or it found none under the sibling grain and the number of idle siblings. |
 | `saturated` | `luxir_search_fanout_decisions_total{outcome="saturated"}` | The planner found a split at the grain, but no logical CPU was idle. |
+| `streams` | `luxir_search_fanout_streams_total` | Streams submitted to rank or count parts of one large segment, excluding the caller's. |
+| `ranking_streams_opened`, `count_streams_opened` | `luxir_search_fanout_streams_opened_total{operation="ranking"}`, `{operation="count"}` | Streams that still found a part to take and opened a scorer for it. |
+| `ranking_vetoes` | `luxir_search_fanout_ranking_vetoes_total` | Rankings of a large segment that had to stay on one thread because of the query or of what the request asks for. Load was not read. |
+
+A large segment is divided into parts of 131,072 documents. The thread that
+ranks or counts it goes through them from the start. Once it has earned its
+grain and idle cores are found, streams on other threads take the next parts
+from the same list until none is left. Ranking needs at least 150 us of work
+for that, or the grain if it is larger.
 
 An evaluation is one point where a fan-out had earned a grain of inline time
 and priced the children still to run. A search can evaluate several times, and

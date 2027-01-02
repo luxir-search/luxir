@@ -889,6 +889,10 @@ struct SearchFanoutStats {
   uint64_t capped = 0;
   uint64_t siblings_only = 0;
   uint64_t saturated = 0;
+  uint64_t streams = 0;
+  uint64_t ranking_streams_opened = 0;
+  uint64_t count_streams_opened = 0;
+  uint64_t ranking_vetoes = 0;
 };
 struct SearchSchedulingStats {
   uint64_t receiver = 0;
