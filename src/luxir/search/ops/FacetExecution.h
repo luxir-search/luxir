@@ -58,6 +58,9 @@ struct SelectedFacetBucket {
   FacetOwnerSlot owner;
   FacetOutputSlot output;
   FacetBucketFlags flags = FacetBucketFlags::NONE;
+  // False when count is not of documents (distinct groups): the bucket may
+  // then hold any number of them.
+  bool countBoundsDocs = true;
 };
 
 // One concrete parent source offered to result children. The selected bucket
@@ -138,6 +141,16 @@ inline constexpr size_t FACET_BUCKET_PARALLEL_DOMAIN_BYTES = 4 * FACET_BUCKET_DO
 inline size_t facetBucketDomainBytes(int32_t maxDoc) {
   constexpr size_t BUILDER_FIXED_BYTES = 128;
   return (size_t)(((uint64_t)maxDoc + 63) / 64) * 8 + BUILDER_FIXED_BYTES;
+}
+
+// The same for a selected bucket, which holds at most its count in documents
+// unless that counts groups. A builder grows a doc array before it promotes to
+// a bitset (domainBytes, the above).
+template <typename Key>
+size_t facetBucketDomainBytes(size_t domainBytes, const SelectedFacetBucket<Key>& bucket) {
+  if (!bucket.countBoundsDocs) return domainBytes;
+  return std::min(domainBytes, saturatingAdd(
+      saturatingMultiply((size_t)std::max<int64_t>(0, bucket.count), 8), 128));
 }
 
 // Set by a parallel bucket task for the producer calls it makes on its own
@@ -400,17 +413,16 @@ public:
 
     // A joint producer's chunk is this task's share of the budget, priced at
     // a bitset per bucket; any other producer holds one domain at a time. A
-    // builder grows a doc array before it promotes to a bitset, and a bucket
-    // holds at most its count in any segment, so the charge prices each
-    // bucket at the smaller of the two, over the task's widest range.
+    // builder grows a doc array before it promotes to a bitset, so the charge
+    // prices each bucket at what it can hold (facetBucketDomainBytes), over
+    // the task's widest range.
     size_t taskBytes = domainBytes;
     if (joint) {
       size_t chunk = std::max<size_t>(1, std::min(budget / concurrent, serialChunk) / domainBytes);
       taskBytes = std::min(widest, chunk) * domainBytes;
     }
     auto bucketBytes = [&](const SelectedFacetBucket<Key>& bucket) {
-      return std::min(domainBytes, saturatingAdd(
-          saturatingMultiply((size_t)std::max<int64_t>(0, bucket.count), 8), 128));
+      return facetBucketDomainBytes(domainBytes, bucket);
     };
     size_t chargedBytes = 0;
     for (size_t t = 0; t < tasks; t++) {
@@ -504,6 +516,22 @@ public:
     return true;
   }
 
+  // The end of the run of buckets from begin that one pass of a segment
+  // builds within limit, at least one bucket; bytes is the run's price.
+  template <typename Key>
+  static size_t facetBucketPassEnd(std::span<const SelectedFacetBucket<Key>> block,
+      size_t begin, size_t domainBytes, size_t limit, size_t& bytes) {
+    size_t end = begin;
+    bytes = 0;
+    while (end < block.size()) {
+      size_t next = facetBucketDomainBytes(domainBytes, block[end]);
+      if (end != begin && bytes + next > limit) break;
+      bytes += next;
+      end++;
+    }
+    return end;
+  }
+
   // Feeds one non-structural block of a joint producer whose children take any
   // schedule. A task per segment (or group of segments) builds the block's
   // domains in as few column passes as its share of the domain budget allows,
@@ -513,10 +541,9 @@ public:
   //
   // A task joins a pass's feeds before it builds the next, so it holds one
   // pass at a time and the tasks together stay within the reserved bytes. A
-  // builder grows a doc array before it promotes to a bitset, and a bucket
-  // holds at most its count in any segment: a pass is priced at the smaller of
-  // the two per bucket. A share fits the serial loop's chunk, so a segment
-  // takes no more passes than it would serially.
+  // pass is priced by its buckets' counts (facetBucketDomainBytes). A share
+  // fits the serial loop's chunk, so a segment takes no more passes than it
+  // would serially.
   // Returns false, having done nothing, without work or room for two tasks.
   template <typename Key, typename DomainSource>
   static bool executeJointSegments(
@@ -544,16 +571,14 @@ public:
       size_t remaining = tracker.ceiling() - std::min(tracker.ceiling(), tracker.bytes());
       available = std::min(available, (remaining - std::min(remaining, blockStateBytes)) / 2);
     }
-    auto bucketBytes = [&](size_t bucket, size_t domainBytes) {
-      return std::min(domainBytes, saturatingAdd(
-          saturatingMultiply((size_t)std::max<int64_t>(0, block[bucket].count), 8), 128));
-    };
     size_t largest = 0;
     for (auto& segment : segments) {
       largest = std::max(largest, facetBucketDomainBytes(segment.maxDoc()));
     }
     size_t blockBytes = 0;
-    for (size_t i = 0; i < buckets; i++) blockBytes = saturatingAdd(blockBytes, bucketBytes(i, largest));
+    for (const auto& bucket : block) {
+      blockBytes = saturatingAdd(blockBytes, facetBucketDomainBytes(largest, bucket));
+    }
     size_t need = std::min(blockBytes, std::max(largest, FACET_BUCKET_DOMAIN_BYTES));
     size_t tasks = std::min(segments.size(), available / need);
     if (tasks < 2) return false;
@@ -577,26 +602,18 @@ public:
     }
     for (auto& group : groups) std::ranges::sort(group);
 
-    // The end of the run of buckets from begin that one pass builds.
-    auto passEnd = [&](size_t begin, size_t domainBytes, size_t& bytes) {
-      size_t end = begin;
-      bytes = 0;
-      while (end < buckets) {
-        size_t next = bucketBytes(end, domainBytes);
-        if (end != begin && bytes + next > share) break;
-        bytes += next;
-        end++;
-      }
-      return end;
-    };
     // With many buckets a share may take more passes than executeJointBlock,
     // whose waves hold half of the available bytes each. A wave of one piece
     // builds while the one before is fed, so two passes run at a time there,
     // and one per task here: keep to the waves unless that makes up for it.
-    size_t passes = 0, unusedBytes;
-    for (size_t begin = 0; begin < buckets; passes++) begin = passEnd(begin, largest, unusedBytes);
-    size_t perWave = std::max<size_t>(1, available / 2 / largest);
-    size_t wavePasses = (buckets + perWave - 1) / perWave;
+    auto countPasses = [&](size_t limit) {
+      size_t passes = 0, bytes;
+      for (size_t begin = 0; begin < buckets; passes++) {
+        begin = facetBucketPassEnd(block, begin, largest, limit, bytes);
+      }
+      return passes;
+    };
+    size_t passes = countPasses(share), wavePasses = countPasses(available / 2);
     if (passes > wavePasses && passes * 2 >= wavePasses * std::min(tasks, width)) return false;
     size_t reserved = 0;
     for (const auto& group : groups) {
@@ -604,7 +621,7 @@ public:
       for (size_t segnum : group) {
         size_t domainBytes = facetBucketDomainBytes(segments[segnum].maxDoc()), bytes;
         for (size_t begin = 0; begin < buckets;) {
-          begin = passEnd(begin, domainBytes, bytes);
+          begin = facetBucketPassEnd(block, begin, domainBytes, share, bytes);
           widest = std::max(widest, bytes);
         }
       }
@@ -692,7 +709,7 @@ public:
                 size_t domainBytes = facetBucketDomainBytes(segments[segnum].maxDoc()), bytes;
                 for (size_t begin = 0; begin < buckets;) {
                   if (scope.canceled()) return;
-                  size_t end = passEnd(begin, domainBytes, bytes);
+                  size_t end = facetBucketPassEnd(block, begin, domainBytes, share, bytes);
                   if (!runPass(segnum, begin, end)) return;
                   begin = end;
                 }
@@ -722,11 +739,12 @@ public:
   // distinct bindings run on the same segment at once, as BUCKETS allows.
   //
   // The waves in flight (two when building overlaps feeding, else one) are
-  // priced at a bitset per bucket and reserved from the request before
-  // anything is built, within FACET_BUCKET_PARALLEL_DOMAIN_BYTES and half of
-  // the request's memory left after the block's binding state. A piece is
-  // never narrower than the serial loop's chunk, so the block makes no more
-  // column passes than the serial loop; a wider reservation makes fewer.
+  // priced by their buckets' counts (facetBucketDomainBytes) and reserved
+  // from the request before anything is built, within
+  // FACET_BUCKET_PARALLEL_DOMAIN_BYTES and half of the request's memory left
+  // after the block's binding state. A piece is never narrower than the serial
+  // loop's chunk, so the block makes no more column passes than the serial
+  // loop; a wider reservation or smaller buckets make fewer.
   // Returns false, having done nothing, when the work does not support two
   // tasks or the request has no room for the serial loop's chunk.
   template <typename Key, typename DomainSource>
@@ -786,13 +804,12 @@ public:
       uint64_t docs = std::max<uint64_t>(1, fanoutDomainUnits(segments[segnum],
           input.empty() ? DomainHandle() : input[segnum]));
       blockDocs = saturatingAdd(blockDocs, docs);
-      // As few passes as fit a wave, over runs of equal width.
-      size_t most = std::max<size_t>(1, waveBytes / domainBytes);
-      size_t passes = (buckets + most - 1) / most;
-      size_t each = (buckets + passes - 1) / passes;
-      for (size_t begin = 0; begin < buckets; begin += each) {
-        size_t end = std::min(buckets, begin + each);
-        pieces.push_back({segnum, begin, end, (end - begin) * domainBytes, docs});
+      // As few passes as fit a wave.
+      for (size_t begin = 0; begin < buckets;) {
+        size_t bytes;
+        size_t end = facetBucketPassEnd(block, begin, domainBytes, waveBytes, bytes);
+        pieces.push_back({segnum, begin, end, bytes, docs});
+        begin = end;
       }
     }
     // Consecutive pieces within the wave bytes, and no more than build at
@@ -857,7 +874,9 @@ public:
       const Piece& piece = pieces[p];
       auto& domains = built[p];
       domains.resize(piece.end - piece.begin);
-      FacetBucketTaskScope task(piece.bytes, true);
+      // The producer chunks by bitsets: admit the whole piece.
+      FacetBucketTaskScope task(
+          domains.size() * facetBucketDomainBytes(segments[piece.segnum].maxDoc()), true);
       [[maybe_unused]] size_t fed = 0;
       bucketDomains(piece.segnum, block.subspan(piece.begin, piece.end - piece.begin),
           FacetBucketFeed([&](size_t bucket, DomainHandle domain) {
