@@ -657,15 +657,12 @@ TEST_F(FieldVariantsQueryTest, exactVariablesAndExplainDoNotMutateInput) {
                           "author:=$values", "author:=($one, 'George R.R. Martin')"}) {
     auto req = localReq(helper.getSearchEngine());
     auto& top = req->collection("main").topDocs("q").exprQuery(expression).fields({"id"}).limit(-1);
-    auto& query = std::get<api::ExprQuery>(top.rawQuery().kind);
-    auto* vars = api::build::allocArray(query.vars, 2, req->mr);
-    auto* values = api::build::allocMessage<api::Val>(req->mr);
-    auto& strings = values->kind.emplace<api::ArrStr>();
+    api::Val values;
+    auto& strings = values.kind.emplace<api::ArrStr>();
     auto* data = api::build::allocArray(strings.v, 2, req->mr);
     data[0] = "Ursula K. Le Guin";
     data[1] = "George R.R. Martin";
-    vars[0] = {"values", values};
-    vars[1] = {"one", qb::valStr(req->mr, "Ursula K. Le Guin")};
+    req->var("values", values).var("one", {.kind = std::string_view("Ursula K. Le Guin")});
     auto notes = helper.getSearchEngine().explain(req->rawRequest(), {});
     EXPECT_TRUE(std::ranges::contains(notes, std::string("q: author -> author__s")));
     ASSERT_TRUE(std::holds_alternative<api::ExprQuery>(top.rawQuery().kind));

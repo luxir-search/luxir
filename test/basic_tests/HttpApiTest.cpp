@@ -3460,6 +3460,32 @@ TEST_F(HttpApiTest, searchUrlQueryIsJsonStringValue) {
   EXPECT_FALSE(td.contains("limit"));
 }
 
+TEST_F(HttpApiTest, searchUrlVars) {
+  helper.indexAll(std::array{
+    flatdoc("id", std::string("v1"), "title_w", std::string("dune messiah")),
+    flatdoc("id", std::string("v2"), "title_w", std::string("other")),
+  }, UpdateMessage::COMMIT);
+
+  // q is vars.q; the last one of a name counts and replaces the body's.
+  auto echo = httpRequest(port(), http::verb::post,
+      "/collections/main/_search?explain=request&vars.max=4&q=first&other=1&vars.q=%24max+%22&vars.max=5",
+      R"({"query":"title_w:$q","vars":{"q":"body","w":2}})");
+  ASSERT_EQ(200, echo.result_int()) << echo.body();
+  glz::generic_i64 root;
+  ASSERT_FALSE(glz::read_json(root, echo.body())) << echo.body();
+  EXPECT_EQ(3u, root["vars"].size());
+  EXPECT_EQ(2, *root["vars"]["w"].get_if<int64_t>());
+  EXPECT_EQ("5", *root["vars"]["max"].get_if<std::string>());
+  EXPECT_EQ("$max \"", *root["vars"]["q"].get_if<std::string>());
+  EXPECT_FALSE(echo.body().contains("\"body\"")) << echo.body();
+
+  auto found = httpRequest(port(), http::verb::get,
+      "/collections/main/_search?query=simple_query(%24q,fields=%5Btitle_w%5D)&q=dune&fields=id");
+  ASSERT_EQ(200, found.result_int()) << found.body();
+  EXPECT_TRUE(found.body().contains("v1")) << found.body();
+  EXPECT_FALSE(found.body().contains("v2")) << found.body();
+}
+
 TEST_F(HttpApiTest, searchUrlFieldsGrammar) {
   auto repeated = httpRequest(port(), http::verb::post,
       "/collections/main/_search?explain=request&fields=bad%2C%2C&fields=id%2Ctitle_s",

@@ -431,8 +431,8 @@ P::SearchRequest buildSortExpressionRequest(std::pmr::memory_resource& mr) {
   P::SortSpec* topSort = B::allocArray(top.sort, 1, mr);
   topSort[0].expr = B::arenaStr(mr, "add(price_i,$factor)");
   topSort[0].dir = P::SortSpec_::SortDir::DESC;
-  P::Val* factor = B::mapSlot<P::Val>(topSort[0].vars, 1, "factor", mr);
-  factor->kind = 2.5;
+  B::mapSlot<P::Val>(request.vars, 2, "factor", mr)->kind = 2.5;
+  B::mapSlot<P::Val>(request.vars, 2, "tie", mr)->kind = int64_t{7};
 
   P::SearchOp* facetOp = B::mapSlot<P::SearchOp>(top.ops, 1, "categories", mr);
   auto& facet = facetOp->kind.emplace<P::FieldFacet>();
@@ -440,8 +440,6 @@ P::SearchRequest buildSortExpressionRequest(std::pmr::memory_resource& mr) {
   P::SortSpec* facetSort = B::allocArray(facet.sort, 1, mr);
   facetSort[0].expr = B::arenaStr(mr, "count");
   facetSort[0].dir = P::SortSpec_::SortDir::ASC;
-  P::Val* ignored = B::mapSlot<P::Val>(facetSort[0].vars, 1, "tie", mr);
-  ignored->kind = int64_t{7};
   return request;
 }
 
@@ -452,7 +450,7 @@ void verifySortExpressionRequest(const P::SearchRequest& request) {
   ASSERT_NE(top, nullptr);
   ASSERT_EQ(1, top->sort.size());
   EXPECT_EQ("add(price_i,$factor)", top->sort[0].expr);
-  const auto* factorView = top->sort[0].vars.find("factor");
+  const auto* factorView = request.vars.find("factor");
   ASSERT_NE(factorView, nullptr);
   EXPECT_DOUBLE_EQ(2.5, std::get<double>((**factorView).kind));
 
@@ -462,7 +460,7 @@ void verifySortExpressionRequest(const P::SearchRequest& request) {
   ASSERT_NE(facet, nullptr);
   ASSERT_EQ(1, facet->sort.size());
   EXPECT_EQ("count", facet->sort[0].expr);
-  const auto* tieView = facet->sort[0].vars.find("tie");
+  const auto* tieView = request.vars.find("tie");
   ASSERT_NE(tieView, nullptr);
   EXPECT_EQ(7, std::get<int64_t>((**tieView).kind));
 }

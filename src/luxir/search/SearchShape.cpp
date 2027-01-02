@@ -158,6 +158,7 @@ public:
     addName(tenant);
     addName(request.collection);
     addMember(request.ops, "ops");
+    addMember(request.vars, "vars");
     add(request.flags & request.flags_set);
     add((uint64_t)request.profile);
     add((uint64_t)request.response_format);

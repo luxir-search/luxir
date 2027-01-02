@@ -45,11 +45,8 @@ TEST_F(ValueExprSortTest, directionsMissingLastDefAndVariable) {
     auto req = localReq(luxirNode->getSearchEngine());
     req->collection("main");
     auto& top = req->topDocs("q").allQuery().limit(10).fields({"id_s"});
-    if (fallback) {
-      qb::sortVar(top, expression, "fallback", *fallback, direction);
-    } else {
-      qb::sort(top, expression, direction);
-    }
+    qb::sort(top, expression, direction);
+    if (fallback) req->var("fallback", {.kind = *fallback});
     req->execute(false);
     EXPECT_TRUE(req->ok()) << req->errorMsg();
     return ids(*req);

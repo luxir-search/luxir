@@ -97,8 +97,7 @@ protected:
 
   ValueProgram* parse(std::string_view expression) {
     ValueExprOptions options{helper.collection().getSchema().get(), {}};
-    options.vars = api::map_view<std::string_view, ::hpp_proto::indirect_view<api::Val>>(
-        std::span(varPairs.data(), varPairs.size()));
+    options.vars = api::Vars(std::span(varPairs.data(), varPairs.size()));
     return ValueExprParser(options, *arena).parse(expression);
   }
 
@@ -446,7 +445,7 @@ TEST_F(ValueScriptingTest, fieldComponentsFollowTheColumnType) {
   for (auto spelling : {"params.w", "params['w']"}) {
     expectError(spelling, "Field not found");
     auto req = localReq(helper.getSearchEngine());
-    req->collection("main").expr("bad", std::string("sum(x_i) * ") + spelling, "w", int64_t{3});
+    req->collection("main").var("w", {.kind = int64_t{3}}).expr("bad", std::string("sum(x_i) * ") + spelling);
     req->execute(false);
     EXPECT_FALSE(req->ok());
   }
@@ -1003,7 +1002,8 @@ TEST_F(ValueScriptingTest, bucketExpressionsTakeTheMathAndBitFunctions) {
   root.expr("clamped", "clamp(sum(x_i), 0, 5)");
   root.expr("int", "to_int(sum(v_d))");
   root.expr("tau", "pi() * 2 + sum(x_i) * 0");
-  root.expr("weighted", "sum(x_i) * $w", "w", int64_t{3});
+  root.expr("weighted", "sum(x_i) * $w");
+  req->var("w", {.kind = int64_t{3}});
   req->execute(-1);
   ASSERT_TRUE(req->ok()) << req->errorMsg();
   // sum(x_i) = 2 - 1 + 7 + 0 = 8; sum(v_d) = 140.5.

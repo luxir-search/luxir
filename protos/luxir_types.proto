@@ -88,6 +88,14 @@ message SearchRequest {
   // disable_common_grams (bit 5) flag evaluates phrases from individual word
   // positions. It is useful for comparing both execution paths on one index.
   uint64 flags_set = 12;
+
+  // Values that every expression of the request can read as $name: queries,
+  // filters, sorts and aggregates, at any depth. They are bound as VALUES
+  // (never re-parsed as syntax), so end-user input is safe to pass through:
+  // {"query": "simple_query($input, fields=[title])", "vars": {"input": ...}}.
+  // A name that no expression reads is ignored; reading one that is not here
+  // is an error.
+  map<string, Val> vars = 13;
 }
 
 enum ResponseFormat {
@@ -144,7 +152,6 @@ message PluginOp {
 // The operation name is the key in the enclosing ops map.
 message ExprOp {
   string expr = 1;
-  map<string, Val> vars = 2;
 }
 
 // Placement of returned document fields: dense columns (DocList.columns)
@@ -518,7 +525,6 @@ message SortSpec {
   // InstantQuery or SimpleQuery (_missing_, _typos_, _spacing_), or a numeric
   // value expression of them.
   string expr = 1;
-  map<string, Val> vars = 2;
 
   // Where documents without a sort value go: "_last" (the default) or
   // "_first" under either direction, or a literal of the sort value's type
@@ -620,7 +626,6 @@ message BoostQuery {
 message RescoreQuery {
   Query query = 1;
   string expr = 2;
-  map<string, Val> vars = 3;
 
   // Minimum rescored value. Documents whose expression output is below it do
   // not match, in scored and unscored (filter) positions alike. Compared
@@ -1181,15 +1186,10 @@ message MatchPhrasePrefixQuery {
 // prefix, term~N for fuzzy (bare ~ = auto), *:* matches everything, and the
 // function form name(main value, arg=value, ...) reaching the callable query
 // types by their JSON names (kNN and geo queries require structured
-// messages). $name references a value bound in `vars`. Unfielded bare words
+// messages). $name references a value of SearchRequest.vars. Unfielded bare words
 // are a parse error.
 message ExprQuery {
   string q = 1;  // the expression
-
-  // Values referenced from the expression as $name.  Bound as VALUES (never
-  // re-parsed as syntax), so end-user input is safe to pass through:
-  // {"q": "simple_query($input, fields=[title])", "vars": {"input": ...}}.
-  map<string, Val> vars = 2;
 }
 
 // Forgiving end-user query for raw search-box input. Malformed query text

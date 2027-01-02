@@ -86,7 +86,7 @@ for example `hour(ts, 120)`. Components belong to field paths; they do not
 apply to arbitrary expressions or let-bound names. Use `year(t)` for a
 let-bound date.
 
-Request variables use `$name` in both per-document and bucket expressions.
+The request's [variables](query-language.md#variables) are `$name` in both per-document and bucket expressions.
 `score` and `_score` denote the query score. In the `sort` of a list, `_missing_`,
 `_typos_` and `_spacing_` are its [match keys](searching.md#match-keys).
 

@@ -53,8 +53,7 @@ public:
   const api::Query* parse(std::string_view q) {
     ExprOptions opts;
     opts.schema = schema.get();
-    opts.vars = api::map_view<std::string_view, ::hpp_proto::indirect_view<api::Val>>(
-        std::span(varPairs.data(), varPairs.size()));
+    opts.vars = api::Vars(std::span(varPairs.data(), varPairs.size()));
     return parseExpr(q, opts, arena);
   }
 
@@ -492,13 +491,11 @@ TEST_F(ExprParserTest, boostFunctionForm) {
 }
 
 TEST_F(ExprParserTest, rescoreFunctionHasQueryAndValuePositions) {
-  bindVar("factor", api::Val{.kind = 2.0});
   const auto& rescore =
       asRescore(*parse("rescore(title:luxir, mul(score,$factor))"));
   ASSERT_TRUE(rescore.query.has_value());
   EXPECT_EQ("luxir", matchVal(*rescore.query));
   EXPECT_EQ("mul(score,$factor)", rescore.expr);
-  EXPECT_NE(nullptr, rescore.vars.find("factor"));
 
   const auto& named =
       asRescore(*parse("rescore(query=title:luxir, expr=add(score,count))"));

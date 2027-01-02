@@ -33,7 +33,7 @@ namespace luxir {
 
 struct AggregateExprOptions {
   Schema* schema = nullptr;
-  api::map_view<std::string_view, ::hpp_proto::indirect_view<api::Val>> vars;
+  api::Vars vars;
   std::string_view opName;
   int* nestingBudget = nullptr;
   FieldResolver* fieldResolver = nullptr;

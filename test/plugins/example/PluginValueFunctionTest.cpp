@@ -229,7 +229,7 @@ TEST_F(PluginValueFunctionTest, sortsLikeBruteForceInBothDirections) {
   EXPECT_EQ(bruteForce(rows, nearestKey, true, 0, 40), sorted(R"j("abs_diff(x_i, 17) desc")j", 40));
   EXPECT_EQ(bruteForce(rows, nearestKey, false, 300, 25), sorted(R"j("abs_diff(x_i, 17)")j", 25, 300));
   EXPECT_EQ(bruteForce(rows, nearestKey, false, 0, 30),
-            sorted(R"j({"expr":"abs_diff(x_i, $c)","vars":{"c":17}})j", 30));
+            sorted(R"j("abs_diff(x_i, $c)")j", 30, 0, R"j(,"vars":{"c":17})j"));
   // Every doc: missing values last in both directions.
   for (bool descending : {false, true}) {
     EXPECT_EQ(bruteForce(rows, nearestKey, descending, 0, rows.size()),
@@ -273,7 +273,7 @@ TEST_F(PluginValueFunctionTest, badCallsAreRequestErrors) {
   EXPECT_TRUE(has(error(R"j("abs_diff(x_i, x_i + 1)")j"), "argument 2 must be a field name, number"));
   EXPECT_TRUE(has(error(R"j("abs_diff(x_i, $nope)")j"), "undefined variable $nope"));
   EXPECT_TRUE(has(error(R"j("abs_diff(17, x_i)")j"), "argument 1 must be a field name"));
-  EXPECT_TRUE(has(error(R"j({"expr":"abs_diff(x_i, $c)","vars":{"c":"far"}})j"), "must be an integer"));
+  EXPECT_TRUE(has(error(R"j("abs_diff(x_i, $c)")j", R"j(,"vars":{"c":"far"})j"), "must be an integer"));
   EXPECT_TRUE(has(error(R"j("abs_diff(nope_xyz, 17)")j"), "nope_xyz"));
   EXPECT_TRUE(has(error(R"j("abs_diff(n_is, 17)")j"), "needs min() or max()"));
   EXPECT_TRUE(has(error(R"j({"expr":"abs_diff(x_i, 17)","mode":"sum"})j"), "cannot reduce plugin function"));
@@ -289,7 +289,7 @@ TEST_F(PluginValueFunctionTest, stringArguments) {
   auto plusFour = [](const Row& r) -> Key { return r.small + 4; };
   EXPECT_EQ(bruteForce(rows, plusFour, false, 0, 30), sorted(R"j(["label_len(small_i, 'abcd')", "_docid_"])j", 30));
   EXPECT_EQ(bruteForce(rows, plusFour, true, 0, 30),
-            sorted(R"j([{"expr":"label_len(small_i, $s)","vars":{"s":"a\"bc"},"dir":"desc"}, "_docid_"])j", 30));
+            sorted(R"j(["label_len(small_i, $s) desc", "_docid_"])j", 30, 0, R"j(,"vars":{"s":"a\"bc"})j"));
   EXPECT_EQ(bruteForce(rows, plusFour, false, 0, 30), sorted(R"j(["label_len(small_i, \"ab\\\"c\")", "_docid_"])j", 30));
   EXPECT_NE(std::string::npos, error(R"j("label_len(small_i, 3)")j").find("must be a quoted string"));
   // Strings are arguments of plugin calls only.

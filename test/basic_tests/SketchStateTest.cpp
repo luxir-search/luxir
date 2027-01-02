@@ -88,9 +88,9 @@ LocalReqHandle mergeRequest(CollectionHelper& helper, std::string_view collectio
   for (size_t i = 0; i < ops.size(); i++) {
     if (i) json += ",";
     json += "\"" + ops[i].first + R"j(":{"expr_op":{"expr":")j" + ops[i].second
-        + R"j(","vars":{"s":)j" + vars + "}}}";
+        + R"j("}})j";
   }
-  json += "}}";
+  json += R"j(},"vars":{"s":)j" + vars + "}}";
   auto req = localReq(helper.getSearchEngine());
   parseQueryRequest(json, req->rawRequest(), req->mr);
   req->collection(collection);
@@ -257,8 +257,8 @@ TEST_F(SketchStateTest, mergeFunctionsHandleNullsEmptyInputsAndBuckets) {
   // Under a facet the merge is the same constant in every bucket.
   auto facet = localReq(helper.getSearchEngine());
   parseQueryRequest(R"j({"ops":{"cats":{"field_facet":{"field":"cat_s","ops":{
-      "m":{"expr_op":{"expr":"cardinality_merge($s) + sum(n_i)","vars":{"s":")j"
-      + base64(count) + R"j("}}}}}}}})j", facet->rawRequest(), facet->mr);
+      "m":"cardinality_merge($s) + sum(n_i)"}}}},"vars":{"s":")j"
+      + base64(count) + R"j("}})j", facet->rawRequest(), facet->mr);
   facet->collection("main");
   facet->execute(-1);
   ASSERT_TRUE(facet->ok()) << facet->errorMsg();
@@ -274,18 +274,18 @@ TEST_F(SketchStateTest, mergeFunctionsHandleNullsEmptyInputsAndBuckets) {
     ASSERT_FALSE(bad->ok()) << json;
     EXPECT_NE(std::string::npos, bad->errorMsg().find(expected)) << bad->errorMsg();
   };
-  parseError(R"j({"ops":{"m":{"expr_op":{"expr":"cardinality_merge($s)","vars":{"s":"!!"}}}}})j",
+  parseError(R"j({"ops":{"m":"cardinality_merge($s)"},"vars":{"s":"!!"}})j",
              "not valid base64");
-  parseError(R"j({"ops":{"m":{"expr_op":{"expr":"cardinality_merge($s)","vars":{"s":5}}}}})j",
+  parseError(R"j({"ops":{"m":"cardinality_merge($s)"},"vars":{"s":5}})j",
              "states must be bytes");
   parseError(R"j({"ops":{"m":{"expr_op":{"expr":"cardinality_merge(n_i)"}}}})j",
              "takes its states as a $variable");
-  parseError(R"j({"ops":{"m":{"expr_op":{"expr":"percentile_merge($s, 101)","vars":{"s":[]}}}}})j",
+  parseError(R"j({"ops":{"m":"percentile_merge($s, 101)"},"vars":{"s":[]}})j",
              "percent must be finite");
-  parseError(R"j({"ops":{"m":{"expr_op":{"expr":"cardinality_merge_state($s) + 1","vars":{"s":[]}}}}})j",
+  parseError(R"j({"ops":{"m":"cardinality_merge_state($s) + 1"},"vars":{"s":[]}})j",
              "must be the whole expression");
-  parseError(R"j({"ops":{"m":{"expr_op":{"expr":"percentile_merge($s, 50)","vars":{"s":")j"
-             + base64(count) + R"j("}}}}})j", "not a percentile state");
+  parseError(R"j({"ops":{"m":"percentile_merge($s, 50)"},"vars":{"s":")j"
+             + base64(count) + R"j("}})j", "not a percentile state");
 }
 
 TEST_F(SketchStateTest, mergeMemoryIsChargedToTheRequest) {
@@ -686,15 +686,13 @@ TEST_F(SketchStateTest, statesRunBesideColumnMetricsAndUnderFacets) {
   std::string ops = R"j("ops":{"total":"sum(n_i)","values":"value_count(n_i)",
       "digest":"percentile_state(n_i)","users":"cardinality_state(user_s)",
       "exact":"cardinality(user_s, 40000)",
-      "merged":{"expr_op":{"expr":"cardinality_merge($s)","vars":{"s":")j" + base64(users) + R"j("}}},
-      "merged_state":{"expr_op":{"expr":"cardinality_merge_state($s)","vars":{"s":")j"
-      + base64(users) + R"j("}}}})j";
+      "merged":"cardinality_merge($s)","merged_state":"cardinality_merge_state($s)"})j";
   for (std::string facet : {
            R"j("field_facet":{"field":"cat_s","sort":["total desc"],)j",
            R"j("field_facet":{"field":"cat_s","mincount":0,)j",
            R"j("field_facet":{"field":"g_i","sort":["values asc"],)j",
            R"j("range_facet":{"field":"g_i","start":0,"end":3,"gap":1,)j"}) {
-    auto req = run(R"j({"ops":{"f":{)j" + facet + ops + "}}}}");
+    auto req = run(R"j({"ops":{"f":{)j" + facet + ops + R"j(}}},"vars":{"s":")j" + base64(users) + R"j("}})j");
     ASSERT_TRUE(req->ok()) << facet << ": " << req->errorMsg();
     const auto* result = opValue(*req, "f").facetResult();
     ASSERT_NE(nullptr, result) << facet;

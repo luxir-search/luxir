@@ -2962,7 +2962,7 @@ TEST_F(InstantQueryTest, tieOverTheFields) {
   for (float tie : {0.0f, 0.3f, 1.0f}) {
     for (std::string_view word : {"blade", "\"a blade\"", "stor*", "wifi~1"}) {
       auto expected = scores(run(std::format(
-          R"x({{"expr":{{"q":"dis_max(queries=[boost(title_un:{0}, boost=2), body_un:{0}], tie={1})","vars":{{}}}}}})x",
+          R"x({{"expr":{{"q":"dis_max(queries=[boost(title_un:{0}, boost=2), body_un:{0}], tie={1})"}}}})x",
           word.starts_with('"') ? "\\\"a blade\\\"" : word, tie)));
       auto actual = scores(run(std::format(R"({{"instant_query":{{"fields":["title_un^2","body_un"],"tie":{}}}}})", tie), word));
       ASSERT_EQ(expected.size(), actual.size()) << word;

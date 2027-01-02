@@ -15,6 +15,8 @@ ParseView::ParseView(Schema& schema, std::vector<std::string>* explanations,
     : fields(schema, explanations, reader ? (*reader)->path() : std::string_view{},
              reader ? reader->get() : nullptr), request(request), current(reader) {}
 
+api::Vars ParseView::vars() const { return request ? request->proto.vars : api::Vars{}; }
+
 ParseView::Scope::Scope(ParseView& view, std::string_view target)
     : view(view), previous(view.current), path(view.fields.path()) {
   auto* reader = view.request ? &view.request->pinView(target) : nullptr;

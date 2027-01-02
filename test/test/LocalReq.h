@@ -62,9 +62,6 @@ public:
   OpCursor& min(std::string_view name, std::string_view field);
   OpCursor& max(std::string_view name, std::string_view field);
   OpCursor& expr(std::string_view name, std::string_view expression);   // ExprOp leaf
-  template <typename T>
-  OpCursor& expr(std::string_view name, std::string_view expression,
-                 std::string_view varName, T value);                    // ExprOp + one var
 
   // --- configure a TopDocs/Fusion op (assert kind) ---
   OpCursor& allQuery();
@@ -195,6 +192,16 @@ public:
     return *this;
   }
   ReqProto& rawRequest() { return view; }
+  // What $name reads in the expressions of the request.
+  LocalReq& var(std::string_view name, const luxir::api::Val& value) {
+    auto old = view.vars;
+    auto* vars = build::allocArray(view.vars, old.size() + 1, mr);
+    auto* copy = arenaNew<luxir::api::Val>();
+    *copy = value;
+    if (auto* text = std::get_if<std::string_view>(&copy->kind)) *text = build::arenaStr(mr, *text);
+    *std::ranges::copy(old, vars).out = {build::arenaStr(mr, name), {copy}};
+    return *this;
+  }
   LocalReq& requestId(std::string_view id) {
     view.request_id = build::arenaStr(mr, id);
     return *this;
@@ -219,11 +226,6 @@ public:
   OpCursor& avg(std::string_view name, std::string_view field) { return rootCursor_.avg(name, field); }
   OpCursor& expr(std::string_view name, std::string_view expression) {
     return rootCursor_.expr(name, expression);
-  }
-  template <typename T>
-  OpCursor& expr(std::string_view name, std::string_view expression,
-                 std::string_view varName, T value) {
-    return rootCursor_.expr(name, expression, varName, value);
   }
   OpCursor& sum(std::string_view name, std::string_view field) { return rootCursor_.sum(name, field); }
   OpCursor& min(std::string_view name, std::string_view field) { return rootCursor_.min(name, field); }
@@ -564,20 +566,6 @@ inline OpCursor& OpCursor::expr(std::string_view name,
   req_->appendOp(*subOps_, name, sub);
   auto& expr = sub->kind.emplace<luxir::api::ExprOp>();
   expr.expr = build::arenaStr(req_->mr, expression);
-  return *this;
-}
-template <typename T>
-inline OpCursor& OpCursor::expr(std::string_view name,
-                                std::string_view expression,
-                                std::string_view varName, T value) {
-  static_assert(std::is_same_v<T, int64_t> || std::is_same_v<T, double>);
-  auto* sub = req_->arenaNew<luxir::api::SearchOp>();
-  req_->appendOp(*subOps_, name, sub);
-  auto& expr = sub->kind.emplace<luxir::api::ExprOp>();
-  expr.expr = build::arenaStr(req_->mr, expression);
-  auto* variable = build::mapSlot<luxir::api::Val>(
-      expr.vars, 1, varName, req_->mr);
-  variable->kind = value;
   return *this;
 }
 inline OpCursor& OpCursor::aggregateExpr(std::string_view name,

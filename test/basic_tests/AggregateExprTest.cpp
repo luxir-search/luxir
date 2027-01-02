@@ -321,8 +321,7 @@ TEST_F(AggregateExprTest, sharedGrammarLevelsOffsetsAndScoreRejection) {
   std::array<Pair, 2> pairs{{{"scale", {&scale}}, {"bias", {&bias}}}};
   AggregateExprOptions options{
       schema.get(),
-      api::map_view<std::string_view,
-                    ::hpp_proto::indirect_view<api::Val>>{pairs},
+      api::Vars{pairs},
       "vars"};
   AggregateProgram* variables = AggregateExprParser(options, *memory.arena).parse(
       "sum(price_i * $scale) + $bias");
@@ -640,7 +639,8 @@ TEST_F(AggregateExprTest, cardinalityFlattensValuesAndMapsGlobalOrds) {
   root.expr("computed", "cardinality(n_is * 0)");
   root.expr("dates", "cardinality(when_dt)");
   root.expr("rank", "percentile_rank(when_dt, 10)");
-  root.expr("threshold", "cardinality(n_is, $t)", "t", int64_t{40000});
+  root.expr("threshold", "cardinality(n_is, $t)");
+  root.var("t", {.kind = int64_t{40000}});
   root.expr("single_string", "cardinality(s_s)");
   root.expr("single_int", "cardinality(n_i)");
   root.expr("double_values", "cardinality(n_d,10)");
@@ -1493,7 +1493,8 @@ TEST_F(AggregateExprTest, floatRankThresholdMatchesRangeCoercion) {
   auto& root = req->collection("main");
   root.topDocs("q").exprQuery("x_f:[* TO 0.1]").countLimit().limit(0);
   root.expr("bare", "percentile_rank(x_f, 0.1)");
-  root.expr("variable", "percentile_rank(x_f, $v)", "v", 0.1);
+  root.expr("variable", "percentile_rank(x_f, $v)");
+  root.var("v", {.kind = 0.1});
   root.expr("computed", "percentile_rank(x_f + 0, 0.1)");
   req->execute(false);
   ASSERT_TRUE(req->ok()) << req->errorMsg();
@@ -1681,7 +1682,7 @@ TEST_F(AggregateExprTest, sketchConstantsMustBeFiniteAndCardinalityCannotSortInl
   for (std::string_view expression : {"cardinality(x_i,$v)", "percentile_rank(x_i,$v)",
                                      "percentile(x_i,$v)", "percentile(x_i,50,$v)"}) {
     auto req = localReq(helper.getSearchEngine());
-    req->collection("main").expr("bad", expression, "v", std::numeric_limits<double>::infinity());
+    req->collection("main").var("v", {.kind = std::numeric_limits<double>::infinity()}).expr("bad", expression);
     req->execute(false);
     EXPECT_FALSE(req->ok());
     EXPECT_NE(std::string::npos, req->errorMsg().find("NaN or infinity"));
@@ -2488,7 +2489,8 @@ TEST_F(AggregateExprTest, percentileRankAccuracyAndParallelDeterminism) {
     auto req = localReq(helper.getSearchEngine());
     auto& root = req->collection("main");
     for (size_t i = 0; i < percents.size(); i++) {
-      root.expr("p" + std::to_string(i), "percentile(x_d,$p)", "p", percents[i]);
+      auto p = "p" + std::to_string(i);
+      root.var(p, {.kind = percents[i]}).expr(p, "percentile(x_d,$" + p + ")");
     }
     req->execute(run == 0 ? 1 : -1);
     ASSERT_TRUE(req->ok()) << req->errorMsg();
@@ -2750,8 +2752,7 @@ TEST_F(AggregateExprTest, exprOpExecutesOverRootDomain) {
   helper.index(flatdoc("id", "b", "price_i", 20), UpdateMessage::COMMIT);
 
   auto req = localReq(helper.getSearchEngine());
-  req->collection("main").expr(
-      "revenue", "sum(price_i * $scale)", "scale", int64_t{2});
+  req->collection("main").var("scale", {.kind = int64_t{2}}).expr("revenue", "sum(price_i * $scale)");
   req->execute(false);
 
   ASSERT_TRUE(req->ok()) << req->errorMsg();

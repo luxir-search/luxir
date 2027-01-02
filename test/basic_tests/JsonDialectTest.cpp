@@ -683,14 +683,10 @@ TEST(JsonDialect, ExprQueryStringAndObjectForms) {
   ASSERT_TRUE(P::read_json(q, R"({"expr":"status:active"})", mr));
   EXPECT_EQ(std::get<P::ExprQuery>(q.kind).q, "status:active");
 
-  // object form carries vars; values are untagged Vals
-  P::Query qv;
-  ASSERT_TRUE(P::read_json(qv, R"({"expr":{"q":"count_i:$n","vars":{"n":42}}})", mr));
-  const auto& e = std::get<P::ExprQuery>(qv.kind);
-  EXPECT_EQ(e.q, "count_i:$n");
-  const auto* n = e.vars.find("n");
-  ASSERT_NE(nullptr, n);
-  EXPECT_EQ(std::get<std::int64_t>((*n)->kind), 42);
+  P::Query object;
+  ASSERT_TRUE(P::read_json(object, R"({"expr":{"q":"count_i:$n"}})", mr));
+  EXPECT_EQ(std::get<P::ExprQuery>(object.kind).q, "count_i:$n");
+  EXPECT_FALSE(P::read_json(object, R"({"expr":{"q":"count_i:$n","vars":{"n":42}}})", mr));
 
   // writes stay canonical: the structured object, not the string sugar
   std::string out;
@@ -715,12 +711,9 @@ TEST(JsonDialect, ExprOpStringAndObjectForms) {
   P::SearchOp object;
   ASSERT_TRUE(P::read_json(
       object,
-      R"json({"expr_op":{"expr":"sum(price_i) * $scale","vars":{"scale":2}}})json",
+      R"json({"expr_op":{"expr":"sum(price_i) * $scale"}})json",
       mr));
-  const auto& expr = std::get<P::ExprOp>(object.kind);
-  const auto* scale = expr.vars.find("scale");
-  ASSERT_NE(nullptr, scale);
-  EXPECT_EQ(2, (**scale).asInt());
+  EXPECT_EQ("sum(price_i) * $scale", std::get<P::ExprOp>(object.kind).expr);
 
   P::SearchRequest request;
   ASSERT_TRUE(P::read_json(

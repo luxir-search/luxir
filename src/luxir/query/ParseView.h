@@ -35,6 +35,7 @@ public:
   IndexReader* get() const { return current ? current->get() : nullptr; }
   const std::shared_ptr<IndexReader>& reader() const { return *current; }
   SearchRequest* owner() const { return request; }
+  api::Vars vars() const;  // what $name in an expression reads
 
   class Scope {
     ParseView& view;

@@ -585,8 +585,8 @@ The merge functions take their states as a `$var`; see
 [Merging states](#merging-states).
 
 The explicit forms are `{"expr_op":"avg(price_f)"}` and
-`{"expr_op":{"expr":"avg(price_f)","vars":{...}}}`; the object form takes a
-`vars` map for scalar `$name` values.
+`{"expr_op":{"expr":"avg(price_f)"}}`. Metrics can read the request's
+[variables](query-language.md#variables) as `$name`.
 
 Directly under the query's `ops` (or at the root of a full-form request), a
 metric is one scalar over the whole match set. Nested under a facet, it is
@@ -763,14 +763,12 @@ returns 0 and the other functions return `null`.
 
 ```json
 "ops": {
-  "p99": {"expr_op": {
-    "expr": "percentile_merge($s, 99)",
-    "vars": {"s": ["AQEAAQAAAAAAAFlA...", "AQEAAQAAAAAAAFlA...", null]}
-  }},
-  "users": {"expr_op": {
-    "expr": "cardinality_merge($u)",
-    "vars": {"u": ["AQIDAAAMuAsAAA...", "AQIDAAAMuAsAAA..."]}
-  }}
+  "p99": "percentile_merge($s, 99)",
+  "users": "cardinality_merge($u)"
+},
+"vars": {
+  "s": ["AQEAAQAAAAAAAFlA...", "AQEAAQAAAAAAAFlA...", null],
+  "u": ["AQIDAAAMuAsAAA...", "AQIDAAAMuAsAAA..."]
 }
 ```
 

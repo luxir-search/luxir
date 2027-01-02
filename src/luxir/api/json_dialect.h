@@ -194,11 +194,11 @@ template <auto Opts>
 
 namespace glz {
 
-template <auto Opts, typename Message>
-void readExprVarsSugar(Message &value, std::string_view &expression,
-                       std::string_view expressionKey,
-                       hpp_proto::concepts::is_non_owning_context auto &ctx,
-                       auto &it, auto &end) {
+// An expression: a bare string, or an object with it as the only key.
+template <auto Opts>
+void readExprSugar(std::string_view &expression, std::string_view expressionKey,
+                   hpp_proto::concepts::is_non_owning_context auto &ctx,
+                   auto &it, auto &end) {
   if constexpr (!check_ws_handled(Opts)) {
     if (skip_ws<Opts>(ctx, it, end)) return;
   }
@@ -213,16 +213,8 @@ void readExprVarsSugar(Message &value, std::string_view &expression,
   util::scan_object_fields<O, true>(
       ctx, it, end, keyTarget, [](auto &, auto &) {},
       [&](auto &vit, auto &vend) {
-        if (key == expressionKey) {
-          util::from_json<V>(expression, ctx, vit, vend);
-        } else if (key == "vars") {
-          decltype(auto) vars =
-              ::hpp_proto::detail::as_modifiable(ctx, value.vars);
-          glz::util::parse_repeated<V>(true, vars, ctx, vit, vend);
-        } else {
-          ctx.error = error_code::unknown_key;
-          return true;
-        }
+        if (key == expressionKey) util::from_json<V>(expression, ctx, vit, vend);
+        else ctx.error = error_code::unknown_key;
         return bool(ctx.error);
       },
       [](auto &, auto &) {});
@@ -346,7 +338,7 @@ struct from<JSON, luxir::api::ExprQuery> {
   template <auto Opts>
   static void op(luxir::api::ExprQuery &value, hpp_proto::concepts::is_non_owning_context auto &ctx,
                  auto &it, auto &end) {
-    readExprVarsSugar<Opts>(value, value.q, "q", ctx, it, end);
+    readExprSugar<Opts>(value.q, "q", ctx, it, end);
   }
 };
 
@@ -357,7 +349,7 @@ struct from<JSON, luxir::api::ExprOp> {
   static void op(luxir::api::ExprOp &value,
                  hpp_proto::concepts::is_non_owning_context auto &ctx,
                  auto &it, auto &end) {
-    readExprVarsSugar<Opts>(value, value.expr, "expr", ctx, it, end);
+    readExprSugar<Opts>(value.expr, "expr", ctx, it, end);
   }
 };
 
@@ -843,9 +835,6 @@ struct from<JSON, luxir::api::SortSpec> {
         [&](auto &vit, auto &vend) {
           if (key == "expr" || key == "field") {
             util::from_json<V>(value.expr, ctx, vit, vend);
-          } else if (key == "vars") {
-            decltype(auto) vars = ::hpp_proto::detail::as_modifiable(ctx, value.vars);
-            glz::util::parse_repeated<V>(true, vars, ctx, vit, vend);
           } else if (key == "dir") {
             util::from_json<V>(value.dir, ctx, vit, vend);
           } else if (key == "mode") {
@@ -2451,7 +2440,7 @@ struct to<JSON, luxir::api::Val> {
 
 // Commit counts accept either a JSON integer or a string (including "all").
 // ----- SearchRequest: full form, root top_docs shorthand, or both at one root -----
-// Read accepts request-level keys (request_id, collection, ops, freshness_ms,
+// Read accepts request-level keys (request_id, collection, ops, vars, freshness_ms,
 // time_zone, response_format, profile, max_parallel) and TopDocs keys mixed at
 // the root: any TopDocs key lazily creates the shorthand op, registered as
 // ops["q"]. "ops" is ambiguous until the scan ends - it is SearchRequest.ops in
@@ -2508,6 +2497,9 @@ struct from<JSON, luxir::api::SearchRequest> {
           } else if (key == "flags" && !sawFlags) {
             sawFlags = true;
             readRequestFlags<O>(value, ctx, vit, vend);
+          } else if (key == "vars") {
+            decltype(auto) vars = ::hpp_proto::detail::as_modifiable(ctx, value.vars);
+            glz::util::parse_repeated<O>(true, vars, ctx, vit, vend);
           } else if (key == "freshness_ms") {
             util::from_json<O>(value.freshness_ms, ctx, vit, vend);
           } else if (key == "min_commit") {

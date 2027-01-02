@@ -51,19 +51,14 @@ protected:
     }, UpdateMessage::COMMIT).success);
   }
 
-  // {"expr":{"q":<expr>,"vars":{"v":<value>}}}; value is raw JSON.
-  static std::string exprJson(std::string_view expr, std::string_view value) {
-    return std::format(R"({{"expr":{{"q":"{}","vars":{{"v":{}}}}}}})", expr, value);
-  }
-
   FilterKey key(LocalReq& req, std::string_view expr, std::string_view value) {
-    auto* wire = api::build::allocMessage<api::Query>(req.mr);
-    EXPECT_TRUE(api::read_json(*wire, api::build::arenaStr(req.mr, exprJson(expr, value)), req.mr));
+    req.rawRequest() = {};
+    parseQueryRequest(std::format(R"({{"query":"{}","vars":{{"v":{}}}}})", expr, value), req.rawRequest(), req.mr);
     req.reader = helper.getIndexWriter()->snapshots.readers.getReader();
     req.schema = req.reader->schema();
     ParseView view(*req.schema, nullptr, &req.reader, &req);
     ParseContext context(req.requestPool, *req.schema, req.arena, CoerceContext{}, "q", nullptr, &view);
-    Query* query = ProtobufQueryParser(context).parse(*wire);
+    Query* query = ProtobufQueryParser(context).parse(*std::get<api::TopDocs>(req.rawRequest().ops.at("q")->kind).query);
     EXPECT_NE(nullptr, query);
     FilterKeyContext keyContext;
     FilterKeyBuilder out;
@@ -74,8 +69,8 @@ protected:
 
   Ids filtered(std::string_view expr, std::string_view value) {
     auto req = localReq(helper.getSearchEngine());
-    auto json = std::format(R"({{"query":{{"all":true}},"filter":[{}],"fields":["id"],"limit":-1}})",
-                            exprJson(expr, value));
+    auto json = std::format(R"({{"query":{{"all":true}},"filter":["{}"],"vars":{{"v":{}}},"fields":["id"],"limit":-1}})",
+                            expr, value);
     parseQueryRequest(api::build::arenaStr(req->mr, json), req->rawRequest(), req->mr);
     req->collection("main").execute(false);
     EXPECT_OK(req);

@@ -510,15 +510,12 @@ TEST_F(ExprQueryTest, functionForm) {
 }
 
 TEST_F(ExprQueryTest, varsBindAsValues) {
-  auto docs = search("title_un:$t", [&](luxir::api::Query& q) {
-    auto& e = std::get<luxir::api::ExprQuery>(q.kind);
-    using Pair = std::pair<std::string_view, ::hpp_proto::indirect_view<luxir::api::Val>>;
-    static luxir::api::Val val;  // outlives the request in this test
-    val.kind = std::string_view("blade");
-    static Pair pair{"t", ::hpp_proto::indirect_view<luxir::api::Val>{&val}};
-    e.vars = luxir::api::map_view<std::string_view, ::hpp_proto::indirect_view<luxir::api::Val>>(
-        std::span<const Pair>(&pair, 1));
-  });
+  auto req = localReq(helper.getSearchEngine());
+  req->collection("main").var("t", {.kind = std::string_view("blade")});
+  req->topDocs("q").exprQuery("title_un:$t").fields({"id"}).limit(-1);
+  req->execute();
+  ASSERT_TRUE(req->ok()) << req->errorMsg();
+  auto docs = req->getDocs();
   ASSERT_EQ(1u, docs.size());
   EXPECT_TRUE(hasId(docs, "d1"));
 }

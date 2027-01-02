@@ -86,10 +86,10 @@ struct ExprOptions {
   // Arm selection by FieldType.  Required; the schema snapshot is immutable
   // for the request lifetime.
   Schema* schema = nullptr;
-  // $name bindings (the expr message's vars).  Bound as VALUES: a var is
+  // $name bindings (SearchRequest.vars).  Bound as VALUES: a var is
   // spliced into the tree as its Val, never re-parsed as syntax, so end-user
   // input can pass through safely.
-  api::map_view<std::string_view, ::hpp_proto::indirect_view<api::Val>> vars;
+  api::Vars vars;
   // Shared request-scoped nesting budget (ParseContext.nestingBudget): every
   // recursive construct debits the one counter the structured-query walk also
   // debits, so stacking parsers cannot reset the available depth.  nullptr =
@@ -477,7 +477,7 @@ private:
     if (name.empty()) fail(pos, "'$' must be followed by a variable name");
     const ::hpp_proto::indirect_view<api::Val>* v = opts.vars.find(name);
     if (v == nullptr) {
-      fail(pos, fmt::format("undefined variable ${} (bind it in the expr 'vars' map)", name));
+      fail(pos, fmt::format("undefined variable ${} (bind it in the request's 'vars')", name));
     }
     return v->pointer();
   }
@@ -1054,10 +1054,6 @@ private:
     bool known =
         expr::withCallableArm(*q, name.text, [&](auto& arm) {
           parseArgs(name.text, arm);
-          if constexpr (std::is_same_v<std::remove_cvref_t<decltype(arm)>,
-                                       api::RescoreQuery>) {
-            arm.vars = opts.vars;
-          }
         });
     if (!known) {
       const auto* plugin = QueryRegistry::global().find(name.text);

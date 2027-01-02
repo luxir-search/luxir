@@ -32,7 +32,7 @@ namespace luxir {
 
 struct ValueExprOptions {
   Schema* schema = nullptr;
-  api::map_view<std::string_view, ::hpp_proto::indirect_view<api::Val>> vars;
+  api::Vars vars;
   int* nestingBudget = nullptr;
   bool sortIntrinsics = true;
   FieldResolver* fieldResolver = nullptr;

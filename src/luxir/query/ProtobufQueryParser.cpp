@@ -843,7 +843,7 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
     }
   }
   ValueProgram* rescore = factors.empty() ? nullptr
-      : parseScore(api::build::arenaStr(pool, std::format("score * ({})", factors)), {});
+      : parseScore(api::build::arenaStr(pool, std::format("score * ({})", factors)));
 
   TypedBox box{.instant = true, .required = steps.required};
   int32_t takers = steps.list ? steps.list->takers : 0;
@@ -1219,7 +1219,7 @@ luxir::Query* ProtobufQueryParser::parseExpr(
   ExprOptions options;
   options.schema = &schema;
   options.view = &context.view;
-  options.vars = exprQuery.vars;
+  options.vars = context.view.vars();
   options.exactSources = &context.exactSources;
   options.nestingBudget = &context.nestingBudget;
   const luxir::api::Query* root = luxir::parseExpr(exprQuery.q, options, pool);
@@ -1347,7 +1347,7 @@ luxir::Query* ProtobufQueryParser::parseRescore(const luxir::api::RescoreQuery& 
   if (rescoreQuery.expr.empty()) {
     throw std::runtime_error("RescoreQuery requires a non-empty expression");
   }
-  ValueProgram* program = parseScore(rescoreQuery.expr, rescoreQuery.vars);
+  ValueProgram* program = parseScore(rescoreQuery.expr);
   if (rescoreQuery.min_score.has_value()
       && !std::isfinite(*rescoreQuery.min_score)) {
     throw std::runtime_error("RescoreQuery min_score must be finite");
@@ -1357,13 +1357,12 @@ luxir::Query* ProtobufQueryParser::parseRescore(const luxir::api::RescoreQuery& 
   return pool.make<luxir::MinScoreQuery>(query, *rescoreQuery.min_score);
 }
 
-ValueProgram* ProtobufQueryParser::parseScore(
-    std::string_view expr, decltype(luxir::api::RescoreQuery::vars) vars) {
+ValueProgram* ProtobufQueryParser::parseScore(std::string_view expr) {
   ValueExprOptions options;
   options.view = &context.view;
   options.schema = &schema;
   options.fieldResolver = &context.fields;
-  options.vars = vars;
+  options.vars = context.view.vars();
   options.opName = context.opName;
   options.nestingBudget = &context.nestingBudget;
   ValueProgram* program =

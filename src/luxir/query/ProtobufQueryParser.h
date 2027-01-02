@@ -113,7 +113,7 @@ class ProtobufQueryParser {
   Query* parseToParent(const luxir::api::ToParentQuery& query);
   Query* parseBoost(const luxir::api::BoostQuery& boostQuery, StepSlot steps);
   Query* parseRescore(const luxir::api::RescoreQuery& rescoreQuery, StepSlot steps);
-  ValueProgram* parseScore(std::string_view expr, decltype(luxir::api::RescoreQuery::vars) vars);
+  ValueProgram* parseScore(std::string_view expr);
   Query* rescored(Query* child, ValueProgram* program);
   std::string parsePopularity(const luxir::api::Popularity& popularity);
   std::string parseRecency(const luxir::api::Recency& recency, int64_t now);

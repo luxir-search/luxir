@@ -1295,20 +1295,18 @@ An expression aggregate over the operation's incoming document domain. The opera
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
 | <a id="field-luxir.exprop.expr"></a>[`expr`](#field-luxir.exprop.expr) | 1 | `string` | singular |  |
-| <a id="field-luxir.exprop.vars"></a>[`vars`](#field-luxir.exprop.vars) | 2 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map |  |
 
 <a id="message-luxir.exprquery"></a>
 
 ### luxir.ExprQuery
 
-An expression in the Luxir query language, with strict syntax and precise parse errors. Raw search-box input can use SimpleQuery. Expressions have structured Query equivalents and use the same field analysis rules.<br><br>Syntax summary: field:value, field:"a phrase" (or '...'), field:(grouped boolean scope), AND / OR / NOT with real precedence (NOT &gt; AND &gt; OR), +required / -prohibited prefixes (may not mix with AND/OR at one level), ranges field:\[a TO b\] / {a TO b} and comparisons field:&gt;=v, trailing \* for prefix, term~N for fuzzy (bare ~ = auto), \*:\* matches everything, and the function form name(main value, arg=value, ...) reaching the callable query types by their JSON names (kNN and geo queries require structured messages). $name references a value bound in \`vars\`. Unfielded bare words are a parse error.
+An expression in the Luxir query language, with strict syntax and precise parse errors. Raw search-box input can use SimpleQuery. Expressions have structured Query equivalents and use the same field analysis rules.<br><br>Syntax summary: field:value, field:"a phrase" (or '...'), field:(grouped boolean scope), AND / OR / NOT with real precedence (NOT &gt; AND &gt; OR), +required / -prohibited prefixes (may not mix with AND/OR at one level), ranges field:\[a TO b\] / {a TO b} and comparisons field:&gt;=v, trailing \* for prefix, term~N for fuzzy (bare ~ = auto), \*:\* matches everything, and the function form name(main value, arg=value, ...) reaching the callable query types by their JSON names (kNN and geo queries require structured messages). $name references a value of SearchRequest.vars. Unfielded bare words are a parse error.
 
 [Source](../../protos/luxir_types.proto)
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
 | <a id="field-luxir.exprquery.q"></a>[`q`](#field-luxir.exprquery.q) | 1 | `string` | singular | the expression |
-| <a id="field-luxir.exprquery.vars"></a>[`vars`](#field-luxir.exprquery.vars) | 2 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map | Values referenced from the expression as $name. Bound as VALUES (never re-parsed as syntax), so end-user input is safe to pass through: {"q": "simple\_query($input, fields=\[title\])", "vars": {"input": ...}}. |
 
 <a id="message-luxir.facetresult"></a>
 
@@ -3059,7 +3057,6 @@ Full catalog for a discovery cursor, scoped to this source boot.
 |---|---|---|---|---|
 | <a id="field-luxir.rescorequery.query"></a>[`query`](#field-luxir.rescorequery.query) | 1 | [`Query`](#message-luxir.query) | singular |  |
 | <a id="field-luxir.rescorequery.expr"></a>[`expr`](#field-luxir.rescorequery.expr) | 2 | `string` | singular |  |
-| <a id="field-luxir.rescorequery.vars"></a>[`vars`](#field-luxir.rescorequery.vars) | 3 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map |  |
 | <a id="field-luxir.rescorequery.min_score"></a>[`min_score`](#field-luxir.rescorequery.min_score) | 4 | `float` | optional | Minimum rescored value. Documents whose expression output is below it do not match, in scored and unscored (filter) positions alike. Compared before any enclosing boost. Must be finite. |
 
 <a id="message-luxir.rowspacestats"></a>
@@ -3284,6 +3281,7 @@ Top-level search request that can contain multiple search operations.
 | <a id="field-luxir.searchrequest.min_commit_timeout_ms"></a>[`min_commit_timeout_ms`](#field-luxir.searchrequest.min_commit_timeout_ms) | 10 | `uint64` | optional | Search floor deadline. Absent defaults to 30000; zero checks immediately. |
 | <a id="field-luxir.searchrequest.flags"></a>[`flags`](#field-luxir.searchrequest.flags) | 11 | `uint64` | singular | Packed request options. Effective = (inherited &amp; ~flags\_set) \| (flags &amp; flags\_set); the request inherits 0. JSON uses lowercase names, e.g. "flags": \["date\_ms"\], rather than numeric flags/flags\_set. Date modes control numeric date literal units: ms or ns overrides the field unit; native and iso use the field unit. Value arithmetic is unchanged. |
 | <a id="field-luxir.searchrequest.flags_set"></a>[`flags_set`](#field-luxir.searchrequest.flags_set) | 12 | `uint64` | singular | Override mask. Set both date-mode bits (3), or neither. Request-only int64\_str (bit 2) quotes JSON int64/uint64 values outside the safe integer range, +/- (2^53 - 1). Unknown bits are rejected in either word. Binary gRPC responses retain their integer types. The request-only disable\_common\_grams (bit 5) flag evaluates phrases from individual word positions. It is useful for comparing both execution paths on one index. |
+| <a id="field-luxir.searchrequest.vars"></a>[`vars`](#field-luxir.searchrequest.vars) | 13 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map | Values that every expression of the request can read as $name: queries, filters, sorts and aggregates, at any depth. They are bound as VALUES (never re-parsed as syntax), so end-user input is safe to pass through: {"query": "simple\_query($input, fields=\[title\])", "vars": {"input": ...}}. A name that no expression reads is ignored; reading one that is not here is an error. |
 
 <a id="message-luxir.searchresponse"></a>
 
@@ -3538,7 +3536,6 @@ Shared stores only: how recently this node confirmed the selected snapshot.
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
 | <a id="field-luxir.sortspec.expr"></a>[`expr`](#field-luxir.sortspec.expr) | 1 | `string` | singular | A field, score, \_docid\_, or how a document has the text of the list's InstantQuery or SimpleQuery (\_missing\_, \_typos\_, \_spacing\_), or a numeric value expression of them. |
-| <a id="field-luxir.sortspec.vars"></a>[`vars`](#field-luxir.sortspec.vars) | 2 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map |  |
 | <a id="field-luxir.sortspec.missing"></a>[`missing`](#field-luxir.sortspec.missing) | 3 | [`Val`](#message-luxir.val) | singular | Where documents without a sort value go: "\_last" (the default) or "\_first" under either direction, or a literal of the sort value's type (a number, a DATE string or epoch millis, or a string for STRING/ID fields) that such documents sort as. |
 | <a id="field-luxir.sortspec.dir"></a>[`dir`](#field-luxir.sortspec.dir) | 10 | [`SortSpec.SortDir`](#enum-luxir.sortspec.sortdir) | singular |  |
 | <a id="field-luxir.sortspec.mode"></a>[`mode`](#field-luxir.sortspec.mode) | 11 | [`SortSpec.SortMode`](#enum-luxir.sortspec.sortmode) | singular | value picked from a multi-valued field; unset is min asc, max desc |

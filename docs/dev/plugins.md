@@ -757,8 +757,8 @@ malformed values, missing types and the identity checks on reload and change.
 
 `Registries::valueFunctions` (`src/luxir/value/PluginValueFunction.h`) adds named
 functions to the value expression language. A call is a value like a built-in one:
-it sorts (`"sort": "abs_diff(x_i, 17)"`, or `{"expr": "abs_diff(x_i, $c)", "vars":
-{"c": 17}}`), returns as a `fields` expression, feeds an aggregate's per-document
+it sorts (`"sort": "abs_diff(x_i, 17)"`, or `"abs_diff(x_i, $c)"` with a variable
+of the request), returns as a `fields` expression, feeds an aggregate's per-document
 input and reports its key through `_sort_`. There is no plugin sort type: a sort on
 a fixed per-document key is a field sort (or a field output with a sort binding),
 and a key that depends on the request (a distance from an origin) is a value

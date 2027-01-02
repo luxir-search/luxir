@@ -223,8 +223,8 @@ const SketchStateMergeInput& sketchStateMergeInput(bool percentile, int64_t coun
   static constexpr std::string_view ALPHABET =
       "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   input.json = percentile
-      ? R"json({"ops":{"m":{"expr_op":{"expr":"percentile_merge($s, 99)","vars":{"s":[)json"
-      : R"json({"ops":{"m":{"expr_op":{"expr":"cardinality_merge($s)","vars":{"s":[)json";
+      ? R"json({"ops":{"m":"percentile_merge($s, 99)"},"vars":{"s":[)json"
+      : R"json({"ops":{"m":"cardinality_merge($s)"},"vars":{"s":[)json";
   for (size_t i = 0; i < input.states.size(); i++) {
     input.json += i ? ",\"" : "\"";
     uint32_t bits = 0;
@@ -242,7 +242,7 @@ const SketchStateMergeInput& sketchStateMergeInput(bool percentile, int64_t coun
     while ((input.json.size() - start) % 4 != 0) input.json += '=';
     input.json += '"';
   }
-  input.json += "]}}}}}";
+  input.json += "]}}";
   return input;
 }
 

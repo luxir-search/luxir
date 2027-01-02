@@ -401,25 +401,6 @@ inline OpCursor& sort(OpCursor& cur, std::string_view expr,
   return cur;
 }
 
-// Append a sort with one scalar variable. More variables can be supplied by
-// constructing SortSpec::vars directly with build::mapSlot and the final cap.
-template <typename T>
-inline OpCursor& sortVar(OpCursor& cur, std::string_view expr,
-                         std::string_view name, T value,
-                         SortDir dir = SortDir::UNKNOWN) {
-  static_assert(std::is_same_v<T, int64_t> || std::is_same_v<T, double>);
-  sort(cur, expr, dir);
-  std::span<const api::SortSpec>* sorts = nullptr;
-  std::visit([&](auto& op) {
-    if constexpr (requires { op.sort; }) sorts = &op.sort;
-  }, cur.rawOp().kind);
-  assert(sorts != nullptr && !sorts->empty());
-  auto& spec = const_cast<api::SortSpec&>(sorts->back());
-  api::Val* variable = build::mapSlot<api::Val>(spec.vars, 1, name, cur.mr());
-  variable->kind = value;
-  return cur;
-}
-
 // SparseQuery from a string-keyed map: {term -> weight}.
 inline api::Query sparse(std::pmr::memory_resource& mr, std::string_view field,
                          std::initializer_list<std::pair<std::string_view, float>> entries) {

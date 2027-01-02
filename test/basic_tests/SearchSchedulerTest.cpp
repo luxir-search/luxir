@@ -68,6 +68,12 @@ TEST(SearchShapeTest, valuesDoNotCountButStructureDoes) {
   EXPECT_EQ(shape(expr("title:one AND price:>=5")), shape(expr("title:two AND price:>=77")));
   EXPECT_NE(shape(expr("title:one")), shape(expr("body:one")));
 
+  auto vars = [](std::string text) {
+    return R"({"collection":"c","query":"title:$q","vars":{"q":")" + text + R"("}})";
+  };
+  EXPECT_EQ(shape(vars("one")), shape(vars("other")));
+  EXPECT_NE(shape(vars("one")), shape(vars("one two three")));
+
   auto knn = [](std::string vector) {
     return R"({"collection":"c","query":{"knn":{"field":"v","k":10,"query":)" + vector + "}}}";
   };

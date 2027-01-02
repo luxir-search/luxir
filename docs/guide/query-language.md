@@ -150,20 +150,14 @@ books by Asher and Stephenson. The forms are:
 | `author_name:="Neal Asher"` | One whole value through `author_name__s`. |
 | `author_name:=("Neal Asher", "Neal Stephenson")` | Any listed value. Lists need commas, at least one value, and no trailing comma. |
 | `author_name__self:=Neal` | Exact token membership on the primary TEXT representation. |
-| `author_name:=$authors` | A scalar or list from `vars`; the contents are values, never query syntax. |
+| `author_name:=$authors` | A scalar or list from [`vars`](#variables); the contents are values, never query syntax. |
 
 ```http
 POST /collections/authors/_search
 
 {
-  "query": {
-    "expr": {
-      "q": "author_name:=$authors",
-      "vars": {
-        "authors": ["Neal Asher", "Neal Stephenson"]
-      }
-    }
-  },
+  "query": "author_name:=$authors",
+  "vars": {"authors": ["Neal Asher", "Neal Stephenson"]},
   "fields": ["id"],
   "count_limit": -1,
   "sort": "id"
@@ -462,8 +456,7 @@ rescore(title_t:dune, expr=score * log1p(popularity_i))
 `score` is the child query's score, and any numeric column can appear
 beside it. The expression must produce a value for every matched document;
 `def(popularity_i, 0)` or an `exists()` clause in the child query makes it
-total. `$name` variables inside the expression bind from the surrounding
-expression's `vars`. The value-expression language is the one sorting uses;
+total. The value-expression language is the one sorting uses;
 see [Searching](searching.md#sorting) and
 [Value expressions](value-expressions.md).
 
@@ -557,21 +550,43 @@ words.
 
 ## Variables
 
-`$name` refers to a value supplied alongside the expression:
+`$name` refers to a value in the `vars` of the request. Every expression of the
+request can read it: queries, filters, sorts and metrics, also in nested
+operations.
 
-```
-{"query": {"expr": {
-  "q": "simple_query($input, fields=[title_t]) AND year_i:>=$year",
-  "vars": {"input": "whatever the user typed: AND) OR *", "year": 1960}
-}}}
+```json
+{
+  "query": "simple_query($input, fields=[title_t])",
+  "filter": ["author_s:=$authors", "year_i:>=$year"],
+  "vars": {
+    "input": "whatever the user typed: AND) OR *",
+    "authors": ["Frank Herbert", "Neal Asher"],
+    "year": 1960
+  }
+}
 ```
 
-A variable's contents are used as a value and are not parsed as query
-syntax: operators, quotes, and parentheses inside it are just text to search
-for. That makes `$name` the safe way to pass user input to an expression, as
-in the example above, where the operators in the input are searched for as
-text. A `$` inside quotes or inside a word is an ordinary character
-(`status_s:costs$5`).
+A variable's contents are used as a value and are not parsed as an expression.
+That makes `$name` the safe way to pass user input to one. In `title_t:$input`,
+operators, quotes and parentheses of the input are just text to search for.
+`simple_query($input, ...)` and `instant_query($input, ...)` read it as they
+read any typed text, with their own forgiving syntax. A `$` in a value is an
+ordinary character, so nobody can type the name of another variable to see what
+is in it.
+
+- Values are strings, numbers, booleans, or lists of them. Over HTTP,
+  `vars.NAME=` and `q=` in the [URL](searching.md#url-request-field-overlay) set
+  them too, always as strings. A query on a number field reads such a string as a
+  number. Arithmetic in a [value expression](value-expressions.md) doesn't, so its
+  numbers go into the body.
+- Reading a variable that the request doesn't send is an error. One that no
+  expression reads is ignored.
+- Only expressions read variables. In `{"instant_query": {"q": "$input"}}` and
+  the other structured forms, `$input` is text.
+- In an expression, a `$` inside quotes or inside a word is an ordinary
+  character (`status_s:costs$5`).
+- Variables are not access control. Whoever can send expressions can read all of
+  them.
 
 ## Dates in expressions
 

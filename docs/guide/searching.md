@@ -865,13 +865,15 @@ POST /collections/books/_search
 
 `sort` takes one clause or a list of clauses, so `["category_s", "year_i desc"]`
 sorts by category and then by year within it. A clause is a string, `expr`,
-`expr asc`, or `expr desc`, or an object with the same `expr` and `dir` plus a
-`vars` map for `$name` values and the `missing` and `mode` options below. The
-expression is a bare field name or a numeric value expression:
+`expr asc`, or `expr desc`, or an object with the same `expr` and `dir` plus
+the `missing` and `mode` options below. The expression is a bare field name or a
+numeric value expression, which can read the request's
+[variables](query-language.md#variables):
 
 ```json
 {
-  "sort": {"expr": "popularity_i + score * $weight", "vars": {"weight": 0.25}, "dir": "desc"}
+  "sort": "popularity_i + score * $weight desc",
+  "vars": {"weight": 0.25}
 }
 ```
 
@@ -927,8 +929,8 @@ no value for it, even when the clause sets a `missing` literal.
 
 ### Sort expressions in detail
 
-Value expressions support numeric constants, `$name` values from the clause's
-`vars` map, the reserved `score` leaf, parentheses, and normal arithmetic
+Value expressions support numeric constants, `$name` values from the request's
+`vars`, the reserved `score` leaf, parentheses, and normal arithmetic
 precedence: `*` and `/` bind more tightly than `+` and `-`, and unary `-` binds
 to its following value. The function spellings remain available:
 
@@ -1078,8 +1080,7 @@ expression. This is the Elasticsearch request
 {
   "rescore": {
     "query": {"match": {"title_t": "pizza"}},
-    "expr": "score * gauss_decay(published_dt, $now, 604800000) * gauss_decay(geo_distance(location, 40.7, -74.0), 0, 2000)",
-    "vars": {"now": 1767225600000}
+    "expr": "score * gauss_decay(published_dt, 1767225600000, 604800000) * gauss_decay(geo_distance(location, 40.7, -74.0), 0, 2000)"
   }
 }
 ```
@@ -1420,6 +1421,8 @@ The recognized request-level parameters are:
 | `time_zone` | String; validated by the search engine like the body field. |
 | `profile` | Exactly `true` or `false`. |
 | `max_parallel` | Signed 32-bit decimal integer; supported modes are validated by the search engine. |
+| `vars.NAME` | The value of the [variable](query-language.md#variables) `$NAME`, always a string. It replaces a value of the body, and the last one of a name counts. |
+| `q` | Short for `vars.q`. Something must read `$q`, such as `query=instant_query($q, fields=[title_name])`. |
 
 The recognized top-document parameters are:
 
@@ -1477,6 +1480,8 @@ beside `ops` in the full form:
   latest commit.
 - `time_zone` sets the default time zone for date queries and facets in the
   request. See [Dates and time zones](dates.md).
+- `vars` holds values that every expression of the request can read as `$name`.
+  See [Variables](query-language.md#variables).
 - `flags` is an array of lowercase packed option names, for example
   `["date_ms"]`. An operation wrapper can override inherited flags, and its
   subops inherit the result. Naming `date_native` restores field-native

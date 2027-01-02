@@ -9,7 +9,9 @@
 #include <string>
 #include <utility>
 
+#include "luxir/api/build.h"
 #include "luxir/util/ApiError.h"
+#include "luxir/util/proto.h"
 
 namespace luxir {
 
@@ -28,10 +30,17 @@ void parseQueryRequest(std::string_view body, luxir::api::SearchRequest& out,
 
 void overlayQueryRequest(std::string_view overlay, luxir::api::SearchRequest& out,
                          std::pmr::memory_resource& arena) {
+  namespace api = luxir::api;
   std::string err;
-  if (!luxir::api::merge_json(out, overlay, arena, &err)) {
+  const size_t sent = out.vars.size();
+  if (!api::merge_json(out, overlay, arena, &err)) {
     throw RequestError(!err.empty() ? err : "invalid URL request-field overlay");
   }
+  // The variables of the overlay were read behind those of the body, which they replace.
+  if (out.vars.size() == sent) return;
+  auto last = lastWins(out.vars);
+  auto* var = api::build::allocArray(out.vars, last.size(), arena);
+  for (const auto& [name, value] : last) *var++ = {name, *value};
 }
 
 } // namespace luxir

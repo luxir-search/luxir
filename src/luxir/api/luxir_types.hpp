@@ -98,6 +98,7 @@ struct TcpStats; struct DiskStats; struct FilesystemStats; struct PressureStats;
 struct CgroupMemoryStats; struct CgroupCpuStats; struct CgroupTaskStats;
 struct CacheControlRequest; struct CacheControlResponse; struct CacheEntryDump; struct CacheValueDump;
 struct ShardCacheControl; struct CollectionCacheControl;
+using Vars = map_view<std::string_view, ::hpp_proto::indirect_view<Val>>;  // SearchRequest.vars
 namespace UpdateResponse_ { struct DocError; }
 namespace KnnQuery_ { struct Ivf; }
 namespace SchemaDef_ { struct IndexSort; namespace IndexSort_ { struct Key; } }
@@ -207,7 +208,6 @@ struct SortSpec {
   using SortDir = luxir::api::SortSpec_::SortDir;
   using SortMode = luxir::api::SortSpec_::SortMode;
   std::string_view expr;
-  map_view<std::string_view, ::hpp_proto::indirect_view<Val>> vars;
   ::hpp_proto::optional_indirect_view<Val> missing;
   SortDir dir = SortDir::UNKNOWN;
   SortMode mode = SortMode::MODE_UNSET;
@@ -1534,7 +1534,6 @@ struct Domain {
 };
 struct ExprOp {
   std::string_view expr;
-  map_view<std::string_view, ::hpp_proto::indirect_view<Val>> vars;
 };
 struct TermFilter {
   std::string_view prefix;
@@ -1586,6 +1585,7 @@ struct SearchRequest {
   std::optional<uint64_t> min_commit_timeout_ms;
   uint64_t flags = 0;
   uint64_t flags_set = 0;
+  Vars vars;
   // JSON parsing metadata, absent from the wire schema and canonical JSON.
   // Only a root TopDocs shorthand creates this implicit q; an explicit op
   // named q (including one modified by a URL overlay) keeps its wrapper.
@@ -1831,7 +1831,6 @@ struct BoostQuery {
 struct RescoreQuery {
   ::hpp_proto::optional_indirect_view<Query> query;
   std::string_view expr;
-  map_view<std::string_view, ::hpp_proto::indirect_view<Val>> vars;
   std::optional<float> min_score;
 };
 struct TypoLengths { std::span<const int32_t> v; };
@@ -2009,9 +2008,8 @@ struct GeoPolygonQuery {                                       // needs GeoPolyg
   std::string_view field;
   std::span<const GeoPolygon> polygons;
 };
-struct ExprQuery {                                             // map value indirect: Val may be incomplete, but is complete here anyway
+struct ExprQuery {
   std::string_view q;
-  map_view<std::string_view, ::hpp_proto::indirect_view<Val>> vars;
 };
 struct Query {                                                 // needs Match,AnyOfQuery,BooleanQuery,Exists,Phrase,Knn,ConstantScore,Prefix,Fuzzy,Simple,Range,Expr,GeoBox,GeoDistance,GeoPolygon,Boost,Rescore
   std::optional<std::string_view> name;

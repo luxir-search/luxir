@@ -948,7 +948,7 @@ public:
         throw RequestError("typed_facet belongs directly in the ops of a root top_docs");
       },
       [&](const luxir::api::ExprOp& exprOp) -> SearchOp* {
-        AggregateExprOptions options{req.schema.get(), exprOp.vars, name};
+        AggregateExprOptions options{req.schema.get(), req.proto.vars, name};
         options.fieldResolver = &parseView.fields;
         options.view = &parseView;
         options.shareProducers = !disableAggregateSharingForTests;
@@ -1904,7 +1904,7 @@ public:
       texts.insert(texts.begin() + (ptrdiff_t)at, std::string(nameOf(key)) + " asc");
     };
     for (const auto& sortSpec : sorts) {
-      ValueExprOptions options{req.schema.get(), sortSpec.vars};
+      ValueExprOptions options{req.schema.get(), req.proto.vars};
       options.fieldResolver = &parseView.fields;
       options.opName = "sort";
       options.view = &parseView;

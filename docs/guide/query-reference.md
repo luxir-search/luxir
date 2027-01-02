@@ -674,8 +674,7 @@ expression:
 {
   "rescore": {
     "query": {"match":{"title_t":"dune"}},
-    "expr": "score * $weight + log1p(popularity_i)",
-    "vars": {"weight": 10}
+    "expr": "score * 10 + log1p(popularity_i)"
   }
 }
 ```
@@ -683,8 +682,7 @@ expression:
 | Field | Meaning |
 |---|---|
 | `query` | The child query. Its matches are the rescored set. Required. |
-| `expr` | A numeric value expression; `score` is the child's score and column names read the document's values. Required. |
-| `vars` | Scalar values for `$name` references in `expr`. |
+| `expr` | A numeric value expression; `score` is the child's score, column names read the document's values, and `$name` reads the request's [variables](query-language.md#variables). Required. |
 | `min_score` | Optional. Documents whose rescored value is below it do not match. |
 
 The expression uses the same value-expression language as sorting (arithmetic,
@@ -698,8 +696,7 @@ date parts, geo functions, hashing, and `let`) and
 must produce a finite value for every matched document. Handle missing values
 with `def()` or exclude them with an `exists()` clause in the child query.
 The expression form is
-`rescore(title_t:dune, expr=score * log1p(popularity_i))`, whose `$vars`
-bind from the surrounding expression's `vars` map.
+`rescore(title_t:dune, expr=score * log1p(popularity_i))`.
 
 Top-k requests ranked by the expression skip blocks of documents when the
 column statistics prove that none of them can reach the current top-k, even
@@ -1738,20 +1735,15 @@ produces that stem.
 
 ## Expression
 
-The `expr` arm holds a query-language string and its variables:
+The `expr` arm holds a query-language string:
 
 ```json
-{
-  "expr": {
-    "q": "title_t:$title AND year_i:>=$year",
-    "vars": {"title":"Dune","year":1965}
-  }
-}
+{"expr": {"q": "title_t:dune AND year_i:>=1965"}}
 ```
 
-A bare JSON string is sugar for `expr.q`. Variables are substituted as values,
-not parsed as query syntax. See [Query language](query-language.md) for the full
-grammar and the function-call subset.
+A bare JSON string is sugar for `expr.q`. See [Query language](query-language.md)
+for the full grammar, [variables](query-language.md#variables) and the
+function-call subset.
 
 ## Sparse vector
 

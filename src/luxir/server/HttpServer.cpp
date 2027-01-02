@@ -1804,6 +1804,16 @@ private:
     }
   }
 
+  // vars.NAME=text, and q=text for vars.q. The last one of a name counts.
+  static void appendVarsParams(const std::vector<UrlParam>& params, OverlayJsonBuilder& json) {
+    OverlayJsonBuilder vars;
+    for (const auto& [key, text] : params) {
+      if (key == "q") vars.string(key, text);
+      else if (key.starts_with("vars.")) vars.string(std::string_view(key).substr(5), text);
+    }
+    if (!vars.first) json.raw("vars", vars.finish());
+  }
+
   static bool asciiWhitespace(char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r';
   }
@@ -1889,6 +1899,7 @@ private:
                                           "unsigned 64-bit decimal integer", false,
                                           json, overlay, err)) return false;
     appendStringParam(params, "time_zone", false, json, overlay);
+    appendVarsParams(params, json);
     appendStringParam(params, "min_commit", false, json, overlay);
     if (!appendIntegerParam<std::uint64_t>(params, "min_commit_timeout_ms", "unsigned 64-bit decimal integer",
                                           false, json, overlay, err)) return false;
