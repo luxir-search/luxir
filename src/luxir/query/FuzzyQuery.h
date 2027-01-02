@@ -23,6 +23,8 @@
 
 namespace luxir {
 
+class SimilarPattern;
+
 // How the expanded terms become the query that runs (Elasticsearch `rewrite`).
 enum class FuzzyRewrite : uint8_t {
   // Disjunction of the closest terms sharing one blended TermStats (default).
@@ -166,6 +168,9 @@ public:
   }
 
 private:
+  SimilarPattern makePattern() const;
+  static TermInterval dictionaryInterval(const SimilarPattern& pattern, std::string& successor);
+
   std::string describe() const {
     return std::format("fuzzy query '{}' on field '{}'", term, field);
   }

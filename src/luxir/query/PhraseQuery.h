@@ -755,14 +755,19 @@ public:
         // to more terms does not inflate the phrase's IDF.
         auto slots = query.getSlotTerms();
         slotTermInfos = context.pool.make_span<std::span<SlotTerm>>(slots.size());
+        // A slot can have many terms. Once every slot has one, their lists are read together.
+        TermReadUse::Uses streams;
+        bool together = !statsOnly && cachedFieldInfo->staged();
+        uint8_t lists = TERM_DOCS | TERM_POSITIONS | (needScores ? FIELD_NORMS : 0);
         for (size_t i = 0; i < slots.size(); i++) {
           auto infos = context.pool.make_span<SlotTerm>(slots[i].size());
           size_t found = 0;
           Similarity::TermStats slotStats = {};
           for (std::string_view term : slots[i]) {
-            CachedTermInfo* info = context.getCachedTerminfo(*cachedFieldInfo, term, statsOnly ? (uint8_t)TERM_STATS
-                : TERM_STATS | TERM_DOCS | TERM_POSITIONS | (needScores ? FIELD_NORMS : 0));
+            CachedTermInfo* info = context.getCachedTerminfo(*cachedFieldInfo, term,
+                TERM_STATS | (statsOnly || together ? 0 : lists));
             if (info == nullptr) continue;
+            if (together) addStreamUse(streams, {cachedFieldInfo, info, term, nullptr, lists});
             infos[found++] = {term, info};
             slotStats.docFreq += info->termStats.docFreq;
             slotStats.totalTermFreq += info->termStats.totalTermFreq;
@@ -776,6 +781,7 @@ public:
               slotStats.docFreq, cachedFieldInfo->fieldStats.docsWithField);
           idf += similarity.idf(cachedFieldInfo->fieldStats, slotStats);
         }
+        if (!streams.empty()) context.bindSelectedStreams(query, streams);
         if (query.getSlop() > 0) {
           auto classes = context.pool.make_span<int32_t>(slots.size());
           if (computeOverlapClasses(slots, classes)) overlapClass = classes;

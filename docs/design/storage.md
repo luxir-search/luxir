@@ -377,7 +377,8 @@ A search over cached images reads its exact terms in waves. When the first
 weight misses, the request projects the reads its remaining queries declare
 and resolves them together: routing data, then term blocks, then postings and
 norms. Prefixes, string ranges with a bound, and automata with a fixed
-beginning or a single value declare their byte bounds. For an uncached dictionary
+beginning or a single value declare their byte bounds, and so do the last
+word of a phrase prefix and a fuzzy term with a fixed beginning in ASCII. For an uncached dictionary
 window, the planner routes both ends through the trie or term directory. It
 retains one contiguous block view and its packed offsets, including the
 following block or directory group so the scan can visit its first rejected

@@ -15,6 +15,7 @@
 #include "luxir/index/SegmentMerger.h"
 #include "luxir/query/BooleanQuery.h"
 #include "luxir/query/AutomatonQuery.h"
+#include "luxir/query/FuzzyQuery.h"
 #include "luxir/query/NumericPredicateQuery.h"
 #include "luxir/query/PhraseQuery.h"
 #include "luxir/reader/DfaBlockCover.h"
@@ -1587,6 +1588,84 @@ TEST_P(TermReadResolverTest, DocsPlanningSharesVisitAllowanceAcrossSegments) {
   EXPECT_LE(visits, 2);
 }
 #endif
+
+TEST_P(TermReadResolverTest, FuzzyLeadRespectsWindowAndGuards) {
+  SmallRouting small(0);
+  auto scanCutoff = TermReadResolver::setSmallScanDictionaryBytesForTests(0);
+  auto restore = scope_guard([&] { TermReadResolver::setSmallScanDictionaryBytesForTests(scanCutoff); });
+  auto specs = terms(520);
+  auto first = std::string("a") + std::string(254, 'x');
+  auto last = std::string(2, (char)0xff) + "end";
+  std::string nonAscii = "\xc3\xa9" "clair";
+  specs.insert(specs.begin(), {first, {{1, 1}, {7, 1}}});
+  specs.push_back({nonAscii, {{3, 1}, {9, 1}}});
+  specs.push_back({last, {{5, 1}, {11, 1}}});
+  auto ram = std::make_shared<RAMDir>();
+  MemPool pool;
+  std::unique_ptr<SegmentCore> original;
+  buildRawField(*ram, pool, POSITIONED, specs, original);
+  auto snapshot = rawTermSnapshot(*original);
+  IndexReader direct(*ram, snapshot);
+
+  struct Pattern { std::string text; int lead, edits; bool whole = false; };
+  std::vector<Pattern> patterns{{first, 1, 2}, {last, 2, 2}, {"absent", 2, 1}, {nonAscii, 1, 2, true}};
+  std::minstd_rand rng(21);
+  for (int i = 0; i < 8; ++i) {
+    auto text = specs[1 + rng() % 520].name;
+    text.back() = 'z';
+    patterns.push_back({std::move(text), 3 + (int)(rng() % 3), 1 + i % 2});
+  }
+  for (const auto& pattern : patterns) {
+    SCOPED_TRACE(pattern.lead);
+    SCOPED_TRACE(pattern.edits);
+    auto counts = counters();
+    StrictDirectory dir(ram, counts, StrictWholeFiles::DENY);
+    IndexReader cached(dir, snapshot);
+    auto scan = [&](IndexReader& reader, bool warm) {
+      TestReadScope reads;
+      MemPool scratch;
+      MultiTermBudget budget({.maxTermsExamined = 100'000});
+      Query::Context context(scratch, reader, {&budget});
+      auto* field = context.getCachedFieldInfo("f");
+      if (warm) context.bindDictionaries(*field);
+      uint64_t bytes = 0;
+      counts->observeRounds([&](auto ranges) {
+        for (auto& read : ranges) if (read.kind == PartKind::TERM_BLOCKS) bytes += read.extent.length();
+      });
+      auto reset = scope_guard([&] { counts->observeRounds({}); });
+      FuzzyQuery fuzzy("f", pattern.text, pattern.edits, pattern.lead);
+      auto* weight = fuzzy.buildWeight(context, Query::NEED_SCORES);
+      std::vector<std::pair<int32_t, float>> hits;
+      auto* scorer = weight->createScorer(scratch, reader.segments().front());
+      if (scorer) for (auto doc = scorer->next(); doc != PostingsReader::END; doc = scorer->next()) {
+        hits.emplace_back(doc, scorer->score());
+      }
+      if (&reader == &cached) {
+        auto lead = std::string_view(pattern.text).substr(0, fuzzy_units::prefixBytes(pattern.text, pattern.lead));
+        std::string successor;
+        auto* view = field->dictionaryView(0, TermInterval::prefix(lead, successor));
+        EXPECT_NE(nullptr, view);
+        if (warm || pattern.whole) {
+          if (view) {
+            EXPECT_EQ(0, view->endBlock);
+          }
+          EXPECT_EQ(warm ? 0u : original->rootReader().fieldInfo("f")->terms()->dictionaryBytes, bytes);
+        } else {
+          if (view) {
+            EXPECT_GT(view->endBlock, view->firstBlock);
+          }
+          EXPECT_GT(bytes, 0u);
+          EXPECT_LT(bytes, original->rootReader().fieldInfo("f")->terms()->dictionaryBytes / 2);
+        }
+      }
+      return std::pair(std::move(hits), budget.termsExamined());
+    };
+    counts->discardUnpinned();
+    auto expected = scan(direct, false);
+    EXPECT_EQ(expected, scan(cached, false));
+    EXPECT_EQ(expected, scan(cached, true));
+  }
+}
 
 TEST(TermDirectoryTest, RoutingSizeCutoff) {
   auto specs = guideTerms(8'192);

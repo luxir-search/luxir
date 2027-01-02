@@ -263,6 +263,65 @@ TEST_P(DictionaryReadsTest, NarrowScansReadOnlyIntersectingBlocks) {
   }
 }
 
+TEST_P(DictionaryReadsTest, PhrasePrefixAndFuzzyWindowsIncludePrunedSegments) {
+  LuxirConfig config;
+  config.queryCacheBytes = 0;
+  LuxirNode node(config);
+  CollectionHelper collection(node);
+  ASSERT_NO_FATAL_FAILURE(index(collection));
+  auto writer = collection.getIndexWriter();
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  std::shared_ptr<Directory> source(writer, &writer->dir);
+  auto direct = std::make_shared<IndexReader>(*source, snapshot);
+  auto previous = TermReadResolver::setSmallScanDictionaryBytesForTests(0);
+  auto restore = scope_guard([&] { TermReadResolver::setSmallScanDictionaryBytesForTests(previous); });
+  for (bool fuzzy : {false, true}) {
+    SCOPED_TRACE(fuzzy);
+    auto search = [&](auto reader) {
+      auto req = localReq(collection.getSearchEngine());
+      req->reader = std::move(reader);
+      auto& q = req->topDocs("q").fields({"id", "_score_"}).countLimit().limit(-1);
+      if (fuzzy) q.fuzzyQuery("body_w", "apple0x1", 2, 7, 50);
+      else qb::setQuery(q, qb::matchPhrasePrefix(req->mr, "body_w", "apricot ban"));
+      auto leaf = q.rawQuery();
+      qb::setQuery(q, qb::boolean(req->mr, {leaf}, {}, {}, {qb::match(req->mr, "id", "0-1")}));
+      req->execute(false);
+      return req;
+    };
+    auto expected = search(direct);
+    ASSERT_OK(expected);
+    ASSERT_EQ(1, expected->getMatchCount("q"));
+    auto counts = counters();
+    StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(dir, snapshot);
+    DictionaryBytes bytes(*cached, "body_w");
+    counts->discardUnpinned();
+    counts->observeRounds([&](auto ranges) { bytes.observe(ranges); });
+    using Event = TermReadResolver::WaveEvent;
+    std::set<size_t> windowSegments;
+    auto observe = [&](const Event& event) {
+      if (event.phase != Event::Phase::SEALED) return;
+      for (const auto& r : event.recipients) {
+        if (r.field == "body_w" && !r.term && event.frontier[r.slot].range.kind() == PartKind::TERM_BLOCKS) {
+          windowSegments.insert(r.segment);
+        }
+      }
+    };
+    TermReadResolver::Observer observer(observe);
+    auto* old = TermReadResolver::setObserverForTests(&observer);
+    auto reset = scope_guard([&] { TermReadResolver::setObserverForTests(old); });
+    auto actual = search(cached);
+    ASSERT_OK(actual);
+    EXPECT_EQ(hits(*expected), hits(*actual));
+    EXPECT_GT(windowSegments.size(), 1u);
+    EXPECT_GT(bytes.read, 0u);
+    EXPECT_LT(bytes.read, bytes.whole / 4);
+    RecordProperty(fuzzy ? "fuzzy_window_bytes" : "phrase_window_bytes", std::to_string(bytes.read));
+    RecordProperty("whole_dictionary_bytes", std::to_string(bytes.whole));
+  }
+}
+
 TEST_P(DictionaryReadsTest, DocsSpansAndSingleListWitnesses) {
   SKIP_UNLESS_4K_CACHE_CHUNKS();
   LuxirConfig config;
@@ -1113,6 +1172,44 @@ TEST_P(DictionaryReadsTest, TypoListsAndSampledSplitsShareWaves) {
                                  scored ? "scored" : "unscored"), std::to_string(waves));
       EXPECT_LE(waves, split ? 1 : 2);
     }
+
+    if (nested) continue;
+    // The last slot of a phrase has many terms. Their lists are read together.
+    auto counts = counters();
+    StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(dir, snapshot);
+    counts->discardUnpinned();
+    auto search = [&](auto reader) {
+      auto req = localReq(collection.getSearchEngine());
+      req->reader = std::move(reader);
+      qb::setQuery(req->topDocs("q").fields({"id"}).getScores(true).countLimit().limit(10),
+                   qb::matchPhrasePrefix(req->mr, body, "golf00 golf0"));
+      req->execute(false);
+      return req;
+    };
+    auto expected = search(direct);
+    ASSERT_OK(expected);
+    ASSERT_GT(expected->getMatchCount("q"), 0);
+    std::set<std::string> endings;
+    int waves = 0;
+    auto observe = [&](const TermReadResolver::WaveEvent& event) {
+      if (event.phase != TermReadResolver::WaveEvent::Phase::SEALED) return;
+      bool reads = false;
+      for (const auto& r : event.recipients) {
+        if (!r.term || event.frontier[r.slot].range.kind() != PartKind::POSITIONS) continue;
+        endings.emplace(*r.term);
+        reads = true;
+      }
+      waves += reads;
+    };
+    TermReadResolver::Observer observer(observe);
+    auto* previous = TermReadResolver::setObserverForTests(&observer);
+    auto reset = scope_guard([&] { TermReadResolver::setObserverForTests(previous); });
+    auto actual = search(cached);
+    ASSERT_OK(actual);
+    EXPECT_EQ(hits(*expected), hits(*actual));
+    EXPECT_EQ(10u, endings.size());  // golf00 to golf09
+    EXPECT_EQ(1, waves);
   }
 }
 

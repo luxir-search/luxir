@@ -473,7 +473,8 @@ namespace {
 
 template <typename Visit>
 void scanMatches(Query::Context& context, MemPool& scratch, CachedFieldInfo& cachedFieldInfo,
-                 std::span<const SimilarPattern> patterns, std::string_view field, std::string_view term, Visit&& visit) {
+                 const DictionaryBindings& dictionaries, std::span<const SimilarPattern> patterns,
+                 std::string_view field, std::string_view term, Visit&& visit) {
   MultiTermBudget& budget = context.multiTermBudget();
   size_t nSegs = context.numSegments();
   for (size_t s = 0; s < nSegs; s++) {
@@ -483,7 +484,7 @@ void scanMatches(Query::Context& context, MemPool& scratch, CachedFieldInfo& cac
     auto& segment = context.topReader.segments()[s];
     int64_t expanded = 0;
     for (const auto& pattern : patterns) {
-      TermsEnum te(scratch, segment.postingsReader(), *fieldInfo);
+      TermsEnum te(scratch, segment.postingsReader(), *fieldInfo, dictionaries.at(s));
       auto table = pattern.ignoresCase() ? TermHeadsSearch::Found{}
           : context.termHeads().find(context.topReader, segment, *fieldInfo, te, pattern);
       if (!visitSimilar(scratch, te, table.get(), pattern, budget.scanAllowance(), [&](const SimilarRange& range) {
@@ -497,15 +498,38 @@ void scanMatches(Query::Context& context, MemPool& scratch, CachedFieldInfo& cac
 
 } // namespace
 
+SimilarPattern FuzzyQuery::makePattern() const {
+  return SimilarPattern(term, maxEdits, false, transpositions, prefixLength);
+}
+
+TermInterval FuzzyQuery::dictionaryInterval(const SimilarPattern& pattern, std::string& successor) {
+  auto lead = pattern.exactLead();
+  // Heads round to a coded top. A non-ASCII lead can share that code with
+  // other leads, so a table-backed walk can seek outside its byte interval.
+  if (TermHeads::helps(pattern)
+      && std::ranges::any_of(lead, [](char byte) { return (uint8_t)byte >= 0x80; })) return {};
+  return TermInterval::prefix(lead, successor);
+}
+
 std::vector<FuzzyQuery::ExpansionCandidate> FuzzyQuery::collectCandidates(Context& context, MemPool& scratch,
                                                    CachedFieldInfo& cachedFieldInfo) const {
-  SimilarPattern pattern(term, maxEdits, false, transpositions, prefixLength);
+  auto pattern = makePattern();
+  DictionaryBindings dictionaries;
+  std::string successor;
+  bool window = cachedFieldInfo.staged()
+#ifndef NDEBUG
+      || verifyReadDeclarationsForTests
+#endif
+      ;
+  auto interval = window ? dictionaryInterval(pattern, successor) : TermInterval{};
+  if (!interval.whole()) dictionaries = context.bindDictionaryScan(cachedFieldInfo, {interval, {}});
+  else context.bindDictionaries(cachedFieldInfo);
   SimilarTerms similar(scratch);
   // CONSTANT_SCORE has no cap of its own, so it answers to the operator's
   // expansion limits as the other unselective expansions do.
   bool allTerms = rewrite == FuzzyRewrite::CONSTANT_SCORE;
   auto& budget = context.multiTermBudget();
-  scanMatches(context, scratch, cachedFieldInfo, std::span(&pattern, 1), field, term,
+  scanMatches(context, scratch, cachedFieldInfo, dictionaries, std::span(&pattern, 1), field, term,
               [&](TermsEnum& te, const SimilarPattern&, const SimilarRange& range, size_t, int64_t& expanded) {
     expanded += range.hi - range.lo;
     if (allTerms && expanded > budget.maxExpansions()) budget.throwTooManyExpansions(describe());
@@ -546,7 +570,7 @@ void FirstFoundQuery::NearestField::visit(Query::Context& context, std::function
 
   MemPool scratch;
   ReadRequestPoll poll;
-  scanMatches(context, scratch, *fieldInfo, patterns, name, term,
+  scanMatches(context, scratch, *fieldInfo, {}, patterns, name, term,
               [&](TermsEnum& te, const SimilarPattern& pattern, const SimilarRange& range, size_t segment, int64_t&) {
     assert(range.hi == range.lo + 1);
     poll();
@@ -601,7 +625,6 @@ void FirstFoundQuery::NearestField::visit(Query::Context& context, std::span<con
 Query* FuzzyQuery::rewriteToDisjunction(Context& context) const {
   CachedFieldInfo* cachedFieldInfo = context.getCachedFieldInfo(getField());
   if (cachedFieldInfo == nullptr) return context.pool.make<MatchNoDocsQuery>();
-  context.bindDictionaries(*cachedFieldInfo);
 
   MemPool scratch;
   auto candidates = collectCandidates(context, scratch, *cachedFieldInfo);
@@ -831,7 +854,18 @@ std::vector<PhrasePrefixQuery::Expansion> PhrasePrefixQuery::expand(
   std::vector<Expansion> expansions;
   CachedFieldInfo* fieldInfo = context.getCachedFieldInfo(field);
   if (fieldInfo == nullptr) return expansions;
-  context.bindDictionaries(*fieldInfo);
+  DictionaryBindings dictionaries;
+  bool window = !limitFallback && (fieldInfo->staged()
+#ifndef NDEBUG
+      || verifyReadDeclarationsForTests
+#endif
+      );
+  if (window) {
+    std::string successor;
+    dictionaries = context.bindDictionaryScan(*fieldInfo, {TermInterval::prefix(prefix, successor), {}});
+  } else {
+    context.bindDictionaries(*fieldInfo);
+  }
   MultiTermBudget& budget = context.multiTermBudget();
   auto describe = [&] {
     return std::format("match_phrase_prefix '{}' on field '{}'", prefix, field);
@@ -847,7 +881,7 @@ std::vector<PhrasePrefixQuery::Expansion> PhrasePrefixQuery::expand(
     auto* segFieldInfo = fieldInfo->segInfos.at(s);
     if (segFieldInfo == nullptr) continue;
     auto& postingsReader = context.topReader.segments()[s].postingsReader();
-    TermsEnum te(scratch, postingsReader, *segFieldInfo);
+    TermsEnum te(scratch, postingsReader, *segFieldInfo, dictionaries.at(s));
     PrefixTermsEnum prefixEnum(te, prefix);
     // The operator limits bound the scan as it runs, not after a request's
     // max_expansions terms: visits are reported a slice at a time, and a

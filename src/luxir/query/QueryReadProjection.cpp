@@ -23,6 +23,7 @@
 #include "luxir/query/RescoreQuery.h"
 #include "luxir/query/TermInSetQuery.h"
 #include "luxir/query/ToParentQuery.h"
+#include "luxir/reader/SimilarPattern.h"
 
 namespace luxir {
 
@@ -114,6 +115,11 @@ void AutomatonQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning
 }
 
 void FuzzyQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t, float) const {
+  if (prefixLength > 0 && (planning.topReader.hasCachedBaseImages() || reads.tracksOccurrences())) {
+    std::string successor;
+    auto interval = dictionaryInterval(makePattern(), successor);
+    if (!interval.whole()) return reads.dictionary(planning, field, interval, true);
+  }
   reads.field(planning, field, TERM_DICTIONARY);
 }
 
@@ -132,8 +138,11 @@ void PhrasePrefixQuery::declareReads(ReadDeclarer& reads, PlanningContext& plann
     fallback();
     return;
   }
-  reads.field(planning, field, TERM_DICTIONARY | (limitFallback && (flags & NEED_SCORES) ? FIELD_NORMS : 0));
-  if (!limitFallback) return;
+  if (!limitFallback) {
+    std::string successor;
+    return reads.dictionary(planning, field, TermInterval::prefix(prefix, successor), true);
+  }
+  reads.field(planning, field, TERM_DICTIONARY | ((flags & NEED_SCORES) ? FIELD_NORMS : 0));
   fallback();
   uint8_t products = TERM_STATS | TERM_DOCS | TERM_POSITIONS | ((flags & NEED_SCORES) ? FIELD_NORMS : 0);
   if (planning.topReader.hasCachedBaseImages() && planning.commonGrams
