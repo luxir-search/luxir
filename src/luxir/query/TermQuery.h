@@ -455,7 +455,7 @@ public:
       return targetPool.make<Supplier>(*this, segment);
     }
 
-    bool reopensCheaply() const noexcept override { return true; }
+    bool canShareSegment(IndexReader::Segment&) const noexcept override { return true; }
 
   };
 

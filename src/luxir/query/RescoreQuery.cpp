@@ -426,6 +426,7 @@ public:
   bool attachWindowFilter(WindowFilter* filter) override {
     return child->attachWindowFilter(filter);
   }
+  void pauseAt(int32_t doc) override { child->pauseAt(doc); }
   bool attachTally(MatchTally* tally) override {
     return producer == Producer::TALLY && child->attachTally(tally);
   }

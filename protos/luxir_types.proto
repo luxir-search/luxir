@@ -3070,6 +3070,8 @@ message SearchFanoutStats {
   uint64 count_streams_opened = 10;
   // Large score-window walks whose source or collector required one stream.
   uint64 ranking_vetoes = 11;
+  // Adaptive splits refused by the stream owner at the fork.
+  uint64 vetoed = 12;
 }
 
 // This process, its data filesystem and its cgroup. Collectors that read their

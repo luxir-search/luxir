@@ -62,12 +62,43 @@ public:
 // that share them.
 class UnionGatherer {
 public:
+  // Who may write what the scorers of one segment read in common.
+  struct Sharing {
+    bool shared = false;  // Several threads read it: no writer until the owner has joined them.
+    #ifndef NDEBUG
+    std::atomic<bool> writing = false;
+    #endif
+
+    // Held by every writer. Debug builds check that there is one and that nobody shares.
+    class Write {
+      [[maybe_unused]] Sharing& sharing;
+    public:
+      explicit Write(Sharing& sharing) : sharing(sharing) {
+        assert(!sharing.shared);
+        #ifndef NDEBUG
+        assert(!sharing.writing.exchange(true));
+        #endif
+      }
+      ~Write() {
+        #ifndef NDEBUG
+        sharing.writing.store(false);
+        #endif
+      }
+    };
+  };
+  Sharing& sharing;
   // Costs in postings: gathering a list, and finding and decoding the block of one that has
   // docs in a window.
   static constexpr int64_t LIST_COST = 50;
   static constexpr int64_t BLOCK_COST = 20;
 
   int32_t cursorWindows = 0;  // Windows that those filled through cursors.
+
+  explicit UnionGatherer(Sharing& sharing) : sharing(sharing) {}
+  int32_t countCursorWindow() {
+    Sharing::Write write(sharing);
+    return cursorWindows++;
+  }
 
   // Null when the request has no memory for the bitset.
   virtual const uint64_t* tryGatherAll() = 0;
@@ -241,7 +272,10 @@ protected:
   }
 
   void startWindow(int32_t target, int32_t end) {
-    if (rest.gatherer != nullptr && rest.gatherer->cursorWindows++ >= rest.cursorWindows) [[unlikely]] gatherLists(target);
+    // While the memo is shared nothing in it may change, so the cursors go on.
+    if (auto* gatherer = rest.gatherer; gatherer != nullptr && !gatherer->sharing.shared) {
+      if (gatherer->countCursorWindow() >= rest.cursorWindows) [[unlikely]] gatherLists(target);
+    }
     Window::startWindow(target, end);
     if (rest.gathered != nullptr) gatheredBits().orRange(this->windowBits, this->windowStart, this->windowEnd);
   }

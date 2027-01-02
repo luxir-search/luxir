@@ -1206,13 +1206,14 @@ public:
                         wordCard - appendBeforePromotion);
   }
 
-  // Disjoint ranges of the set may be filled at once: beginRanges() on a
-  // builder without docs, then one range(builder) per filling thread, each
-  // adding only docs of its own 64-aligned ranges, then finishRanges() with
-  // the number of docs added. build() gives the same set as adding in order.
+  // Disjoint ranges of the set may be filled at once: beginRanges() on the
+  // owner, then one range(builder) per filling thread, each
+  // adding only docs of its own 64-aligned ranges (the first may go on in the
+  // word where the owner was), then finishRanges() with
+  // the number added by those threads. build() gives the same set as adding in order.
   void beginRanges() {
-    assert(!bits && docs.empty());
-    promoteToBits();
+    if (!bits) promoteToBits();
+    assert(bitDocs);
   }
 
   static DocSetBuilder range(DocSetBuilder& whole) {
@@ -1222,19 +1223,17 @@ public:
     return part;
   }
 
-  void finishRanges(int32_t card) {
-    assert(bitDocs && bitCard == 0);
-    if (card > arrayLimit()) {
-      bitCard = card;
-      return;
-    }
-    docs.reserve((size_t) card);
+  void finishRanges(int32_t added) {
+    assert(bitDocs);
+    bitCard += added;
+    if (bitCard > arrayLimit()) return;
+    docs.reserve((size_t)bitCard);
     for (size_t word = 0; word < FixedBitSet::sizeInWords(max); word++) {
       for (uint64_t left = bits->words[word]; left != 0; left &= left - 1) {
         docs.push_back((int32_t) (word * 64) + std::countr_zero(left));
       }
     }
-    assert((int32_t) docs.size() == card);
+    assert((int32_t)docs.size() == bitCard);
     bitDocs.reset();
     bits = nullptr;
   }

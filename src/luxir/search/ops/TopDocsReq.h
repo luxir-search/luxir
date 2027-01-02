@@ -1370,50 +1370,68 @@ public:
       if (tg == nullptr) return 1;
       int32_t parts = QueryPrep::segmentParts(tg, segment.maxDoc());
       if (parts == 1) return 1;
-      auto cheap = [](const BulkRecipe& bulk) {
-        auto* weight = dynamic_cast<const Query::Weight*>(&bulk.source);
-        return weight != nullptr && weight->reopensCheaply();
-      };
       auto& op = thisOp();
       // A count threshold still controls countIncomplete when metadata opens it early.
       bool reportedHold = accumulator && accumulator->hitThreshold > 0
           && ((op.reportCount && op.boundedCount) || op.openQuote);
       if constexpr (std::is_same_v<std::remove_cvref_t<decltype(collector)>, TopDocsCollector>) {
-        if (collector.topCount > 0 && recipe.tally == nullptr && !reportedHold
-            && !segment.segmentCore().hasCachedBaseImages()
-            && cheap(recipe.windows) && (!recipe.exact || cheap(*recipe.exact))) return parts;
+        bool boundedTally = recipe.tally && recipe.tally->enough >= 0
+            && recipe.tally->enough < std::numeric_limits<int64_t>::max();
+        if (collector.topCount > 0 && !boundedTally && !reportedHold && !segment.segmentCore().hasCachedBaseImages()) {
+          auto canShare = [&](const BulkRecipe& bulk) {
+            auto* weight = dynamic_cast<Query::Weight*>(&bulk.source);
+            return weight && weight->canShareSegment(segment);
+          };
+          if (canShare(recipe.windows) && (!recipe.exact || &recipe.exact->source == &recipe.windows.source
+              || canShare(*recipe.exact))) return parts;
+        }
       }
       fanoutRankingVetoes.fetch_add(1, std::memory_order_relaxed);
       return 1;
     }
 
-    // Ranks the parts of one segment. The owner keeps the scorer and the collector it
-    // already has; every other stream opens its own once it has claimed a part.
+    // Ranks the parts of one segment. The owner goes first, alone and with the scorer that
+    // it has, so that asking whether to divide costs that scorer nothing. After a split
+    // every stream opens a scorer once it has claimed a part, the owner too: its first one
+    // may have looked ahead to the end of the segment.
     template <typename ExactSource>
     struct RankingParts {
+      struct Result {
+        std::optional<TopDocsCollector> collector;
+        MatchTally tally;
+      };
+
       ScoreWalk<TopDocsCollector, ExactSource>& owner;
       IndexReader::Segment& segment;
       const RankingRecipe& recipe;
       DocSet* filter;
-      int64_t depth;
+      TopDocsCollector& collector;  // The owner's; the others are merged into it.
       int32_t parts;
       bool allowPruning;
       MaxScoreAccumulator* accumulator;
+      QueryPrep::SegmentShare sharing;
       std::optional<MaxScoreAccumulator> local;
-      std::vector<std::optional<TopDocsCollector>> results;
+      std::vector<Result> results;
+      DocSetBuilder* domain = nullptr;
+      int32_t rankedUntil = 0;  // Where the owner was when it forked, in the first part that is left.
 
       RankingParts(ScoreWalk<TopDocsCollector, ExactSource>& owner, IndexReader::Segment& segment,
-                   const RankingRecipe& recipe, DocSet* filter, int64_t depth,
+                   const RankingRecipe& recipe, DocSet* filter, TopDocsCollector& collector,
                    int32_t parts, bool allowPruning, MaxScoreAccumulator* accumulator)
-          : owner(owner), segment(segment), recipe(recipe), filter(filter), depth(depth),
-            parts(parts), allowPruning(allowPruning), accumulator(accumulator) {}
+          : owner(owner), segment(segment), recipe(recipe), filter(filter), collector(collector),
+            parts(parts), allowPruning(allowPruning), accumulator(accumulator), sharing(segment) {}
 
-      void run(auto& walk, size_t first, size_t last) const {
-        auto [begin, end] = QueryPrep::segmentPartRange(segment.maxDoc(), parts, first, last);
-        walk.run(begin, end);
+      void run(auto& walk, size_t child) const {
+        auto [begin, end] = QueryPrep::segmentPartRange(segment.maxDoc(), parts, child, child + 1);
+        begin = std::max(begin, rankedUntil);
+        if (begin < end) walk.run(begin, end, end);
       }
 
-      void range(size_t begin, size_t end) { run(owner, begin, end); }
+      // The owner alone, up to a check whether to divide. It may pass the last part by a window.
+      void range(size_t first, size_t last) {
+        auto [begin, end] = QueryPrep::segmentPartRange(segment.maxDoc(), parts, first, last);
+        rankedUntil = owner.run(std::max(begin, rankedUntil), end, segment.maxDoc());
+      }
 
       BulkScorer* reopenExact(MemPool& pool) const {
         auto* exact = recipe.exact->openExact(pool, segment);
@@ -1428,21 +1446,10 @@ public:
       }
 
       auto stream(FanoutClaim claim) {
-        if (claim.index() == 0) {
-          results.resize(claim.streams() - 1);
-          if (accumulator == nullptr) {
-            accumulator = &local.emplace();
-            owner.shareFloor(*accumulator);
-          }
-        }
-        return [this, claim] {
-          if (claim.index() == 0) {
-            Signal::emit("rankingOwnerStart");
-            while (auto child = claim()) run(owner, *child, *child + 1);
-            Signal::emit("rankingOwnerDone");
-            return;
-          }
-          Signal::emit("rankingStreamStart");
+        auto task = [this, claim] {
+          bool isOwner = claim.index() == 0;
+          Signal::emit(isOwner ? "rankingOwnerStart" : "rankingStreamStart");
+          auto done = scope_guard([&]() noexcept { if (isOwner) Signal::emit("rankingOwnerDone"); });
           auto child = claim();
           if (!child) return;
           auto guard = MemPool::threadLocalPoolGuard();
@@ -1450,15 +1457,53 @@ public:
           auto* supplier = recipe.windows.openSupplier(pool, segment);
           auto* bulk = supplier ? recipe.windows.buildWindows(pool, *supplier) : nullptr;
           if (bulk == nullptr) throw std::logic_error("a ranking query lost its bulk scorer when reopened");
-          fanoutRankingStreamsOpened.fetch_add(1, std::memory_order_relaxed);
-          Signal::emit("rankingStreamOpened");
-          auto& collector = results[claim.index() - 1].emplace(depth);
-          ScoreWalk walk(segment.ord, *bulk, filter, collector, accumulator, allowPruning, exactSource(pool));
+          auto& result = results[claim.index()];
+          if (!isOwner) {
+            fanoutRankingStreamsOpened.fetch_add(1, std::memory_order_relaxed);
+            Signal::emit("rankingStreamOpened");
+            result.collector.emplace(collector.topCount);
+          }
+          std::optional<DocSetBuilder> out;
+          if (recipe.tally) {
+            result.tally.enough = recipe.tally->enough;
+            if (domain) result.tally.domain = &out.emplace(DocSetBuilder::range(*domain));
+            if (!bulk->attachTally(&result.tally)) throw std::logic_error("a reopened ranking scorer cannot tally");
+          }
+          ScoreWalk walk(segment.ord, *bulk, filter, isOwner ? collector : *result.collector,
+                         accumulator, allowPruning, exactSource(pool));
           do {
-            run(walk, *child, *child + 1);
+            run(walk, *child);
             child = claim();
           } while (child);
         };
+        if (claim.index() == 0) {
+          auto& weight = static_cast<Query::Weight&>(recipe.windows.source);
+          auto* exact = recipe.exact ? &static_cast<Query::Weight&>(recipe.exact->source) : nullptr;
+          if (!sharing.start(weight, exact)) {
+            fanoutRankingVetoes.fetch_add(1, std::memory_order_relaxed);
+            return std::optional<decltype(task)>();
+          }
+          results.resize(claim.streams());
+          if (accumulator == nullptr) {
+            accumulator = &local.emplace();
+            accumulator->accumulate(collector.minCompetitiveVal);
+          }
+          if (recipe.tally && (domain = recipe.tally->domain)) domain->beginRanges();
+        }
+        return std::optional(std::move(task));
+      }
+
+      void merge() {
+        int64_t matches = 0;
+        for (auto& result : results) {
+          if (result.collector) collector.merge(*result.collector);
+          if (recipe.tally) {
+            matches += result.tally.matches;
+            recipe.tally->complete += result.tally.complete;
+          }
+        }
+        if (recipe.tally) recipe.tally->matches += matches;
+        if (domain) domain->finishRanges((int32_t)matches);
       }
     };
 
@@ -1582,11 +1627,11 @@ public:
         if constexpr (std::is_same_v<std::remove_cvref_t<decltype(collector)>, TopDocsCollector>) {
           if (parts > 1) {
             ScoreWalk owner(segment.ord, *scorers.bulk, filter, collector, accumulator, allowPruning, exactSource);
-            RankingParts makeTask(owner, segment, recipe, filter, collector.topCount, parts, allowPruning, accumulator);
+            RankingParts makeTask(owner, segment, recipe, filter, collector, parts, allowPruning, accumulator);
             QueryPrep::runSegmentParts(*tg, parts, FanoutKind::PRUNED,
                                       {.units = (uint64_t)segmentPartDocs, .stealNs = scorers.openNs},
                                       makeTask, rankingMinGrainNs);
-            for (auto& result : makeTask.results) if (result) collector.merge(*result);
+            makeTask.merge();
             return;
           }
         }

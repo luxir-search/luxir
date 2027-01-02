@@ -230,6 +230,7 @@ void MultiTermQuery::Weight::adviseDocs(Context& context) {
       const auto* view = dictionaries.at(ord);
       if (!view) view = cachedFieldInfo->dictionaryView(ord, {});
       if (!view) continue;
+      UnionGatherer::Sharing::Write write(memo.sharing);
       memo.docsPlanned = true;
       auto guard = scratch.rewindScopeGuard();
       auto& postings = segment.postingsReader();

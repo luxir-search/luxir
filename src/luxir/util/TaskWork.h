@@ -31,6 +31,7 @@ enum class FanoutOutcome {
   CAPPED,         // Idle physical cores, but no split within their width cap.
   SIBLINGS_ONLY,  // Sibling grain disabled, or no split under its grain and cap.
   SATURATED,      // No idle logical CPU.
+  VETOED,         // The stream maker refused an admitted split.
   COUNT
 };
 // Process counters for fan-out measurements. Production counters come first.

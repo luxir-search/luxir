@@ -893,6 +893,7 @@ struct SearchFanoutStats {
   uint64_t ranking_streams_opened = 0;
   uint64_t count_streams_opened = 0;
   uint64_t ranking_vetoes = 0;
+  uint64_t vetoed = 0;
 };
 struct SearchSchedulingStats {
   uint64_t receiver = 0;

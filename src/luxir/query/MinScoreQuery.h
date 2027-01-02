@@ -224,6 +224,8 @@ class MinScoreQuery final : public Query {
 
     bool supportsMatchWindows() const override { return true; }
 
+    void pauseAt(int32_t doc) override { child->pauseAt(doc); }
+
     bool attachWindowFilter(WindowFilter* filter) override {
       return child->attachWindowFilter(filter);
     }
@@ -571,6 +573,18 @@ public:
 
     void releaseSegmentState(IndexReader::Segment& segment) noexcept override {
       childWeight->releaseSegmentState(segment);
+    }
+
+    bool canShareSegment(IndexReader::Segment& segment) const noexcept override {
+      return childWeight->canShareSegment(segment);
+    }
+
+    bool shareSegment(IndexReader::Segment& segment) noexcept override {
+      return childWeight->shareSegment(segment);
+    }
+
+    void unshareSegment(IndexReader::Segment& segment) noexcept override {
+      childWeight->unshareSegment(segment);
     }
 
     bool hasReleasableSegmentState() const noexcept override {

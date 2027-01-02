@@ -19,6 +19,7 @@
 #include "luxir/reader/SkipStats.h"
 #include "luxir/query/MultiTermBudget.h"
 #include "luxir/query/PrefixQuery.h"
+#include "luxir/search/Collector.h"
 #include "luxir/server/JsonRequest.h"
 #include "luxir/reader/DfaIntersectEnum.h"
 #include "luxir/reader/FuzzySeekEnum.h"
@@ -718,6 +719,53 @@ TEST_F(MultiTermLimitsTest, refillsConsumeTermsAndPostings) {
     EXPECT_THROW(weight->createScorer(pool, segment), ResourceExhaustedError);
     EXPECT_EQ(terms ? 16 : 20, terms ? budget.termsExamined() : budget.postingsCharged());
   }
+}
+
+TEST_F(MultiTermLimitsTest, forkRefusesAnUnfilledExpansion) {
+  TestIndex index;
+  TestField field(index, "value_s");
+  field.startIndexing();
+  for (int32_t i = 0; i < 4 * 4096; i++) field.add(i, i % 2 ? "t0" : "t1");
+  index.flush();
+  field.startReading();
+
+  MultiTermBudget budget({.maxExpansions = 1});
+  MemPool pool;
+  Query::Context context(pool, *index.reader, {&budget});
+  PrefixQuery narrow("value_s", "t0"), wide("value_s", "t");
+  auto* rank = narrow.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING);
+  auto* exact = wide.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING);
+  auto& segment = index.reader->segments()[0];
+  auto* serial = rank->createScorer(pool, segment);
+  ASSERT_NE(nullptr, serial);
+  struct Walk {
+    IndexReader::Segment& segment;
+    Query::Weight& rank;
+    Query::Weight& exact;
+    Query::Scorer& scorer;
+    QueryPrep::SegmentShare sharing;
+    int64_t count = 0;
+
+    void range(size_t begin, size_t end) {
+      auto [first, last] = QueryPrep::segmentPartRange(segment.maxDoc(), 4, begin, end);
+      count += countMatchesInRange(&scorer, nullptr, first, last);
+    }
+
+    auto stream(FanoutClaim claim) {
+      auto task = [] {};
+      if (claim.index() == 0 && !sharing.start(rank, &exact)) return std::optional<decltype(task)>();
+      return std::optional(task);
+    }
+  } walk{segment, *rank, *exact, *serial, QueryPrep::SegmentShare(segment)};
+  uint64_t vetoes = MultiTermQuery::unfilledMemoVetoesForTests.load();
+  uint64_t streams = fanoutPublishedStreams.load();
+  FanoutScope scope(nullptr, FanoutPolicy::EVERY);
+  QueryPrep::runSegmentParts(scope, 4, FanoutKind::PRUNED, {.units = 4096}, walk);
+  EXPECT_EQ(vetoes + 1, MultiTermQuery::unfilledMemoVetoesForTests.load());
+  EXPECT_EQ(streams, fanoutPublishedStreams.load());
+  EXPECT_EQ(2 * 4096, walk.count);
+  EXPECT_EQ(2 * 4096, budget.postingsCharged());
+  EXPECT_TRUE(walk.sharing.start(*rank));
 }
 
 TEST_F(MultiTermLimitsTest, segmentsSharePostingsEstimate) { checkSegmentTotals(true); }

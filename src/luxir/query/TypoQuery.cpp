@@ -410,6 +410,39 @@ public:
 
   bool hasReleasableSegmentState() const noexcept override { return completions; }
 
+  bool visitCompletions(auto visit) const {
+    for (const Edge& edge : edges) {
+      for (const Alternative& a : edge.alternatives) {
+        if (a.completion && !visit(*a.completion)) return false;
+      }
+    }
+    return true;
+  }
+
+  bool canShareSegment(IndexReader::Segment& segment) const noexcept override {
+    return visitCompletions([&](const Completion& completion) {
+      return !completion.source || completion.source->provenEmpty(segment)
+          || completion.source->canShareSegment(segment);
+    });
+  }
+
+  bool shareSegment(IndexReader::Segment& segment) noexcept override {
+    return visitCompletions([&](const Completion& completion) {
+      // A reader of an unsettled pair can wait for the thread making its set.
+      if (completion.split && completion.upper(segment.ord) > 0
+          && !completion.split->counted.docs(segment.ord)) return false;
+      return !completion.source || completion.source->provenEmpty(segment)
+          || completion.source->shareSegment(segment);
+    });
+  }
+
+  void unshareSegment(IndexReader::Segment& segment) noexcept override {
+    visitCompletions([&](const Completion& completion) {
+      if (completion.source) completion.source->unshareSegment(segment);
+      return true;
+    });
+  }
+
   void releaseSegmentState(IndexReader::Segment& segment) noexcept override {
     if (!completions) return;
     for (const Edge& edge : edges) {
@@ -655,6 +688,7 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
   float floor = NO_MATCH;  // a document that has less is not wanted
   uint32_t lanes = 0;      // by which one of the segment can have it
   int32_t windowSize = 0;
+  int32_t pause = END;  // See BulkScorer::pauseAt().
   bool sorted = false;     // whether the window tells what its documents have
   bool without = false;    // those that lack a place
   Prices::Limits highest = {};  // that a document of the segment can have
@@ -986,7 +1020,8 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
 
   // Matches are gathered, then scored together. The limits of a batch are those of
   // the windows that it is from. Returns how many there are, and moves from behind
-  // what was visited. With whole windows there can be more than count of them.
+  // what was visited. With whole windows there can be more than count of them, or
+  // fewer if the caller wants to pause.
   template <bool MAY_LACK>
   int32_t fillBlock(int32_t* docs, float* scores, int32_t count, int32_t& from, int32_t upTo, bool whole) {
     int32_t filled = 0;
@@ -1012,9 +1047,11 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
       done = filled;
       gathered = limits;
     };
+    int32_t begin = from;
     int32_t windows = 0;  // with ceilings, from the first match on
     while ((filled < count || (whole && from < windowEnd)) && from < upTo) {
       if (from >= windowEnd) {
+        if (whole && from >= pause && from > begin) break;
         from = domain.next(filter, std::max(from, nextWindowTarget));
         if (from >= upTo) break;
         // Of a split that is read in windows only the last one is known, so what is in it is priced first.
@@ -1091,6 +1128,8 @@ public:
     min = std::max(min, unvisited);
     return fillBlock(docs, scores, count, min, max, true);
   }
+
+  void pauseAt(int32_t doc) { pause = doc; }
 
   void setScoreFloors(ScoreFloorProvider* to) requires(positional) { provider = to; }
 
@@ -1323,6 +1362,8 @@ class TypoBulkScorer final : public BulkScorer {
 public:
   TypoBulkScorer(MemPool& pool, TypoScorer<Pricing>& scorer, int32_t maxDoc)
       : scorer(scorer), maxDoc(maxDoc), docs(pool.make_span<int32_t>(2 * MOST)), scores(pool.make_span<float>(2 * MOST)) {}
+
+  void pauseAt(int32_t doc) override { scorer.pauseAt(doc); }
 
   bool attachTally(MatchTally* to) override {
     scorer.setTally(to);

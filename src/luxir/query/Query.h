@@ -226,6 +226,11 @@ public:
     return false;
   }
 
+  // A scored window that would read on past doc ends at the first end of a block of its
+  // work from there on, even if it is empty: the caller has something to decide. For
+  // producers that read until they have enough; the others end soon anyway.
+  virtual void pauseAt(int32_t doc) { unused(doc); }
+
   // Count the matches of the windows that scoreNextWindow goes through in a tally: see
   // Weight::tallies(). The windows then end where they are counted to.
   virtual bool attachTally(MatchTally* tally) {
@@ -2321,11 +2326,12 @@ public:
     /// they release.
     virtual bool hasReleasableSegmentState() const noexcept { return false; }
 
-    /// True when further suppliers for a segment cost about a term lookup: no
-    /// dictionary expansion, set materialization or filter cache traffic is
-    /// repeated. Several threads may then each score a part of the segment
-    /// with a supplier of their own.
-    virtual bool reopensCheaply() const noexcept { return false; }
+    // Check whether the weight's execution supports sharing a segment.
+    virtual bool canShareSegment(IndexReader::Segment&) const noexcept { return false; }
+    // Freeze the existing state at the fork. The fork thaws it even on refusal.
+    virtual bool shareSegment(IndexReader::Segment& segment) noexcept { return canShareSegment(segment); }
+    // Safe after a refusal and after the last scorer has stopped.
+    virtual void unshareSegment(IndexReader::Segment&) noexcept {}
 
     /// True when the request permits scorer-level competitive pruning.
     bool allowsPruning() const noexcept { return (inputFlags & ALLOW_PRUNING) != 0; }

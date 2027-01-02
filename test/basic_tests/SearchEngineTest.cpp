@@ -33,7 +33,9 @@
 #include "luxir/store/RequestControl.h"
 #include "luxir/query/AllQuery.h"
 #include "luxir/query/BooleanWeight.h"
+#include "luxir/query/MultiTermQuery.h"
 #include "luxir/query/ParseContext.h"
+#include "luxir/query/PrefixQuery.h"
 #include "luxir/query/ProtobufQueryParser.h"
 #include "luxir/reader/Postings.h"
 #include "luxir/reader/SkipStats.h"
@@ -9071,6 +9073,190 @@ TEST_F(SearchEngineTest, rankingStreamsPreserveScoresAndCounts) {
   auto deleted = helper.deleteByIds({"3", "4096", "8191", "16384"}, UpdateMessage::COMMIT);
   ASSERT_TRUE(deleted.success);
   compare();
+}
+
+TEST_F(SearchEngineTest, expansionStreamsKeepTheirSourceAcrossReopens) {
+  SearchOverridesGuard overrides(segmentPartDocs, MultiTermQuery::Weight::maxLazyStateBytes,
+                                 MultiTermQuery::disableTruthfulCostForTests, rankingMinGrainNs);
+  segmentPartDocs = 4096;
+  rankingMinGrainNs = 1;
+  MultiTermQuery::Weight::maxLazyStateBytes = 0;
+  MultiTermQuery::disableTruthfulCostForTests = true;
+  WholeMembershipPlanGuard noWholeMembership(true);
+  FanoutLoadGuard load;
+  FanoutGrainGuard grain(1);
+  oneapi::tbb::global_control width(oneapi::tbb::global_control::max_allowed_parallelism, 8);
+  CollectionHelper helper("expansion_source");
+  auto& readers = helper.getIndexWriter()->snapshots.readers;
+  std::vector<Doc> docs;
+  std::vector<std::string> gone;
+  for (int i = 0; i < 6 * 4096; i++) {
+    auto id = std::to_string(i);
+    if (i % 4 == 0) gone.push_back(id);
+    auto text = i % 4 == 0 ? "pioneer pilot" : i % 4 == 1 ? "apple t" : "t";
+    if (i < segmentPartDocs && i % 4 != 0 && i % 31 != 0) text = "apple";
+    docs.push_back(flatdoc("id", id, "body_un", text));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.deleteByIds(gone, UpdateMessage::COMMIT).success);
+  ASSERT_EQ(1u, readers.getReader()->segments().size());
+
+  auto coldCache = [&] {
+    readers.testSetFilterCache(std::make_shared<FilterCache>(
+        FilterCacheConfig{.minSegmentDocs = 0, .admissionThreshold = 1}));
+    return readers.getReader();
+  };
+  auto run = [&](std::string_view query, int limit, int parallel) {
+    coldCache();
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("expansion_source").topDocs("q").exprQuery(query)
+        .limit(limit).getScores().fields({"id"});
+    if (!limit) top.countLimit(-1);
+    req->execute(parallel);
+    return req;
+  };
+  for (auto query : {"body_un:(+t p*)", "body_un:(t OR p*)"}) {
+    SCOPED_TRACE(query);
+    auto serial = run(query, 10, -2);
+    ASSERT_OK(serial);
+    uint64_t opened = fanoutRankingStreamsOpened.load();
+    Signal::listen("rankingOwnerStart", [&](void*, void*, void*) -> void* {
+      auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (fanoutRankingStreamsOpened.load() == opened && std::chrono::steady_clock::now() < until) {
+        pollReadRequest();
+        std::this_thread::yield();
+      }
+      return nullptr;
+    });
+    auto stop = scope_guard([] { Signal::unlisten("rankingOwnerStart"); });
+    for (int mode : {-1, 0}) {
+      SCOPED_TRACE(mode);
+      opened = fanoutRankingStreamsOpened.load();
+      auto parallel = run(query, 10, mode);
+      EXPECT_GT(fanoutRankingStreamsOpened.load(), opened);
+      EXPECT_OK(parallel);
+      if (parallel->ok()) {
+        EXPECT_EQ(renderSearchResponseBody(serial->responses[0]->proto),
+                  renderSearchResponseBody(parallel->responses[0]->proto));
+      }
+    }
+  }
+
+  using Use = Query::ExecutionUse;
+  using Answer = Query::ScorerSupplier::BulkAnswer;
+  constexpr int32_t scored = Query::NEED_SCORES | Query::ALLOW_PRUNING;
+  {
+    SCOPED_TRACE("late exact scorer for t OR p*");
+    auto reader = coldCache();
+    auto& segment = reader->segments()[0];
+    FilterKeyContext keys{.schemaGen = reader->schema()->gen_, .timeZone = {}};
+    MemPool pool;
+    Query::Context context(pool, *reader, {}, nullptr, keys);
+    TermQuery term("body_un", "t");
+    PrefixQuery prefix("body_un", "p");
+    Query* clauses[] = {&term, &prefix};
+    BooleanQuery query({}, clauses, {}, {});
+    auto* weight = query.createWeight(context, scored);
+    auto* owner = weight->scorerSupplier(pool, segment);
+    auto plan = owner->planBulk(Use::SCORED_WINDOWS, {});
+    ASSERT_EQ(Answer::YES, plan.available);
+    auto* bulk = owner->buildBulk(pool, plan);
+    ASSERT_NE(nullptr, bulk);
+    ASSERT_TRUE(bulk->supportsExactCandidateScoring());
+    auto* late = weight->scorerSupplier(pool, segment);
+    ASSERT_NE(nullptr, late);
+    auto exact = late->planBulk(Use::EXACT_CANDIDATE_SCORING, {});
+    EXPECT_EQ(Answer::YES, exact.supportsExactCandidateScoring);
+  }
+
+  for (auto text : {"p", "m"}) {
+    SCOPED_TRACE(text);
+    auto serial = run(std::format("body_un:{}*", text), 0, -2);
+    ASSERT_OK(serial);
+    EXPECT_EQ(0, serial->getMatchCount("q"));
+    auto parallel = run(std::format("body_un:{}*", text), 0, -1);
+    EXPECT_OK(parallel);
+    if (parallel->ok()) {
+      EXPECT_EQ(0, parallel->getMatchCount("q"));
+    }
+
+    auto reader = coldCache();
+    auto& segment = reader->segments()[0];
+    FilterKeyContext keys{.schemaGen = reader->schema()->gen_, .timeZone = {}};
+    MemPool pool;
+    Query::Context context(pool, *reader, {}, nullptr, keys);
+    PrefixQuery prefix("body_un", text);
+    auto* weight = prefix.createWeight(context, scored);
+    auto* supplier = weight->scorerSupplier(pool, segment);
+    Query::ScorerSupplier::BulkScorerContext counting;
+    counting.expectedConsumption.drains = true;
+    auto plan = supplier->planBulk(Use::COUNT_WINDOWS, counting);
+    ASSERT_EQ(Answer::YES, plan.available);
+    auto* bulk = supplier->buildBulk(pool, plan);
+    ASSERT_NE(nullptr, bulk);
+    std::atomic<bool> claimed = false;
+    Signal::listen("countStreamClaimed", [&](void*, void*, void*) -> void* {
+      claimed = true;
+      return nullptr;
+    });
+    Signal::listen("countOwnerStart", [&](void*, void*, void*) -> void* {
+      auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (!claimed && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+      return nullptr;
+    });
+    auto stop = scope_guard([] {
+      Signal::unlisten("countOwnerStart");
+      Signal::unlisten("countStreamClaimed");
+    });
+    FanoutScope scope(nullptr, FanoutPolicy::EVERY);
+    int64_t count = -1;
+    EXPECT_NO_THROW(count = QueryPrep::countMatches(&scope, weight, segment, supplier->cost(), {.bulk = bulk},
+                                                  segment.liveDocSet(), nullptr, counting));
+    EXPECT_EQ(0, count);
+    EXPECT_TRUE(claimed);
+  }
+
+  {
+    SCOPED_TRACE("another request publishes between opens");
+    auto reader = coldCache();
+    auto& segment = reader->segments()[0];
+    FilterKeyContext keys{.schemaGen = reader->schema()->gen_, .timeZone = {}};
+    MemPool pool;
+    Query::Context context(pool, *reader, {}, nullptr, keys);
+    PrefixQuery prefix("body_un", "p");
+    auto* weight = prefix.createWeight(context, scored);
+    auto* owner = weight->scorerSupplier(pool, segment);
+    auto* use = context.getFilterUse(prefix, FilterCache::AdmissionLane::EXPANSION);
+    ASSERT_FALSE(use->look(0));
+    {
+      MemPool otherPool;
+      Query::Context other(otherPool, *reader, {}, nullptr, keys);
+      auto* otherWeight = prefix.createWeight(other, 0);
+      ASSERT_NE(nullptr, otherWeight->createScorer(otherPool, segment));
+    }
+    ASSERT_TRUE(use->look(0));
+    auto buildContext = owner->makePlanContext(Query::Demand{});
+    ASSERT_NE(nullptr, owner->resolve(pool, buildContext)->build(pool));
+    auto* reopened = weight->scorerSupplier(pool, segment);
+    ASSERT_NE(nullptr, reopened);
+    EXPECT_NE(nullptr, reopened->resolve(pool, buildContext)->build(pool));
+
+    // A later request starts from the live cached set, but raw opens still see deletes.
+    MemPool retainedPool;
+    Query::Context retained(retainedPool, *reader, {}, nullptr, keys);
+    auto* retainedWeight = prefix.createWeight(retained, scored);
+    auto* cachedSupplier = retainedWeight->scorerSupplier(retainedPool, segment);
+    ASSERT_NE(nullptr, cachedSupplier);
+    auto* cached = cachedSupplier->exactDocSet();
+    ASSERT_NE(nullptr, cached);
+    EXPECT_EQ(0, cached->card());
+    auto* raw = retainedWeight->scorerSupplier(retainedPool, segment, Query::SupplierExecutionMode::RAW_MEMBERSHIP);
+    ASSERT_NE(nullptr, raw);
+    EXPECT_NE(nullptr, raw->resolve(retainedPool, buildContext)->build(retainedPool));
+    auto* cachedAgain = retainedWeight->scorerSupplier(retainedPool, segment);
+    ASSERT_NE(nullptr, cachedAgain);
+    EXPECT_EQ(cached, cachedAgain->exactDocSet());
+  }
 }
 
 // A failure elsewhere in the request drops the unstarted ranges of a split

@@ -1263,7 +1263,7 @@ public:
     }
 
     // Slots with several terms sum their postings states per supplier.
-    bool reopensCheaply() const noexcept override {
+    bool canShareSegment(IndexReader::Segment&) const noexcept override {
       return slotTermInfos.empty() && !storedWeight && !query.anchors.any();
     }
 

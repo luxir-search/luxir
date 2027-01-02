@@ -498,14 +498,16 @@ TEST_F(DocSetTest, rangesBuildTheSameSetAsOnePass) {
     SCOPED_TRACE(step);
     DocSetBuilder serial(maxDoc), split(maxDoc);
     for (int32_t doc = 0; doc < maxDoc; doc += step) serial.add(doc);
+    int32_t prefixEnd = DomainPart{0, 4}.docs(maxDoc).second;
+    for (int32_t doc = 0; doc < prefixEnd; doc += step) split.add(doc);
     split.beginRanges();
     std::atomic<int32_t> card = 0;
     {
       std::vector<std::jthread> threads;
-      for (int32_t i = 0; i < 3; i++) {
+      for (int32_t i = 1; i < 4; i++) {
         threads.emplace_back([&, i] {
           auto part = DocSetBuilder::range(split);
-          auto [begin, end] = DomainPart{i, 3}.docs(maxDoc);
+          auto [begin, end] = DomainPart{i, 4}.docs(maxDoc);
           for (int32_t doc = (begin + step - 1) / step * step; doc < end; doc += step) {
             part.add(doc);
             card++;

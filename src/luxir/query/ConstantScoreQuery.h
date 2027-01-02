@@ -360,6 +360,18 @@ public:
       childWeight->releaseSegmentState(segment);
     }
 
+    bool canShareSegment(IndexReader::Segment& segment) const noexcept override {
+      return childWeight->canShareSegment(segment);
+    }
+
+    bool shareSegment(IndexReader::Segment& segment) noexcept override {
+      return childWeight->shareSegment(segment);
+    }
+
+    void unshareSegment(IndexReader::Segment& segment) noexcept override {
+      childWeight->unshareSegment(segment);
+    }
+
     bool hasReleasableSegmentState() const noexcept override {
       return childWeight->hasReleasableSegmentState();
     }

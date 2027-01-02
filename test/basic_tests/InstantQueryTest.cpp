@@ -19,6 +19,7 @@
 #include "luxir/query/FirstFoundQuery.h"
 #include "luxir/query/SimpleQueryLowering.h"
 #include "luxir/query/KnnQuery.h"
+#include "luxir/query/MultiTermQuery.h"
 #include "luxir/query/QueryStats.h"
 #include "luxir/query/RescoreQuery.h"
 #include "luxir/query/TypoQuery.h"
@@ -4801,6 +4802,81 @@ void expectSameList(const api::DocList& want, const api::DocList& got, std::stri
 }
 
 } // namespace
+
+TEST_F(InstantQueryTest, expansionStreamsPreserveScoresCountsAndDomains) {
+  SearchOverridesGuard overrides(segmentPartDocs, rankingMinGrainNs, MultiTermQuery::Weight::maxLazyStateBytes);
+  segmentPartDocs = 4096;
+  rankingMinGrainNs = 1;
+  helper.clear();
+  auto& readers = helper.getIndexWriter()->snapshots.readers;
+  readers.filterCache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0, .admissionThreshold = 1});
+  std::vector<Doc> docs;
+  for (int i = 0; i < 6 * 4096; i++) {
+    const char* words[] = {"blade runner witness", "bladed running witness", "blade runner",
+                           "bladexu marker", "blaze runner witness", "runner blade"};
+    docs.push_back(flatdoc("id", std::to_string(i), "title_un", words[i % std::size(words)],
+                          "views_i", i % 83, "tag_s", i < segmentPartDocs ? "early" : i % 5 ? "keep" : "drop"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  ASSERT_EQ(1u, readers.getReader()->segments().size());
+  auto typed = [](std::string_view text, std::string_view settings = "", int32_t maxMissing = 0) {
+    return std::format(R"({{"instant_query":{{"q":"{}","fields":["title_un"],
+        "relax":{{"typos_below":30000,"missing_below":30000,"max_missing":{}}}{}}}}})", text, maxMissing, settings);
+  };
+  auto search = [&](std::string_view query, int parallel, std::string_view settings = "") {
+    return runSelectionList(helper, std::format(
+        R"({{"query":{},"limit":13,"get_scores":true,"fields":["id"]{}}})", query, settings), parallel);
+  };
+  auto compare = [&](std::string_view query, std::string_view settings = "", bool splits = false) {
+    SCOPED_TRACE(std::format("{} {}", query, settings));
+    auto serial = search(query, -2, settings);
+    ASSERT_OK(serial);
+    ASSERT_NE(nullptr, serial->docList());
+    ASSERT_GT(serial->docList()->row_count, 0);
+    uint64_t streams = fanoutPublishedStreams.load();
+    for (int i = 0; i < 3; i++) {
+      auto divided = search(query, -1, settings);
+      ASSERT_OK(divided);
+      expectSameList(*serial->docList(), *divided->docList(), "tag");
+      EXPECT_EQ(serial->docList()->found_estimated, divided->docList()->found_estimated);
+    }
+    if (splits) {
+      EXPECT_GT(fanoutPublishedStreams.load(), streams);
+    }
+  };
+  uint64_t streams = fanoutPublishedStreams.load();
+  for (auto text : {"b", "bl", "bla", "blade ru", "blade runner wi", "balde ru"}) {
+    compare(typed(text));
+  }
+  EXPECT_GT(fanoutPublishedStreams.load(), streams);
+  compare(typed("blade ru", R"(,"popularity":{"field":"views_i","reference":20})"), "", true);
+  compare(typed("blade ru"), R"(,"count_limit":-1)", true);
+  compare(typed("blade ru"), R"(,"count_limit":37)");
+  compare(typed("blade ru"), R"(,"count_limit":-1,"ops":{"tag":{"field_facet":{"field":"tag_s"}}})", true);
+  compare(typed("blade runner wi", "", 1), R"(,"count_limit":-1,"ops":{"tag":{"field_facet":{"field":"tag_s"}}})");
+  compare(typed("bladeru"));
+
+  compare(typed("b"), R"(,"count_limit":-1,"filter":["tag_s:keep"])");
+
+  for (std::string_view query : {R"({"prefix":{"field":"title_un","prefix":"bla"}})",
+                                R"({"wildcard":{"field":"title_un","pattern":"bla?e"}})",
+                                R"({"fuzzy":{"field":"title_un","term":"blxde","max_edits":1}})"}) {
+    compare(query, R"(,"count_limit":-1)");
+    compare(std::format(R"({{"boolean":{{"optional":[{},"title_un:runner"]}}}})", query), "", true);
+    compare(typed("ru"), std::format(R"(,"count_limit":-1,"filter":[{}])", query));
+  }
+
+  auto cached = std::format(R"({{"boolean":{{"required":[{}],"filter":[{{"prefix":{{
+      "field":"title_un","prefix":"ru"}}}}]}}}})", typed("bl"));
+  uint64_t opened = fanoutRankingStreamsOpened.load();
+  uint64_t cacheHits = readers.filterCache->counters().hits;
+  compare(cached, R"(,"count_limit":-1)");
+  EXPECT_EQ(opened, fanoutRankingStreamsOpened.load());
+  EXPECT_GT(readers.filterCache->counters().hits, cacheHits);
+
+  MultiTermQuery::Weight::maxLazyStateBytes = sizeof(TermsEnum::PostingsState);
+  compare(typed("b"), R"(,"count_limit":-1)", true);
+}
 
 TEST_F(InstantQueryTest, openQuoteTryAtTheGateAndChildLists) {
   SearchOverridesGuard restore(TopDocsReq::disableOpenQuoteTryForTests, forcedDateMathNowEpochMillis);

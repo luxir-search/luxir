@@ -404,9 +404,9 @@ struct RangedWork {
   }
 
   auto stream(FanoutClaim claim) {
-    return [this, claim] {
+    return std::optional([this, claim] {
       while (auto child = claim()) completed[*child]++;
-    };
+    });
   }
 
   void expectAllComplete() const {
@@ -430,7 +430,7 @@ TEST_F(TaskWorkTest, streamsBackOffAfterNoSplit) {
   work.expectAllComplete();
 }
 
-TEST_F(TaskWorkTest, streamsReearnCreditAfterLoadDenial) {
+TEST_F(TaskWorkTest, streamsReearnCreditAndBackOffAfterLoadDenial) {
   FanoutGrainGuard grain(50'000);
   TaskClockGuard clock(0);
   LoadRegistry registry({1, 1});
@@ -443,9 +443,9 @@ TEST_F(TaskWorkTest, streamsReearnCreditAfterLoadDenial) {
   EXPECT_EQ(0u, task_group_fanout(&scope, work.completed.size(), FanoutKind::EXHAUSTIVE,
       [](size_t) { return FanoutSize{.units = 1}; }, work));
   scope.join();
-  EXPECT_EQ(std::vector<ChildRange>({{11, 12}, {10, 11}, {8, 10}, {6, 8}, {4, 6}, {2, 4}, {0, 2}}), work.ranges);
-  EXPECT_EQ(4u, outcomes(FanoutOutcome::SATURATED));
-  EXPECT_EQ(5u, outcomes.evaluations());
+  EXPECT_EQ(std::vector<ChildRange>({{11, 12}, {10, 11}, {8, 10}, {4, 8}, {0, 4}}), work.ranges);
+  EXPECT_EQ(3u, outcomes(FanoutOutcome::SATURATED));
+  EXPECT_EQ(3u, outcomes.evaluations());
   EXPECT_EQ(200'000u, fanoutTaskStart);
   work.expectAllComplete();
 }
@@ -462,6 +462,45 @@ TEST_F(TaskWorkTest, streamsClaimTheRemainderWithAnAbsoluteOpeningCost) {
   EXPECT_EQ(std::vector<ChildRange>({{5, 6}, {4, 5}}), work.ranges);
   EXPECT_EQ(1u, outcomes(FanoutOutcome::PUBLISHED));
   EXPECT_EQ(1u, outcomes.evaluations());
+  work.expectAllComplete();
+}
+
+TEST_F(TaskWorkTest, streamForkVetoFinishesTheTailInOneRange) {
+  FanoutGrainGuard grain(10'000);
+  TaskClockGuard clock(0);
+  FanoutOutcomeDelta outcomes;
+  struct Work : RangedWork<16> {
+    int forks = 0;
+
+    Work() : RangedWork(20'000) {}
+
+    auto stream(FanoutClaim claim) {
+      EXPECT_EQ(0u, claim.index());
+      ++forks;
+      return decltype(RangedWork::stream(claim))();
+    }
+  } work;
+  FanoutScope scope(nullptr, FanoutPolicy::ADAPTIVE);
+  EXPECT_EQ(0u, task_group_fanout(&scope, work.completed.size(), FanoutKind::EXHAUSTIVE,
+      [](size_t) { return FanoutSize{.units = 1}; }, work));
+  scope.join();
+  EXPECT_EQ(1, work.forks);
+  EXPECT_EQ(1u, outcomes(FanoutOutcome::VETOED));
+  EXPECT_EQ(1u, outcomes.evaluations());
+  EXPECT_EQ(std::vector<ChildRange>({{15, 16}, {0, 15}}), work.ranges);
+  work.expectAllComplete();
+}
+
+TEST_F(TaskWorkTest, everyStreamRunsTheFirstRangeBeforePublishing) {
+  TaskClockGuard clock(0);
+  RangedWork<6> work(20'000);
+  FanoutScope scope(nullptr, FanoutPolicy::EVERY);
+  EXPECT_EQ(4u, task_group_fanout(&scope, work.completed.size(), FanoutKind::PRUNED, [](size_t) {
+    ADD_FAILURE() << "EVERY asked for sizes";
+    return FanoutSize{};
+  }, work));
+  scope.join();
+  EXPECT_EQ(std::vector<ChildRange>({{5, 6}}), work.ranges);
   work.expectAllComplete();
 }
 

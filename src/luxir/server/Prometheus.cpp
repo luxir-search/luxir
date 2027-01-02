@@ -110,7 +110,7 @@ void service(Renderer& r, const api::ServiceStats& s) {
             "Adaptive (max_parallel 0) searches that published at least one fan-out share.", (double)f.parallel_searches);
   constexpr std::string_view fanoutDecisions = "Adaptive fan-out evaluations, by whether they published or what refused them.";
   for (auto [outcome, count] : {std::pair{"published", f.published}, {"no_split", f.no_split}, {"capped", f.capped},
-                                {"siblings_only", f.siblings_only}, {"saturated", f.saturated}})
+                                {"siblings_only", f.siblings_only}, {"saturated", f.saturated}, {"vetoed", f.vetoed}})
     r.counter("luxir_search_fanout_decisions_total", fanoutDecisions, (double)count, PrometheusText::label("outcome", outcome));
   r.counter("luxir_search_fanout_shares_total", "Fan-out shares submitted by adaptive evaluations.", (double)f.shares);
   r.counter("luxir_search_fanout_streams_total", "Published claiming streams.", (double)f.streams);

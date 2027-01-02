@@ -2177,7 +2177,10 @@ void TypoToleranceTest::checkTally(Query::Weight& weight, IndexReader::Segment& 
     for (int32_t cursor = 0; cursor != PostingsReader::END && cursor < maxDoc;) {
       if (rng() % 3 == 0) floor = std::max(floor, pick());
       int32_t max = rng() % 3 ? maxDoc : std::min(maxDoc, cursor + 1 + (int32_t)(rng() % 9000));
+      // A pause can be behind the cursor, too.
+      if (rng() % 2) bulk->pauseAt((int32_t)(rng() % (uint32_t)maxDoc));
       int32_t next = bulk->scoreNextWindow(window, filter, cursor, max, floor);
+      ASSERT_LT(cursor, next);
       cursor = next == PostingsReader::END ? max : next;
       int32_t i = 0;
       for (; m < docs.size() && docs[m] < cursor; m++) {

@@ -49,6 +49,7 @@ public:
 
   static inline bool disableDenseFillForTests = false;
   static inline bool disableTruthfulCostForTests = false;
+  static inline std::atomic<uint64_t> unfilledMemoVetoesForTests = 0;
 
   MultiTermQuery(QueryKind kind, std::string_view field,
                  int32_t maxExpansions = 0)
@@ -276,13 +277,10 @@ public:
       ExpansionFacts* next = nullptr;
       RequestMemTracker& memory;
       std::string_view field;
-      #ifndef NDEBUG
-      std::atomic<bool> gathering{false};
-      #endif
 
-      ExpansionFacts(IndexReader::Segment& segment, size_t maxLazyStateBytes,
+      ExpansionFacts(Sharing& sharing, IndexReader::Segment& segment, size_t maxLazyStateBytes,
                      RequestMemTracker& memory, std::string_view field)
-        : maxDoc(segment.maxDoc()), segmentOrd((size_t) segment.ord),
+        : UnionGatherer(sharing), maxDoc(segment.maxDoc()), segmentOrd((size_t) segment.ord),
           maxLazyStateBytes(maxLazyStateBytes), memory(memory), field(field) {}
 
       ~ExpansionFacts() { memory.release(gatheredCharge); }
@@ -297,17 +295,23 @@ public:
             FineClock::now() - started).count();
       }
 
-      bool tryChargeGathered() {
+      bool tryChargeGathered(Sharing::Write&) {
         size_t bytes = RAMBitDocSet::ramBytesForSize(maxDoc);
         if (gatheredCharge == 0 && memory.tryCharge(bytes)) gatheredCharge = bytes;
         return gatheredCharge != 0;
+      }
+
+      bool tryChargeGathered() {
+        if (gatheredCharge != 0) return true;
+        Sharing::Write write(sharing);
+        return tryChargeGathered(write);
       }
 
       bool hasRoomToGather() const {
         return gatheredCharge != 0 || memory.hasRoom(RAMBitDocSet::ramBytesForSize(maxDoc));
       }
 
-      std::span<uint64_t> gatheredWords() {
+      std::span<uint64_t> gatheredWords(Sharing::Write&) {
         if (gathered == nullptr) {
           if (gatheredCharge == 0) {
             size_t bytes = RAMBitDocSet::ramBytesForSize(maxDoc);
@@ -322,6 +326,7 @@ public:
 
       void summarizeOrdinals() {
         if (unionPoints >= 0) return;
+        Sharing::Write write(sharing);
         double points = 0;
         int64_t low = std::numeric_limits<int64_t>::max();
         int64_t high = -1;
@@ -342,13 +347,9 @@ public:
       // Lists that still have a state join the ones gathered before. This
       // writes what the other scorers of the memo read, so a memo has one
       // consumer at a time (see ExpansionMemo).
-      void gatherLists() {
-        #ifndef NDEBUG
-        assert(!gathering.exchange(true));
-        auto done = scope_guard([&]() noexcept { gathering = false; });
-        #endif
+      void gatherLists(Sharing::Write& write) {
         auto started = startTiming();
-        auto words = gatheredWords();
+        auto words = gatheredWords(write);
         ReadRequestPoll check;
         for (const auto& state : states) {
           check();
@@ -359,8 +360,11 @@ public:
       }
 
       BitDocSet& gatherAll() {
+        assert(complete || !sharing.shared);
         if (!complete) {
-          gatherLists();
+          if (sharing.shared) throw std::logic_error("cannot gather a shared expansion");
+          Sharing::Write write(sharing);
+          gatherLists(write);
           offer();
         }
         return *gathered;
@@ -368,6 +372,7 @@ public:
 
       const uint64_t* tryGatherAll() override {
         assert(populated);  // Dropped facts would make an empty set.
+        if (sharing.shared) return complete ? gathered->bits().words : nullptr;
         return populated && (complete || tryChargeGathered()) ? gatherAll().bits().words : nullptr;
       }
 
@@ -395,12 +400,12 @@ public:
       // repeated request pays again. The time up to here is charged to the
       // key; what the cursors will cost is not. Once the charges reach the
       // price of gathering, gather for the next requests.
-      void invest() {
+      void invest(Sharing::Write& write) {
         auto probe = use->probeUnfinished(
             segmentOrd, FilterCache::Work::nanoseconds((double) nanos),
             (double) gatherCost() * NANOS_PER_POSTING);
-        if (probe.kind() != FilterCache::Probe::Kind::BUILD || !tryChargeGathered()) return;
-        gatherLists();
+        if (probe.kind() != FilterCache::Probe::Kind::BUILD || !tryChargeGathered(write)) return;
+        gatherLists(write);
         share(&probe);
       }
 
@@ -431,6 +436,7 @@ public:
       // How many lists have docs in an average window.
       double activeLists() {
         if (active < 0) {
+          Sharing::Write write(sharing);
           double perWindow = 1.0 / (maxDoc / DocsEnumMeta::L1_DOCS + 1);
           active = 0;
           for (const auto& state : states) {
@@ -477,7 +483,7 @@ public:
         return {(int32_t) std::min(kept, all), (int32_t) std::min(left, all)};
       }
 
-      void drop() noexcept {
+      void drop(Sharing::Write&) noexcept {
         states = {};
         gathered.reset();
         memory.release(std::exchange(gatheredCharge, 0));
@@ -490,13 +496,22 @@ public:
     };
 
     // Segment tasks use distinct slots; preparation precedes dispatch and
-    // facet bucket bindings sharing a weight run serially. Concurrent use of
-    // the same (query, segment), including fill and release, is unsupported.
-    // Until the executor releases the segment, populated facts change only by
-    // gathering the lists that still have a state, which leaves the union and
-    // every scorer built over it as they were, and by summarizeOrdinals' cache.
+    // facet bucket bindings sharing a weight run serially. Several threads may
+    // use the same (query, segment) only between shareSegment and
+    // unshareSegment: the owner freezes the slot, and nothing in it changes.
+    // Outside of that, until the executor releases the segment, populated facts
+    // change only by gathering the lists that still have a state, which leaves
+    // the union and every scorer built over it as they were, and by caches of
+    // sums.
     struct ExpansionMemo {
+      // What the first supplier read, for all later ones of the request: a set that
+      // reaches the filter cache in between leaves out deleted docs, and a scorer
+      // opened again could find nothing where the first one had matches.
+      enum class Source : uint8_t { UNDECIDED, MEMO, RETAINED, EMPTY };
+      UnionGatherer::Sharing sharing;
       ExpansionFacts* facts = nullptr;
+      Source source = Source::UNDECIDED;
+      DocSet* retained = nullptr;  // Pinned by the request's filter use.
       // Where the docs lists of the scan's terms are, for a cached field (see adviseDocs). Empty: not known.
       std::span<const TermsEnum::DocsSpan> docsSpans;
       bool docsPlanned = false;
@@ -697,6 +712,7 @@ public:
         ExpansionFacts& facts, bool resolves) const {
       if (facts.complete) return {ExpansionMode::EAGER};
       if (!canUseLazy) {
+        assert(!facts.sharing.shared || facts.matchState == Query::MatchState::EMPTY);
         return {verifiesOrdinals(segment, buildContext, facts) ? ExpansionMode::ORDINAL : ExpansionMode::EAGER};
       }
       if (facts.states.empty()) return {ExpansionMode::WINDOWED};  // No term matches.
@@ -707,6 +723,7 @@ public:
           auto mode = chooseAutoMode(
               facts.states.size(),
               buildContext.multiTermMaxLazyStateBytes);
+          if (facts.sharing.shared) return {mode};
           auto gathering = facts.whenToGather(buildContext, mode == ExpansionMode::HEAP);
           // Without the memory for a bitset the cursors do.
           if (facts.cursorWindows >= gathering.cursorWindows
@@ -716,7 +733,7 @@ public:
           return {mode, gathering};
         }
         case ScorerMode::FORCE_EAGER:
-          return {ExpansionMode::EAGER};
+          return {facts.sharing.shared ? ExpansionMode::WINDOWED : ExpansionMode::EAGER, {NEVER}};
         case ScorerMode::FORCE_WINDOWED:
           return {ExpansionMode::WINDOWED, {NEVER}};
         case ScorerMode::FORCE_HEAP:
@@ -845,20 +862,22 @@ public:
       ExpansionMemo& memo = expansionMemos[(size_t) segment.ord];
       auto* facts = findExpansionFacts(memo, buildContext.multiTermMaxLazyStateBytes);
       if (facts != nullptr && facts->populated) return false;
+      UnionGatherer::Sharing::Write write(memo.sharing);
+      if (memo.sharing.shared) throw std::logic_error("an expansion was missing at the segment fork");
       if (facts == nullptr) {
         facts = luxir::arenaCreate<ExpansionFacts>(
-            memoArena, segment, buildContext.multiTermMaxLazyStateBytes, memoryTracker, query.getField());
+            memoArena, memo.sharing, segment, buildContext.multiTermMaxLazyStateBytes, memoryTracker, query.getField());
         facts->next = memo.facts;
         memo.facts = facts;
       }
       // Keep the record on failure, but never publish partial state.
       auto cleanup = scope_guard([&]() noexcept {
-        if (!facts->populated) facts->drop();
+        if (!facts->populated) facts->drop(write);
       });
 
       if (use != nullptr && wants != Wants::SUM && use->cardinality((size_t) segment.ord) == segment.maxDoc()) {
         // Every doc has one of the terms; the cache keeps no set for that.
-        auto words = facts->gatheredWords();
+        auto words = facts->gatheredWords(write);
         std::ranges::fill(words, ~0ULL);
         if (segment.maxDoc() % 64 != 0) words.back() >>= 64 - segment.maxDoc() % 64;
         facts->complete = facts->populated = facts->counted = true;
@@ -973,14 +992,14 @@ public:
             account(1, state.docFreq);
             if (bits.empty()) {
               if (first.size() >= startAt && startAt < maxStates
-                  && ((startAt != 0 && fewLeft()) || !facts->tryChargeGathered())) {
+                  && ((startAt != 0 && fewLeft()) || !facts->tryChargeGathered(write))) {
                 startAt = maxStates;
               }
               if (first.size() < startAt) {
                 first.push_back(state);
                 continue;
               }
-              bits = facts->gatheredWords();
+              bits = facts->gatheredWords(write);
               for (const auto& retained : first.view()) place(retained);
             }
             place(state);
@@ -1019,7 +1038,7 @@ public:
         use->recordCardinality((size_t) segment.ord, 0);
       } else if (use != nullptr && wants != Wants::SUM) {
         if (facts->complete) facts->offer();
-        else facts->invest();
+        else facts->invest(write);
       }
       facts->populated = true;
       facts->counted = true;
@@ -1077,7 +1096,8 @@ public:
       }
       const ExpansionFacts::States& states = facts.states;
       assert(!states.empty());
-      UnionRest rest{facts.gathered == nullptr ? nullptr : facts.gathered->bits().words, &facts,
+      UnionRest rest{facts.gathered == nullptr ? nullptr : facts.gathered->bits().words,
+                     facts.sharing.shared ? nullptr : &facts,
                      choice.gathering.cursorWindows, choice.gathering.leastLeft};
       if (choice.mode == ExpansionMode::HEAP) {
         auto enums = targetPool.make_span<DocsOnlyEnum*>(states.size());
@@ -1289,6 +1309,12 @@ public:
         if ((weight.canUseLazy && !drains) || bulkContext.requireFilterConsumption) {
           return {};
         }
+        const auto& memo = weight.expansionMemos[(size_t)segment.ord];
+        if (memo.sharing.shared) {
+          auto* facts = findExpansionFacts(memo, maxLazyStateBytes);
+          if (facts == nullptr || !facts->populated
+              || (!facts->complete && facts->matchState != Query::MatchState::EMPTY)) return {};
+        }
         auto* state = scratchPool.make<BulkState>(*this, use);
         return {
           BulkAnswer::YES, BulkAnswer::YES, BulkAnswer::NO,
@@ -1320,6 +1346,30 @@ public:
     };
 
   public:
+    bool canShareSegment(IndexReader::Segment&) const noexcept override { return true; }
+
+    bool shareSegment(IndexReader::Segment& segment) noexcept override {
+      if (provenEmpty(segment)) return true;
+      auto& memo = expansionMemos[(size_t)segment.ord];
+      if (memo.source != ExpansionMemo::Source::RETAINED && memo.source != ExpansionMemo::Source::EMPTY) {
+        auto* expected = findExpansionFacts(memo, maxLazyStateBytes);
+        if (expected == nullptr || !expected->populated) {
+          unfilledMemoVetoesForTests.fetch_add(1, std::memory_order_relaxed);
+          return false;
+        }
+        for (auto* facts = memo.facts; facts != nullptr; facts = facts->next) {
+          if (facts->populated && !facts->complete && facts->matchState != Query::MatchState::EMPTY
+              && !canUseLazy) return false;
+        }
+      }
+      memo.sharing.shared = true;
+      return true;
+    }
+
+    void unshareSegment(IndexReader::Segment& segment) noexcept override {
+      expansionMemos[(size_t)segment.ord].sharing.shared = false;
+    }
+
     // Disjoint postings make the expansion's docFreq sum exact. A cold sum
     // needs a dictionary walk; a resident sum needs only metadata. Deletes
     // and domains still need iteration.
@@ -1347,20 +1397,32 @@ public:
     Query::ScorerSupplier* scorerSupplierImpl(
         MemPool& targetPool, IndexReader::Segment& segment,
         Query::SupplierExecutionMode executionMode) override {
-      // Raw membership is on its way into the cache already.
-      bool raw = executionMode == Query::SupplierExecutionMode::RAW_MEMBERSHIP;
-      auto* shared = raw ? nullptr : use;
-      if (shared != nullptr) {
-        if (auto resident = shared->look((size_t) segment.ord)) {
-          bool hit = shared->accept(std::move(*resident), FilterCache::Work::assumed(), false).kind()
-              == FilterCache::Probe::Kind::HIT;
-          auto* docs = hit ? shared->effectiveDocSet((size_t) segment.ord, reader) : nullptr;
-          if (docs != nullptr) return targetPool.make<QueryPrep::DocSetSupplier>(docs, segment, boost);
-        }
-        // An earlier request found none of the terms here.
-        if (shared->cardinality((size_t) segment.ord) == 0) return nullptr;
+      // Raw membership still includes deletes and bypasses the source choice.
+      if (executionMode == Query::SupplierExecutionMode::RAW_MEMBERSHIP) {
+        return targetPool.make<Supplier>(*this, segment, targetPool, nullptr, Wants::SET);
       }
-      return targetPool.make<Supplier>(*this, segment, targetPool, shared, raw ? Wants::SET : Wants::MEMBERS);
+      size_t ord = (size_t)segment.ord;
+      auto& memo = expansionMemos[ord];
+      using Source = ExpansionMemo::Source;
+      if (memo.source == Source::UNDECIDED && !memo.sharing.shared) {
+        UnionGatherer::Sharing::Write write(memo.sharing);
+        if (use != nullptr) {
+          if (auto resident = use->look(ord)) {
+            if (use->accept(std::move(*resident), FilterCache::Work::assumed(), false).kind()
+                == FilterCache::Probe::Kind::HIT) {
+              memo.retained = use->effectiveDocSet(ord, reader);
+            }
+          }
+        }
+        if (memo.retained != nullptr) memo.source = Source::RETAINED;
+        else if (use != nullptr && use->cardinality(ord) == 0) memo.source = Source::EMPTY;
+        else memo.source = Source::MEMO;
+      }
+      if (memo.source == Source::RETAINED) {
+        return targetPool.make<QueryPrep::DocSetSupplier>(memo.retained, segment, boost);
+      }
+      if (memo.source == Source::EMPTY) return nullptr;
+      return targetPool.make<Supplier>(*this, segment, targetPool, use, Wants::MEMBERS);
     }
 
     Query::Scorer* createScorerImpl(
@@ -1379,6 +1441,7 @@ public:
       auto& memo = expansionMemos[(size_t)segment.ord];
       auto* facts = findExpansionFacts(memo, plan.multiTermMaxLazyStateBytes);
       assert(facts && facts->complete && facts->timed);
+      UnionGatherer::Sharing::Write write(memo.sharing);
       facts->use = &destination;
       facts->offer();
       return facts->gathered->card();
@@ -1387,10 +1450,12 @@ public:
     bool hasReleasableSegmentState() const noexcept override { return true; }
 
     void releaseSegmentState(IndexReader::Segment& segment) noexcept override {
-      for (auto* facts = expansionMemos[(size_t)segment.ord].facts;
-           facts != nullptr; facts = facts->next) {
+      auto& memo = expansionMemos[(size_t)segment.ord];
+      UnionGatherer::Sharing::Write write(memo.sharing);
+      if (memo.source == ExpansionMemo::Source::MEMO) memo.source = ExpansionMemo::Source::UNDECIDED;
+      for (auto* facts = memo.facts; facts != nullptr; facts = facts->next) {
         if (!facts->populated) continue;
-        facts->drop();
+        facts->drop(write);
         facts->released = true;
       }
     }

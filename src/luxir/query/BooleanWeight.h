@@ -599,6 +599,8 @@ public:
     lead->setTopKDepth(topK, false);
   }
 
+  void pauseAt(int32_t doc) override { lead->pauseAt(doc); }
+
   bool supportsMatchWindows() const override {
     return lead->supportsMatchWindows();
   }
@@ -1237,6 +1239,8 @@ public:
     unused(allowPruning);
     required->setTopKDepth(topK, false);
   }
+
+  void pauseAt(int32_t doc) override { required->pauseAt(doc); }
 
   bool willCountDense() const override {
     return required->willCountDense();
@@ -14211,15 +14215,32 @@ public:
                         uniformConstantCandidate, executionMode, scorePolicy);
   }
 
-  bool reopensCheaply() const noexcept override {
-    auto cheap = [](std::span<Query::Weight* const> weights) {
-      return std::ranges::all_of(weights, [](auto* weight) { return !weight || weight->reopensCheaply(); });
+  bool canShareSegment(IndexReader::Segment& segment) const noexcept override {
+    auto safe = [&](std::span<Query::Weight* const> weights) {
+      return std::ranges::all_of(weights, [&](auto* weight) {
+        return !weight || weight->provenEmpty(segment) || weight->canShareSegment(segment);
+      });
     };
     auto cached = [](std::span<FilterCache::Use* const> uses) {
       return std::ranges::any_of(uses, [](auto* use) { return use != nullptr; });
     };
     return mandatoryCache.empty() && !cached(filterUses) && !cached(prohibitedUses)
-        && cheap(mandatoryWeights) && cheap(optionalWeights) && cheap(prohibitedWeights) && cheap(filterWeights);
+        && safe(mandatoryWeights) && safe(optionalWeights) && safe(prohibitedWeights) && safe(filterWeights);
+  }
+
+  bool shareSegment(IndexReader::Segment& segment) noexcept override {
+    auto share = [&](std::span<Query::Weight* const> weights) {
+      return std::ranges::all_of(weights, [&](auto* weight) {
+        return !weight || weight->provenEmpty(segment) || weight->shareSegment(segment);
+      });
+    };
+    return share(mandatoryWeights) && share(optionalWeights) && share(prohibitedWeights) && share(filterWeights);
+  }
+
+  void unshareSegment(IndexReader::Segment& segment) noexcept override {
+    for (auto weights : {mandatoryWeights, optionalWeights, prohibitedWeights, filterWeights}) {
+      for (auto* weight : weights) if (weight) weight->unshareSegment(segment);
+    }
   }
 
   int64_t sparseFilteredTopKCostImpl(

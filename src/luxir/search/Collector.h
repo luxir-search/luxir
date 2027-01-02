@@ -2571,6 +2571,9 @@ class ScoreWalk {
   bool rescoring;
   bool trustCanonical;
   HeldHitCounter held;
+  #ifndef NDEBUG
+  int32_t lastLimit = 0;
+  #endif
 
   // A pruned sum is within a few ulps of its canonical rescore.
   static float belowMargin(float score) { return score - std::fabs(score) * 0x1p-16f; }
@@ -2595,19 +2598,22 @@ public:
         exactSource(std::move(exactSource)), rescoring(needsRescoring()),
         trustCanonical(bulk.supportsExactCandidateScoring()), held(startHolding()) {}
 
-  // Between runs: other walks of the same search rank against this floor from here on.
-  void shareFloor(MaxScoreAccumulator& shared) {
-    assert(accumulator == nullptr && !held.holding);
-    accumulator = &shared;
-    shared.accumulate(collector.minCompetitiveVal);
-  }
-
-  // END or a resume at or beyond end finishes this range. After a bounded
-  // run, the next range may begin at end even if the scorer looked past it.
-  LUXIR_INLINE void run(int32_t begin, int32_t end) {
+  // Ranks [begin, end) and returns where a run for what follows begins. No
+  // window reaches limit. With limit == end that is where the range ends, even
+  // if the scorer looked past it. A larger limit spares the scorer a window cut
+  // short at end and another one from there: the last window may then reach
+  // past end, and the return value says how far. From run to run the limit may
+  // not go back (see BulkScorer::matchNextWindow).
+  LUXIR_INLINE int32_t run(int32_t begin, int32_t end, int32_t limit) {
+    assert(end <= limit);
+    #ifndef NDEBUG
+    assert(lastLimit <= limit);
+    lastLimit = limit;
+    #endif
+    bulk.pauseAt(end);
     int32_t cursor = begin;
     ScoreWindow window;
-    while (cursor != PostingsReader::END && cursor < end) {
+    while (cursor < end) {
       float localTheta;
       if constexpr (requires {
           collector.minCompetitiveScoreForNextDoc(segnum, cursor);
@@ -2631,7 +2637,7 @@ public:
         theta = belowMargin(theta);
       }
       window.canonicalScores = false;
-      int32_t next = bulk.scoreNextWindow(window, filter, cursor, end, theta);
+      int32_t next = bulk.scoreNextWindow(window, filter, cursor, limit, theta);
       bool rescoreWindow = rescoring && !(trustCanonical && window.canonicalScores);
 
       auto collect = [&](int32_t i) LUXIR_INLINE {
@@ -2675,12 +2681,11 @@ public:
       }
       if (held.holding) held.addWindow(window.docs.first((size_t)window.size));
 
-      if (next == PostingsReader::END) {
-        break;
-      }
+      if (next == PostingsReader::END) return limit;
       assert(next > cursor);
       cursor = next;
     }
+    return std::min(cursor, limit);
   }
 };
 
@@ -2691,7 +2696,7 @@ void collectTopKWindowed(int32_t segnum, BulkScorer* bulk, DocSet* filter,
                          ExactSource exactSource = nullptr) {
   assert(bulk != nullptr);
   ScoreWalk walk(segnum, *bulk, filter, collector, accumulator, allowPruning, std::move(exactSource));
-  walk.run(0, maxDoc);
+  walk.run(0, maxDoc, maxDoc);
 }
 
 } // namespace luxir

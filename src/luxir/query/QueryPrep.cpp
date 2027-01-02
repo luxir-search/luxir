@@ -55,8 +55,8 @@ int32_t countParts(FanoutScope* tg, Query::Weight* weight, IndexReader::Segment&
                    bool pull, DocSet* filter) {
   int32_t maxDoc = segment.maxDoc();
   int32_t parts = segmentParts(tg, maxDoc);
-  if (parts == 1 || weight == nullptr
-      || cost <= DocSetBuilder::arrayLimitFor(maxDoc) || !weight->reopensCheaply()) return 1;
+  if (parts == 1 || weight == nullptr || cost <= DocSetBuilder::arrayLimitFor(maxDoc)
+      || segment.segmentCore().hasCachedBaseImages() || !weight->canShareSegment(segment)) return 1;
   // A selective filter leads a pull; ranges would verify what it rejects.
   if (pull && filter && filter->card() < maxDoc / 2) return 1;
   return parts;
@@ -73,6 +73,8 @@ struct CountParts {
   const Query::ScorerSupplier::BulkScorerContext& context;
   int32_t parts;
   std::atomic<int64_t>& total;
+  SegmentShare sharing;
+  std::optional<int64_t> countBeforeFork = std::nullopt;
 
   void run(MatchCounter& counter, size_t first, size_t last, DocSetBuilder* out) const {
     auto [begin, end] = segmentPartRange(segment.maxDoc(), parts, first, last);
@@ -97,13 +99,11 @@ struct CountParts {
   }
 
   void range(size_t begin, size_t end) {
-    if (!builder) return run(own, begin, end, nullptr);
-    auto out = DocSetBuilder::range(*builder);
-    run(own, begin, end, &out);
+    run(own, begin, end, builder);
   }
 
   auto stream(FanoutClaim claim) {
-    return [this, claim] {
+    auto task = [this, claim] {
       auto child = claim();
       if (!child) return;
       auto count = [&](MatchCounter& counter) {
@@ -115,14 +115,24 @@ struct CountParts {
         } while (child);
       };
       if (claim.index() == 0) {
+        Signal::emit("countOwnerStart");
         count(own);
       } else {
+        Signal::emit("countStreamClaimed");
         auto guard = MemPool::threadLocalPoolGuard();
         auto counter = reopen(guard.pool());
         fanoutCountStreamsOpened.fetch_add(1, std::memory_order_relaxed);
         count(counter);
       }
     };
+    if (claim.index() == 0) {
+      if (!sharing.start(weight)) return std::optional<decltype(task)>();
+      if (builder) {
+        countBeforeFork = total.load(std::memory_order_relaxed);
+        builder->beginRanges();
+      }
+    }
+    return std::optional(std::move(task));
   }
 };
 
@@ -131,19 +141,21 @@ struct CountParts {
 int64_t countMatches(FanoutScope* tg, Query::Weight* weight, IndexReader::Segment& segment, int64_t cost,
                      MatchCounter own, DocSet* filter, DocSetBuilder* builder,
                      const Query::ScorerSupplier::BulkScorerContext& context) {
-  int32_t parts = countParts(tg, weight, segment, cost, own.scorer != nullptr, filter);
+  // A helper must open every supplier it consumes in its own pool.
+  int32_t parts = context.filterSuppliers.empty()
+      ? countParts(tg, weight, segment, cost, own.scorer != nullptr, filter) : 1;
   if (parts == 1) {
     return own.bulk ? countMatchesWindowed(own.bulk, filter, builder, segment.maxDoc())
         : countMatchesInRange(own.scorer, filter, 0, segment.maxDoc(), builder);
   }
-  if (builder) builder->beginRanges();
   std::atomic<int64_t> total{0};
-  CountParts makeTask{*weight, segment, own, filter, builder, context, parts, total};
+  CountParts makeTask{*weight, segment, own, filter, builder, context, parts, total, SegmentShare(segment)};
   // What a share spends on a scorer of its own, in documents.
   constexpr uint64_t REOPEN_DOCS = 1 << 14;
   runSegmentParts(*tg, parts, FanoutKind::EXHAUSTIVE, {(uint64_t)segmentPartDocs, REOPEN_DOCS}, makeTask);
-  if (builder) builder->finishRanges((int32_t)total.load());
-  return total;
+  int64_t count = total.load(std::memory_order_relaxed);
+  if (makeTask.countBeforeFork) builder->finishRanges((int32_t)(count - *makeTask.countBeforeFork));
+  return count;
 }
 
 DocSet* populateRawFilter(Query::Weight& weight, Query::Weight::PreparedWeight* prepared,

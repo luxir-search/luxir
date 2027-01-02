@@ -3236,6 +3236,7 @@ What the adaptive segment fan-out (max\_parallel 0) decided, process-wide. An ev
 | <a id="field-luxir.searchfanoutstats.ranking_streams_opened"></a>[`ranking_streams_opened`](#field-luxir.searchfanoutstats.ranking_streams_opened) | 9 | `uint64` | singular |  |
 | <a id="field-luxir.searchfanoutstats.count_streams_opened"></a>[`count_streams_opened`](#field-luxir.searchfanoutstats.count_streams_opened) | 10 | `uint64` | singular |  |
 | <a id="field-luxir.searchfanoutstats.ranking_vetoes"></a>[`ranking_vetoes`](#field-luxir.searchfanoutstats.ranking_vetoes) | 11 | `uint64` | singular | Large score-window walks whose source or collector required one stream. |
+| <a id="field-luxir.searchfanoutstats.vetoed"></a>[`vetoed`](#field-luxir.searchfanoutstats.vetoed) | 12 | `uint64` | singular | Adaptive splits refused by the stream owner at the fork. |
 
 <a id="message-luxir.searchop"></a>
 

@@ -67,11 +67,36 @@ inline std::pair<int32_t, int32_t> segmentPartRange(int32_t maxDoc, int32_t part
           DomainPart{parts - (int32_t)begin - 1, parts}.docs(maxDoc).second};
 }
 
+class SegmentShare {
+  IndexReader::Segment& segment;
+  Query::Weight* first = nullptr;
+  Query::Weight* second = nullptr;
+
+public:
+  explicit SegmentShare(IndexReader::Segment& segment) : segment(segment) {}
+  ~SegmentShare() { reset(); }
+
+  bool start(Query::Weight& weight, Query::Weight* exact = nullptr) noexcept {
+    first = &weight;
+    second = exact != first ? exact : nullptr;
+    if (first->shareSegment(segment) && (!second || second->shareSegment(segment))) return true;
+    reset();
+    return false;
+  }
+
+  void reset() noexcept {
+    if (second) std::exchange(second, nullptr)->unshareSegment(segment);
+    if (first) std::exchange(first, nullptr)->unshareSegment(segment);
+  }
+};
+
 inline void runSegmentParts(FanoutScope& parent, int32_t parts, FanoutKind kind,
                             FanoutSize size, auto& makeTask, uint64_t minGrainNs = 0) {
+  auto thaw = scope_guard([&]() noexcept { makeTask.sharing.reset(); });
   auto scope = parent.child(false, minGrainNs);
   task_group_fanout(&scope, (size_t)parts, kind, [size](size_t) { return size; }, makeTask);
   scope.join();
+  makeTask.sharing.reset();
   // Cancellation of the enclosing task can drop ranges even when join succeeds.
   pollReadRequest();
 }
@@ -83,7 +108,7 @@ int32_t countParts(FanoutScope* tg, Query::Weight* weight, IndexReader::Segment&
 
 // Count a segment's matches that filter accepts, adding them to builder unless
 // it is null. A large count is split into document ranges that tg's threads may
-// take, if `weight`, the source of `own`, reopens cheaply. A null weight keeps
+// take, if `weight`, the source of `own`, allows sharing. A null weight keeps
 // one pass. `cost` is its supplier's cost(). The count and the set do not
 // depend on the split.
 int64_t countMatches(FanoutScope* tg, Query::Weight* weight, IndexReader::Segment& segment, int64_t cost,

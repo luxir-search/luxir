@@ -356,6 +356,7 @@ void fillServiceStats(LuxirNode& node, api::ServiceStats& dst, std::pmr::memory_
   fanout.ranking_streams_opened = load(fanoutRankingStreamsOpened);
   fanout.count_streams_opened = load(fanoutCountStreamsOpened);
   fanout.ranking_vetoes = load(fanoutRankingVetoes);
+  fanout.vetoed = outcome(FanoutOutcome::VETOED);
   auto scheduler = node.getSearchEngine().schedulerStats();
   auto& scheduling = dst.search_scheduling;
   scheduling = {scheduler.receiver, scheduler.light, scheduler.queued, scheduler.lightWaiting, scheduler.queueWaiting,
