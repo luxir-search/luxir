@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gtest/gtest.h>
+#include <oneapi/tbb/global_control.h>
 
 #include <atomic>
 #include <bit>
@@ -10,11 +11,13 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <thread>
 
 #include "luxir/api/padded_input.h"
 #include "luxir/codec/NumColumnFormat.h"
 #include "luxir/index/NormsWriter.h"
 #include "luxir/query/BooleanQuery.h"
+#include "luxir/query/BooleanWeight.h"
 #include "luxir/query/ClosenessSource.h"
 #include "luxir/query/FirstFoundQuery.h"
 #include "luxir/query/SimpleQueryLowering.h"
@@ -4802,6 +4805,117 @@ void expectSameList(const api::DocList& want, const api::DocList& got, std::stri
 }
 
 } // namespace
+
+TEST_F(InstantQueryTest, rankingPublishesOnlyPartsAfterTheOwnerWindow) {
+  SearchOverridesGuard overrides(segmentPartDocs, disableTopDocsFilterFold);
+  segmentPartDocs = 4096;
+  disableTopDocsFilterFold = true;
+  helper.clear();
+  constexpr int32_t resume = 3 * 4096 + 13;
+  constexpr int32_t tail = 5 * 4096 + 13;
+  std::vector<Doc> docs;
+  for (int32_t i = 0; i < 6 * 4096; i++) {
+    auto gate = i == resume - 256 || i == resume - 1 || i == resume || i == 4 * 4096 || i == 5 * 4096
+        ? "split" : i == tail - 1 || i == tail + 256 ? "tail" : "other";
+    docs.push_back(flatdoc("id", std::to_string(i), "title_un", i % 2 ? "blade" : "guard bladed blade",
+                           "gate_s", gate, "tag_s", i % 2 ? "odd" : "even"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  ASSERT_EQ(1u, helper.getIndexWriter()->snapshots.readers.getReader()->segments().size());
+  oneapi::tbb::global_control width(oneapi::tbb::global_control::max_allowed_parallelism, 8);
+  auto run = [&](std::string_view gate, int32_t parallel) {
+    return runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{"q":"guard bla","fields":["title_un"],
+        "typos":false,"spacing":false,"proximity":false,
+        "relax":{{"typos_below":10,"missing_below":10,"max_missing":1}}}}}},
+        "filter":["gate_s:{}"],"count_limit":-1,"limit":10,"fields":["id"],"get_scores":true,
+        "ops":{{"tag":{{"field_facet":{{"field":"tag_s"}}}}}}}})", gate), parallel);
+  };
+  for (auto gate : {"split", "tail"}) {
+    SCOPED_TRACE(gate);
+    bool splits = std::string_view(gate) == "split";
+    auto serial = run(gate, -2);
+    ASSERT_OK(serial);
+    ASSERT_EQ(splits ? 5 : 2, serial->getMatchCount());
+    EXPECT_EQ(splits ? 3 : 1, serial->docList()->found_complete);
+    ASSERT_NE(nullptr, serial->docList()->ops.find("tag"));
+    uint64_t published = fanoutPublishedStreams.load();
+    uint64_t opened = fanoutRankingStreamsOpened.load();
+    std::vector<int32_t> frontiers;
+    if (splits) {
+      Signal::listen("rankingOwnerStart", [&](void* position, void*, void*) -> void* {
+        frontiers.push_back(*static_cast<const int32_t*>(position));
+        auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (fanoutRankingStreamsOpened.load() == opened && std::chrono::steady_clock::now() < until) {
+          pollReadRequest();
+          std::this_thread::yield();
+        }
+        return nullptr;
+      });
+    }
+    auto stop = scope_guard([] { Signal::unlisten("rankingOwnerStart"); });
+    auto parallel = run(gate, -1);
+    ASSERT_OK(parallel);
+    expectSameList(*serial->docList(), *parallel->docList(), "tag");
+    // The complete and relaxed passes each publish two helpers.
+    EXPECT_EQ(published + (splits ? 4u : 0u), fanoutPublishedStreams.load());
+    if (splits) {
+      EXPECT_EQ(std::vector<int32_t>({resume, resume}), frontiers);
+      EXPECT_GT(fanoutRankingStreamsOpened.load(), opened);
+    }
+  }
+}
+
+TEST_F(InstantQueryTest, sparseScoredConjunctionPausesBeforeItsFirstMatch) {
+  helper.clear();
+  constexpr int32_t firstMatch = 4 * 4096 + 5;
+  constexpr int32_t secondMatch = 5 * 4096 + 7;
+  std::vector<Doc> docs;
+  for (int32_t i = 0; i < 6 * 4096; i++) {
+    const char* words[] = {"anchor", "runner", "anchorage", "running"};
+    auto title = i == firstMatch || i == secondMatch ? "anchor runner" : words[i % 4];
+    docs.push_back(flatdoc("id", std::to_string(i), "title_un", title));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto& segment = reader->segments()[0];
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  std::array places{TypedWords::Place{}};
+  std::array fields{TypedWords::Field{"title_un"}};
+  std::array anchors{TypedWords::Word{.form = "anch", .unfinished = true}};
+  std::array runners{TypedWords::Word{.form = "runn", .unfinished = true}};
+  TypedWords anchorWords(places, fields, anchors), runnerWords(places, fields, runners);
+  anchorWords.rules.replaceMissing = runnerWords.rules.replaceMissing = false;
+  TypoQuery anchor(anchorWords, 0.0f, 0), runner(runnerWords, 0.0f, 0);
+  std::array<Query*, 2> required{&anchor, &runner};
+  BooleanQuery query(required, {}, {}, {});
+  auto* supplier = query.createWeight(context, Query::NEED_SCORES)->scorerSupplier(pool, segment);
+  ASSERT_NE(nullptr, supplier);
+  auto plan = supplier->planBulk(Query::ExecutionUse::SCORED_WINDOWS, {});
+  ASSERT_EQ(Query::ScorerSupplier::BulkAnswer::YES, plan.available);
+  auto* bulk = dynamic_cast<BooleanQuery::ConjunctionBulkScorer*>(supplier->buildBulk(pool, plan));
+  ASSERT_NE(nullptr, bulk);
+  bulk->setTopKDepth(10, false);
+
+  ScoreWindow out;
+  float floor = std::numeric_limits<float>::lowest();
+  int32_t limit = segment.maxDoc();
+  bulk->pauseAt(4096);
+  int32_t cursor = bulk->scoreNextWindow(out, nullptr, 0, limit, floor);
+  EXPECT_GE(cursor, 4096);
+  ASSERT_LT(cursor, firstMatch);
+  EXPECT_EQ(0, out.size);
+  bulk->pauseAt(PostingsReader::END);
+  std::vector<int32_t> found;
+  while (cursor < limit) {
+    int32_t next = bulk->scoreNextWindow(out, nullptr, cursor, limit, floor);
+    ASSERT_GT(next, cursor);
+    found.insert(found.end(), out.docs.begin(), out.docs.begin() + out.size);
+    cursor = next;
+  }
+  EXPECT_EQ(std::vector<int32_t>({firstMatch, secondMatch}), found);
+}
 
 TEST_F(InstantQueryTest, expansionStreamsPreserveScoresCountsAndDomains) {
   SearchOverridesGuard overrides(segmentPartDocs, rankingMinGrainNs, MultiTermQuery::Weight::maxLazyStateBytes);

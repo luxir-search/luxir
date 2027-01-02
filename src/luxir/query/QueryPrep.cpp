@@ -48,7 +48,11 @@ int64_t countSegment(MemPool& pool, Query::ScorerSupplier& supplier, const Query
 
 int32_t segmentParts(const FanoutScope* tg, int32_t maxDoc) {
   if (!fanoutCallerStartsAtBack(tg) || maxDoc / 3 < segmentPartDocs) return 1;
-  return maxDoc / segmentPartDocs;
+  int32_t parts = maxDoc / segmentPartDocs;
+  // The step is rounded up, which can leave the last parts empty. Without them it is the same.
+  int32_t step = segmentPartRange(maxDoc, parts, parts - 1, parts).second;
+  parts = 1 + (maxDoc - 1) / step;
+  return parts < 3 ? 1 : parts;
 }
 
 int32_t countParts(FanoutScope* tg, Query::Weight* weight, IndexReader::Segment& segment, int64_t cost,
@@ -98,8 +102,9 @@ struct CountParts {
     return {.scorer = scorer};
   }
 
-  void range(size_t begin, size_t end) {
+  size_t range(size_t begin, size_t end) {
     run(own, begin, end, builder);
+    return begin;
   }
 
   auto stream(FanoutClaim claim) {

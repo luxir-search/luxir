@@ -2585,6 +2585,7 @@ private:
   DomainWindow domain;
   int64_t leadCost;
   int32_t maxDoc;
+  int32_t pauseAfter = PostingsReader::END;
   float minCompetitiveScore = std::numeric_limits<float>::lowest();
   double scoreBoundFactor = 1.0;
   // At most two score addends: see boundBelowFloor.
@@ -3445,10 +3446,14 @@ private:
       // Scorer contract has already advanced PAST it), so a docId()-based
       // resume can skip a doc at a buffer boundary.
       int32_t lastDecided = -1;
+      // A filter that fills the window is at its end already and cannot go back: no pause
+      // before that. The window is short, and out has room for all batches of it.
+      const int32_t pause = windowFilter != nullptr && windowFilter->requiresBoundedWindow()
+          ? PostingsReader::END : pauseAfter;
       for (;;) {
-        if (out.size + candidateBatchSize > (int32_t) outDocs.size()) {
-          // out is nearly full: end the window early; the next call resumes
-          // the rest of this window right after the last decided doc.
+        if (out.size + candidateBatchSize > (int32_t) outDocs.size() || lastDecided >= pause) {
+          // out is nearly full, or the caller wants to pause: the next call goes on
+          // in this window right after the last decided doc.
           assert(lastDecided >= 0);
           return lastDecided + 1;
         }
@@ -4493,6 +4498,8 @@ public:
       }
     }
   }
+
+  void pauseAt(int32_t doc) override { pauseAfter = std::max(doc, 1) - 1; }
 
   void setTopKDepth(int32_t topK, bool allowPruning) override {
     if (!scored) matchesPerWindow = std::clamp(topK, 1, kWindowSize);

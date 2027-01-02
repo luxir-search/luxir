@@ -284,11 +284,13 @@ template <typename MakeTask>
 concept MakesFanoutStream = requires(MakeTask& maker, FanoutClaim claim) { maker.stream(claim); };
 
 template <MakesFanoutStream MakeTask>
-void runFanoutRange(ReadFrame frame, MakeTask& maker, size_t begin, size_t end) {
-  withReadFrame(frame, [&] {
+size_t runFanoutRange(ReadFrame frame, MakeTask& maker, size_t begin, size_t end) {
+  size_t next = withReadFrame(frame, [&] {
     pollReadRequest();
-    maker.range(begin, end);
+    return maker.range(begin, end);
   });
+  assert(next <= begin);
+  return next;
 }
 
 template <typename MakeTask>
@@ -344,12 +346,16 @@ size_t runEveryFanoutStream(FanoutScope* tg, size_t n, MakeTask& makeTask) {
     return 0;
   }
   // Let the owner open the sources used by its first range before freezing.
-  runFanoutRange(frame, makeTask, n - 1, n);
+  size_t end = runFanoutRange(frame, makeTask, n - 1, n);
   if (tg->canceled()) return 0;
-  auto caller = publishFanoutStreams(tg, 0, n - 1, makeTask);
+  if (end < 2) {
+    if (end) runFanoutRange(frame, makeTask, 0, end);
+    return 0;
+  }
+  auto caller = publishFanoutStreams(tg, 0, end, makeTask);
   if (!caller) return 0;
   withReadFrame(frame, *caller);
-  return n - 2;
+  return end - 1;
 }
 
 inline void countFanoutOutcome(FanoutOutcome outcome) {
@@ -391,8 +397,9 @@ inline bool fanoutFindsFreeCore(const FanoutScope* tg) {
 /// share(begin, end) builds each published share whole instead, so that its
 /// children can share state: the callable runs children end - 1 down to begin
 /// and checks for cancellation between them. A maker with stream(claim) runs
-/// pending children inline with range(begin, end) between checks. At the first
-/// split, the caller and every published stream take children from one cursor.
+/// pending children inline with range(begin, end) between checks. It returns
+/// the new end, at or below begin if it finished more children than requested.
+/// At the first split, the caller and every published stream take children from one cursor.
 /// The caller's stream may return an empty optional to veto the split.
 /// Returns shares published.
 template <typename SizeOf, typename MakeTask>
@@ -438,6 +445,8 @@ size_t task_group_fanout(FanoutScope* tg, size_t n, FanoutKind kind,
   size_t markEnd = n;
   size_t ran = 0, nextCheck = 1, published = 0;
   size_t refusalDistance = 1;  // Of a stream maker: children until the check after this one.
+  // Idle cores can appear while a long tail is still running.
+  constexpr size_t MAX_LOAD_RETRY_DISTANCE = 16;
   bool earnedCredit = false;
   boost::container::small_vector<FanoutSize, 16> sizes;
   boost::container::small_vector<TaskWork, 16> costs;
@@ -450,10 +459,13 @@ size_t task_group_fanout(FanoutScope* tg, size_t n, FanoutKind kind,
       // finish in one range if the next check would come too late.
       if (remaining <= 2 || (earnedCredit && batch > remaining - 2)) batch = remaining;
       else batch = std::min(batch, remaining - 2);
-      detail::runFanoutRange(frame, makeTask, end - batch, end);
-      end -= batch;
-      ran += batch;
-      if (end - begin < 2) break;
+      size_t before = end;
+      end = detail::runFanoutRange(frame, makeTask, end - batch, end);
+      ran += before - end;
+      if (end - begin < 2) {
+        if (begin < end && !tg->canceled()) detail::runFanoutRange(frame, makeTask, begin, end);
+        break;
+      }
     } else {
       detail::runFanoutTask(frame, makeTask, --end);
       ++ran;
@@ -469,7 +481,7 @@ size_t task_group_fanout(FanoutScope* tg, size_t n, FanoutKind kind,
     size_t from = markEnd;
     mark = now;
     markEnd = end;
-    if (kind == FanoutKind::PRUNED && ran == 1) continue;
+    if (kind == FanoutKind::PRUNED && from == n) continue;
     if (creditElapsed < grain) {
       if constexpr (detail::MakesFanoutStream<MakeTask>) {
         if (earnedCredit) {
@@ -512,7 +524,7 @@ size_t task_group_fanout(FanoutScope* tg, size_t n, FanoutKind kind,
       if constexpr (detail::MakesFanoutStream<MakeTask>) {
         // A stop and a look are not free: on a busy server most of them are for nothing. The
         // next one comes after a grain of new work at the rate just observed, or later.
-        refusalDistance = std::min(refusalDistance, SIZE_MAX / 2) * 2;
+        refusalDistance = std::min(refusalDistance, MAX_LOAD_RETRY_DISTANCE / 2) * 2;
         nextCheck = ran + std::min(end - begin, std::max(refusalDistance,
             detail::childrenForCredit(grain, dt, from - end, end - begin)));
       }

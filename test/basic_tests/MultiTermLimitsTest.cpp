@@ -746,9 +746,10 @@ TEST_F(MultiTermLimitsTest, forkRefusesAnUnfilledExpansion) {
     QueryPrep::SegmentShare sharing;
     int64_t count = 0;
 
-    void range(size_t begin, size_t end) {
+    size_t range(size_t begin, size_t end) {
       auto [first, last] = QueryPrep::segmentPartRange(segment.maxDoc(), 4, begin, end);
       count += countMatchesInRange(&scorer, nullptr, first, last);
+      return begin;
     }
 
     auto stream(FanoutClaim claim) {

@@ -9059,6 +9059,10 @@ TEST_F(SearchEngineTest, rankingStreamsPreserveScoresAndCounts) {
   EXPECT_GT(fanoutPublishedStreams.load(), published);
   EXPECT_EQ(fanoutRankingStreamsOpened.load(), opened);
 
+  Signal::listen("rankingOwnerDone", [](void*, void*, void*) -> void* { throw RequestError("ranking owner failed"); });
+  EXPECT_FALSE(run(any, -1));
+  Signal::unlisten("rankingOwnerDone");
+
   Signal::listen("rankingStreamOpened", [](void*, void*, void*) -> void* { throw RequestError("ranking stream failed"); });
   EXPECT_FALSE(run(any, -1));
   Signal::unlisten("rankingStreamOpened");

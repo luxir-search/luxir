@@ -7289,6 +7289,60 @@ TEST_F(TermScorerTest,
   EXPECT_EQ(0, SkipStats::tfreqBlocksDecoded);
 }
 
+// A filter that fills windows only goes forward: a scored window of it must not end
+// early, whether the buffer is nearly full or the caller wants to pause.
+TEST_F(TermScorerTest, scoredConjunctionFinishesTheWindowOfAFilledFilter) {
+  DenseScoredGuard denseScoredGuard(true);
+  SkipStatsGuard stats;
+  const int32_t N = 6 * DocsEnumMeta::L1_DOCS + 37;
+  TestIndex testIndex;
+  TestField f(testIndex, "body_w");
+  f.startIndexing();
+  std::vector<int32_t> expected;
+  for (int32_t doc = 0; doc < N; doc++) {
+    bool a = doc % 97 != 5, b = doc % 1009 != 7, allowed = doc % 2003 != 9;
+    f.add(doc, std::format("filler{}{}{}", a ? " full_a" : "", b ? " full_b" : "", allowed ? " allowed" : ""));
+    if (a && b && allowed) expected.push_back(doc);
+  }
+  testIndex.flush();
+  f.startReading();
+
+  auto poolFree = testIndex.pool.rewindScopeGuard();
+  Query::Context context(testIndex.pool, *testIndex.reader);
+  auto& segment = context.topReader.segments()[0];
+  std::array<std::string_view, 2> terms = {"full_a", "full_b"}, others = {"full_a", "absent_everywhere"};
+  auto queries = makeTermQueries(terms), members = makeTermQueries(others);
+  auto required = queryPointers(queries), group = queryPointers(members);
+  std::span<Query*> none;
+  BooleanQuery either(none, std::span<Query*>(group.data(), group.size()), none, none);
+  std::array<Query*, 2> grouped{required[1], &either};
+  TermQuery allowed("body_w", "allowed");
+  for (bool groups : {false, true}) {
+    BooleanQuery query(groups ? std::span<Query*>(grouped) : std::span<Query*>(required.data(), required.size()),
+                       none, none, none);
+    for (int32_t pause : {0, 1000}) {
+      SCOPED_TRACE(std::format("groups {} pause {}", groups, pause));
+      auto* bulk = query.createWeight(context, Query::NEED_SCORES)->scorerSupplier(testIndex.pool, segment)->bulkScorer(testIndex.pool);
+      ASSERT_NE(nullptr, dynamic_cast<BooleanQuery::ConjunctionBulkScorer*>(bulk));
+      std::array<Query::Scorer*, 1> scorers{allowed.createWeight(context, 0)->createScorer(testIndex.pool, segment)};
+      WindowFilter filter(testIndex.pool, scorers, false, N);
+      ASSERT_TRUE(bulk->attachWindowFilter(&filter));
+      bulk->setTopKDepth(N, false);
+      std::vector<int32_t> found;
+      ScoreWindow out;
+      for (int32_t cursor = 0; cursor < N;) {
+        if (pause > 0) bulk->pauseAt(cursor + pause);
+        int32_t next = bulk->scoreNextWindow(out, nullptr, cursor, N, std::numeric_limits<float>::lowest());
+        ASSERT_GT(next, cursor);
+        found.insert(found.end(), out.docs.begin(), out.docs.begin() + out.size);
+        cursor = next;
+      }
+      EXPECT_EQ(expected.size(), found.size());
+      EXPECT_TRUE(expected == found);
+    }
+  }
+}
+
 TEST_F(TermScorerTest, conjunctionDenseScoredLatchBackResumesExactScoring) {
   DenseScoredGuard denseScoredGuard(false);
   SkipStatsGuard stats;

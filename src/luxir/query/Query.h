@@ -226,9 +226,8 @@ public:
     return false;
   }
 
-  // A scored window that would read on past doc ends at the first end of a block of its
-  // work from there on, even if it is empty: the caller has something to decide. For
-  // producers that read until they have enough; the others end soon anyway.
+  // Advise a scored window producer where the caller wants to reconsider its work.
+  // A window may go past doc or be empty. Every call still makes progress.
   virtual void pauseAt(int32_t doc) { unused(doc); }
 
   // Count the matches of the windows that scoreNextWindow goes through in a tally: see

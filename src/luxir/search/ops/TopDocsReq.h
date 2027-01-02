@@ -1407,6 +1407,7 @@ public:
       DocSet* filter;
       TopDocsCollector& collector;  // The owner's; the others are merged into it.
       int32_t parts;
+      int32_t partSize;
       bool allowPruning;
       MaxScoreAccumulator* accumulator;
       QueryPrep::SegmentShare sharing;
@@ -1419,18 +1420,21 @@ public:
                    const RankingRecipe& recipe, DocSet* filter, TopDocsCollector& collector,
                    int32_t parts, bool allowPruning, MaxScoreAccumulator* accumulator)
           : owner(owner), segment(segment), recipe(recipe), filter(filter), collector(collector),
-            parts(parts), allowPruning(allowPruning), accumulator(accumulator), sharing(segment) {}
+            parts(parts), partSize(QueryPrep::segmentPartRange(segment.maxDoc(), parts, parts - 1, parts).second),
+            allowPruning(allowPruning), accumulator(accumulator), sharing(segment) {}
 
       void run(auto& walk, size_t child) const {
         auto [begin, end] = QueryPrep::segmentPartRange(segment.maxDoc(), parts, child, child + 1);
         begin = std::max(begin, rankedUntil);
-        if (begin < end) walk.run(begin, end, end);
+        assert(begin < end);
+        walk.run(begin, end, end);
       }
 
       // The owner alone, up to a check whether to divide. It may pass the last part by a window.
-      void range(size_t first, size_t last) {
+      size_t range(size_t first, size_t last) {
         auto [begin, end] = QueryPrep::segmentPartRange(segment.maxDoc(), parts, first, last);
         rankedUntil = owner.run(std::max(begin, rankedUntil), end, segment.maxDoc());
+        return rankedUntil == segment.maxDoc() ? 0 : (size_t)(parts - rankedUntil / partSize);
       }
 
       BulkScorer* reopenExact(MemPool& pool) const {
@@ -1448,33 +1452,34 @@ public:
       auto stream(FanoutClaim claim) {
         auto task = [this, claim] {
           bool isOwner = claim.index() == 0;
-          Signal::emit(isOwner ? "rankingOwnerStart" : "rankingStreamStart");
-          auto done = scope_guard([&]() noexcept { if (isOwner) Signal::emit("rankingOwnerDone"); });
-          auto child = claim();
-          if (!child) return;
-          auto guard = MemPool::threadLocalPoolGuard();
-          MemPool& pool = guard.pool();
-          auto* supplier = recipe.windows.openSupplier(pool, segment);
-          auto* bulk = supplier ? recipe.windows.buildWindows(pool, *supplier) : nullptr;
-          if (bulk == nullptr) throw std::logic_error("a ranking query lost its bulk scorer when reopened");
-          auto& result = results[claim.index()];
-          if (!isOwner) {
-            fanoutRankingStreamsOpened.fetch_add(1, std::memory_order_relaxed);
-            Signal::emit("rankingStreamOpened");
-            result.collector.emplace(collector.topCount);
+          if (isOwner) Signal::emit("rankingOwnerStart", &rankedUntil);
+          else Signal::emit("rankingStreamStart");
+          if (auto child = claim()) {
+            auto guard = MemPool::threadLocalPoolGuard();
+            MemPool& pool = guard.pool();
+            auto* supplier = recipe.windows.openSupplier(pool, segment);
+            auto* bulk = supplier ? recipe.windows.buildWindows(pool, *supplier) : nullptr;
+            if (bulk == nullptr) throw std::logic_error("a ranking query lost its bulk scorer when reopened");
+            auto& result = results[claim.index()];
+            if (!isOwner) {
+              fanoutRankingStreamsOpened.fetch_add(1, std::memory_order_relaxed);
+              Signal::emit("rankingStreamOpened");
+              result.collector.emplace(collector.topCount);
+            }
+            std::optional<DocSetBuilder> out;
+            if (recipe.tally) {
+              result.tally.enough = recipe.tally->enough;
+              if (domain) result.tally.domain = &out.emplace(DocSetBuilder::range(*domain));
+              if (!bulk->attachTally(&result.tally)) throw std::logic_error("a reopened ranking scorer cannot tally");
+            }
+            ScoreWalk walk(segment.ord, *bulk, filter, isOwner ? collector : *result.collector,
+                           accumulator, allowPruning, exactSource(pool));
+            do {
+              run(walk, *child);
+              child = claim();
+            } while (child);
           }
-          std::optional<DocSetBuilder> out;
-          if (recipe.tally) {
-            result.tally.enough = recipe.tally->enough;
-            if (domain) result.tally.domain = &out.emplace(DocSetBuilder::range(*domain));
-            if (!bulk->attachTally(&result.tally)) throw std::logic_error("a reopened ranking scorer cannot tally");
-          }
-          ScoreWalk walk(segment.ord, *bulk, filter, isOwner ? collector : *result.collector,
-                         accumulator, allowPruning, exactSource(pool));
-          do {
-            run(walk, *child);
-            child = claim();
-          } while (child);
+          if (isOwner) Signal::emit("rankingOwnerDone");
         };
         if (claim.index() == 0) {
           auto& weight = static_cast<Query::Weight&>(recipe.windows.source);
