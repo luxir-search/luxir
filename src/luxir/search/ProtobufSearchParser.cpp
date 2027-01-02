@@ -3116,12 +3116,10 @@ public:
     bool foldFilters = !pinBypassesListFilters && !routedFilters && !filters.empty()
         && !disableTopDocsFilterFold
         && !countClauseDisabled;
-    if (foldFilters && requirements.needRankedDocs && topDocsReq.sort.empty()
+    bool ranksApart = foldFilters && requirements.needRankedDocs && topDocsReq.sort.empty()
         && collapse == nullptr && diversify == nullptr && !estimateCount
-        && (requirements.needsCount() || requirements.needExactDomain)
-        && query->prefersExternalFiltersForTally()) {
-      foldFilters = false;
-    }
+        && query->prefersExternalFiltersForTally();
+    if (ranksApart && (requirements.needsCount() || requirements.needExactDomain)) foldFilters = false;
     auto* planningContext = createPlanningContext(name);
     auto visitFilterSources = [&](auto&& visit) {
       for (const auto& filter : filters) {
@@ -3129,12 +3127,23 @@ public:
       }
     };
     // Separate prepared filters give ranking and pins the same selection.
-    bool validatedFilters = pins && foldFilters;
+    bool validatedFilters = foldFilters && (pins || ranksApart);
     if (validatedFilters) {
+      bool prepared = false;
       visitFilterSources([&](const Query& filter) {
         filter.validateLogical(*planningContext);
-        if (filter.mayRequirePreparation() || logicalConsumesDomain(filter)) foldFilters = false;
+        prepared |= filter.mayRequirePreparation() || logicalConsumesDomain(filter);
       });
+      if (prepared) {
+        foldFilters = !pins;
+      } else if (ranksApart && std::ranges::none_of(filters, &ParsedFilter::composesUnion)) {
+        // Without a count either way ranks the same. Apart is faster, on several threads too, if
+        // the cache has the sets of all filters. Sets to be built first cost more than they save.
+        auto sources = req.requestPool.make_span<Query*>(filters.size());
+        std::ranges::transform(filters, sources.begin(), &ParsedFilter::query);
+        foldFilters = planningContext->acceptExistingFilterUses(
+            sources, false, FilterCache::AdmissionLane::CLAUSE).empty();
+      }
     }
     if (foldFilters) {
       auto filterClauses = req.requestPool.make_span<Query*>(filters.size());

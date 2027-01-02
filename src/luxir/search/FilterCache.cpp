@@ -1432,6 +1432,17 @@ FilterCache::UseRegistry::lookupExisting(
   return ExistingCandidate(std::move(use));
 }
 
+FilterCache::Use* FilterCache::UseRegistry::findAccepted(
+    const FilterKey& key, FilterKeyScope scope) const {
+  auto* use = find(key);
+  return use != nullptr && use->scope_ == scope && use->existingAccepted && !use->existingCounts ? use : nullptr;
+}
+
+FilterCache::Use* FilterCache::UseRegistry::acceptAgain(Use& use, AdmissionLane lane) {
+  assert(use.existingAccepted);
+  return cache->acceptExisting(use, lane, Work::assumed()) ? &use : nullptr;
+}
+
 FilterCache::Use* FilterCache::UseRegistry::acceptExisting(
     ExistingCandidate&& candidate, AdmissionLane lane, Work work) {
   #ifndef NDEBUG

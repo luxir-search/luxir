@@ -760,6 +760,10 @@ public:
     std::optional<ExistingCandidate> lookupExisting(
         const FilterKey& key,
         FilterKeyScope scope = FilterKeyScope::SEGMENT_STABLE, bool countsOnly = false);
+    // One that the request accepted earlier, for another of its lists say, with all its sets.
+    // Changes nothing: acceptAgain() records the new use of it.
+    Use* findAccepted(const FilterKey& key, FilterKeyScope scope) const;
+    Use* acceptAgain(Use& use, AdmissionLane lane);
     // READER_STABLE acceptance has no domain argument. Its caller must have
     // established that this request is on the exact reader and canonical root
     // domain before lookup; effectiveDocSet rechecks before serving values.

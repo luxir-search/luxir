@@ -4865,6 +4865,51 @@ TEST_F(InstantQueryTest, rankingPublishesOnlyPartsAfterTheOwnerWindow) {
   }
 }
 
+TEST_F(InstantQueryTest, typedTextIsDividedOnceItsFiltersAreCached) {
+  SearchOverridesGuard overrides(segmentPartDocs, disableTopDocsFilterFold);
+  segmentPartDocs = 4096;
+  helper.clear();
+  std::vector<Doc> docs;
+  for (int32_t i = 0; i < 6 * 4096; i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "title_un", i % 4096 == 0 ? "blade guard" : i % 3 ? "blade" : "guard",
+                           "cat_i", i % 20, "views_i", (i * 7919) % 5000));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto& readers = helper.getIndexWriter()->snapshots.readers;
+  // Two searches of the request: for all words, then with one of them missing.
+  auto run = [&](std::string_view filters, int32_t parallel) {
+    return runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{"q":"guard blade","fields":["title_un"],
+        "typos":false,"spacing":false,"relax":{{"typos_below":10,"missing_below":10,"max_missing":1}},
+        "popularity":{{"field":"views_i","reference":1000}}}}}},"filter":[{}],"limit":10,"fields":["id"],
+        "get_scores":true}})", filters), parallel);
+  };
+  auto published = [&](std::string_view filters) {
+    auto serial = run(filters, -2);
+    uint64_t before = fanoutPublishedStreams.load();
+    auto parallel = run(filters, -1);
+    uint64_t after = fanoutPublishedStreams.load();
+    EXPECT_TRUE(serial->ok() && parallel->ok());
+    expectSameList(*serial->docList(), *parallel->docList(), "");
+    return after - before;
+  };
+  readers.filterCache = nullptr;
+  EXPECT_EQ(0u, published(R"("cat_i:[0 TO 9]")"));
+  readers.filterCache = std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0, .admissionThreshold = 1});
+  for (int i = 0; i < 3; i++) published(R"("cat_i:[0 TO 9]")");
+  uint64_t cached = published(R"("cat_i:[0 TO 9]")");
+  disableTopDocsFilterFold = true;
+  uint64_t apart = published(R"("cat_i:[0 TO 9]")");
+  disableTopDocsFilterFold = false;
+  EXPECT_LT(0u, cached);
+  EXPECT_EQ(apart, cached);
+  // One that is not cached yet keeps them all in the query.
+  EXPECT_EQ(0u, [&] {
+    uint64_t before = fanoutPublishedStreams.load();
+    EXPECT_OK(run(R"("cat_i:[0 TO 9]","views_i:[100 TO 4000]")", -1));
+    return fanoutPublishedStreams.load() - before;
+  }());
+}
+
 TEST_F(InstantQueryTest, sparseScoredConjunctionPausesBeforeItsFirstMatch) {
   helper.clear();
   constexpr int32_t firstMatch = 4 * 4096 + 5;

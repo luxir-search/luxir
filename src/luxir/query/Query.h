@@ -1733,17 +1733,20 @@ public:
           }
         }
         if (found == unique.size()) {
-          auto candidate = filterUses->lookupExisting(
-              *identity.key, identity.scope);
-          if (!candidate.has_value()) return {};
-          unique.push_back({&identity, std::move(candidate), nullptr});
+          auto* use = filterUses->findAccepted(*identity.key, identity.scope);
+          std::optional<FilterCache::ExistingCandidate> candidate;
+          if (use == nullptr) {
+            candidate = filterUses->lookupExisting(*identity.key, identity.scope);
+            if (!candidate.has_value()) return {};
+          }
+          unique.push_back({&identity, std::move(candidate), use});
         }
         uniqueByQuery[i] = found;
       }
 
       for (auto& value : unique) {
-        value.use = filterUses->acceptExisting(
-            std::move(*value.candidate), lane);
+        value.use = value.use != nullptr ? filterUses->acceptAgain(*value.use, lane)
+            : filterUses->acceptExisting(std::move(*value.candidate), lane);
         if (value.use == nullptr) return {};
       }
       auto result = pool.make_span<FilterCache::Use*>(queries.size());
