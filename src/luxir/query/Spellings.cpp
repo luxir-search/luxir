@@ -441,33 +441,62 @@ public:
     byChance = {expected, expected};
   }
 
-  // Of whole words. Narrows down what most() and the evidence can be, before a sample is read.
-  // Chance is known of two words only.
-  void open(Query::Context& context, const Spelling& split, std::string_view field) {
-    docs = 0;
-    CachedFieldInfo& info = *context.getCachedFieldInfo(field);
+  struct SampleField {
+    PairCount* count;
+    std::string_view field;
+  };
+
+  static void open(Query::Context& context, const Spelling& split, std::span<const SampleField> fields) {
+    // The sample measures the whole reader, including leaves the final
+    // query's membership proof excludes.
+    auto& reader = context.wholeReader();
+    TermReadUse::Uses streams;
     const auto row = split.row();
-    boost::container::small_vector<CachedTermInfo*, 3> words(row.size());
-    for (size_t i = 0; i < words.size(); i++) {
-      words[i] = context.getCachedTerminfo(info, row.term(i), TERM_STATS | TERM_DOCS);
-      if (!words[i]) return;  // an overlay of every segment rules it out
+    for (const auto& [count, name] : fields) {
+      if (count->blocks != 0) continue;
+      auto* field = reader.getCachedFieldInfo(name);
+      count->docs = 0;
+      boost::container::small_vector<CachedTermInfo*, 3> words;
+      for (size_t i = 0; i < row.size(); ++i) {
+        auto* info = reader.getCachedTerminfo(*field, row.term(i), TERM_STATS);
+        if (!info) break;  // an overlay of every segment rules it out
+        words.push_back(info);
+      }
+      if (words.size() != row.size()) continue;
+      auto& query = split.query(reader, name);
+      TermReadUse::Uses fieldStreams;
+      bool staged = field->staged();
+      count->phrase = staged ? query.preparePositionalWeight(reader, fieldStreams)
+                             : query.createPositionalWeight(reader, 0);
+      if (words.size() == 2) {
+        const auto& first = words[0]->termStats;
+        const auto& second = words[1]->termStats;
+        auto expected = chance((double)first.totalTermFreq, (double)second.totalTermFreq,
+            (double)std::min(first.docFreq, second.docFreq), field->fieldStats, reader.topReader);
+        count->byChance = {expected, expected};
+      }
+      if (staged && fieldStreams.empty()) continue;
+      for (auto& segment : reader.topReader.segments()) {
+        size_t ord = (size_t)segment.ord;
+        if (staged ? !fieldStreams.front().segments.test(ord)
+                   : count->phrase->countShortcut(segment, nullptr).maxMatches == 0) continue;
+        auto* rarest = *std::ranges::min_element(words, {}, [&](auto* word) { return word->docFreq(segment.ord); });
+        const auto* state = rarest->statsState(ord);
+        if (!state) continue;
+        // Binding fills this state in place. Sampling starts after the batch.
+        count->halves.push_back({&segment, state, count->blocks});
+        count->docs += state->docFreq;
+        count->blocks += (state->docFreq + BLOCK - 1) / BLOCK;
+      }
+      count->possible = count->docs;
+      for (const auto& stream : fieldStreams) addStreamUse(streams, stream);
     }
-    phrase = split.query(context, field).createPositionalWeight(context, 0);
-    if (words.size() == 2) {
-      const auto& first = words[0]->termStats;
-      const auto& second = words[1]->termStats;
-      auto expected = chance((double)first.totalTermFreq, (double)second.totalTermFreq,
-                             (double)std::min(first.docFreq, second.docFreq), info.fieldStats, context.topReader);
-      byChance = {expected, expected};
-    }
-    for (auto& segment : context.topReader.segments()) {
-      auto* rarest = *std::ranges::min_element(words, {}, [&](auto* word) { return word->docFreq(segment.ord); });
-      if (rarest->docFreq(segment.ord) == 0 || phrase->countShortcut(segment, nullptr).maxMatches == 0) continue;
-      halves.push_back({&segment, rarest->docsState((size_t)segment.ord), blocks});
-      docs += rarest->docFreq(segment.ord);
-      blocks += (rarest->docFreq(segment.ord) + BLOCK - 1) / BLOCK;
-    }
-    possible = docs;
+    if (!streams.empty()) reader.bindReadBatch(streams);
+  }
+
+  void open(Query::Context& context, const Spelling& split, std::string_view field) {
+    const SampleField sample{this, field};
+    open(context, split, std::span(&sample, 1));
   }
 
   // Of a whole word and a beginning.
@@ -506,6 +535,11 @@ public:
       if (prefix) open(context, split, field, *prefix);
       else open(context, split, field);
     }
+    sample(context, split, field, parts, prefix);
+  }
+
+  void sample(Query::Context& context, const Spelling& split, std::string_view field, int64_t parts,
+              const PrefixFrequency* prefix) {
     if (blocks == 0 || readsAll()) return;
     const bool largest = parts == lastParts || fits(parts);
     const bool firstPair = found == 0;
@@ -1277,11 +1311,18 @@ class Chooser {
             && split.largest(&PairCount::least) >= minimum.first;
         bool priced = split.spelling.from != Reading::TYPED
             || (certain && split.priceFromBounds(beatsCorrections).has_value());
+        bool batch = !begun && context.topReader.hasCachedBaseImages();
+        boost::container::small_vector<PairCount::SampleField, 2> fields;
         for (size_t i = 0; i < split.counts.size(); i++) {
           auto& [f, count] = split.counts[i];
           if (split.common.empty() && certain && priced && count.least() >= FEW && !count.countsAll()) continue;
-          count.readSample(context, split.spelling, typed.fields[f].name, parts,
-                           begun ? &split.prefixes[i] : nullptr);
+          if (batch) fields.push_back({&count, typed.fields[f].name});
+          else count.readSample(context, split.spelling, typed.fields[f].name, parts,
+                                begun ? &split.prefixes[i] : nullptr);
+        }
+        if (!fields.empty()) {
+          PairCount::open(context, split.spelling, fields);
+          for (auto [count, field] : fields) count->sample(context, split.spelling, field, parts, nullptr);
         }
         // The first sample can show that no field has the pair often enough. Then it also says enough
         // to rank it against the other divisions, if any field has a match. Where other fields can have

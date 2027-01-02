@@ -2848,14 +2848,15 @@ TermReadResolver::BindResult TermReadResolver::bindNorms(ReadScope& scope, TermF
   return result;
 }
 
-size_t TermReadResolver::tryProducts(ReadScope& scope, TermFactsCache& cache, TermReadUse& root) {
+size_t TermReadResolver::tryProducts(ReadScope& scope, TermFactsCache& cache, std::span<const StreamUse> products) {
   Probe::DriverSlot driver;
   Probe probe(scope, driver, &cache);
   auto readers = cache.reader.segments();
   size_t index = 0;
   try {
-    for (const auto& product : root.products) {
+    for (const auto& product : products) {
       if (product.wanted) {
+        if (product.term && product.term->unresolved) return index;
         auto segments = product.consumers(cache.pool);
         Seed seed{&cache, product.field, {}, segments};
         if (!product.term) {

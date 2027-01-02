@@ -564,14 +564,32 @@ Query::Weight* NumericPredicateQuery::createWeight(Context& context, int32_t fla
 PhraseQuery::Weight* PhraseQuery::createWeight(Context& context, int32_t flags, float multiplier) {
   bool selectStreams = !(flags & TERM_STATS_ONLY) && maySelectCachedPhraseStreams(context.planningContext())
       && context.topReader.field(field).hasCommonGrams();
-  auto* weight = context.pool.make<PhraseQuery::Weight>(context, *this, flags, multiplier,
-                                                        selectStreams || (flags & TERM_STATS_ONLY));
+  auto reads = selectStreams || (flags & TERM_STATS_ONLY) ? Weight::Reads::STATS : Weight::Reads::ALL;
+  auto* weight = context.pool.make<Weight>(context, *this, flags, multiplier, reads);
   weight->bindCommonGrams(selectStreams);
   return weight;
 }
 
 PhraseQuery::Weight* PhraseQuery::createPositionalWeight(Context& context, int32_t flags, float multiplier) {
   return context.pool.make<PhraseQuery::Weight>(context, *this, flags, multiplier);
+}
+
+PhraseQuery::Weight* PhraseQuery::preparePositionalWeight(Context& context, TermReadUse::Uses& streams) {
+  assert(!anchors.any() && !storedSource);
+  auto* weight = context.pool.make<Weight>(context, *this, 0, 1.0f, Weight::Reads::SLOT_STATS);
+  auto* field = weight->cachedFieldInfo;
+  if (!field || !field->staged()) return weight;
+  auto possible = SegmentSet::select(context.retainedReadMemory(), context.numSegments(), [&](size_t ord) {
+    auto& segment = context.topReader.segments()[ord];
+    return weight->countShortcutImpl(segment, nullptr).maxMatches != 0;
+  });
+  if (possible.none()) return weight;
+  auto add = [&](std::string_view key, CachedTermInfo* info) {
+    addStreamUse(streams, {field, info, key, nullptr, TERM_DOCS | TERM_POSITIONS, possible});
+  };
+  for (auto slot : weight->slotTermInfos) for (const auto& term : slot) add(term.term, term.info);
+  for (size_t i = 0; i < weight->words.facts.size(); ++i) add(terms[i], weight->words.facts[i]);
+  return weight;
 }
 
 void PhraseQuery::Weight::bindCommonGrams(bool selectStreams) {
@@ -596,7 +614,7 @@ void PhraseQuery::Weight::bindCommonGrams(bool selectStreams) {
   if (pair.term && pair.field->staged()) {
     if (!residentOnly) {
       const StreamUse stats{pair.field, pair.term, pair.key, nullptr, TERM_STATS};
-      context.readCommonGramStats(std::span(&stats, 1));
+      context.bindReadBatch(std::span(&stats, 1));
     }
     if (!pair.term->termStats.docFreq) pair.term = nullptr;
   }

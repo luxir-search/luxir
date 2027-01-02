@@ -91,7 +91,7 @@ void PositionalCover::plan(Query::Context& context, CachedFieldInfo& field,
     }
     if (!pair.covered.none()) pairs[i] = &pair;
   }
-  if (!stats.empty()) context.readCommonGramStats(stats);
+  if (!stats.empty()) context.bindReadBatch(stats);
   if (anyCovered) select(context, field, words, parts, pairs, &memory);
   if (owner) {
     PairFields fields(&memory);

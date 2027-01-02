@@ -53,7 +53,7 @@ public:
 
   // Only weights built through this handle replay the admitted scan without
   // charging the request budget again.
-  Query::Weight* createWeight(int32_t flags, float multiplier = 1) const;
+  Query::Weight* createWeight(int32_t flags, float multiplier = 1, const Query* owner = nullptr) const;
 };
 
 } // namespace luxir

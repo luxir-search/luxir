@@ -90,8 +90,21 @@ Query::Weight* Query::Context::createRootWeight(Query& query, int32_t flags, flo
 }
 
 Query::Weight* Query::Context::buildDeferredWeight(Query& query, int32_t flags, float multiplier) {
+  // A typo query asks for the lists of many spellings, one after another. They are read together,
+  // so it needs the frame that other queries skip when their segments are known.
+  bool collect = query.getKind() == QueryKind::TYPO;
+  if (collect && !useReads) {
+    if (cachedMembership && cachedMembership->prunesAny() && !cachedRootUse) {
+      cachedRootUse = pool.make<SegmentUse>(SegmentUse{cachedMembership});
+    }
+    return buildCachedUse(query, flags, multiplier, &planning.pruning->membership(query, planning).mask, cachedRootUse);
+  }
   auto* previous = std::exchange(deferredOwner, &query);
   auto restore = scope_guard([&] { deferredOwner = previous; });
+  if (!collect) return query.buildWeight(*this, flags, multiplier);
+  auto& frame = *useReads;
+  bool previousCollect = std::exchange(frame.collectStreams, true);
+  auto restoreCollection = scope_guard([&] { frame.collectStreams = previousCollect; });
   return query.buildWeight(*this, flags, multiplier);
 }
 
@@ -214,7 +227,7 @@ void Query::Context::bindStagedFieldNorms(const Query& owner, CachedFieldInfo& f
     if (verified && deferredOwner == &owner && !useReads) verified->checkProducts(FIELD_NORMS, consumerSegments);
 #endif
     termFacts.bindFieldNorms(field, consumerSegments);
-  } else if (useReads->holdsProducts()) {
+  } else if (useReads->holdsProducts() || useReads->collectStreams) {
     useReads->add(pool, field, nullptr, {}, FIELD_NORMS
 #ifndef NDEBUG
                   , verified
@@ -232,7 +245,7 @@ void Query::Context::bindStagedFieldNorms(const Query& owner, CachedFieldInfo& f
 void Query::Context::bindSelectedStreams(const Query& owner, std::span<StreamUse> products) {
   // Like a deferred word bind, an independent or standalone use binds here.
   auto* pending = waitsForTermReads(owner) && !useReads->independent ? useReads : nullptr;
-  bool defer = pending && (pending->holdsProducts() || pending->windowOwner);
+  bool defer = pending && (pending->holdsProducts() || pending->collectsSettledProducts());
   auto members = pending && !defer ? pending->use.consumers(pool) : consumerSegments;
   for (auto& product : products) {
 #ifndef NDEBUG

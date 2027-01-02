@@ -2065,7 +2065,7 @@ public:
       return pair;
     }
 
-    void readCommonGramStats(std::span<const StreamUse> products) {
+    void bindReadBatch(std::span<const StreamUse> products) {
       assertTermPlanning();
       termFacts.bindReadBatch(products);
     }

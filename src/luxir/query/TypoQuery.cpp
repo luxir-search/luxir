@@ -241,9 +241,20 @@ public:
               TERM_STATS | TERM_DOCS | (scored ? FIELD_NORMS : 0) | (positions ? TERM_POSITIONS : 0)) : nullptr;
           // The dictionary has the word, but an overlay of every segment rules it out.
           if (term && !info && !completes) continue;
+          PhraseQuery::Weight* phrase = nullptr;
+          if (split) {
+            auto& positional = s.query(context, typedFields[f].name);
+            if (fields[f]->staged()) {
+              TermReadUse::Uses streams;
+              phrase = positional.preparePositionalWeight(context, streams);
+              context.bindSelectedStreams(query, streams);
+            } else {
+              phrase = positional.createPositionalWeight(context, 0);
+            }
+          }
           Alternative& a = alternatives.emplace_back(Alternative{
               .info = info,
-              .phrase = split ? s.query(context, typedFields[f].name).createPositionalWeight(context, 0) : nullptr,
+              .phrase = phrase,
               .field = (int32_t)f, .from = s.from, .typos = (uint8_t)s.edits,
               .spacing = (uint8_t)(s.spacing + (dividesPoint && !synonym)),
               .weight = free ? 0.0f : typedFields[f].weight * s.discount,
@@ -257,7 +268,7 @@ public:
             auto prefix = prefixQuery.declareFrequency(context);
             // Constant-score membership, with access to the lazy supplier
             // arms if scoring will only ask for a small part of the segment.
-            auto* source = prefix.createWeight(scored ? Query::NEED_SCORES | Query::ALLOW_PRUNING : 0);
+            auto* source = prefix.createWeight(scored ? Query::NEED_SCORES | Query::ALLOW_PRUNING : 0, 1.0f, &query);
             a.completion = pool.make<Completion>(Completion{source, nullptr, prefix.segments(), edge.first, edge.end(), completions++});
           } else if (s.begun) {
             auto upper = a.counted->upper;
@@ -274,7 +285,7 @@ public:
                                                                TERM_STATS | TERM_DOCS | (positions ? TERM_POSITIONS : 0));
           } else if (split) {
             auto get = [&](std::string_view term) {
-              return context.getCachedTerminfo(*fields[f], term,
+              return context.getDeferredTermInfo(query, *fields[f], term,
                                              TERM_STATS | TERM_DOCS | (positions ? TERM_POSITIONS : 0));
             };
             ends = {get(s.term), get(s.second)};

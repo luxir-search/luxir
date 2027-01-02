@@ -417,6 +417,209 @@ TEST_P(DictionaryReadsTest, TypedFilterArmsShareABodyRound) {
   }
 }
 
+TEST_P(DictionaryReadsTest, TypoListsAndSampledSplitsShareWaves) {
+  LuxirConfig config;
+  config.queryCacheBytes = 0;
+  LuxirNode node(config);
+  for (bool nested : {false, true}) {
+    SCOPED_TRACE(nested);
+    CollectionHelper collection(node, nested ? "nested" : "flat");
+    auto title = nested ? "items.title_un" : "title_un";
+    auto body = nested ? "items.body_un" : "body_un";
+    if (nested) {
+      SchemaBuilder schema;
+      schema.field("items").type = api::FieldDef::FieldClass::NESTED;
+      schema.field(title).parent = "_un";
+      schema.field(body).parent = "_un";
+      schema.set(collection.collection());
+    }
+    auto writer = collection.getIndexWriter();
+    writer->setAutomaticMerges(false);
+    std::vector<std::string> deletes;
+    for (int seg = 0; seg < 3; ++seg) {
+      CollectionHelper::UpdateBuilder input;
+      for (int i = 0; i < 600; ++i) {
+        auto id = std::format("{}-{}", seg, i);
+        if (i == 1) deletes.push_back(id);
+        auto text = std::string(i % 2 == 0 ? "station" : "sattions");
+        if (i < 300) text += " red fox";
+        if (i >= 580) text += " redf fence ox";
+        // Keep the tested lists away from the chunks warmed by dictionary and norm reads.
+        constexpr std::string_view gaps[] = {"alpha", "golf", "sept", "winter"};
+        for (auto gap : gaps) for (int j = 0; j < 64; ++j) {
+          if ((i + j) % 5) text += std::format(" {}{:02}", gap, j);
+        }
+        auto doc = nested ? std::format(R"({{"id":"{}","items":[{{"title_un":"{}","body_un":"{}"}}]}})", id, text, text)
+                          : std::format(R"({{"id":"{}","title_un":"{}","body_un":"{}"}})", id, text, text);
+        input.addRaw([&](auto& out, auto& mr) { EXPECT_TRUE(api::read_json(out, doc, mr)); });
+      }
+      input.commit(false);
+      ASSERT_TRUE(collection.submit(input).success);
+    }
+    ASSERT_TRUE(collection.deleteByIds(deletes, UpdateMessage::COMMIT).success);
+    auto snapshot = *writer->snapshots.snapshot();
+    snapshot.openCores.clear();
+    std::shared_ptr<Directory> source(writer, &writer->dir);
+    auto direct = std::make_shared<IndexReader>(*source, snapshot);
+    ASSERT_EQ(3u, direct->segments().size());
+
+    for (bool split : {false, true}) for (bool scored : {false, true}) {
+      SCOPED_TRACE(std::format("split={} scored={}", split, scored));
+      auto counts = counters();
+      StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
+      auto cached = std::make_shared<IndexReader>(dir, snapshot);
+      counts->discardUnpinned();
+      auto search = [&](auto reader, std::vector<std::string>& explain) {
+        auto req = localReq(collection.getSearchEngine());
+        req->reader = std::move(reader);
+        req->resolvedFields = &explain;
+        if (nested && !scored) req->setReadPinLimit(4 << 20);
+        auto& q = req->topDocs("q").fields({"id"}).getScores(scored).countLimit().limit(-1);
+        if (!scored) qb::sort(q, "id", qb::ASC);
+        EXPECT_TRUE(api::read_json(q.rawQuery(), std::format(R"({{"instant_query":{{"q":"{} ",
+          "fields":["{}","{}"],"typos":{},"relax":{{"typos_below":"always","max_missing":0}}}}}})",
+          split ? "redfox" : "sattion", title, body, split ? "false" : "true"), req->mr));
+        req->execute(-2);
+        return req;
+      };
+      std::vector<std::string> expectedNotes, actualNotes;
+      auto expected = search(direct, expectedNotes);
+      ASSERT_OK(expected);
+      EXPECT_GT(expected->getMatchCount("q"), 0);
+      using Event = TermReadResolver::WaveEvent;
+      int waves = 0, skipped = 0;
+      std::set<PartKind> parts;
+      std::set<std::pair<std::string, size_t>> recipients;
+      auto observe = [&](const Event& event) {
+        if (event.phase != Event::Phase::SEALED) return;
+        bool chosen = false;
+        for (const auto& r : event.recipients) {
+          auto kind = event.frontier[r.slot].range.kind();
+          if (!r.term || (kind != PartKind::DOCS && kind != PartKind::POSITIONS)) continue;
+          auto term = *r.term;
+          if (term == "redf" || term == "ox") ++skipped;
+          if (split ? term == "red" || term == "fox" : term == "station" || term == "sattions") {
+            chosen = true;
+            parts.insert(kind);
+            recipients.emplace(r.field, r.segment);
+          }
+        }
+        waves += chosen;
+      };
+      TermReadResolver::Observer observer(observe);
+      auto* previous = TermReadResolver::setObserverForTests(&observer);
+      auto reset = scope_guard([&] { TermReadResolver::setObserverForTests(previous); });
+      auto actual = search(cached, actualNotes);
+      ASSERT_OK(actual);
+      EXPECT_EQ(hits(*expected), hits(*actual));
+      EXPECT_EQ(expectedNotes, actualNotes);
+      EXPECT_EQ(6u, recipients.size());
+      EXPECT_TRUE(parts.contains(PartKind::DOCS));
+      if (split) {
+        EXPECT_TRUE(parts.contains(PartKind::POSITIONS));
+      }
+      EXPECT_EQ(0, skipped);
+      RecordProperty(std::format("{}_{}_{}_waves", nested ? "nested" : "root", split ? "split" : "typo",
+                                 scored ? "scored" : "unscored"), std::to_string(waves));
+      EXPECT_LE(waves, split ? 1 : 2);
+    }
+  }
+}
+
+TEST_P(DictionaryReadsTest, SplitSamplesBindOnlyPossibleSegments) {
+  LuxirConfig config;
+  config.queryCacheBytes = 0;
+  LuxirNode node(config);
+  CollectionHelper collection(node);
+  auto writer = collection.getIndexWriter();
+  writer->setAutomaticMerges(false);
+  std::string manyReds;
+  for (int i = 0; i < 240; ++i) manyReds += "red ";
+  for (int seg = 0; seg < 3; ++seg) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 48; ++i) {
+      auto doc = flatdoc("id", std::format("{}-{}", seg, i), "body_un", seg == 1 ? manyReds : "red fox");
+      if (seg == 0) doc.push_back(flatdoc("tag_s", "keep").front());
+      docs.push_back(std::move(doc));
+    }
+    ASSERT_TRUE(collection.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  std::shared_ptr<Directory> source(writer, &writer->dir);
+  auto direct = std::make_shared<IndexReader>(*source, snapshot);
+  ASSERT_EQ(3u, direct->segments().size());
+  MemPool pool;
+  std::string blockedFile;
+  field_parts::Slice blockedDocs, blockedPositions;
+  std::string outsideFile;
+  field_parts::Slice outsidePositions;
+  for (auto& segment : direct->segments()) {
+    auto& postings = segment.postingsReader();
+    auto& field = *postings.fieldInfo("body_un");
+    TermsEnum terms(pool, postings, field);
+    if (terms.seek("fox")) {
+      if (!postings.fieldInfo("tag_s")) {
+        TermsEnum::PostingsFacts facts;
+        terms.postingsFacts(facts);
+        outsidePositions = facts.positions;
+        outsideFile = Postings::getIndexFileName(postings.core().segmentName(), outsidePositions.location.filenum());
+      }
+      continue;
+    }
+    ASSERT_TRUE(terms.seek("red"));
+    TermsEnum::PostingsFacts facts;
+    terms.postingsFacts(facts);
+    blockedFile = std::string(postings.core().segmentName());
+    blockedDocs = facts.docs;
+    blockedPositions = facts.positions;
+  }
+  ASSERT_GT(blockedPositions.bytes, blockedDocs.bytes);
+  ASSERT_GT(outsidePositions.bytes, 0u);
+  auto search = [&](auto reader) {
+    auto req = localReq(collection.getSearchEngine());
+    req->reader = std::move(reader);
+    auto& q = req->topDocs("q").fields({"id", "_score_"}).countLimit().limit(10);
+    EXPECT_TRUE(api::read_json(q.rawQuery(), R"({"boolean":{"required":[
+      {"instant_query":{"q":"redfox ","fields":["body_un"],"typos":false,
+                        "relax":{"max_missing":0}}}],"filter":["tag_s:keep"]}})", req->mr));
+    req->execute(false);
+    return req;
+  };
+  auto expected = search(direct);
+  ASSERT_OK(expected);
+  ASSERT_EQ(48, expected->getMatchCount("q"));
+
+  auto counts = counters();
+  StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
+  auto cached = std::make_shared<IndexReader>(dir, snapshot);
+  auto fileFor = [&](const field_parts::Slice& part) { return Postings::getIndexFileName(blockedFile, part.location.filenum()); };
+  const auto docsFile = fileFor(blockedDocs);
+  const auto posFile = fileFor(blockedPositions);
+  int missedSegmentReads = 0;
+  bool sampledOutsideFilter = false;
+  counts->observeChecks([&](std::string_view name, ReadExtent extent, PartKind kind) {
+    auto overlaps = [&](const field_parts::Slice& part) {
+      return extent.offset() < part.end().offset() && extent.end() > part.location.offset();
+    };
+    if ((kind == PartKind::DOCS && name == docsFile && overlaps(blockedDocs))
+        || (kind == PartKind::POSITIONS && name == posFile && overlaps(blockedPositions))) {
+      ++missedSegmentReads;
+      throw FileIOException("split cannot match in this segment");
+    }
+    if (kind == PartKind::POSITIONS && name == outsideFile && overlaps(outsidePositions)) {
+      sampledOutsideFilter = true;
+    }
+  });
+  counts->discardUnpinned();
+  auto actual = search(cached);
+  ASSERT_OK(actual);
+  EXPECT_EQ(hits(*expected), hits(*actual));
+  EXPECT_EQ(48, actual->getMatchCount("q"));
+  EXPECT_EQ(0, missedSegmentReads);
+  EXPECT_TRUE(sampledOutsideFilter);
+}
+
 TEST_P(DictionaryReadsTest, FrequencyAndWitnessEntryPointsReadWindows) {
   CollectionHelper collection;
   auto writer = collection.getIndexWriter();

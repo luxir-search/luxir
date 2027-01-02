@@ -385,13 +385,16 @@ int64_t PrefixFrequency::rawDocuments() const {
   return documents;
 }
 
-Query::Weight* PrefixFrequency::createWeight(int32_t flags, float multiplier) const {
+Query::Weight* PrefixFrequency::createWeight(int32_t flags, float multiplier, const Query* owner) const {
   assertPlanning();
   admittedUse();
   // MultiTermQuery's ordinary Weight captures its budget at construction.
   auto& replay = context.planningContext().admittedMultiTermReplay();
   auto* previous = std::exchange(context.limits.multiTermBudget, &replay);
   auto restore = scope_guard([&] { context.limits.multiTermBudget = previous; });
+  if (owner && context.waitsForTermReads(*owner) && !query.scansDictionary()) {
+    return context.buildForwardedChildWeight(*owner, query, flags, multiplier);
+  }
   return query.createWeight(context, flags, multiplier);
 }
 

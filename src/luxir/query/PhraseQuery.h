@@ -723,8 +723,12 @@ public:
       return true;
     }
 
-    Weight(Query::Context& context, PhraseQuery& query, int32_t flags, float multiplier, bool statsOnly = false)
+    // What the constructor binds. STATS leaves out slots of several terms, SLOT_STATS has them too.
+    enum class Reads { ALL, STATS, SLOT_STATS };
+
+    Weight(Query::Context& context, PhraseQuery& query, int32_t flags, float multiplier, Reads reads = Reads::ALL)
         : Query::Weight(context, query, flags), query(query), words{{}, query.terms, query.positions} {
+      bool statsOnly = reads != Reads::ALL;
       bool needScores = (flags & NEED_SCORES) != 0;
       if (!needScores) traits |= IS_CONSTANT_SCORING;
       // Only exact phrases prune on impacts, which is what an exact count
@@ -745,7 +749,7 @@ public:
 
       Similarity similarity(cachedFieldInfo->bm25);
       double idf = 0.0;
-      if (query.hasMultiTermSlots() && !statsOnly) {
+      if (query.hasMultiTermSlots() && reads != Reads::STATS) {
         // Each slot weighs as one term whose docFreq is the sum of its
         // terms' (capped at the field's doc count), so expanding a prefix
         // to more terms does not inflate the phrase's IDF.
@@ -756,8 +760,8 @@ public:
           size_t found = 0;
           Similarity::TermStats slotStats = {};
           for (std::string_view term : slots[i]) {
-            CachedTermInfo* info = context.getCachedTerminfo(*cachedFieldInfo, term,
-                TERM_STATS | TERM_DOCS | TERM_POSITIONS | (needScores ? FIELD_NORMS : 0));
+            CachedTermInfo* info = context.getCachedTerminfo(*cachedFieldInfo, term, statsOnly ? (uint8_t)TERM_STATS
+                : TERM_STATS | TERM_DOCS | TERM_POSITIONS | (needScores ? FIELD_NORMS : 0));
             if (info == nullptr) continue;
             infos[found++] = {term, info};
             slotStats.docFreq += info->termStats.docFreq;
@@ -1280,6 +1284,8 @@ public:
 
   Weight* createWeight(Context& context, int32_t flags, float multiplier = 1.0f) override;
   Weight* createPositionalWeight(Context& context, int32_t flags, float multiplier = 1.0f);
+  // The same weight, with its lists added to `streams`. The caller binds them before it is used.
+  Weight* preparePositionalWeight(Context& context, TermReadUse::Uses& streams);
 
   class ExactMatcher {
     int32_t pos = -1;

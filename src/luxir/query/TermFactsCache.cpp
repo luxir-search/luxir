@@ -197,8 +197,7 @@ CachedTermInfo* TermFactsCache::bindStaged(CachedFieldInfo& field, std::string_v
   auto& info = iter->second;
   auto key = iter->first;
   const SegmentUse* use = canWait && root && root->defer && !root->independent ? &root->use : nullptr;
-  // A conjunction that may be windowed binds its streams together in bindProducts.
-  bool collect = use && root->windowOwner;
+  bool collect = use && root->collectsSettledProducts();
   bool defer = use && (!use->settled() || collect);
   // Eager binds keep their entry view across a handoff. A deferred bind takes the final view.
   auto entry = use && !defer ? use->consumers(pool) : segments;
@@ -292,9 +291,8 @@ void TermFactsCache::bindProducts(TermReadUse& root) {
       }
     }
   }
-  size_t resident = windows.empty() ? TermReadResolver::tryProducts(*scope, *this, root) : 0;
-  if (windows.empty()) return bindReadBatch(products.subspan(resident));
-  for (auto& product : products.subspan(resident)) {
+  if (windows.empty()) return bindReadBatch(products);
+  for (auto& product : products) {
     auto segments = product.consumers(pool);
     if (product.term && product.term != lead && !windows.empty()) {
       segments = SegmentSet::select(pool, numSegments(), [&](size_t i) { return segments.test(i) && !windows[i]; });
@@ -306,8 +304,8 @@ void TermFactsCache::bindProducts(TermReadUse& root) {
 
 void TermFactsCache::bindReadBatch(std::span<const StreamUse> products) {
   if (products.empty()) return;
-  const auto& first = products.front();
   if (products.size() == 1) {
+    const auto& first = products.front();
     auto segments = first.consumers(pool);
     if (first.term) bindKnown(*first.field, first.key, *first.term, first.wanted, segments);
     else bindNorms(*first.field, segments);
@@ -315,6 +313,10 @@ void TermFactsCache::bindReadBatch(std::span<const StreamUse> products) {
   }
   auto* scope = currentReadScope();
   if (!scope) throw std::logic_error("cached products require a bound ReadScope");
+  products = products.subspan(TermReadResolver::tryProducts(*scope, *this, products));
+  if (products.empty()) return;
+  if (products.size() == 1) return bindReadBatch(products);
+  const auto& first = products.front();
   while (TermReadResolver::bindTerm(*scope, *this, products) == TermReadResolver::BindResult::NeedsBatch) {
     // The shared first miss reads all of them, and not only the one that names it.
     for (const auto& product : products) {

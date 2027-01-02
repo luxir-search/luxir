@@ -270,6 +270,7 @@ struct TermReadUse {
   bool collectRequiredTerms = false;
   // A term conjunction whose streams wait for bindProducts, which may window them.
   const Query* windowOwner = nullptr;
+  bool collectStreams = false;  // the query being built asks for many terms: bindProducts reads their streams together
   size_t windowTerms = 0;
   const TermQuery* windowLead = nullptr; // Its scored lead, bound whole where the filters are windowed.
   bool needsCatalog = false; // A phrase's local proof also depends on its stored source.
@@ -287,6 +288,7 @@ struct TermReadUse {
         bindingOwner(bindingOwner ? bindingOwner : this), defer(defer) {}
 
   bool holdsProducts() const noexcept { return defer && !independent && !use.settled(); }
+  bool collectsSettledProducts() const noexcept { return windowOwner || collectStreams; }
   const SegmentUse* retain(MemPool& pool) {
     if (use.ownProofFinal() && (!use.intrinsic || !use.intrinsic->prunesAny())) return use.inherited;
     if (!retained) {
