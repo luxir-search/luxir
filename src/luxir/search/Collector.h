@@ -11,6 +11,7 @@
 #include <limits>
 #include <numbers>
 #include <type_traits>
+#include <utility>
 
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -2547,124 +2548,143 @@ void collectTopKSeedWindows(int32_t segnum, Query::Scorer* scorer, DocSet* filte
               collector.seededRuns(), maxDoc);
 }
 
-// Rank score windows into a top-k collector. This is intentionally only a
-// ranking primitive; callers that need an exact count or materialized domain
-// compose it with countMatchesWindowed using an independent scorer supplier.
-// allowPruning=false pins theta at lowest so every match is scored.
+// Ranks score windows with one scorer and one collector. It counts and collects no
+// domain. Without allowPruning every match is scored.
 //
-// exactSource rescores pruned candidates in the canonical clause order (see
-// BulkScorer::scoreCandidatesExact), so every route ranks by the same score
-// bits. It is a BulkScorer* or a callable that builds one on first use and may
-// return nullptr. Only a candidate that can still enter the collector is
-// rescored, and only from a window whose scores are not already canonical:
-// the rest are rejected on either score, since the two differ by rounding only.
+// exactSource gives the scorer of canonical sums (see BulkScorer::scoreCandidatesExact),
+// so that every route ranks by the same score bits: a BulkScorer*, or a callable that
+// opens one on first use and may return nullptr. Only a candidate that can still enter
+// the collector is scored again, and only from a window whose scores are not canonical.
+template <typename Collector, typename ExactSource = std::nullptr_t>
+class ScoreWalk {
+  static_assert(requires(Collector& c) { c.minCompetitiveVal; });
+  static constexpr bool lazyExact = std::is_invocable_r_v<BulkScorer*, ExactSource&>;
+
+  int32_t segnum;
+  BulkScorer& bulk;
+  DocSet* filter;
+  Collector& collector;
+  MaxScoreAccumulator* accumulator;
+  bool allowPruning;
+  [[no_unique_address]] ExactSource exactSource;
+  BulkScorer* exactScorer = nullptr;
+  bool rescoring;
+  bool trustCanonical;
+  HeldHitCounter held;
+
+  // A pruned sum is within a few ulps of its canonical rescore.
+  static float belowMargin(float score) { return score - std::fabs(score) * 0x1p-16f; }
+
+  bool needsRescoring() {
+    if constexpr (!lazyExact) exactScorer = exactSource;
+    return !bulk.scoresInAnyOrder() && (lazyExact || exactScorer != nullptr) && collector.topCount > 0;
+  }
+
+  HeldHitCounter startHolding() {
+    bulk.setTopKDepth(collector.topCount, allowPruning);
+    if (rescoring || !allowPruning) bulk.allowAnySumOrder();
+    return HeldHitCounter(accumulator, allowPruning, segnum);
+  }
+
+public:
+  ScoreWalk(int32_t segnum, BulkScorer& bulk, DocSet* filter,
+            Collector& collector, MaxScoreAccumulator* accumulator,
+            bool allowPruning, ExactSource exactSource)
+      : segnum(segnum), bulk(bulk), filter(filter), collector(collector),
+        accumulator(accumulator), allowPruning(allowPruning),
+        exactSource(std::move(exactSource)), rescoring(needsRescoring()),
+        trustCanonical(bulk.supportsExactCandidateScoring()), held(startHolding()) {}
+
+  // END or a resume at or beyond end finishes this range. After a bounded
+  // run, the next range may begin at end even if the scorer looked past it.
+  LUXIR_INLINE void run(int32_t begin, int32_t end) {
+    int32_t cursor = begin;
+    ScoreWindow window;
+    while (cursor != PostingsReader::END && cursor < end) {
+      float localTheta;
+      if constexpr (requires {
+          collector.minCompetitiveScoreForNextDoc(segnum, cursor);
+        }) {
+        localTheta = collector.minCompetitiveScoreForNextDoc(segnum, cursor);
+      } else {
+        localTheta = collector.minCompetitiveVal;
+      }
+      float theta = !allowPruning || held.holding
+        ? std::numeric_limits<float>::lowest()
+        : accumulator != nullptr
+          ? std::max(localTheta, accumulator->get())
+          : localTheta;
+      if (accumulator != nullptr && accumulator->hitThreshold > 0
+          && theta > std::numeric_limits<float>::lowest()) {
+        collector.countIncomplete = true;
+      }
+      if (rescoring && theta > std::numeric_limits<float>::lowest()) {
+        // Keep candidates whose pruned sum rounds just below theta, so a
+        // canonical tie at theta survives to be rescored.
+        theta = belowMargin(theta);
+      }
+      window.canonicalScores = false;
+      int32_t next = bulk.scoreNextWindow(window, filter, cursor, end, theta);
+      bool rescoreWindow = rescoring && !(trustCanonical && window.canonicalScores);
+
+      auto collect = [&](int32_t i) LUXIR_INLINE {
+        int32_t doc = window.docs[(size_t) i];
+        float score = window.scores[(size_t) i];
+        if (rescoreWindow) {
+          float floor = collector.minCompetitiveVal;
+          if (accumulator != nullptr) floor = std::max(floor, accumulator->get());
+          if (score >= belowMargin(floor)) {
+            if constexpr (lazyExact) {
+              if (exactScorer == nullptr) {
+                exactScorer = exactSource();
+                rescoring = rescoreWindow = exactScorer != nullptr;
+              }
+            }
+            if (exactScorer != nullptr) {
+              assert(exactScorer->supportsExactCandidateScoring());
+              exactScorer->scoreCandidatesExact(std::span<int32_t>(&doc, 1),
+                                                std::span<float>(&score, 1));
+            }
+          }
+        }
+        float oldMinCompetitiveVal = collector.minCompetitiveVal;
+        collector.collect(segnum, doc, score);
+        if (accumulator != nullptr && collector.minCompetitiveVal > oldMinCompetitiveVal) {
+          accumulator->accumulate(collector.minCompetitiveVal);
+        }
+      };
+      if constexpr (requires { collector.countLosers(0); }) {
+        // Most hits of a long list lose to those that are held.
+        constexpr int32_t GROUP = 16;
+        for (int32_t start = 0; start < window.size; start += GROUP) {
+          int32_t count = std::min(GROUP, window.size - start);
+          float floor = collector.minCompetitiveVal;
+          uint32_t hits = scoresAtLeast(window.scores.data() + start, count, rescoreWindow ? belowMargin(floor) : floor);
+          collector.countLosers(count - std::popcount(hits));
+          for (; hits != 0; hits &= hits - 1) collect(start + std::countr_zero(hits));
+        }
+      } else {
+        for (int32_t i = 0; i < window.size; i++) collect(i);
+      }
+      if (held.holding) held.addWindow(window.docs.first((size_t)window.size));
+
+      if (next == PostingsReader::END) {
+        break;
+      }
+      assert(next > cursor);
+      cursor = next;
+    }
+  }
+};
+
 template <typename Collector, typename ExactSource = std::nullptr_t>
 void collectTopKWindowed(int32_t segnum, BulkScorer* bulk, DocSet* filter,
                          Collector& collector, MaxScoreAccumulator* accumulator,
                          int32_t maxDoc, bool allowPruning = true,
                          ExactSource exactSource = nullptr) {
-  static_assert(requires(Collector& c) { c.minCompetitiveVal; },
-                "collectTopKWindowed is only for score top-k collectors");
-  constexpr bool lazyExact = std::is_invocable_r_v<BulkScorer*, ExactSource&>;
-  // A pruned sum is within a few ulps of its canonical rescore.
-  constexpr float rescoreMargin = 0x1p-16f;
-  auto belowMargin = [](float score) { return score - std::fabs(score) * rescoreMargin; };
-
-  BulkScorer* exactScorer = nullptr;
-  bool rescoring = false;
-  if constexpr (lazyExact) {
-    rescoring = collector.topCount > 0;
-  } else {
-    exactScorer = exactSource;
-    rescoring = exactScorer != nullptr && collector.topCount > 0;
-  }
-
   assert(bulk != nullptr);
-  // Without rounding a threshold needs no margin, so hits that tie at the
-  // largest possible score end the search.
-  if (bulk->scoresInAnyOrder()) rescoring = false;
-  // Only a bulk that rescores exactly itself vouches for its windows: a
-  // wrapper may forward an inner bulk's window and then change its scores.
-  bool trustCanonical = bulk->supportsExactCandidateScoring();
-  bulk->setTopKDepth(collector.topCount, allowPruning);
-  if (rescoring || !allowPruning) bulk->allowAnySumOrder();
-  HeldHitCounter held(accumulator, allowPruning, segnum);
-  int32_t cursor = 0;
-  ScoreWindow window;
-  while (cursor != PostingsReader::END && cursor < maxDoc) {
-    float localTheta;
-    if constexpr (requires {
-        collector.minCompetitiveScoreForNextDoc(segnum, cursor);
-      }) {
-      localTheta = collector.minCompetitiveScoreForNextDoc(segnum, cursor);
-    } else {
-      localTheta = collector.minCompetitiveVal;
-    }
-    float theta = !allowPruning || held.holding
-      ? std::numeric_limits<float>::lowest()
-      : accumulator != nullptr
-        ? std::max(localTheta, accumulator->get())
-        : localTheta;
-    if (accumulator != nullptr && accumulator->hitThreshold > 0
-        && theta > std::numeric_limits<float>::lowest()) {
-      collector.countIncomplete = true;
-    }
-    if (rescoring && theta > std::numeric_limits<float>::lowest()) {
-      // Keep candidates whose pruned sum rounds just below theta, so a
-      // canonical tie at theta survives to be rescored.
-      theta = belowMargin(theta);
-    }
-    window.canonicalScores = false;
-    int32_t next = bulk->scoreNextWindow(window, filter, cursor, maxDoc, theta);
-    bool rescoreWindow = rescoring && !(trustCanonical && window.canonicalScores);
-
-    auto collect = [&](int32_t i) LUXIR_INLINE {
-      int32_t doc = window.docs[(size_t) i];
-      float score = window.scores[(size_t) i];
-      if (rescoreWindow) {
-        float floor = collector.minCompetitiveVal;
-        if (accumulator != nullptr) floor = std::max(floor, accumulator->get());
-        if (score >= belowMargin(floor)) {
-          if constexpr (lazyExact) {
-            if (exactScorer == nullptr) {
-              exactScorer = exactSource();
-              rescoring = rescoreWindow = exactScorer != nullptr;
-            }
-          }
-          if (exactScorer != nullptr) {
-            assert(exactScorer->supportsExactCandidateScoring());
-            exactScorer->scoreCandidatesExact(std::span<int32_t>(&doc, 1),
-                                              std::span<float>(&score, 1));
-          }
-        }
-      }
-      float oldMinCompetitiveVal = collector.minCompetitiveVal;
-      collector.collect(segnum, doc, score);
-      if (accumulator != nullptr && collector.minCompetitiveVal > oldMinCompetitiveVal) {
-        accumulator->accumulate(collector.minCompetitiveVal);
-      }
-    };
-    if constexpr (requires { collector.countLosers(0); }) {
-      // Most hits of a long list lose to those that are held.
-      constexpr int32_t GROUP = 16;
-      for (int32_t start = 0; start < window.size; start += GROUP) {
-        int32_t count = std::min(GROUP, window.size - start);
-        float floor = collector.minCompetitiveVal;
-        uint32_t hits = scoresAtLeast(window.scores.data() + start, count, rescoreWindow ? belowMargin(floor) : floor);
-        collector.countLosers(count - std::popcount(hits));
-        for (; hits != 0; hits &= hits - 1) collect(start + std::countr_zero(hits));
-      }
-    } else {
-      for (int32_t i = 0; i < window.size; i++) collect(i);
-    }
-    if (held.holding) held.addWindow(window.docs.first((size_t)window.size));
-
-    if (next == PostingsReader::END) {
-      break;
-    }
-    assert(next > cursor);
-    cursor = next;
-  }
+  ScoreWalk walk(segnum, *bulk, filter, collector, accumulator, allowPruning, std::move(exactSource));
+  walk.run(0, maxDoc);
 }
 
 } // namespace luxir
