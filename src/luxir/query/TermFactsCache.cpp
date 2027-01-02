@@ -23,7 +23,8 @@ bool TermFactsCache::hasLivePosting(const IndexReader::Segment& segment, const D
   auto known = livePostingWitnesses.find(key);
   if (known != livePostingWitnesses.end()) return known->second;
   const auto& live = *segment.liveDocSet();
-  DocsOnlyEnum docs(terms.docsState());
+  std::optional<ReadScope> loan;
+  DocsOnlyEnum docs(terms.singleDocsState(loan));
   int32_t examined = 0;
   for (int32_t doc; (doc = docs.nextDoc()) != PostingsReader::END;) {
     if (live.get(doc)) {

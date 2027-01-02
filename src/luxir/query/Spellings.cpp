@@ -31,6 +31,9 @@
 #include "luxir/reader/SimilarRanges.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/search/TermHeadsCache.h"
+#include "luxir/store/ReadAdvice.h"
+#include "luxir/store/ReadRound.h"
+#include "luxir/store/RequestControl.h"
 
 namespace luxir {
 namespace {
@@ -713,6 +716,7 @@ class Chooser {
   struct Group {
     std::vector<Dictionary> dictionaries;
     int64_t mostDocuments = 0;  // no word has more in a field
+    bool staged = false;
   };
 
   // Counts what the searches examine, whether that is limited or not.
@@ -913,15 +917,23 @@ class Chooser {
     return true;
   }
 
-  int32_t liveCount(Dictionary& dictionary, int64_t enough) {
+  // The live documents of the term, up to `enough`, where the counts tell. Otherwise its docs list has to be read.
+  static std::optional<int32_t> liveByCounts(const Dictionary& dictionary, int64_t enough) {
     int32_t count = dictionary.terms->docFreq();
     if (!dictionary.deletes || count == 0 || count - dictionary.deletes >= enough) {
       return (int32_t)std::min<int64_t>(count, enough);
     }
+    if (count == dictionary.segment.maxDoc()) return dictionary.segment.numLive();
+    return {};
+  }
+
+  int32_t liveCount(Dictionary& dictionary, int64_t enough) {
+    if (auto known = liveByCounts(dictionary, enough)) return *known;
+    int32_t count = dictionary.terms->docFreq();
     const Segment& segment = dictionary.segment;
-    if (count == segment.maxDoc()) return segment.numLive();
     const auto& live = *segment.liveDocSet();
-    DocsOnlyEnum docs(dictionary.terms->docsState());
+    std::optional<ReadScope> loan;
+    DocsOnlyEnum docs(dictionary.terms->singleDocsState(loan));
     ReadRequestPoll check;
     if (dictionary.deletes < std::min<int64_t>(count, enough)) {
       for (int32_t doc = 0; doc < segment.maxDoc();) {
@@ -949,10 +961,83 @@ class Chooser {
     });
   }
 
+  // Asks for docs lists that are not in memory, all at once and without waiting.
+  class ListAdvice {
+    ReadScope& scope;
+    std::optional<ReadRound> round;
+
+  public:
+    explicit ListAdvice(ReadScope& scope) : scope(scope) {}
+    // The list of the term that `terms` is at.
+    void add(TermsEnum& terms) {
+      auto range = terms.cachedDocsRange();
+      if (!range || ReadAdvice::resident(*range)) return;
+      if (!round) round.emplace(scope);
+      round->advise(*range);
+    }
+    void submit() { if (round) round->submit(); }
+  };
+
+  void screenLiveTerms(size_t group, std::span<SimilarTerm> terms, ReadScope& scope) {
+    struct Candidate {
+      SimilarTerm* term;
+      Dictionary* first = nullptr;
+      int64_t ordinal = -1;
+    };
+    std::vector<Candidate> pending;
+    ListAdvice advice(scope);
+    auto& dictionaries = groups[group].dictionaries;
+    for (auto& term : terms) {
+      if (term.leastLive() != 0 || term.cheapestEdits() == SimilarTerm::NO_EDITS) continue;
+      auto& candidate = pending.emplace_back(&term);
+      pollReadRequest();
+      try {
+        for (auto& d : dictionaries) {
+          if (!d.words || !d.terms->seek(term.term)) continue;
+          candidate.first = &d;
+          candidate.ordinal = d.terms->ord();
+          if (d.terms->docFreq() <= d.deletes && d.deletes < d.segment.maxDoc()) advice.add(*d.terms);
+          break;
+        }
+      } catch (const RequestInterrupted&) {
+        throw;
+      } catch (...) { /* Leave a failed advisory check to the original lookup. */ }
+    }
+    advice.submit();
+    for (const auto& candidate : pending) {
+      auto& term = *candidate.term;
+      auto* first = candidate.first;
+      bool found;
+      if (!first) {
+        found = hasLiveTerm(group, term.term);
+      } else {
+        first->terms->seekOrd(candidate.ordinal);
+        found = context.hasLivePosting(first->segment, first->record, *first->terms, first->deletes)
+            || std::any_of(first + 1, dictionaries.data() + dictionaries.size(), [&](Dictionary& d) {
+              return d.words && d.terms->seek(term.term)
+                  && context.hasLivePosting(d.segment, d.record, *d.terms, d.deletes);
+            });
+      }
+      if (!found) term.edits = term.beginningEdits = SimilarTerm::NO_EDITS;
+    }
+  }
+
   int64_t liveFrequency(size_t group, std::string_view term, bool value = false,
                         int64_t enough = std::numeric_limits<int64_t>::max()) {
     auto guard = scratch.rewindScopeGuard();
     auto live = scratch.make_span_zeroed<int64_t>(typed.fields.size());
+    if (auto* scope = hasDeletes && groups[group].staged ? currentReadScope() : nullptr) {
+      // The counts below would wait for the list of each segment in each field.
+      ListAdvice advice(*scope);
+      for (Dictionary& d : groups[group].dictionaries) {
+        try {
+          if ((d.words || value) && d.terms->seek(term) && !liveByCounts(d, enough)) advice.add(*d.terms);
+        } catch (const RequestInterrupted&) {
+          throw;
+        } catch (...) { /* The counts may end before they get to this one. */ }
+      }
+      advice.submit();
+    }
     for (Dictionary& d : groups[group].dictionaries) {
       if (!(d.words || value) || !d.terms->seek(term)) continue;
       live[d.field] += liveCount(d, enough - live[d.field]);
@@ -1538,6 +1623,7 @@ class Chooser {
         ? word.form.substr(0, fuzzy_units::prefixBytes(word.form, fuzzy_units::count(word.form) - 1)) : std::string_view{};
     size_t group = (size_t)word.group;
     int64_t common = typed.rules.common;
+    auto* adviceScope = hasDeletes && groups[group].staged ? currentReadScope() : nullptr;
     for (auto& term : repairs.found.all()) {
       if ((word.unfinished && !completionLimited && term.term.starts_with(word.form))
           || std::binary_search(marks.begin(), marks.end(), term.term, std::less<>{})) {
@@ -1558,10 +1644,11 @@ class Chooser {
       };
       if (!allowed(repairs.whole, term.edits)) term.edits = SimilarTerm::NO_EDITS;
       if (!allowed(repairs.beginning, term.beginningEdits)) term.beginningEdits = SimilarTerm::NO_EDITS;
-      if (lower == 0 && term.cheapestEdits() != SimilarTerm::NO_EDITS && !hasLiveTerm(group, term.term)) {
+      if (!adviceScope && lower == 0 && term.cheapestEdits() != SimilarTerm::NO_EDITS && !hasLiveTerm(group, term.term)) {
         term.edits = term.beginningEdits = SimilarTerm::NO_EDITS;
       }
     }
+    if (adviceScope) screenLiveTerms(group, repairs.found.all(), *adviceScope);
   }
 
   struct CorrectionCut {
@@ -2245,6 +2332,7 @@ public:
       if (type != FieldType::TEXT && type != FieldType::STRING && type != FieldType::ID) continue;
       context.bindDictionaries(*info);
       Group& group = groups[(size_t)typed.fields[f].group];
+      group.staged |= info->staged();
       bool words = type == FieldType::TEXT;
       if (words) group.mostDocuments = std::max(group.mostDocuments, info->fieldStats.docsWithField);
       for (auto& segment : context.topReader.segments()) {

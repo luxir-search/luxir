@@ -435,7 +435,8 @@ static int32_t witnessPrefix(Query::Context& context, MultiTermQuery& query, con
     int64_t ord = -1;
     terms.forEachHeavyInRun(run.terms, largest - 1, [&](int64_t at, int32_t) { ord = at; });
     terms.seekOrd(ord);
-    DocsOnlyEnum docs(terms.docsState());
+    std::optional<ReadScope> loan;
+    DocsOnlyEnum docs(terms.singleDocsState(loan));
     const auto& live = *segment.liveDocSet();
     int32_t seen = 0;
     for (int32_t doc; seen < needed && (doc = docs.nextDoc()) != PostingsReader::END;) {

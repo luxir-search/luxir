@@ -44,6 +44,7 @@ public:
     uint64_t virtualPins; // Production inline hits bypass the virtual seam.
     uint64_t rounds;
     uint64_t ledgers;
+    uint64_t pendingDocsRounds;
   };
   // Selected before creating test nodes; explicit reference fixtures are unaffected.
   static inline bool productionEngine = false;

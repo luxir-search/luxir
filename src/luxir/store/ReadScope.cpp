@@ -5,6 +5,7 @@
 #include "RequestControl.h"
 #include "CacheRound.h"
 #include "InputFile.h"
+#include "ReadAdvice.h"
 #include "StorageReadError.h"
 #include "cache/CachedInputFile.h"
 #include "cache/PinPath.h"
@@ -156,6 +157,20 @@ bool fitsItemRange(const cache::PinFile& image, uint64_t offset, uint64_t end, u
   auto [first, last] = image.protectedChunks(offset, end);
   return last - first < chunkLimit && image.fitsResidentSlot(first, last);
 }
+}
+
+uint64_t ReadAdvice::chunkBytes(const InputFile& file) noexcept {
+  if (auto* image = file.pinImage) return image->chunkBytes();
+  return file.imageCore ? file.imageCore->chunkBytes(*file.imageState) : 0;
+}
+
+bool ReadAdvice::resident(ReadRange range) noexcept {
+  const auto& extent = range.extent();
+  if (range.file().directImage || !extent.length()) return true;
+  auto* image = range.file().pinImage;
+  if (!image) return false;
+  auto [first, last] = image->protectedChunks(extent.offset(), extent.end());
+  return image->rangeResident(first, last);
 }
 
 std::optional<ReadScopeAccess::ProtectedRange> ReadScopeAccess::protectedRange(const ReadRange& range) noexcept {

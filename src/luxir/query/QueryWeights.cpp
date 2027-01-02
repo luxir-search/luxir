@@ -49,6 +49,9 @@
 #include "luxir/search/TermHeadsCache.h"
 #include "luxir/search/WordRows.h"
 #include "luxir/search/ColumnCodes.h"
+#include "luxir/store/ReadAdvice.h"
+#include "luxir/store/ReadRound.h"
+#include "luxir/store/RequestControl.h"
 
 namespace luxir {
 
@@ -116,6 +119,202 @@ DictionaryBindings MultiTermQuery::bindDictionaryScan(Context& context, CachedFi
   auto interval = dictionaryInterval(successor);
   return context.bindDictionaryScan(info, {interval, readerWide ? SegmentSet() : context.entrySegments(),
                                            dictionaryCover()});
+}
+
+namespace {
+
+// Planning is allowed to skip all of its work. The real enum still charges
+// the request, including the term that makes an interval scan stop.
+class DocsPlanningAllowance final : public ScanAllowance {
+  int64_t remaining;
+public:
+  explicit DocsPlanningAllowance(int64_t visits) : remaining(visits) {}
+  bool exhausted() const { return remaining <= 0; }
+  int64_t charge(int64_t visited) override {
+    pollReadRequest();
+    remaining -= visited;
+    return std::clamp<int64_t>(remaining, 0, 256);
+  }
+};
+
+class ScanDocsSpans {
+  using Span = TermsEnum::DocsSpan;
+public:
+  std::pmr::vector<Span> spans;
+
+private:
+  static constexpr size_t MAX_SPANS = 64;
+  PostingsReader& reader;
+  uint64_t gap = 0;
+  size_t coveredRuns = 0;
+
+  bool joins(const Span& left, const Span& right) const {
+    if (left.run != right.run) return false;
+    if (right.first <= left.end) return true;
+    auto base = left.run->docs.location.offset();
+    auto chunk = chunkBytes(*left.run);
+    return right.first - left.end < std::max(gap, chunk)
+        || (base + left.end + kReadViewSlack - 1) / chunk >= (base + right.first) / chunk;
+  }
+
+  void compact() {
+    // A run boundary cannot be crossed. Increase the gap only until at
+    // least two spans within a run will join.
+    uint64_t smallest = UINT64_MAX;
+    for (size_t i = 1; i < spans.size(); ++i) {
+      if (spans[i - 1].run == spans[i].run) {
+        smallest = std::min(smallest, spans[i].first - spans[i - 1].end);
+      }
+    }
+    if (smallest == UINT64_MAX) return;
+    gap = std::max(gap * 2, smallest + 1);
+    size_t out = 0;
+    for (const auto& span : spans) {
+      if (out && joins(spans[out - 1], span)) spans[out - 1].end = span.end;
+      else spans[out++] = span;
+    }
+    spans.resize(out);
+  }
+
+public:
+  ScanDocsSpans(PostingsReader& reader, RequestMemResource& memory)
+      : spans(&memory), reader(reader) {}
+
+  ReadRange range(const Span& span) const {
+    return reader.core().part(span.slice(), PartKind::DOCS).whole();
+  }
+
+  uint64_t chunkBytes(const field_parts::TermRun& run) const {
+    const auto& file = *reader.core().getFile(run.docs.location.filenum());
+    auto chunk = ReadAdvice::chunkBytes(file);
+    return chunk ? chunk : 64 << 10;
+  }
+
+  void add(Span span) {
+    if (span.first == span.end) return;
+    if (spans.empty() || spans.back().run != span.run) ++coveredRuns;
+    if (!spans.empty() && joins(spans.back(), span)) spans.back().end = span.end;
+    else spans.push_back(span);
+    if (spans.size() > std::max(MAX_SPANS, coveredRuns)) compact();
+  }
+
+  void add(TermsEnum::DocsPoint first, TermsEnum::DocsPoint end) {
+    for (auto* run = first.run; run <= end.run; ++run) {
+      add({run, run == first.run ? first.offset : 0, run == end.run ? end.offset : run->docs.bytes});
+    }
+  }
+};
+
+} // namespace
+
+void MultiTermQuery::Weight::adviseDocs(Context& context) {
+  auto* scope = currentReadScope();
+  if (!scope) return;
+  constexpr int64_t MAX_PLANNING_BLOCKS = 256;
+  const auto& limits = budget.getLimits();
+  DocsPlanningAllowance allowance(std::min<int64_t>(MAX_PLANNING_BLOCKS * Postings::TERMS_BLOCK_SIZE + 1,
+                                                    budget.remainingTerms()));
+  try {
+    RequestMemResource memory(memoryTracker, query.getField(), "multi-term docs spans");
+    MemPool scratch(&memory);
+    std::pmr::vector<ReadRange> advice(&memory);
+    for (auto& segment : reader.segments()) {
+      pollReadRequest();
+      size_t ord = (size_t)segment.ord;
+      auto& memo = expansionMemos[ord];
+      if (memo.docsPlanned || !context.entrySegments().test(ord) || !context.consumesSegment(segment)) continue;
+      auto* info = cachedFieldInfo->segInfos.at(ord);
+      if (!info || !info->terms()) continue;
+      if (use && (use->cardinality(ord) == 0 || use->cardinality(ord) == segment.maxDoc() || use->look(ord))) continue;
+
+      const auto* view = dictionaries.at(ord);
+      if (!view) view = cachedFieldInfo->dictionaryView(ord, {});
+      if (!view) continue;
+      memo.docsPlanned = true;
+      auto guard = scratch.rewindScopeGuard();
+      auto& postings = segment.postingsReader();
+      TermsEnum cursor(scratch, postings, *info, view);
+      auto runs = cursor.dictionaryRuns();
+      ScanDocsSpans plan(postings, memory);
+      if (std::ranges::any_of(runs, [&](const auto& run) {
+        return run.docs.bytes && !postings.core().isCached(run.docs);
+      })) continue;
+
+      // A single tiny run already costs only a few chunks. Demand it the
+      // usual way so that an interval with only pulsed matches reads nothing.
+      // With multiple runs, determine which ones the scan actually reaches.
+      if (runs.size() == 1 && (!runs.front().docs.bytes
+          || runs.front().docs.bytes <= 3 * plan.chunkBytes(runs.front()))) continue;
+      auto* scan = query.createFilteredEnum(scratch, cursor);
+      // A scan that may stop at a limit is charged for what it reads, so its spans
+      // are pinned as it gets to them. Hulls can hold lists that it does not need.
+      bool runOnly = limits.limited();
+      FilteredTermsEnum::DocsBounds bounds;
+      if (scan->docsBounds(bounds)) {
+        if (bounds) plan.add(bounds->first, bounds->second);
+      } else {
+        ScanDocsSpans hull(postings, memory);
+        TermsEnum edge(scratch, postings, *info, view);
+        auto addHull = [&](const TermsEnum::DictionaryView& piece) {
+          pollReadRequest();
+          auto first = edge.docsBlockPoint(piece.firstBlock, false);
+          hull.add(first, edge.docsBlockPoint(piece.endBlock - 1, true));
+        };
+        int64_t blocks = view->endBlock ? view->endBlock - view->firstBlock : cursor.numBlocks();
+        if (!view->pieces.empty()) {
+          blocks = 0;
+          for (const auto& piece : view->pieces) {
+            addHull(piece);
+            blocks += piece.endBlock - piece.firstBlock;
+          }
+        } else if (view->endBlock) {
+          addHull(*view);
+        } else if (blocks > MAX_PLANNING_BLOCKS) {
+          auto beginning = scan->fixedBeginning();
+          if (beginning.empty()) continue;  // the scan reads the run
+          PrefixTermsEnum(edge, beginning).docsBounds(bounds);
+          if (bounds) hull.add(bounds->first, bounds->second);
+          blocks = 0;  // not known, but the allowance ends the walk
+        } else {
+          hull.add({&runs.front(), 0}, {&runs.back(), runs.back().docs.bytes});
+        }
+        // Lists in memory need no walk to find the ones that the scan accepts.
+        bool walks = blocks <= MAX_PLANNING_BLOCKS && !allowance.exhausted()
+            && !std::ranges::all_of(hull.spans, [&](const auto& span) { return ReadAdvice::resident(hull.range(span)); });
+        if (walks) {
+          scan->setAllowance(&allowance);
+          while (scan->next()) plan.add(cursor.docsPoint(false), cursor.docsPoint(true));
+          walks = !scan->stoppedAtVisitLimit();
+        }
+        if (!walks) {
+          plan.spans.swap(hull.spans);
+          runOnly = true;
+        }
+      }
+      if (plan.spans.empty()) continue;
+      for (const auto& span : plan.spans) {
+        auto range = plan.range(span);
+        if (!ReadAdvice::resident(range)) advice.push_back(range);
+      }
+      auto retained = context.retainedReadMemory().make_span<TermsEnum::DocsSpan>(plan.spans.size());
+      std::ranges::copy(plan.spans, retained.begin());
+      memo.docsSpans = retained;
+      memo.docsRunOnly = runOnly;
+    }
+    if (advice.empty()) return;
+    std::ranges::sort(advice, {}, [](const ReadRange& range) { return range.extent().length(); });
+    ReadRound round(*scope);
+    for (auto range : advice) {
+      try {
+        round.advise(range);
+      } catch (const RequestInterrupted&) {
+        throw;
+      } catch (...) { /* A hint may be refused before submission. */ }
+    }
+    round.submit();
+  } catch (const RequestInterrupted&) {
+    throw;
+  } catch (...) { /* Optional planning can leave the original demand path in place. */ }
 }
 
 Query::Weight* AutomatonQuery::createWeight(

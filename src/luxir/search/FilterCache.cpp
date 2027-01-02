@@ -635,8 +635,8 @@ std::optional<FilterCache::SegmentCandidate> FilterCache::Use::look(size_t segme
   if (scope_ == FilterKeyScope::READER_STABLE || segmentOrd >= readerSegments.size()) {
     return std::nullopt;
   }
-  auto& requestSlot = requestSlotAt(segmentOrd);
-  {
+  if (auto* slots = requestSlots.load(std::memory_order_acquire)) {
+    auto& requestSlot = slots[segmentOrd];
     std::lock_guard<std::mutex> lock(requestSlot.mutex);
     if (requestSlot.raw != nullptr) {
       return SegmentCandidate(this, segmentOrd, nullptr, requestSlot.raw);

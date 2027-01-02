@@ -497,6 +497,10 @@ public:
     // every scorer built over it as they were, and by summarizeOrdinals' cache.
     struct ExpansionMemo {
       ExpansionFacts* facts = nullptr;
+      // Where the docs lists of the scan's terms are, for a cached field (see adviseDocs). Empty: not known.
+      std::span<const TermsEnum::DocsSpan> docsSpans;
+      bool docsPlanned = false;
+      bool docsRunOnly = false;  // pin them one run at a time
     };
 
     // The facts depend on the query and segment only, so every weight a
@@ -537,6 +541,9 @@ public:
     // for terms that nobody asked for before.
     FilterCache::Use* use = nullptr;
     int32_t expansionCap;
+
+    // Finds the docs lists that the scan will read in each segment and asks for them without waiting.
+    void adviseDocs(Context& context);
 
   public:
     // The query's shared rewrite slot (see SharedExpansions::rewrite). The
@@ -654,6 +661,7 @@ public:
           use = context.planningContext().getFilterUse(query, LANE);
           if (use != nullptr && !use->known(LANE)) use = nullptr;
         }
+        if (cachedFieldInfo->staged()) adviseDocs(context);
       }
       // A disjoint count can supply completeness separately from bounded
       // first-K ranking, including when whole-membership caching is bypassed.
@@ -907,11 +915,16 @@ public:
         if (fieldInfo != nullptr) {
           auto scratchGuard = scratchPool.rewindScopeGuard();
           FilteredTermsEnum* fenum = nullptr;
+          TermsEnum::DocsDemand docsDemand;
           if (declaredTerms.empty()) {
             auto* termsEnum = scratchPool.make<TermsEnum>(
                 scratchPool, segment.postingsReader(), *fieldInfo, dictionaries.at(segment.ord));
             fenum = query.createFilteredEnum(scratchPool, *termsEnum);
             fenum->setAllowance(budget.scanAllowance());
+            if (!memo.docsSpans.empty()) {
+              docsDemand = {memo.docsSpans, scratchPool.make_span<ReadView>(memo.docsSpans.size()), memo.docsRunOnly};
+              termsEnum->bindDocsDemand(docsDemand);
+            }
           }
           int64_t unchargedPostings = 0;
           skipCount(SkipStats::multitermExpansions);

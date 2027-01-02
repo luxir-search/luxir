@@ -80,6 +80,8 @@ public:
   virtual ~CacheCore() = default;
   // Capacity available to shared read planners. An opaque cache can decline speculation.
   virtual uint64_t dataCapacity() const noexcept { return 0; }
+  // Granularity shared by the cached data and the protected read ranges.
+  virtual uint64_t chunkBytes(FileState&) const noexcept { return 0; }
   // The widest run of unasked bytes one fetch of the file reads through rather than issue a second
   // request: the source's declared gap, or the store's override, within the file's fetch size. A
   // planner may ask that much more to save a wave. Zero for none.

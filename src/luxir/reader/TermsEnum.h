@@ -44,6 +44,26 @@ public:
     std::span<const DictionaryView> pieces = {}; // Disjoint sparse cover, in block and key order.
   };
 
+  struct DocsPoint {
+    const field_parts::TermRun* run;
+    uint64_t offset;
+  };
+
+  struct DocsSpan {
+    const field_parts::TermRun* run;
+    uint64_t first, end;
+
+    field_parts::Slice slice() const { return run->docs.subSlice(first, end - first); }
+  };
+
+  // Lives with a scan cursor. The views borrow pins from the scope backing
+  // the expansion memo, including when the cursor itself has been destroyed.
+  struct DocsDemand {
+    std::span<const DocsSpan> spans;
+    std::span<ReadView> views;
+    bool runOnly = false;  // the first list of a run pins the spans of that run, not all
+  };
+
 private:
   friend class DocsEnum;
   friend class ScanTermsEnum;
@@ -148,7 +168,9 @@ private:
   int32_t runCount = 0;
   int64_t runLastTermOrd = -1;  // Last term ordinal in the current run.
   int32_t runEndBlockOrd = 0;  // one past the current run's last block ord
-  bool runDocsHeld = false;  // The selected run's docs stream has been acquired.
+  DocsDemand* docsDemand = nullptr;
+  int64_t docsOrigin = 0;
+  uint64_t docsHeldBytes = 0;
   bool runPositionsHeld = false;  // The selected run's positions stream has been acquired.
   InputStream runDocs;
   InputStream runPositions;
@@ -494,9 +516,11 @@ public:
         longList(docsState());
         continue;
       }
-      if (!runDocsHeld) [[unlikely]] acquireRunStream(runDocs, run->docs, PartKind::DOCS, runDocsHeld);
-      auto* tail = (const uint8_t*) runDocs.ptr(
-          locOfDocsForTermBlock + (int64_t) (i == 0 ? 0 : docsEnds[(size_t) i - 1]));
+      int64_t start = locOfDocsForTermBlock + (int64_t)(i == 0 ? 0 : docsEnds[(size_t)i - 1]);
+      int64_t end = locOfDocsForTermBlock + (int64_t)docsEnds[(size_t)i];
+      if ((uint64_t)end - (uint64_t)docsOrigin - 1 >= docsHeldBytes) [[unlikely]] acquireDocs(start, end);
+      assert(start >= docsOrigin);
+      auto* tail = (const uint8_t*)runDocs.ptr(start - docsOrigin);
       PackedTail::decodeDocs(tail, PackedTail::readHeader(tail), docFreq, UINT32_MAX, docs.data());
       uint32_t last = 0;
       for (uint32_t j = 0; j < docFreq; j++) last = std::max(last, (uint32_t) docs[j]);
@@ -735,6 +759,13 @@ public:
 
   // The run holding the current term: the extent a windowed reader stays within.
   const field_parts::TermRun& dictionaryRun() const { return *run; }
+  std::span<const field_parts::TermRun> dictionaryRuns() const { return {runs, (size_t)runCount}; }
+  // Where the docs list of the current term begins in its run, or ends.
+  DocsPoint docsPoint(bool after);
+  DocsPoint docsBlockPoint(int32_t block, bool after);
+  void bindDocsDemand(DocsDemand& demand) { docsDemand = &demand; }
+  // The current term's docs list as a range to ask for. Nothing if it is pulsed or not cached.
+  std::optional<ReadRange> cachedDocsRange();
 
   // For docs-only consumers: the run's positions stream is neither read nor
   // bound, so the state supports only a DOCS-tier enum.
@@ -742,6 +773,10 @@ public:
     assert(termsIS.ptr() != nullptr);
     return capturePostings<true, false>();
   }
+
+  // One independent lookup. On a cached file the caller holds the loan
+  // until it finishes using the returned state.
+  PostingsState singleDocsState(std::optional<ReadScope>& loan);
 
 protected:
   template<bool BindWhole, bool BindPositions = true>
@@ -790,7 +825,16 @@ protected:
         state.pulsedPos = (int32_t) pulsedValues[valueIndex + 1];
       }
     } else if constexpr (BindWhole) {
-      if (!runDocsHeld) [[unlikely]] acquireRunStream(runDocs, run->docs, PartKind::DOCS, runDocsHeld);
+      if constexpr (BindPositions) {
+        if (docsHeldBytes != run->docs.bytes) [[unlikely]] acquireWholeDocs();
+      } else {
+        if ((uint64_t)state.docsEnd - (uint64_t)docsOrigin - 1 >= docsHeldBytes) [[unlikely]] {
+          acquireDocs(state.docsStart, state.docsEnd);
+        }
+        assert(state.docsStart >= docsOrigin);
+        state.docsStart -= docsOrigin;
+        state.docsEnd -= docsOrigin;
+      }
       state.docIS = runDocs;
       state.docIS.seek(state.docsStart);
     }
@@ -1054,6 +1098,10 @@ protected:
     return {bytes.data(), bytes.data() + bytes.size()};
   }
 
+  void acquireDocs(int64_t start, int64_t end);
+  void acquireWholeDocs();
+  field_parts::Slice currentDocsSlice();
+
   // Keep first-use acquisition out of the inlined postings-state path.
   [[gnu::noinline]] void acquireRunStream(InputStream& stream, field_parts::Slice part, PartKind kind, bool& held) {
     stream = part ? streamThrough(part, kind) : InputStream();
@@ -1105,7 +1153,7 @@ protected:
     bool hasNext = run + 1 != runs + runCount;
     runLastTermOrd = hasNext ? (run + 1)->firstTermOrd - 1 : totals.numTerms - 1;
     runEndBlockOrd = hasNext ? (run + 1)->firstBlockOrd : numTermBlocks;
-    runDocsHeld = false;
+    docsHeldBytes = 0;
     runPositionsHeld = false;
   }
 

@@ -31,6 +31,7 @@
 #include "luxir/store/cache/CacheDirectory.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/automaton/RegExpParser.h"
+#include "luxir/query/PrefixQuery.h"
 #include "luxir/util/automaton/WildcardCompiler.h"
 
 #include <deque>
@@ -1528,6 +1529,64 @@ TEST_P(TermReadResolverTest, ShiftedDirectoryBlockCountsFailWindowBinding) {
   ASSERT_NE(nullptr, view);
   EXPECT_THROW(TermsEnum(pool, postings, record, view), SegmentCorruptError);
 }
+
+TEST_P(TermReadResolverTest, CorruptDocsBaseFailsOnScanDemand) {
+  auto ram = std::make_shared<RAMDir>();
+  MemPool pool;
+  std::unique_ptr<SegmentCore> original;
+  buildRawField(*ram, pool, POSITIONED, {{"aa", {{1, 1}, {7, 1}}}}, original);
+  const auto& record = *original->rootReader().fieldInfo("f");
+  auto dictionary = record.terms()->dictionaryBlocks();
+  auto name = Postings::getIndexFileName(original->segmentName(), dictionary.location.filenum());
+  auto bytes = ram->readAll(name);
+  ASSERT_TRUE(bytes);
+  InputStream input(bytes->data() + dictionary.location.offset(), bytes->data() + dictionary.end().offset());
+  input.checkedPackedTerm();
+  auto base = dictionary.location.offset() + input.offset();
+  ASSERT_EQ(0, (*bytes)[base]);
+  ASSERT_LT(record.terms()->runs.front().docs.bytes, 127u);
+  (*bytes)[base] = 127;
+  ASSERT_TRUE(ram->publishFile(name, std::as_bytes(std::span(*bytes)), Directory::PublishMode::REPLACE));
+  auto counts = counters();
+  StrictDirectory dir(ram, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, rawTermSnapshot(*original));
+  TestReadScope reads;
+  Query::Context context(pool, reader);
+  PrefixQuery query("f", "a");
+  auto* weight = query.buildWeight(context, 0);
+  EXPECT_THROW(weight->createScorer(pool, reader.segments().front()), SegmentCorruptError);
+  EXPECT_EQ(0u, counts->checksOf(PartKind::DOCS));
+}
+
+#ifndef NDEBUG
+TEST_P(TermReadResolverTest, DocsPlanningSharesVisitAllowanceAcrossSegments) {
+  Corpus corpus(3, 4096, false, false, false, 0);
+  auto counts = counters();
+  StrictDirectory dir(corpus.ram, counts, StrictWholeFiles::DENY);
+  IndexReader reader(dir, corpus.snapshot);
+  TestReadScope reads;
+  MemPool pool;
+  Query::Context context(pool, reader);
+  automaton::Budget budget;
+  auto dfa = automaton::compileWildcard("*z", budget);
+  AutomatonQuery query("small_w", AutomatonQuery::Kind::WILDCARD, false, "*z",
+      dfa.view(), automaton::ByteDfaKind::NORMAL, {}, {{}, "z", dfa.view().start()});
+  int64_t visits = 0;
+  auto record = [&](std::string_view, int64_t) { ++visits; };
+  DfaIntersectEnum::VisitObserver observer{record};
+  auto* previous = std::exchange(DfaIntersectEnum::visitObserverForTests, &observer);
+  auto restore = scope_guard([&] { DfaIntersectEnum::visitObserverForTests = previous; });
+  ASSERT_NE(nullptr, query.buildWeight(context, 0));
+  EXPECT_GT(visits, 4096);
+  EXPECT_LE(visits, 256 * Postings::TERMS_BLOCK_SIZE + 1);
+
+  visits = 0;
+  MultiTermBudget limited({.maxTermsExamined = 1});
+  Query::Context limitedContext(pool, reader, {&limited});
+  ASSERT_NE(nullptr, query.buildWeight(limitedContext, 0));
+  EXPECT_LE(visits, 2);
+}
+#endif
 
 TEST(TermDirectoryTest, RoutingSizeCutoff) {
   auto specs = guideTerms(8'192);

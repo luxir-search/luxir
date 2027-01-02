@@ -88,6 +88,13 @@ public:
   // there.
   virtual bool next() = 0;
 
+  using DocsBounds = std::optional<std::pair<TermsEnum::DocsPoint, TermsEnum::DocsPoint>>;
+  // An interval can describe its accepted lists without a walk.
+  virtual bool docsBounds(DocsBounds&) { return false; }
+
+  // What all accepted terms begin with, as far as it is known.
+  virtual std::string_view fixedBeginning() const { return {}; }
+
   // After next(): how many terms, the current one first, are known to be
   // accepted without looking at them. More than one means all that are left in
   // the term block; the caller handles them through the ord-indexed accessors
@@ -144,9 +151,25 @@ class IntervalTermsEnum : public ScanTermsEnum {
 protected:
   // Whether this term, not before the current one, is still in the interval.
   virtual bool acceptsUpTo(std::string_view later) const = 0;
+  virtual TermsEnum::DocsPoint docsEnd() = 0;
+
+  TermsEnum::DocsPoint docsEnd(std::optional<std::string_view> upper, bool inclusive) {
+    if (upper && te.seekCeil(*upper)) return te.docsPoint(inclusive && termView() == *upper);
+    const auto& last = te.dictionaryRuns().back();
+    return {&last, last.docs.bytes};
+  }
 
 public:
   using ScanTermsEnum::ScanTermsEnum;
+
+  // The first term's start and the last term's end, possibly in different runs.
+  bool docsBounds(DocsBounds& bounds) final {
+    if (seekStart() && acceptsUpTo(termView())) {
+      auto first = te.docsPoint(false);
+      bounds.emplace(first, docsEnd());
+    }
+    return true;
+  }
 
   int32_t acceptedRun() final {
     int32_t left = te.termsLeftInBlock();
@@ -174,6 +197,10 @@ protected:
   }
 
   bool acceptsUpTo(std::string_view later) const override { return later.starts_with(prefix); }
+  TermsEnum::DocsPoint docsEnd() override {
+    std::string successor;
+    return IntervalTermsEnum::docsEnd(TermInterval::prefix(prefix, successor).upper, false);
+  }
 
 public:
   PrefixTermsEnum(TermsEnum& te, std::string_view prefix)
@@ -204,6 +231,7 @@ protected:
   }
 
   Status accept() override { return acceptsUpTo(termView()) ? Status::ACCEPT : Status::END; }
+  TermsEnum::DocsPoint docsEnd() override { return IntervalTermsEnum::docsEnd(upper, includeUpper); }
 
 public:
   RangeTermsEnum(TermsEnum& te, std::optional<std::string_view> lower, bool includeLower,

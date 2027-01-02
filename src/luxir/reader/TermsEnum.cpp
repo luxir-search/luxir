@@ -543,11 +543,37 @@ size_t TermsEnum::bindGuideBlock(int32_t blockOrdinal, ReadView remaining) {
   return (size_t)(blockLimit - remaining.data());
 }
 
-void TermsEnum::postingsFacts(PostingsFacts& result) {
+field_parts::Slice TermsEnum::currentDocsSlice() {
   assert(ordInBlock >= 0);
   decodePostings();
-  auto docs = runExtent(run->docs, locOfDocsForTermBlock,
+  return runExtent(run->docs, locOfDocsForTermBlock,
       ordInBlock == 0 ? 0 : docsEnds[(size_t) ordInBlock - 1], docsEnds[(size_t) ordInBlock]);
+}
+
+std::optional<ReadRange> TermsEnum::cachedDocsRange() {
+  if (!run->docs.bytes || !segmentCore.isCached(run->docs)) return {};
+  auto part = currentDocsSlice();
+  if (!part.bytes) return {};
+  return segmentCore.part(part, PartKind::DOCS).whole();
+}
+
+TermsEnum::PostingsState TermsEnum::singleDocsState(std::optional<ReadScope>& loan) {
+  loan.reset();
+  if (!run->docs.bytes || !segmentCore.isCached(run->docs)) return docsState();
+  PostingsFacts facts;
+  facts.docs = currentDocsSlice();
+  facts.state = capturePostings<false, false>();
+  if (facts.docs.bytes) {
+    auto* scope = currentReadScope();
+    if (!scope) throw std::logic_error("cached docs lookup requires a bound ReadScope");
+    loan.emplace(ReadScope::Stage{}, *scope);
+    facts.bindDocs(loan->pin(segmentCore.part(facts.docs, PartKind::DOCS).whole()));
+  }
+  return facts.state;
+}
+
+void TermsEnum::postingsFacts(PostingsFacts& result) {
+  auto docs = currentDocsSlice();
   field_parts::Slice positions;
   if (FieldType::hasPositions(flags)) {
     positions = runExtent(run->positions, locOfPositionsForTermBlock,
@@ -557,6 +583,84 @@ void TermsEnum::postingsFacts(PostingsFacts& result) {
   result.state = capturePostings<false>();
   result.docs = docs;
   result.positions = positions;
+}
+
+TermsEnum::DocsPoint TermsEnum::docsPoint(bool after) {
+  decodePostings();
+  int32_t index = ordInBlock - !after;
+  auto end = index < 0 ? 0 : docsEnds[(size_t)index];
+  auto part = runExtent(run->docs, locOfDocsForTermBlock, end, end);
+  return {run, part.location.offset() - run->docs.location.offset()};
+}
+
+TermsEnum::DocsPoint TermsEnum::docsBlockPoint(int32_t block, bool after) {
+  termBlockIndex = block;
+  readTermBlock();
+  if (after) ordInBlock = maxOrdInBlock;
+  return docsPoint(after);
+}
+
+void TermsEnum::acquireWholeDocs() {
+  runDocs = streamThrough(run->docs, PartKind::DOCS);
+  docsOrigin = 0;
+  docsHeldBytes = run->docs.bytes;
+}
+
+void TermsEnum::acquireDocs(int64_t start, int64_t end) {
+  if (start < 0 || end <= start || (uint64_t)end > run->docs.bytes) {
+    throw SegmentCorruptError("term docs extent exceeds its run");
+  }
+  if (docsDemand != nullptr) {
+    const auto spans = docsDemand->spans;
+    size_t i = (size_t)screaming::gallopLowerBound(0, (int64_t)spans.size(),
+        std::pair(run, (uint64_t)end), [&](int64_t at) {
+          return std::pair(spans[(size_t)at].run, spans[(size_t)at].end);
+        });
+    if (i < spans.size() && spans[i].run == run && spans[i].first <= (uint64_t)start) {
+      auto views = docsDemand->views;
+      if (views[i].empty()) {
+        auto* scope = currentReadScope();
+        if (!scope) throw std::logic_error("cached docs scan requires a bound ReadScope");
+        size_t first = 0, past = spans.size();
+        if (docsDemand->runOnly) {
+          auto runAt = [&](int64_t at) { return spans[(size_t)at].run; };
+          first = (size_t)screaming::gallopLowerBound(0, (int64_t)i, run, runAt);
+          past = (size_t)screaming::gallopLowerBound((int64_t)i + 1, (int64_t)past, run + 1, runAt);
+        }
+        auto rangeAt = [&](size_t slot) {
+          return segmentCore.part(spans[slot].slice(), PartKind::DOCS).whole();
+        };
+        // Advice can finish before demand. Pin the resident spans directly;
+        // if residency changes underneath us, the round still settles them.
+        size_t next = first;
+        for (; next < past; ++next) {
+          auto range = rangeAt(next);
+          if (!ReadAdvice::resident(range)) break;
+          auto view = scope->tryPin(range);
+          if (!view) break;
+          views[next] = *view;
+        }
+        if (next < past) {
+          ReadRound round(*scope);
+          for (size_t slot = next; slot < past; ++slot) round.require(rangeAt(slot));
+          round.submit();
+          round.wait();
+          for (size_t slot = next; slot < past; ++slot) {
+            if (!round.ok(slot - next)) std::rethrow_exception(round.error(slot - next));
+          }
+          for (size_t slot = next; slot < past; ++slot) views[slot] = round.view(slot - next);
+          round.adopt();
+        }
+      }
+      const auto view = views[i];
+      runDocs = InputStream(view.data(), view.data() + view.size());
+      docsOrigin = (int64_t)spans[i].first;
+      docsHeldBytes = view.size();
+      return;
+    }
+    assert(false && "docs scan escaped its planned spans");
+  }
+  acquireWholeDocs();
 }
 
 void TermsEnum::PostingsFacts::bindDocs(ReadView view) {

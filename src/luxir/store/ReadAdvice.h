@@ -13,6 +13,8 @@ public:
   static uint64_t dataCapacity(const InputFile& file) noexcept {
     return file.imageCore ? file.imageCore->dataCapacity() : UINT64_MAX;
   }
+  static uint64_t chunkBytes(const InputFile& file) noexcept;
+  static bool resident(ReadRange range) noexcept;
   static void direct(ReadRange range) {
     auto& file = range.file();
     if (file.directImage && range.extent().length()) file.adviseDirect(range.extent());

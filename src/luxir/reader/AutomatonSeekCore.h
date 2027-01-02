@@ -24,6 +24,8 @@ public:
   // the two, so callers need not materialize or compare the target bytes.
   enum class Successor { NONE, ZERO_EXTENSION, JUMP };
 
+  std::string_view fixedBeginning() const final { return prefix; }
+
 protected:
   static constexpr int DEAD = -1;
   enum class MatchStatus { ACCEPT, REJECT };

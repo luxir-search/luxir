@@ -403,8 +403,27 @@ The cursor dispatches seeks by each piece's lower comparison key and uses
 block ordinals for sequential loads. Every DFA scan starts at its accepted
 fixed beginning or the first live byte extension of that beginning, then
 uses the usual scan loop. Unrestricted scans, total-transition automata and
-unanchored linear walks still read whole dictionaries. Scans read the docs
-streams of the terms they find on demand.
+unanchored linear walks still read whole dictionaries.
+
+The lists of consecutive terms are adjacent in a docs stream. Once its
+dictionary blocks are bound, a scan finds the byte spans of its own lists in
+every segment: with two seeks for an interval, and with a bounded walk for the
+rest, where only the accepted terms count. Spans less than a cache chunk apart
+are joined, and a walk that would be too long uses the extent of its pieces.
+The walks of a weight share one allowance, no more than the request has left.
+The spans of all segments go out as advice, smallest first, and nothing waits
+for them. The cursor pins the spans of a segment when it needs the first list
+there, or those of one run at a time under a limit and for an extent. So a
+segment that is not read, or whose set the filter cache has, costs no pin and
+cannot fail the request. Only an automaton without a fixed beginning still
+pins the docs stream of each run, where a large dictionary is held or
+resident whole. A lookup of a single list pins that list.
+
+A typo query collects the lists of all the spellings it has chosen and binds
+them in one wave at the end of its construction. Before that it may sample a
+word that is divided in two: the documents and positions of both halves are
+one wave for all fields, in the segments that have both. Lists that are read
+only to see whether a rare term has a live document are advised together.
 
 A value still being typed can project the other-case and beginning scans
 alongside its exact lookup. These scans use the whole index in the field's

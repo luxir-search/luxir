@@ -40,6 +40,7 @@ public:
   bool setOverflowDirectory(const std::filesystem::path& path, bool fallback = false, OverflowLimits limits = {});
   uint64_t dataCapacity() const noexcept override;
   uint64_t readThroughBytes(FileState& file) const noexcept override;
+  uint64_t chunkBytes(FileState& file) const noexcept override;
 
   ScopeOwner* admit(const std::shared_ptr<CacheCore>& self, ReadRole role,
       const std::shared_ptr<PinAccount>& account) override;

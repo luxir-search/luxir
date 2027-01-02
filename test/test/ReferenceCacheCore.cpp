@@ -771,6 +771,10 @@ public:
     return allocated<RefLedger>(state->root, state, group, role, state->root.get());
   }
   // As the production engine: the declared gap within the preferred and maximum fetch, in whole chunks.
+  uint64_t chunkBytes(FileState& state) const noexcept override {
+    return static_cast<File&>(state).chunkBytes;
+  }
+
   uint64_t readThroughBytes(FileState& state) const noexcept override {
     auto& file = static_cast<File&>(state);
     uint64_t fetch = 4ULL << 20;

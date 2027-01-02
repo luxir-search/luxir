@@ -1847,6 +1847,10 @@ bool RangeCache::setOverflowDirectory(const std::filesystem::path& path, bool fa
 
 uint64_t RangeCache::dataCapacity() const noexcept { return engine->dataCapacity(); }
 
+uint64_t RangeCache::chunkBytes(FileState& file) const noexcept {
+  return static_cast<FileImpl&>(file).pin.chunkBytes();
+}
+
 uint64_t RangeCache::readThroughBytes(FileState& file) const noexcept {
   auto& impl = static_cast<FileImpl&>(file);
   return (uint64_t)impl.gapChunks << impl.pin.shift;

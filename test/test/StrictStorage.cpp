@@ -18,6 +18,7 @@ class StrictReadObserver {
 public:
   std::atomic<uint64_t> sourceReads = 0, sourceCalls = 0, sourceBytes = 0;
   std::atomic<uint64_t> pins = 0, rounds = 0, ledgers = 0;
+  std::atomic<uint64_t> pendingDocsRounds = 0;
   std::mutex mutex;
   std::function<void(std::span<const cache::CacheRead>)> observe;
   std::function<void(std::span<const cache::CacheRead>)> advice;
@@ -56,6 +57,7 @@ public:
   ObservedCore(std::shared_ptr<cache::CacheCore> inner, std::shared_ptr<StrictReadObserver> observer)
       : inner(std::move(inner)), observer(std::move(observer)) {}
   uint64_t readThroughBytes(cache::FileState& file) const noexcept override { return inner->readThroughBytes(file); }
+  uint64_t chunkBytes(cache::FileState& file) const noexcept override { return inner->chunkBytes(file); }
   cache::ScopeOwner* admit(const std::shared_ptr<cache::CacheCore>& self, ReadRole role,
       const std::shared_ptr<PinAccount>& account) override {
     ++observer->ledgers;
@@ -90,7 +92,11 @@ public:
     } catch (...) {
       return {{}, std::current_exception()};
     }
-    return inner->submit(ledger, required, advisory, results, caller, context);
+    auto result = inner->submit(ledger, required, advisory, results, caller, context);
+    if (result.pending && std::ranges::any_of(required, [](const auto& read) {
+          return read.kind == PartKind::DOCS;
+        })) ++observer->pendingDocsRounds;
+    return result;
   }
   void adopt(cache::Ledger& parent, cache::Ledger& round) noexcept override { inner->adopt(parent, round); }
   void release(cache::Ledger& ledger) noexcept override { inner->release(ledger); }
@@ -123,7 +129,7 @@ uint64_t StrictStorageCounters::sourceReads() const { return observer->sourceRea
 uint64_t StrictStorageCounters::sourceCalls() const { return observer->sourceCalls.load(); }
 uint64_t StrictStorageCounters::sourceBytes() const { return observer->sourceBytes.load(); }
 StrictStorageCounters::ReadCounts StrictStorageCounters::readCounts() const {
-  return {observer->pins.load(), observer->rounds.load(), observer->ledgers.load()};
+  return {observer->pins.load(), observer->rounds.load(), observer->ledgers.load(), observer->pendingDocsRounds.load()};
 }
 uint64_t StrictStorageCounters::discardUnpinned() {
   if (auto* production = dynamic_cast<cache::RangeCache*>(engine.get())) return production->reclaim(UINT64_MAX, true);
