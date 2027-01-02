@@ -32,12 +32,14 @@ namespace luxir {
 // Once the collection goes quiet (findIdleMerges), the segments left below
 // merge_factor peers on their levels merge across levels: the non-terminal
 // live segments, in segId order, are packed into bins that fit the caps, and
-// each bin of two or more becomes a merge. A merge must at least double its
-// largest source (by live rows): a bin leaves out, largest first, the
-// segments holding over half of what remains. So a trickle of small flushes
-// does not rewrite the segment earlier idle merges built once per quiet
-// period. Each idle merge leaves at least one segment fewer, so repeated
-// passes converge.
+// each bin of two or more becomes a merge. A merge must grow its largest
+// source IDLE_GROWTH times (by live rows): a bin leaves out, largest first,
+// the segments holding over 1/IDLE_GROWTH of what remains. So a trickle of
+// small flushes does not rewrite the segment earlier idle merges built once
+// per quiet period. Once the collection has settled, growing SETTLED_GROWTH
+// times is enough: fewer segments are worth one more rewrite when no flush is
+// likely to follow. Each idle merge leaves at least one segment fewer, so
+// repeated passes converge.
 //
 // Deletes lower a segment's level, so a mostly-deleted segment rejoins
 // smaller segments' merges. Deletes in terminal segments are reclaimed by the
@@ -46,6 +48,8 @@ class LogMergePolicy : public MergePolicy {
 public:
   static constexpr std::string_view NAME = "log";
   static constexpr int32_t DEFAULT_MERGE_FACTOR = 10;
+  static constexpr int64_t IDLE_GROWTH = 4;
+  static constexpr int64_t SETTLED_GROWTH = 2;
 
   const int32_t mergeFactor;
   const MergeLimits limits;
@@ -66,7 +70,7 @@ public:
   int32_t level(const MergeSegment& segment) const override { return levelForRows(segment.liveRows()); }
 
   std::vector<MergeSpec> findMerges(std::span<const MergeSegment> segments) const override;
-  std::vector<MergeSpec> findIdleMerges(std::span<const MergeSegment> segments) const override;
+  std::vector<MergeSpec> findIdleMerges(std::span<const MergeSegment> segments, bool settled) const override;
 };
 
 }  // namespace luxir

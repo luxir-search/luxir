@@ -1128,12 +1128,12 @@ private:
     std::vector<MergeSourceSet> proposals; // reads that failed before admission
     std::vector<MergeSourceSet> noCompatiblePair; // ordinary proposals only
     std::vector<MergeSourceSet> reads;
-    DeadlineScheduler::Clock::time_point scratchWake = DeadlineScheduler::Clock::time_point::max();
+    DeadlineScheduler::Clock::time_point wakeAtCutoff = DeadlineScheduler::Clock::time_point::max();
 
     bool blockedBy(const StalledMerge& stall) {
       if (!stall.scratch) return true;
       if (stall.scratch->retry <= DeadlineScheduler::Clock::now()) return false;
-      scratchWake = std::min(scratchWake, stall.scratch->retry);
+      wakeAtCutoff = std::min(wakeAtCutoff, stall.scratch->retry);
       return true;
     }
   };
@@ -1169,11 +1169,11 @@ private:
       const MergeSourceSet** blockedInputs = nullptr);
   bool _reapAffordableMergeStallsLocked();
   // Asks the policy in segId order, excluding sets it hits that are stalled.
-  // `idle` asks MergePolicy::findIdleMerges instead of findMerges.
+  // With `settled`, asks MergePolicy::findIdleMerges instead of findMerges.
   // Caller must hold indexMutex.
   std::optional<PolicyMergeSelection> _selectOrdinaryMergeLocked(std::unique_lock<TimedMutex>& lock, bool& retire,
                                                                  SelectionFailures& skipped, MergeStage& stage,
-                                                                 bool idle = false);
+                                                                 std::optional<bool> settled = {});
   // Release the lock for inspection and reacquire it before returning.
   // A missing result means the captured input changed.
   std::optional<bool> inspectSortCandidate(std::unique_lock<TimedMutex>& lock, SegInfo& seg,
