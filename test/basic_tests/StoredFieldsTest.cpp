@@ -2325,7 +2325,8 @@ TEST_F(StoredFieldsSearchTest, fieldTablesAgreeAgainAfterARestart) {
     add(true);
     writer->mergeSegments();
     add(false);
-    int copied = 0, chunks = 0;
+    int chunks = 0;
+    std::atomic<int> copied = 0;  // the row spaces merge in parallel
     for (auto& segment : writer->snapshots.readers.getReader()->segments()) {
       for (auto path : {"", "items_nested"}) chunks += defaultStored(*segment.segmentCore().spaceReader(path))->numChunks();
     }

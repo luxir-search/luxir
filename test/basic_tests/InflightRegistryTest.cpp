@@ -63,6 +63,9 @@ std::string dumpText(const InflightRegistry& registry, uint64_t crashingThread) 
   return text;
 }
 
+// Requests are listed by the millisecond of their start, so the next one is later.
+void nextMillisecond() { std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
+
 } // namespace
 
 class InflightRegistryTest : public LuxirTest {};
@@ -73,6 +76,7 @@ TEST_F(InflightRegistryTest, claimsAndReleasesWithoutAllocating) {
   {
     memtrack::AllocScope scope;
     first = registry.track(search("products"));
+    nextMillisecond();
     second = registry.track({.tenant = "t1", .collection = "logs", .kind = InflightKind::UPDATE,
                              .transport = InflightTransport::HTTP, .phase = InflightPhase::QUEUED});
     second.phase(InflightPhase::RUNNING);
@@ -156,6 +160,7 @@ TEST_F(InflightRegistryTest, uncleanExitIsReportedAtTheNextStart) {
   {
     LuxirNode node(fsConfig(data));
     auto running = node.inflight().track(search("products"));
+    nextMillisecond();
     auto other = node.inflight().track({.tenant = "t0", .collection = "logs", .operation = "docs=3 deletes=0",
                                         .kind = InflightKind::UPDATE, .transport = InflightTransport::HTTP});
     auto done = node.inflight().track(search("finished"));
