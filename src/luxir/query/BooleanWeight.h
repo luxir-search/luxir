@@ -5150,10 +5150,8 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
   int32_t windowSize;
   bool globalMode;
   bool forwardDisMaxFloors;
-  bool windowReady = false;
   std::span<ClauseFloorTarget> clauseFloors;
-  int32_t nextWindowStart = 0;
-  int32_t windowStart = 0;
+  int32_t windowStart = -1;
   int32_t windowEnd = 0;
   size_t splitIndex = 0;
   float minCompetitiveScore = std::numeric_limits<float>::lowest();
@@ -5371,7 +5369,6 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
 
     splitIndex = computeWindowSplit();
     rebuildWindowEssentialHeap();
-    windowReady = true;
   }
 
   // The threshold rose mid-window: re-partition against the SAME window maxes so
@@ -5563,84 +5560,57 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
     visitedCandidates++;
   }
 
-  int32_t nextGlobal() {
-    int32_t currid = docid;
-    for (;;) {
-      if (pq.size() == 0) {
-        docid = luxir::PostingsReader::END;
-        currentScore = 0.0f;
-        return docid;
+  template<bool SEEK>
+  int32_t seekEssential(int32_t target) {
+    while (pq.size() != 0) {
+      Scorer& top = pq.top();
+      int32_t doc = top.docId();
+      if (doc >= target) return doc;
+      if constexpr (SEEK) {
+        doc = top.advance(target);
+      } else {
+        doc = doc < windowStart ? top.advance(windowStart) : top.next();
       }
-      int32_t topDoc = pq.top().docId();
-      if (topDoc == luxir::PostingsReader::END) {
+      if (doc == PostingsReader::END) {
         pq.removeTop();
-        continue;
+      } else {
+        pq.updateTop();
       }
-      if (topDoc <= currid) {
-        int32_t nextDoc = pq.top().next();
-        if (nextDoc == luxir::PostingsReader::END) {
-          pq.removeTop();
-        } else {
-          pq.updateTop();
-        }
-        continue;
-      }
-      docid = pq.top().docId();
-      scoreCurrentDoc();
-      return docid;
     }
+    return PostingsReader::END;
   }
 
-  int32_t nextWindowed() {
-    for (;;) {
-      if (!windowReady) {
-        if (nextWindowStart >= maxDoc) {
-          docid = luxir::PostingsReader::END;
-          currentScore = 0.0f;
-          return docid;
+  template<bool SEEK>
+  int32_t moveTo(int32_t target) {
+    int32_t doc = PostingsReader::END;
+    if (globalMode) {
+      if (!SEEK || target < maxDoc) doc = seekEssential<SEEK>(target);
+    } else {
+      while (target < maxDoc) {
+        if (target >= windowEnd) {
+          int32_t start = windowEnd;
+          // Jump to the existing window grid before computing its bounds.
+          if constexpr (SEEK) {
+            if (target > start) start = target - target % windowSize;
+          }
+          setupWindow(start);
         }
-        setupWindow(nextWindowStart);
-      }
-
-      for (;;) {
-        if (pq.size() == 0) {
-          nextWindowStart = windowEnd;
-          windowReady = false;
+        int32_t candidate = seekEssential<SEEK>(target);
+        if (candidate < windowEnd) {
+          doc = candidate;
           break;
         }
-        int32_t topDoc = pq.top().docId();
-        if (topDoc == luxir::PostingsReader::END) {
-          pq.removeTop();
-          continue;
-        }
-        if (topDoc < windowStart) {
-          topDoc = pq.top().advance(windowStart);
-          if (topDoc == luxir::PostingsReader::END) {
-            pq.removeTop();
-          } else {
-            pq.updateTop();
-          }
-          continue;
-        }
-        if (topDoc >= windowEnd) {
-          nextWindowStart = windowEnd;
-          windowReady = false;
-          break;
-        }
-        if (topDoc <= docid) {
-          int32_t nextDoc = pq.top().next();
-          if (nextDoc == luxir::PostingsReader::END) {
-            pq.removeTop();
-          } else {
-            pq.updateTop();
-          }
-          continue;
-        }
-        docid = topDoc;
-        scoreCurrentDoc();
-        return docid;
+        // Clauses demoted here may be essential in the next window.
+        target = windowEnd;
       }
     }
+    docid = doc;
+    if (doc == PostingsReader::END) {
+      currentScore = 0.0f;
+    } else {
+      scoreCurrentDoc();
+    }
+    return doc;
   }
 
   std::span<Scorer*> groupAt(size_t group) const {
@@ -5836,7 +5806,13 @@ public:
 
   int32_t next() override {
     assert(docid != luxir::PostingsReader::END);
-    return globalMode ? nextGlobal() : nextWindowed();
+    return moveTo<false>(docid + 1);
+  }
+
+  int32_t advance(int32_t target) override {
+    if (docid == PostingsReader::END) return docid;
+    assert(docid < target);
+    return moveTo<true>(target);
   }
 
   int32_t docId() override {
@@ -5857,7 +5833,7 @@ public:
       }
       if (globalMode) {
         updateGlobalSplit();
-      } else if (windowReady) {
+      } else if (docid >= 0 && docid < windowEnd) {
         updateWindowSplit();
       }
     }

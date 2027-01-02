@@ -4,8 +4,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <map>
+#include <random>
 
 #include "luxir/query/BooleanWeight.h"
 #include "luxir/query/DisMaxQuery.h"
@@ -163,6 +165,111 @@ TEST_F(DisMaxQueryTest, maxScoreGlobalAndWindowed) {
       expectScores(scores(*reader, sum), scores(*reader, *query));
     }
   }
+}
+
+TEST_F(DisMaxQueryTest, maxScoreAdvanceMatchesNext) {
+  constexpr int32_t window = 64;
+  constexpr int32_t count = 32 * window + 17;
+  CollectionHelper helper;
+  std::vector<Doc> docs;
+  for (int32_t doc = 0; doc < count; doc++) {
+    std::string body = "padding";
+    if (doc % 7 != 0) body += " low";
+    if (doc % 3 == 0) body += " mid";
+    if (doc / window % 3 == 2 && doc % 5 == 0) body += " high";
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w", body));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto& segment = reader->segments()[0];
+  TermQuery lowTerm("body_w", "low"), midTerm("body_w", "mid"), highTerm("body_w", "high");
+  ConstantScoreQuery low(&lowTerm, 0.3f), mid(&midTerm, 1.3f), high(&highTerm, 3.3f);
+  Query* terms[] = {&low, &mid, &high};
+  Query* inner[] = {&low, &high};
+  BooleanQuery group({}, inner, {}, {});
+  Query* grouped[] = {&group, &mid};
+  struct Shape {
+    bool disMax;
+    float tie;
+    std::span<Query*> clauses;
+  };
+  Shape shapes[] = {{false, 0.0f, terms}, {true, 0.0f, terms},
+                    {true, 0.3f, terms}, {true, 0.3f, grouped}};
+  for (const auto& shape : shapes) {
+    for (int32_t windowSize : {window, count}) {
+      SCOPED_TRACE(::testing::Message() << windowSize << " " << shape.disMax
+                   << " " << shape.tie << " " << shape.clauses.size());
+      MemPool pool;
+      Query::Context context(pool, *reader);
+      auto makeScorer = [&]() -> Query::Scorer* {
+        auto children = pool.make_span<Query::Scorer*>(shape.clauses.size());
+        for (size_t i = 0; i < children.size(); i++) {
+          children[i] = shape.clauses[i]->createWeight(context, Query::NEED_SCORES)
+              ->createScorer(pool, segment);
+        }
+        if (!shape.disMax) {
+          return pool.make<BooleanQuery::MaxScoreDisjunctionScorer>(
+              pool, children, count, windowSize);
+        }
+        auto* scorer = pool.make<BooleanQuery::MaxScoreDisjunctionScorerT<true>>(
+            pool, children, count, windowSize, shape.tie);
+        EXPECT_EQ(3u, scorer->canonicalClauses().size());
+        return scorer;
+      };
+      auto* reference = makeScorer();
+      auto* scorer = makeScorer();
+      std::mt19937 rng(8243);
+      for (float floor : {0.0f, 0.75f, 2.0f}) {
+        reference->setMinCompetitiveScore(floor);
+        scorer->setMinCompetitiveScore(floor);
+        for (int step = 0; step < 8; step++) {
+          int32_t target = scorer->docId() + 1 + (int32_t) (rng() % (2 * window));
+          while (reference->docId() < target) reference->next();
+          int32_t doc = scorer->advance(target);
+          ASSERT_EQ(reference->docId(), doc) << floor << " " << target;
+          ASSERT_NE(PostingsReader::END, doc);
+          EXPECT_EQ(std::bit_cast<uint32_t>(reference->score()),
+                    std::bit_cast<uint32_t>(scorer->score())) << doc;
+        }
+        ASSERT_EQ(reference->next(), scorer->next());
+        ASSERT_NE(PostingsReader::END, scorer->docId());
+      }
+      reference->setMinCompetitiveScore(6.0f);
+      scorer->setMinCompetitiveScore(6.0f);
+      int32_t target = scorer->docId() + 1;
+      EXPECT_EQ(PostingsReader::END, reference->next());
+      EXPECT_EQ(PostingsReader::END, scorer->advance(target));
+      EXPECT_EQ(PostingsReader::END, scorer->advance(PostingsReader::END));
+      EXPECT_EQ(PostingsReader::END, makeScorer()->advance(count));
+    }
+  }
+}
+
+TEST_F(DisMaxQueryTest, maxScoreAdvanceSkipsSparseFilterGap) {
+  constexpr int32_t count = DocsEnumMeta::L1_DOCS + 257;
+  CollectionHelper helper;
+  std::vector<Doc> docs;
+  for (int32_t doc = 0; doc < count; doc++) {
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w", "dune water"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  TermQuery dune("body_w", "dune"), water("body_w", "water");
+  Query* clauses[] = {&dune, &water};
+  BooleanQuery query({}, clauses, {}, {});
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  auto* weight = query.createWeight(context, Query::NEED_SCORES);
+  auto* scorer = dynamic_cast<BooleanQuery::MaxScoreDisjunctionScorer*>(
+      weight->createScorer(pool, reader->segments()[0]));
+  ASSERT_NE(nullptr, scorer);
+  ArrDocSet filter({0, count - 1});
+  TopDocsCollector collector(2);
+  collectTopK(0, scorer, &filter, nullptr, collector, false);
+  EXPECT_EQ(2, collector.totalHits());
+  EXPECT_EQ(2, scorer->visited());
 }
 
 TEST_F(DisMaxQueryTest, externallyDrivenPhraseAndOptionalClause) {
